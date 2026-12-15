@@ -1,0 +1,18 @@
+[package]
+name = "hw-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahash     = { workspace = true }
+hashbrown = { workspace = true }
+hw-lvc    = { workspace = true }
+hw-proto  = { workspace = true }
+hw-ring   = { workspace = true }
+hw-types  = { workspace = true }
+log       = { workspace = true }
+mio       = { workspace = true }
+serde     = { workspace = true }
+smallvec  = { workspace = true }

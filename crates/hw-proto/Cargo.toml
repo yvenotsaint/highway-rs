@@ -1,0 +1,10 @@
+[package]
+name = "hw-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hw-types  = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,17 @@
+[book]
+title = "The highway-rs Guide"
+authors = ["highway-rs contributors"]
+language = "en"
+src = "."
+description = "Lock-free, zero-allocation real-time market-data and private-data distribution bus in pure Rust."
+
+[output.html]
+default-theme = "rust"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/yvenotsaint/highway-rs"
+edit-url-template = "https://github.com/yvenotsaint/highway-rs/edit/main/docs/{path}"
+site-url = "/highway-rs/"
+
+[output.html.fold]
+enable = true
+level = 1

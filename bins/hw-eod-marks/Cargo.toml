@@ -1,0 +1,15 @@
+[package]
+name = "hw-eod-marks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow     = { workspace = true }
+clap       = { workspace = true }
+hw-client  = { workspace = true }
+hw-types   = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+ureq       = { workspace = true }

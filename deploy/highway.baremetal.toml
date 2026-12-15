@@ -1,0 +1,52 @@
+# Highway — Bare-Metal Low-Latency Production Profile
+
+[node]
+name = "highway-bm-01"
+instrument_capacity = 262144
+broadcast_capacity = 131072
+book_depth = 20
+max_books = 16384
+snapshot_dir = "/var/lib/highway/snapshots"
+snapshot_interval_s = 60
+
+[runtime]
+profile = "baremetal"
+idle_strategy = "busy_spin"
+
+[gateway]
+tcp = "0.0.0.0:7400"
+max_sessions = 1200
+heartbeat_ms = 1000
+
+[[adapters]]
+name = "binance-usdm"
+source_id = 21
+shm_path = "/dev/shm/hw-in-binance-usdm.ring"
+capacity = 65536
+
+[[adapters]]
+name = "bybit-linear"
+source_id = 25
+shm_path = "/dev/shm/hw-in-bybit-linear.ring"
+capacity = 65536
+
+[[adapters]]
+name = "contrib"
+source_id = 8
+shm_path = "/dev/shm/hw-in-contrib.ring"
+capacity = 16384
+
+[rbac]
+mode = "enforced"
+allow_anonymous_market_data = true
+
+[[rbac.roles]]
+name = "desk1_all"
+allow = ["PRIV.DESK1.*"]
+deny = []
+
+# Generate SHA-256 hex with: printf '%s' 'your-secret' | sha256sum
+[[rbac.tokens]]
+token_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+principal = "desk1-service"
+roles = ["desk1_all"]

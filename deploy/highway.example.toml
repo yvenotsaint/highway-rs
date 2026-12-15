@@ -1,0 +1,35 @@
+# Highway — Local Quickstart / Simulator Profile
+
+[node]
+name = "highway-local-sim"
+instrument_capacity = 65536
+broadcast_capacity = 65536
+book_depth = 20
+max_books = 4096
+snapshot_dir = "/tmp/highway-sim/snapshots"
+snapshot_interval_s = 60
+
+[runtime]
+profile = "vm"
+idle_strategy = "spin_then_yield"
+
+[gateway]
+tcp = "127.0.0.1:7400"
+max_sessions = 256
+heartbeat_ms = 1000
+
+[[adapters]]
+name = "sim-pub"
+source_id = 99
+shm_path = "/tmp/highway-sim/hw-in-sim.ring"
+capacity = 65536
+
+[[adapters]]
+name = "contrib"
+source_id = 8
+shm_path = "/tmp/highway-sim/hw-in-contrib.ring"
+capacity = 16384
+
+[rbac]
+mode = "open"
+allow_anonymous_market_data = true

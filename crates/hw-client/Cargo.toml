@@ -1,0 +1,15 @@
+[package]
+name = "hw-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahash     = { workspace = true }
+anyhow    = { workspace = true }
+hashbrown = { workspace = true }
+hw-lvc    = { workspace = true }
+hw-proto  = { workspace = true }
+hw-types  = { workspace = true }
+thiserror = { workspace = true }

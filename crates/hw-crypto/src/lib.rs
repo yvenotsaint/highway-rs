@@ -1,0 +1,137 @@
+#![forbid(unsafe_code)]
+
+//! Shared crypto adapter engine for Highway.
+//!
+//! Provides exact fixed-point decimal parsing (zero `f64` rounding),
+//! IEEE CRC32 book checksum verification (OKX/BitGet), L2 orderbook
+//! synchronization, diffed SHM SPSC publishing, and managed WebSocket
+//! reconnection with heartbeat & read-idle watchdogs.
+
+pub mod book;
+pub mod crc32;
+pub mod decimal;
+pub mod publisher;
+pub mod ws;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::xxh3_64;
+
+pub use book::{BookLevelRaw, LocalOrderBook};
+pub use crc32::{crc32_ieee, okx_bitget_book_checksum};
+pub use decimal::{decimals_from_step, parse_fixed_decimal, parse_json_decimal};
+pub use publisher::{CryptoShmPublisher, InstMeta};
+pub use ws::{run_managed_ws, ManagedWsConfig, PingStrategy, WsEvent};
+
+/// Target exchange network profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+    #[default]
+    Mainnet,
+    Testnet,
+    Demo,
+}
+
+impl Network {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "testnet" | "test" | "sandbox" => Self::Testnet,
+            "demo" | "paper" | "simulated" => Self::Demo,
+            _ => Self::Mainnet,
+        }
+    }
+
+    #[inline]
+    pub fn is_sandbox(self) -> bool {
+        !matches!(self, Self::Mainnet)
+    }
+}
+
+/// Current wall-clock time in nanoseconds since Unix epoch.
+#[inline]
+pub fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Normalize an exchange symbol for Highway's `EXCHANGE.BOARD.SYMBOL` grammar:
+/// upper-cases ASCII, replaces `/` and `:` with `_`, keeps `[A-Z0-9_-]`, truncates to 32 bytes.
+pub fn sanitize_symbol(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter_map(|c| match c {
+            '/' | ':' | '.' => Some('_'),
+            c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => Some(c.to_ascii_uppercase()),
+            _ => None,
+        })
+        .take(32)
+        .collect()
+}
+
+/// Parse a numeric trade ID or hash an arbitrary string trade ID into a deterministic non-zero `u64`.
+#[inline]
+pub fn normalize_trade_id(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    if let Ok(v) = trimmed.parse::<u64>() {
+        if v != 0 {
+            return v;
+        }
+    }
+    let h = xxh3_64(trimmed.as_bytes());
+    if h == 0 { 1 } else { h }
+}
+
+/// Build a hardened shared `reqwest::Client` with explicit connect/request timeouts.
+pub fn build_rest_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(timeout_secs.max(5)))
+        .pool_max_idle_per_host(4)
+        .user_agent("highway-rs/0.1")
+        .build()?)
+}
+
+/// Standard stderr logger for isolated Highway crypto adapters.
+pub fn init_stderr_logger() {
+    struct StderrLogger;
+    impl log::Log for StderrLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Info
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                eprintln!("[{}] {}: {}", record.level(), record.target(), record.args());
+            }
+        }
+        fn flush(&self) {}
+    }
+    static LOGGER: StderrLogger = StderrLogger;
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Info);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_symbol_handles_hl_spot_hip3_and_deribit() {
+        assert_eq!(sanitize_symbol("PURR/USDC"), "PURR_USDC");
+        assert_eq!(sanitize_symbol("xyz:BRENTOIL"), "XYZ_BRENTOIL");
+        assert_eq!(sanitize_symbol("BTC-26DEC26-100000-C"), "BTC-26DEC26-100000-C");
+        assert_eq!(sanitize_symbol("btc-usdt-swap"), "BTC-USDT-SWAP");
+    }
+
+    #[test]
+    fn normalize_trade_id_is_deterministic_and_nonzero() {
+        assert_eq!(normalize_trade_id("123456789"), 123456789);
+        let h1 = normalize_trade_id("bybit-uuid-abc-123");
+        let h2 = normalize_trade_id("bybit-uuid-abc-123");
+        assert_ne!(h1, 0);
+        assert_eq!(h1, h2);
+    }
+}

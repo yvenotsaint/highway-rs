@@ -1,0 +1,6 @@
+# Contributing to highway-rs
+
+1. **Minimal `unsafe` Surface:** All library and binary crates enforce `#![forbid(unsafe_code)]` except `hw-ring` (mmap/seqlock/broadcast ring primitives) and `hw-client-c` (C FFI boundary). Every `unsafe` block must carry an explicit `// SAFETY:` invariant comment.
+2. **Zero-Async Hot-Path Boundary:** Run `./scripts/check-hw-boundaries.sh` before opening a PR — core crates (`hw-types`, `hw-ring`, `hw-lvc`, `hw-proto`, `hw-gateway`, `hw-client`, `hw-fast`) must have zero dependencies on async runtimes, HTTP clients, or external stores.
+3. **Wire & Layout Compatibility:** `BusSlot` (128 B, 64 B aligned) and `hw-proto` frame layouts are compile-time asserted. Preserve backwards compatibility for `SourceId` custom ranges (`100..=65535`) so downstream private adapters remain drop-in compatible.
+4. **Formatting & Lints:** `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`.

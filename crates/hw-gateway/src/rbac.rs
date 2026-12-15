@@ -1,0 +1,401 @@
+#![forbid(unsafe_code)]
+
+//! RBAC policy engine for Highway private data (`PRIV.*`).
+//!
+//! Design:
+//! - Market data (all paths outside `PRIV.*`, e.g. `MOEX.*`, `OB.*`, `DB.*`, `ACME.*`)
+//!   is ALWAYS open to authenticated sessions — zero RBAC overhead on market-data ticks.
+//! - Private paths (`PRIV.<ENTITY>.<ACCOUNT>.<ITEM>`) are authorized once at `SUBSCRIBE`
+//!   using `SessionAcl::allows_path`, with explicit denies taking precedence over allows.
+//! - Unauthorized paths are silently excluded from `SubAck`, `PathInfo`, and `sub_index`
+//!   so there is zero existence leakage and zero per-tick RBAC cost during live fan-out.
+
+use ahash::RandomState;
+use hashbrown::HashMap;
+use hw_types::is_private_path;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RbacMode {
+    /// Dev / open mode: all authenticated clients can read all paths (including `PRIV.*`).
+    #[default]
+    Open,
+    /// Production enforced mode: market data stays open; `PRIV.*` requires explicit role allow.
+    Enforced,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RbacConfig {
+    #[serde(default)]
+    pub mode: RbacMode,
+    /// When `true` (default), unrecognized tokens in `Enforced` mode still connect with
+    /// a `market_only` ACL (full market data, zero `PRIV.*` access). When `false`, unknown
+    /// tokens are rejected at `LOGIN`.
+    #[serde(default = "default_true")]
+    pub allow_anonymous_market_data: bool,
+    /// Optional: also apply RBAC scoping to user-contributed `PRIVATE.*` paths.
+    #[serde(default)]
+    pub scope_contrib_reads: bool,
+    #[serde(default)]
+    pub roles: Vec<RoleConfig>,
+    #[serde(default)]
+    pub tokens: Vec<TokenConfig>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RoleConfig {
+    pub name: String,
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TokenConfig {
+    /// Plaintext bearer token (dev convenience). Prefer `token_sha256` in production.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Lowercase hex SHA-256 of the bearer token (production recommended).
+    #[serde(default)]
+    pub token_sha256: Option<String>,
+    pub principal: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// Per-session resolved ACL bound at `LOGIN`.
+#[derive(Debug, Clone)]
+pub struct SessionAcl {
+    pub principal: String,
+    pub mode: RbacMode,
+    pub scope_contrib_reads: bool,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl SessionAcl {
+    pub fn open(principal: impl Into<String>) -> Self {
+        Self {
+            principal: principal.into(),
+            mode: RbacMode::Open,
+            scope_contrib_reads: false,
+            allow: Vec::new(),
+            deny: Vec::new(),
+        }
+    }
+
+    pub fn market_only(principal: impl Into<String>, scope_contrib_reads: bool) -> Self {
+        Self {
+            principal: principal.into(),
+            mode: RbacMode::Enforced,
+            scope_contrib_reads,
+            allow: Vec::new(),
+            deny: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn is_protected(&self, path: &str) -> bool {
+        if is_private_path(path) {
+            return true;
+        }
+        self.scope_contrib_reads
+            && path.len() >= 8
+            && path[..8].eq_ignore_ascii_case("PRIVATE.")
+    }
+
+    /// Returns `true` if this session is authorized to read `path`.
+    #[inline]
+    pub fn allows_path(&self, path: &str) -> bool {
+        if self.mode == RbacMode::Open || !self.is_protected(path) {
+            return true;
+        }
+        let upper = path.to_ascii_uppercase();
+        if self.deny.iter().any(|p| glob_match(p, &upper)) {
+            return false;
+        }
+        self.allow.iter().any(|p| glob_match(p, &upper))
+    }
+}
+
+/// Compiled RBAC policy store held by `GatewayServer`.
+#[derive(Debug, Clone)]
+pub struct RbacPolicy {
+    mode: RbacMode,
+    allow_anonymous_market_data: bool,
+    scope_contrib_reads: bool,
+    /// `sha256_hex(token) -> SessionAcl`
+    by_token_hash: HashMap<String, SessionAcl, RandomState>,
+}
+
+impl Default for RbacPolicy {
+    fn default() -> Self {
+        Self::open()
+    }
+}
+
+impl RbacPolicy {
+    pub fn open() -> Self {
+        Self {
+            mode: RbacMode::Open,
+            allow_anonymous_market_data: true,
+            scope_contrib_reads: false,
+            by_token_hash: HashMap::with_hasher(RandomState::new()),
+        }
+    }
+
+    pub fn from_config(cfg: &RbacConfig) -> Self {
+        let mut roles: HashMap<String, (&[String], &[String]), RandomState> =
+            HashMap::with_hasher(RandomState::new());
+        for r in &cfg.roles {
+            roles.insert(r.name.clone(), (r.allow.as_slice(), r.deny.as_slice()));
+        }
+
+        let mut by_token_hash = HashMap::with_hasher(RandomState::new());
+        for t in &cfg.tokens {
+            let hash = if let Some(ref h) = t.token_sha256 {
+                h.trim().to_ascii_lowercase()
+            } else if let Some(ref raw) = t.token {
+                sha256_hex(raw.as_bytes())
+            } else {
+                continue;
+            };
+            let mut allow = Vec::new();
+            let mut deny = Vec::new();
+            for role_name in &t.roles {
+                if let Some(&(a, d)) = roles.get(role_name) {
+                    allow.extend(a.iter().map(|s| s.trim().to_ascii_uppercase()));
+                    deny.extend(d.iter().map(|s| s.trim().to_ascii_uppercase()));
+                }
+            }
+            by_token_hash.insert(
+                hash,
+                SessionAcl {
+                    principal: t.principal.clone(),
+                    mode: cfg.mode,
+                    scope_contrib_reads: cfg.scope_contrib_reads,
+                    allow,
+                    deny,
+                },
+            );
+        }
+
+        Self {
+            mode: cfg.mode,
+            allow_anonymous_market_data: cfg.allow_anonymous_market_data,
+            scope_contrib_reads: cfg.scope_contrib_reads,
+            by_token_hash,
+        }
+    }
+
+    /// Authenticate a bearer token at `LOGIN`, returning `Some(SessionAcl)` or `None` (reject).
+    pub fn authenticate(&self, token: &str, client_name: &str) -> Option<SessionAcl> {
+        if self.mode == RbacMode::Open {
+            return Some(SessionAcl::open(client_name));
+        }
+        let hash = sha256_hex(token.as_bytes());
+        if let Some(acl) = self.by_token_hash.get(&hash) {
+            return Some(acl.clone());
+        }
+        if self.allow_anonymous_market_data {
+            return Some(SessionAcl::market_only(
+                format!("anon:{client_name}"),
+                self.scope_contrib_reads,
+            ));
+        }
+        None
+    }
+}
+
+/// Wildcard glob matcher supporting `*` (matches zero or more characters).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Pure-Rust SHA-256 returning lowercase 64-char hex digest (zero external deps).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_rfc6234_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn rbac_keeps_market_data_open_and_scopes_private_paths() {
+        let cfg = RbacConfig {
+            mode: RbacMode::Enforced,
+            allow_anonymous_market_data: true,
+            scope_contrib_reads: false,
+            roles: vec![
+                RoleConfig {
+                    name: "treasury_desk1".into(),
+                    allow: vec!["PRIV.DESK1.*.CASH_*".into()],
+                    deny: vec![],
+                },
+                RoleConfig {
+                    name: "desk_acc01".into(),
+                    allow: vec!["PRIV.DESK1.ACC01.*".into()],
+                    deny: vec!["PRIV.DESK1.ACC01.CASH_SECRET_*".into()],
+                },
+                RoleConfig {
+                    name: "risk_all".into(),
+                    allow: vec!["PRIV.*".into()],
+                    deny: vec![],
+                },
+            ],
+            tokens: vec![
+                TokenConfig {
+                    token: None,
+                    token_sha256: Some(sha256_hex(b"treasury-secret")),
+                    principal: "treasury".into(),
+                    roles: vec!["treasury_desk1".into()],
+                },
+                TokenConfig {
+                    token: Some("desk-token".into()),
+                    token_sha256: None,
+                    principal: "desk1".into(),
+                    roles: vec!["desk_acc01".into()],
+                },
+                TokenConfig {
+                    token: Some("risk-token".into()),
+                    token_sha256: None,
+                    principal: "risk".into(),
+                    roles: vec!["risk_all".into()],
+                },
+            ],
+        };
+        let policy = RbacPolicy::from_config(&cfg);
+
+        // 1. Anonymous user: full market data, zero private data.
+        let anon = policy.authenticate("random-token", "excel").unwrap();
+        assert!(anon.allows_path("MOEX.TQBR.LKOH"));
+        assert!(anon.allows_path("MOEX.RFUD.SIH7"));
+        assert!(!anon.allows_path("PRIV.DESK1.ACC01.CASH_RUB_T0"));
+
+        // 2. Treasury: market data + DESK1 cash only (no positions, no FUND2).
+        let tr = policy.authenticate("treasury-secret", "excel").unwrap();
+        assert!(tr.allows_path("MOEX.TQBR.SBER"));
+        assert!(tr.allows_path("PRIV.DESK1.ACC01.CASH_RUB_T0"));
+        assert!(tr.allows_path("PRIV.DESK1.77001.CASH_RUB"));
+        assert!(!tr.allows_path("PRIV.DESK1.ACC01.POS_SBER_T1"));
+        assert!(!tr.allows_path("PRIV.FUND2.ACC01.CASH_RUB_T0"));
+
+        // 3. Desk ACC01: ACC01 cash + pos, explicit deny wins.
+        let desk = policy.authenticate("desk-token", "excel").unwrap();
+        assert!(desk.allows_path("PRIV.DESK1.ACC01.CASH_RUB_T0"));
+        assert!(desk.allows_path("PRIV.DESK1.ACC01.POS_SBER_T1"));
+        assert!(!desk.allows_path("PRIV.DESK1.ACC01.CASH_SECRET_T0"));
+        assert!(!desk.allows_path("PRIV.DESK1.ACC02.CASH_RUB_T0"));
+
+        // 4. Risk: all entities & tables.
+        let risk = policy.authenticate("risk-token", "risk-ui").unwrap();
+        assert!(risk.allows_path("PRIV.FUND2.ACC99.POS_LKOH_T1"));
+    }
+}

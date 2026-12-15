@@ -1,0 +1,20 @@
+services:
+  hw-core:
+    build: .
+    ports:
+      - "7400:7400"
+    volumes:
+      - highway-shm:/tmp/highway-sim
+    command: ["--config", "/etc/highway/highway.toml"]
+
+  hw-adapter-sim:
+    build: .
+    depends_on:
+      - hw-core
+    volumes:
+      - highway-shm:/tmp/highway-sim
+    entrypoint: ["hw-adapter-sim"]
+    command: ["--shm", "/tmp/highway-sim/hw-in-sim.ring", "--rate-hz", "10"]
+
+volumes:
+  highway-shm:

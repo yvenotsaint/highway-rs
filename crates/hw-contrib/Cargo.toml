@@ -1,0 +1,17 @@
+[package]
+name = "hw-contrib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahash      = { workspace = true }
+anyhow     = { workspace = true }
+hashbrown  = { workspace = true }
+hw-ring    = { workspace = true }
+hw-types   = { workspace = true }
+redis      = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+thiserror  = { workspace = true }

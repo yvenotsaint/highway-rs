@@ -1,0 +1,155 @@
+// .NET 8 / ExcelDna P/Invoke bridge to `libhw_client_c` (`=hwGet`, `=hwGetRef`, `=hwContrib`).
+using System;
+using System.Collections.Concurrent;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+
+namespace Highway.Excel
+{
+    public sealed class HighwayClient : IDisposable
+    {
+        private const string NativeLib = "hw_client_c";
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void HwKvCallback(IntPtr userData, uint instId, ulong seq, ushort keyId, long value);
+
+        [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int hw_lookup_key([MarshalAs(UnmanagedType.LPUTF8Str)] string name);
+
+        [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr hw_connect(
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string addr,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string token,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string clientName);
+
+        [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void hw_disconnect(IntPtr handle);
+
+        [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int hw_subscribe(
+            IntPtr handle,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string pattern,
+            ulong maskLo,
+            ulong maskHi,
+            uint throttleMs);
+
+        [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int hw_poll_next(IntPtr handle, HwKvCallback cb, IntPtr userData);
+
+        [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int hw_get_book_field(
+            IntPtr handle,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string field,
+            out long outVal);
+
+        private IntPtr _handle;
+        private readonly HwKvCallback _cbPin;
+        private readonly ConcurrentDictionary<(uint InstId, ushort KeyId), long> _cache = new();
+        private readonly HttpClient _http = new();
+        private readonly string _contribUrl;
+        private volatile bool _running;
+        private Thread? _pumpThread;
+
+        public event Action<uint, ushort, long>? OnValueUpdated;
+        public event Action? OnBookUpdated;
+
+        public HighwayClient(string highwayAddr, string token, string contribBaseUrl = "http://127.0.0.1:7480")
+        {
+            _contribUrl = contribBaseUrl.TrimEnd('/');
+            _cbPin = OnNativeKv;
+            _handle = hw_connect(highwayAddr, token, "hw-excel-rtd");
+            if (_handle == IntPtr.Zero)
+                throw new InvalidOperationException($"Failed to connect to Highway at {highwayAddr}");
+            _running = true;
+            _pumpThread = new Thread(PumpLoop) { IsBackground = true, Name = "hw-rtd-pump" };
+            _pumpThread.Start();
+        }
+
+        public static int LookupKey(string keyName) => hw_lookup_key(keyName);
+
+        /// Subscribe to `(path, key)` with default 250 ms Excel RTD throttle.
+        /// Supports both SecDef KV paths (`MOEX.TQBR.SBER`, `"BID"`) and virtual
+        /// OrderBook paths (`OB.MOEX.TQBR.LKOH` / `OB20.MOEX.TQBR.LKOH`, `"BID_PX_1"`).
+        public int Subscribe(string path, string keyName, uint throttleMs = 250)
+        {
+            if (IsObPath(path))
+            {
+                return hw_subscribe(_handle, path, 0UL, 0UL, throttleMs);
+            }
+            int kid = hw_lookup_key(keyName);
+            if (kid < 0) return -1;
+            ulong lo = kid < 64 ? (1UL << kid) : 0UL;
+            ulong hi = kid >= 64 ? (1UL << (kid - 64)) : 0UL;
+            return hw_subscribe(_handle, path, lo, hi, throttleMs);
+        }
+
+        private static bool IsObPath(string path)
+        {
+            var dot = path.IndexOf('.');
+            if (dot < 2) return false;
+            var head = path.AsSpan(0, dot);
+            if (head.Equals("OB", StringComparison.OrdinalIgnoreCase)) return true;
+            return head.Length > 2
+                && head.Slice(0, 2).Equals("OB", StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(head.Slice(2), out int d) && d >= 1 && d <= 50;
+        }
+
+        /// Read a level-addressed OrderBook field (`BID_PX_1..50`, `ASK_QTY_1..50`, etc.)
+        /// from the native client's local OrderBook cache.
+        public bool TryGetBookField(string path, string field, out long value)
+        {
+            if (_handle == IntPtr.Zero)
+            {
+                value = 0;
+                return false;
+            }
+            return hw_get_book_field(_handle, path, field, out value) == 1;
+        }
+
+        /// Backing call for `=hwContrib(path, key, value)` via `hw-adapter-contrib`.
+        public bool Contribute(string path, string keyName, long scaledValue, string author = "excel")
+        {
+            var payload = JsonSerializer.Serialize(new
+            {
+                path,
+                updated_by = author,
+                values = new System.Collections.Generic.Dictionary<string, long> { [keyName] = scaledValue }
+            });
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            var resp = _http.PostAsync($"{_contribUrl}/v1/contrib", content).GetAwaiter().GetResult();
+            return resp.IsSuccessStatusCode;
+        }
+
+        public bool TryGetLatest(uint instId, ushort keyId, out long value) =>
+            _cache.TryGetValue((instId, keyId), out value);
+
+        private void OnNativeKv(IntPtr _, uint instId, ulong seq, ushort keyId, long value)
+        {
+            _cache[(instId, keyId)] = value;
+            OnValueUpdated?.Invoke(instId, keyId, value);
+        }
+
+        private void PumpLoop()
+        {
+            while (_running && _handle != IntPtr.Zero)
+            {
+                int rc = hw_poll_next(_handle, _cbPin, IntPtr.Zero);
+                if (rc < 0) break;
+                if (rc == 2) OnBookUpdated?.Invoke();
+            }
+        }
+
+        public void Dispose()
+        {
+            _running = false;
+            _pumpThread?.Join(TimeSpan.FromSeconds(1));
+            var h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+            if (h != IntPtr.Zero) hw_disconnect(h);
+            _http.Dispose();
+        }
+    }
+}

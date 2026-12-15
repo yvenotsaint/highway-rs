@@ -1,0 +1,27 @@
+# Chapter 4: Binary Protocol, Conflation & RBAC
+
+## Binary Wire Protocol (`hw-proto`)
+
+Every TCP frame starts with a 6-byte little-endian header:
+
+```
++----------+---------+----------+-----------------------------+
+| len: u32 | type:u8 | flags:u8 | payload (len - 6 bytes)     |
++----------+---------+----------+-----------------------------+
+```
+
+- **Client frames:** `Login (0x01)`, `Subscribe (0x10)`, `Unsubscribe (0x11)`, `Heartbeat (0x40)`
+- **Server frames:** `LoginAck (0x02)`, `SubAck (0x12)`, `KvBatch (0x20)`, `PathInfo (0x21)`, `BookSnap (0x22)`, `BookDelta (0x23)`, `Trade (0x24)`, `Status (0x30)`, `Heartbeat (0x40)`
+
+## Per-Key Filtering & Dirty-Bitset Conflation (`hw-gateway`)
+
+- Each `Subscribe` carries a `u128` `key_mask`, a `class_mask` (`CLASS_KV`, `CLASS_BOOK`, `CLASS_TRADE`), and `throttle_ms`.
+- Live fan-out filters fields in a single bitwise AND (`changed_mask & sub.key_mask`).
+- If `throttle_ms > 0` or a session's output buffer exceeds `HIGH_WATERMARK_BYTES` (768 KB, capped at 1 MB), state updates (`KvUpdate`, `BookDelta`) are folded into per-session dirty bitsets and flushed from the LVC on the next interval.
+- `CLASS_TRADE` events are **never conflated**; buffer overflow emits explicit `SlowConsumer` + `Gap` status frames.
+
+## Zero-Per-Tick Path RBAC (`hw-gateway::rbac`)
+
+- Market-data paths (`EXCHANGE.BOARD.SYMBOL`) remain open with zero per-tick authorization overhead.
+- Private paths (`PRIV.<ENTITY>.<ACCOUNT>.<ITEM>`) are checked once at `SUBSCRIBE` against SHA-256-hashed bearer tokens and role `allow` / `deny` glob rules (explicit denies win).
+- Unauthorized paths are silently excluded from `SubAck`, `PathInfo`, and the reverse subscription index — ensuring zero existence leakage and zero hot-path overhead.

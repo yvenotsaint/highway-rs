@@ -1,0 +1,367 @@
+#![forbid(unsafe_code)]
+
+//! Fast last-value-only persistence and SHM publisher for user-contributed data (`CONTRIB`).
+//!
+//! Backends:
+//! - `RedisContribStore`: stores only the latest contributed record per path in Redis
+//!   (`hw:contrib:{path}` + index set `hw:contrib:index`), offloading Postgres completely.
+//! - `FileContribStore`: atomic JSON file fallback for local dev/CI without Redis.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ahash::RandomState;
+use hashbrown::HashMap;
+use hw_ring::ShmSpscProducer;
+use hw_types::keys::{KEY_CONTRIB_ASOF, KEY_CONTRIB_VERSION};
+use hw_types::{
+    flags, BusSlot, InstrumentClass, InstrumentPath, KeyId, SourceId, MAX_KV_PAIRS_PER_SLOT,
+};
+use redis::Commands;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const REDIS_INDEX_KEY: &str = "hw:contrib:index";
+const REDIS_PREFIX: &str = "hw:contrib:";
+
+#[derive(Debug, Error)]
+pub enum ContribError {
+    #[error("invalid path: {0}")]
+    InvalidPath(#[from] hw_types::PathError),
+    #[error("store error: {0}")]
+    Store(String),
+    #[error("SHM ring full while publishing contrib path {0}")]
+    RingFull(String),
+}
+
+/// Latest user-contributed snapshot for a single path (e.g. `ACME.CURVE.RUB_OIS`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContribRecord {
+    pub path: String,
+    pub class: u8,
+    pub version: u64,
+    pub as_of_ns: u64,
+    pub updated_by: String,
+    /// `(KeyId, i64)` pairs representing the latest contributed values.
+    pub pairs: Vec<(KeyId, i64)>,
+}
+
+/// Persistence abstraction storing **only the last contributed value** per path.
+pub trait ContribStore: Send + Sync {
+    fn put_latest(&self, rec: &ContribRecord) -> Result<(), ContribError>;
+    fn get_latest(&self, path: &str) -> Result<Option<ContribRecord>, ContribError>;
+    fn list_all(&self) -> Result<Vec<ContribRecord>, ContribError>;
+}
+
+/// Redis-backed last-value store (use with Redis AOF `appendonly yes`).
+pub struct RedisContribStore {
+    client: redis::Client,
+}
+
+impl RedisContribStore {
+    pub fn connect(redis_url: &str) -> Result<Self, ContribError> {
+        let client =
+            redis::Client::open(redis_url).map_err(|e| ContribError::Store(e.to_string()))?;
+        Ok(Self { client })
+    }
+
+    fn conn(&self) -> Result<redis::Connection, ContribError> {
+        self.client
+            .get_connection()
+            .map_err(|e| ContribError::Store(e.to_string()))
+    }
+}
+
+impl ContribStore for RedisContribStore {
+    fn put_latest(&self, rec: &ContribRecord) -> Result<(), ContribError> {
+        let mut conn = self.conn()?;
+        let key = format!("{REDIS_PREFIX}{}", rec.path);
+        let payload =
+            serde_json::to_string(rec).map_err(|e| ContribError::Store(e.to_string()))?;
+        redis::pipe()
+            .atomic()
+            .set(&key, payload)
+            .sadd(REDIS_INDEX_KEY, &rec.path)
+            .query::<()>(&mut conn)
+            .map_err(|e| ContribError::Store(e.to_string()))?;
+        Ok(())
+    }
+
+    fn get_latest(&self, path: &str) -> Result<Option<ContribRecord>, ContribError> {
+        let mut conn = self.conn()?;
+        let key = format!("{REDIS_PREFIX}{}", path.trim().to_ascii_uppercase());
+        let raw: Option<String> = conn
+            .get(&key)
+            .map_err(|e| ContribError::Store(e.to_string()))?;
+        match raw {
+            Some(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| ContribError::Store(e.to_string())),
+            None => Ok(None),
+        }
+    }
+
+    fn list_all(&self) -> Result<Vec<ContribRecord>, ContribError> {
+        let mut conn = self.conn()?;
+        let paths: Vec<String> = conn
+            .smembers(REDIS_INDEX_KEY)
+            .map_err(|e| ContribError::Store(e.to_string()))?;
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<String> = paths.iter().map(|p| format!("{REDIS_PREFIX}{p}")).collect();
+        let vals: Vec<Option<String>> = conn
+            .mget(&keys)
+            .map_err(|e| ContribError::Store(e.to_string()))?;
+        let mut out = Vec::with_capacity(vals.len());
+        for raw in vals.into_iter().flatten() {
+            if let Ok(rec) = serde_json::from_str::<ContribRecord>(&raw) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Atomic local JSON file store (for dev/CI without a live Redis server).
+pub struct FileContribStore {
+    path: PathBuf,
+    entries: Mutex<BTreeMap<String, ContribRecord>>,
+}
+
+impl FileContribStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ContribError> {
+        let path = path.as_ref().to_path_buf();
+        let entries = if path.exists() {
+            let raw = fs::read_to_string(&path).map_err(|e| ContribError::Store(e.to_string()))?;
+            serde_json::from_str(&raw).map_err(|e| ContribError::Store(e.to_string()))?
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self {
+            path,
+            entries: Mutex::new(entries),
+        })
+    }
+
+    fn flush(&self, map: &BTreeMap<String, ContribRecord>) -> Result<(), ContribError> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|e| ContribError::Store(e.to_string()))?;
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let raw = serde_json::to_string_pretty(map)
+            .map_err(|e| ContribError::Store(e.to_string()))?;
+        fs::write(&tmp, raw).map_err(|e| ContribError::Store(e.to_string()))?;
+        fs::rename(&tmp, &self.path).map_err(|e| ContribError::Store(e.to_string()))?;
+        Ok(())
+    }
+}
+
+impl ContribStore for FileContribStore {
+    fn put_latest(&self, rec: &ContribRecord) -> Result<(), ContribError> {
+        let mut g = self.entries.lock().expect("file store lock");
+        g.insert(rec.path.clone(), rec.clone());
+        self.flush(&g)
+    }
+
+    fn get_latest(&self, path: &str) -> Result<Option<ContribRecord>, ContribError> {
+        let g = self.entries.lock().expect("file store lock");
+        Ok(g.get(&path.trim().to_ascii_uppercase()).cloned())
+    }
+
+    fn list_all(&self) -> Result<Vec<ContribRecord>, ContribError> {
+        let g = self.entries.lock().expect("file store lock");
+        Ok(g.values().cloned().collect())
+    }
+}
+
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Bridges `ContribStore` (Redis / File) into `hw-core` over its SHM SPSC ring.
+pub struct ContribPublisher<S: ContribStore> {
+    store: S,
+    ring: ShmSpscProducer,
+    path_to_local: HashMap<String, u32, RandomState>,
+    next_local_id: u32,
+}
+
+impl<S: ContribStore> ContribPublisher<S> {
+    pub fn new(store: S, ring: ShmSpscProducer) -> Self {
+        ring.register_adapter(now_ns());
+        Self {
+            store,
+            ring,
+            path_to_local: HashMap::with_hasher(RandomState::new()),
+            next_local_id: 1,
+        }
+    }
+
+    pub fn heartbeat(&self) {
+        self.ring.heartbeat(now_ns());
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Replay every stored last contributed value into `hw-core` on startup.
+    pub fn replay_all(&mut self) -> Result<usize, ContribError> {
+        let records = self.store.list_all()?;
+        let count = records.len();
+        for rec in &records {
+            self.push_to_ring(rec, flags::SNAPSHOT)?;
+        }
+        Ok(count)
+    }
+
+    /// Validate, persist last value to store, and push atomically (`LAST_IN_TXN`) to `hw-core`.
+    pub fn contribute(
+        &mut self,
+        raw_path: &str,
+        class: InstrumentClass,
+        updated_by: impl Into<String>,
+        pairs: Vec<(KeyId, i64)>,
+    ) -> Result<ContribRecord, ContribError> {
+        let parsed = InstrumentPath::parse(raw_path)?;
+        let path = parsed.as_str().to_string();
+        let prev_ver = self
+            .store
+            .get_latest(&path)?
+            .map(|r| r.version)
+            .unwrap_or(0);
+        let rec = ContribRecord {
+            path,
+            class: class as u8,
+            version: prev_ver + 1,
+            as_of_ns: now_ns(),
+            updated_by: updated_by.into(),
+            pairs,
+        };
+        // Persist last value first before publishing to Highway.
+        self.store.put_latest(&rec)?;
+        self.push_to_ring(&rec, 0)?;
+        Ok(rec)
+    }
+
+    fn push_to_ring(&mut self, rec: &ContribRecord, base_flags: u8) -> Result<(), ContribError> {
+        let ts = now_ns();
+        let local_id = if let Some(&id) = self.path_to_local.get(&rec.path) {
+            id
+        } else {
+            let id = self.next_local_id;
+            self.next_local_id += 1;
+            let reg_slot = BusSlot::path_reg(
+                SourceId::Contrib,
+                id,
+                &rec.path,
+                InstrumentClass::from_u8(rec.class),
+                ts,
+            )
+            .ok_or_else(|| ContribError::Store("path too long".into()))?;
+            if !self.ring.push(reg_slot) {
+                return Err(ContribError::RingFull(rec.path.clone()));
+            }
+            self.path_to_local.insert(rec.path.clone(), id);
+            id
+        };
+
+        let mut all_pairs = rec.pairs.clone();
+        all_pairs.push((KEY_CONTRIB_VERSION, rec.version as i64));
+        all_pairs.push((KEY_CONTRIB_ASOF, rec.as_of_ns as i64));
+
+        let chunks: Vec<&[(KeyId, i64)]> = all_pairs.chunks(MAX_KV_PAIRS_PER_SLOT).collect();
+        let last_idx = chunks.len().saturating_sub(1);
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let f = if idx == last_idx {
+                base_flags | flags::LAST_IN_TXN
+            } else {
+                base_flags
+            };
+            let slot = BusSlot::kv_update(
+                SourceId::Contrib,
+                local_id,
+                InstrumentClass::from_u8(rec.class),
+                rec.as_of_ns,
+                ts,
+                f,
+                chunk,
+            );
+            if !self.ring.push(slot) {
+                return Err(ContribError::RingFull(rec.path.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hw_ring::ShmSpscConsumer;
+    use hw_types::keys::KEY_CONTRIB_VALUE;
+    use hw_types::RecordKind;
+
+    #[test]
+    fn contrib_persists_only_last_value_and_replays_on_restart() {
+        let dir = std::env::temp_dir().join(format!("hw-contrib-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("contrib.json");
+        let shm_path = dir.join("contrib.ring");
+
+        let mut consumer = ShmSpscConsumer::create(&shm_path, 32, SourceId::Contrib as u16).unwrap();
+        let store = FileContribStore::open(&store_path).unwrap();
+        let prod = ShmSpscProducer::open(&shm_path).unwrap();
+        let mut pub1 = ContribPublisher::new(store, prod);
+
+        // Two updates to the same path: store retains ONLY version 2 (last value).
+        let r1 = pub1
+            .contribute(
+                "acme.curve.rub_ois",
+                InstrumentClass::Curve,
+                "trader1",
+                vec![(KEY_CONTRIB_VALUE, 180000)],
+            )
+            .unwrap();
+        assert_eq!(r1.version, 1);
+
+        let r2 = pub1
+            .contribute(
+                "ACME.CURVE.RUB_OIS",
+                InstrumentClass::Curve,
+                "trader2",
+                vec![(KEY_CONTRIB_VALUE, 185000)],
+            )
+            .unwrap();
+        assert_eq!(r2.version, 2);
+
+        // Drain initial ring slots.
+        while consumer.pop().is_some() {}
+
+        // Simulate restart: new publisher opens store + ring and replays latest.
+        let store2 = FileContribStore::open(&store_path).unwrap();
+        let prod2 = ShmSpscProducer::open(&shm_path).unwrap();
+        let mut pub2 = ContribPublisher::new(store2, prod2);
+        let replayed = pub2.replay_all().unwrap();
+        assert_eq!(replayed, 1);
+
+        let s_reg = consumer.pop().expect("PathReg");
+        assert_eq!(s_reg.kind(), RecordKind::PathReg);
+        let s_kv = consumer.pop().expect("KvUpdate");
+        let kv = s_kv.as_kv_update().unwrap();
+        assert_eq!(kv.key_ids[0], KEY_CONTRIB_VALUE);
+        assert_eq!(kv.values[0], 185000);
+        assert_eq!(kv.key_ids[1], KEY_CONTRIB_VERSION);
+        assert_eq!(kv.values[1], 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

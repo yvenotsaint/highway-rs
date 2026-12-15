@@ -1,0 +1,13 @@
+[package]
+name = "hw-fast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahash     = { workspace = true }
+hashbrown = { workspace = true }
+hw-types  = { workspace = true }
+mio       = { workspace = true }
+thiserror = { workspace = true }
