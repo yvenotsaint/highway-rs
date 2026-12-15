@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-artifacts:
+    name: Build Release (${{ matrix.target }})
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            lib_ext: so
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            lib_ext: dylib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries and C FFI library
+        run: |
+          cargo build --release \
+            -p hw-core \
+            -p hw-tap \
+            -p hw-adapter-sim \
+            -p hw-adapter-contrib \
+            -p hw-client-c
+
+      - name: Package release archive
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="highway-rs-${TAG}-${{ matrix.target }}"
+          mkdir -p "${PKG}/bin" "${PKG}/lib" "${PKG}/include" "${PKG}/deploy"
+          cp target/release/hw-core "${PKG}/bin/"
+          cp target/release/hw-tap "${PKG}/bin/"
+          cp target/release/hw-adapter-sim "${PKG}/bin/"
+          cp target/release/hw-adapter-contrib "${PKG}/bin/"
+          cp target/release/libhw_client_c.${{ matrix.lib_ext }} "${PKG}/lib/"
+          cp crates/hw-client-c/include/highway.h "${PKG}/include/"
+          cp deploy/highway.example.toml "${PKG}/deploy/"
+          cp deploy/highway.baremetal.toml "${PKG}/deploy/"
+          cp LICENSE-MIT LICENSE-APACHE README.md "${PKG}/"
+          tar -czf "${PKG}.tar.gz" "${PKG}"
+          shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+
+      - name: Upload archive to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="highway-rs-${TAG}-${{ matrix.target }}"
+          gh release upload "${TAG}" "${PKG}.tar.gz" "${PKG}.tar.gz.sha256" --clobber
