@@ -3,6 +3,13 @@ name = "hw-adapter-okx"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+description = "Isolated OKX Spot/Swap/Derivatives public market-data adapter for highway-rs"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 ahash.workspace = true

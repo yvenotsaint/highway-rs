@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Zero-copy 128-byte cache-line-aligned bus records, instrument paths, and financial key dictionary for highway-rs"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 bytemuck  = { workspace = true }

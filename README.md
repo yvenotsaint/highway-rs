@@ -91,6 +91,17 @@ docker compose up --build
 
 ## Verification & Benchmarks
 
+Measured on Apple Silicon (`cargo bench -p hw-ring --bench ring_bench && cargo bench -p hw-lvc --bench lvc_bench`, Criterion 0.5):
+
+| Benchmark | Mean Latency | Throughput |
+|---|---:|---:|
+| `seqlock_read_128b` | **6.03 ns** | ~166M ops/s |
+| `seqlock_write_128b` | **9.58 ns** | ~104M ops/s |
+| `broadcast_publish_and_read_128b` | **71.0 ns** | ~14.1M ops/s |
+| `lvc_apply_kv_2pairs` | **84.0 ns** | ~11.9M ops/s |
+| `lvc_read_kv_record` (full 128-slot `KvRecord`) | **99.7 ns** | ~10.0M ops/s |
+| `lvc_apply_book_delta_and_bbo_sync` (L2 book + L1 BBO sync) | **297.8 ns** | ~3.36M ops/s |
+
 ```bash
 # Hot-path dependency boundary guard
 ./scripts/check-hw-boundaries.sh
@@ -99,7 +110,8 @@ docker compose up --build
 cargo test --workspace
 
 # Criterion micro-benchmarks (SeqLock, BroadcastRing, LVC + OrderBook)
-cargo bench -p hw-ring -p hw-lvc
+cargo bench -p hw-ring --bench ring_bench
+cargo bench -p hw-lvc --bench lvc_bench
 ```
 
 ## Documentation
