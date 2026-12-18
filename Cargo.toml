@@ -13,6 +13,7 @@ members = [
     "crates/hw-crypto",
     "bins/hw-core",
     "bins/hw-tap",
+    "bins/hw-http-gateway",
     "bins/hw-eod-marks",
     "bins/hw-adapter-sim",
     "bins/hw-adapter-contrib",

@@ -100,6 +100,44 @@ fn handle_http<S: ContribStore>(req: &str, publisher: &mut ContribPublisher<S>) 
             Ok(list) => ("200 OK", serde_json::to_string(&list).unwrap_or_default()),
             Err(e) => ("500 Internal Server Error", format!(r#"{{"error":"{e}"}}"#)),
         },
+        ("GET", p) if p.starts_with("/v1/lvc?") => {
+            let qs = p.trim_start_matches("/v1/lvc?");
+            let mut path_param = String::new();
+            let mut key_param = String::from("VALUE");
+            for kv in qs.split('&') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if k == "path" {
+                        path_param = v.to_string();
+                    } else if k == "key" {
+                        key_param = v.to_string();
+                    }
+                }
+            }
+            let Some(kid) = lookup_key(&key_param) else {
+                return ("400 Bad Request", format!(r#"{{"error":"unknown key {key_param}"}}"#));
+            };
+            match publisher.store().get_latest(&path_param) {
+                Ok(Some(rec)) => {
+                    if let Some((_, raw)) = rec.pairs.iter().find(|(k, _)| *k == kid) {
+                        // Rate keys use fixed scale 4 (e.g. 137500 -> 13.7500%)
+                        let val = (*raw as f64) / 10_000.0;
+                        let body = serde_json::json!({
+                            "path": rec.path,
+                            "key": key_param,
+                            "value": val,
+                            "as_of_ns": rec.as_of_ns,
+                            "updated_by": rec.updated_by,
+                            "stale": false
+                        });
+                        ("200 OK", body.to_string())
+                    } else {
+                        ("404 Not Found", r#"{"error":"key not present"}"#.into())
+                    }
+                }
+                Ok(None) => ("404 Not Found", r#"{"error":"path not found"}"#.into()),
+                Err(e) => ("500 Internal Server Error", format!(r#"{{"error":"{e}"}}"#)),
+            }
+        }
         ("POST", "/v1/contrib") => {
             let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
             let parsed: ContribRequest = match serde_json::from_str(body) {
