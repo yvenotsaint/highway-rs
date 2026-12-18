@@ -479,6 +479,40 @@ fn handle_http(
         ("POST", "/v1/contrib") => {
             let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
             let (st, resp) = proxy_contrib(contrib_addr, body);
+            if st == "200 OK" {
+                if let Ok(rec) = serde_json::from_str::<Value>(&resp) {
+                    if let (Some(p), Some(pairs)) = (
+                        rec.get("path").and_then(|v| v.as_str()),
+                        rec.get("pairs").and_then(|v| v.as_array()),
+                    ) {
+                        let up = p.trim().to_ascii_uppercase();
+                        if let Ok(mut g) = cache.write() {
+                            let id = if let Some(&existing) = g.path_to_id.get(&up) {
+                                existing
+                            } else {
+                                let next = g.by_id.keys().next_back().copied().unwrap_or(100_000) + 1;
+                                let id = next.max(100_000);
+                                g.path_to_id.insert(up.clone(), id);
+                                id
+                            };
+                            let entry = g.by_id.entry(id).or_default();
+                            entry.path = up;
+                            entry.updated_ms = now_ms();
+                            entry.flags = 0;
+                            for pair in pairs {
+                                if let Some(arr) = pair.as_array() {
+                                    if let (Some(k), Some(v)) = (
+                                        arr.first().and_then(|x| x.as_u64()),
+                                        arr.get(1).and_then(|x| x.as_i64()),
+                                    ) {
+                                        entry.values.insert(k as KeyId, v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             (st, "application/json", resp)
         }
         _ => ("404 Not Found", "application/json", r#"{"error":"not found"}"#.into()),
