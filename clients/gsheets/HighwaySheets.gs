@@ -13,7 +13,7 @@
  *        =HW_CATALOG("BYBIT.*")
  */
 
-const DEFAULT_HIGHWAY_URL = "https://highway.mavr.internal"; // or your HTTPS proxy to :7490
+const DEFAULT_HIGHWAY_URL = "https://highway.mavr.finance";
 const DEFAULT_HIGHWAY_TOKEN = "";
 
 function hwConfig_() {
