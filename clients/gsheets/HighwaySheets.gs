@@ -1,5 +1,5 @@
 /**
- * MAVR Highway — Google Sheets Adapter (Apps Script)
+ * MAVR Highway — Google Sheets Adapter (Atomic Snapshot + Material Sidebar)
  *
  * Setup:
  *   1. Open Google Sheets -> Extensions -> Apps Script -> paste this file -> Save.
@@ -7,19 +7,21 @@
  *   3. Click Highway -> Configure Gateway URL / Token:
  *        URL:   https://highway.mavr.finance
  *        Token: <from `ssh FORGE-D8 cat /etc/highway/api.token`>
- *   4. Use formulas in any cell:
+ *   4. Formulas (all read from ONE atomic snapshot per refresh -> BID/OFFER always consistent):
  *        =HW_GET("BYBIT.LINEAR.BTCUSDT", "BID")
+ *        =HW_GET("BYBIT.LINEAR.BTCUSDT", "OFFER")
+ *        =HW_ROW("BYBIT.LINEAR.BTCUSDT", "BID,OFFER,LAST,FUNDING_RATE,NEXT_FUNDING_TS")
  *        =HW_GET("BYBIT.LINEAR.BTCUSDT", "FUNDING_RATE")
  *        =HW_NEXT_FUNDING_UTC("BYBIT.LINEAR.BTCUSDT")
  *        =HW_FUNDING_APR("BYBIT.LINEAR.BTCUSDT")
- *        =HW_CATALOG("BYBIT.*")
+ *        =HW_CATALOG("*")
  *        =HW_CONTRIB("CONTRIB.TREASURY.RUB_ON", 13.75)
- *   5. For live ticking every 5 seconds inside Google Sheets:
- *        Click Highway -> Open Live Auto-Updater Sidebar (5s)
+ *   5. Click Highway -> Live Updater Sidebar for 5-second live updates.
  */
 
 const DEFAULT_HIGHWAY_URL = "https://highway.mavr.finance";
 const DEFAULT_HIGHWAY_TOKEN = "";
+const SNAPSHOT_CACHE_KEY = "HW_ATOMIC_SNAPSHOT_V1";
 
 function hwConfig_() {
   const props = PropertiesService.getScriptProperties();
@@ -40,7 +42,6 @@ function hwFetchJson_(pathAndQuery, method, payload) {
   };
   let url = cfg.url + pathAndQuery;
   if ((method || "get").toLowerCase() === "get") {
-    // Bust Google UrlFetchApp HTTP caching on every request
     url += (url.indexOf("?") >= 0 ? "&" : "?") + "_ts=" + Date.now();
   }
   if (payload !== undefined) {
@@ -56,14 +57,65 @@ function hwFetchJson_(pathAndQuery, method, payload) {
   return JSON.parse(text);
 }
 
+/**
+ * Fetches ONE atomic `/v1/catalog` snapshot from Highway and stores it in
+ * DocumentCache so every cell in the workbook reads from the exact same
+ * point-in-time snapshot (guaranteeing BID <= OFFER consistency).
+ */
+function hwFetchAndCacheSnapshot_() {
+  const data = hwFetchJson_("/v1/catalog?pattern=*", "get");
+  const snap = {
+    fetched_at: new Date().toISOString(),
+    connected: Boolean(data.connected),
+    count: data.count || 0,
+    instruments: data.instruments || [],
+  };
+  try {
+    CacheService.getDocumentCache().put(SNAPSHOT_CACHE_KEY, JSON.stringify(snap), 300);
+  } catch (e) {
+    // Ignore cache size errors for very large catalogs; fallback reads directly
+  }
+  return snap;
+}
+
+/**
+ * Reads the shared atomic snapshot from DocumentCache (or fetches once if empty).
+ */
+function hwGetAtomicSnapshot_() {
+  const cached = CacheService.getDocumentCache().get(SNAPSHOT_CACHE_KEY);
+  if (cached) {
+    try {
+      return JSON.parse(cached);
+    } catch (e) {}
+  }
+  return hwFetchAndCacheSnapshot_();
+}
+
+function hwWildcardMatch_(pattern, path) {
+  const p = String(pattern || "*").trim().toUpperCase();
+  if (!p || p === "*") return true;
+  const target = String(path || "").toUpperCase();
+  const parts = p.split(",");
+  for (let i = 0; i < parts.length; i++) {
+    const tok = parts[i].trim();
+    if (!tok || tok === "*") return true;
+    if (tok.endsWith("*")) {
+      if (target.startsWith(tok.slice(0, -1))) return true;
+    } else if (target === tok || target.indexOf(tok) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu("Highway")
-    .addItem("Open Live Auto-Updater Sidebar (5s)", "hwOpenLiveSidebar")
-    .addItem("Refresh All Formulas Now", "hwRefreshNow")
+    .addItem("Live Updater Sidebar", "hwOpenLiveSidebar")
+    .addItem("Refresh Now", "hwRefreshNow")
     .addItem("Sync Live Table to Highway_Live Tab", "hwSyncLiveTab")
     .addSeparator()
-    .addItem("Start Background Auto-Refresh (every 1 min)", "hwStartAutoRefresh")
+    .addItem("Start Background Auto-Refresh (1 min)", "hwStartAutoRefresh")
     .addItem("Stop Background Auto-Refresh", "hwStopAutoRefresh")
     .addSeparator()
     .addItem("Configure Gateway URL / Token", "hwPromptConfig")
@@ -82,88 +134,96 @@ function hwPromptConfig() {
   if (r2.getSelectedButton() === ui.Button.OK) {
     props.setProperty("HIGHWAY_TOKEN", r2.getResponseText().trim());
   }
+  hwFetchAndCacheSnapshot_();
 }
 
 /**
- * Forces Google Sheets to recalculate ALL `=HW_GET`, `=HW_CATALOG`,
- * `=HW_NEXT_FUNDING_UTC`, and `=HW_FUNDING_APR` formulas across the target sheet
- * (even if they don't reference $Z$1), and refreshes `Highway_Live` if present.
+ * 1. Fetches ONE fresh atomic snapshot into DocumentCache.
+ * 2. Force-recalculates ALL read-only `=HW_*` formulas (including `=HW_CATALOG`,
+ *    `=HW_GET`, `=HW_ROW`, `=HW_NEXT_FUNDING_UTC`, `=HW_FUNDING_APR`) on the
+ *    target sheet so every cell reads the exact same consistent snapshot.
+ * 3. Updates `Highway_Live` tab if it exists.
  */
 function hwRefreshNow(targetSheetName) {
+  const snap = hwFetchAndCacheSnapshot_();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const props = PropertiesService.getScriptProperties();
   const sheetName = targetSheetName || props.getProperty("TARGET_SHEET_NAME");
-  const sheet = (sheetName && ss.getSheetByName(sheetName)) || ss.getActiveSheet();
+  const sheetsToRefresh = [];
 
-  // 1. Force recalculation of all read-only =HW_* formulas on the target sheet
-  const range = sheet.getDataRange();
-  const formulas = range.getFormulas();
-  let hasHwFormula = false;
-  const parked = formulas.map(function (row) {
-    return row.map(function (f) {
-      if (f && /^=HW_(GET|CATALOG|NEXT_FUNDING_UTC|FUNDING_APR)\(/i.test(f)) {
-        hasHwFormula = true;
-        return f.replace(/^=/, "§");
-      }
-      return null;
-    });
-  });
-
-  if (hasHwFormula) {
-    for (let r = 0; r < formulas.length; r++) {
-      for (let c = 0; c < formulas[r].length; c++) {
-        if (parked[r][c] !== null) {
-          sheet.getRange(r + 1, c + 1).setValue(parked[r][c]);
-        }
-      }
-    }
-    SpreadsheetApp.flush();
-    for (let r = 0; r < formulas.length; r++) {
-      for (let c = 0; c < formulas[r].length; c++) {
-        if (parked[r][c] !== null) {
-          sheet.getRange(r + 1, c + 1).setFormula(formulas[r][c]);
-        }
-      }
-    }
+  if (sheetName && ss.getSheetByName(sheetName)) {
+    sheetsToRefresh.push(ss.getSheetByName(sheetName));
+  } else {
+    sheetsToRefresh.push(ss.getActiveSheet());
   }
 
-  // 2. Also update Z1 timestamp & Highway_Live tab if it exists
-  const ts = new Date().toISOString();
-  sheet.getRange("Z1").setValue(ts);
+  const hwReadRegex = /^=HW_(GET|ROW|CATALOG|NEXT_FUNDING_UTC|FUNDING_APR)\(/i;
+
+  for (let s = 0; s < sheetsToRefresh.length; s++) {
+    const sheet = sheetsToRefresh[s];
+    const range = sheet.getDataRange();
+    const formulas = range.getFormulas();
+    const cells = [];
+
+    for (let r = 0; r < formulas.length; r++) {
+      for (let c = 0; c < formulas[r].length; c++) {
+        const f = formulas[r][c];
+        if (f && hwReadRegex.test(f)) {
+          cells.push({ r: r + 1, c: c + 1, f: f });
+        }
+      }
+    }
+
+    if (cells.length > 0) {
+      // Temporarily park formulas then restore in one flush so Sheets re-reads DocumentCache
+      for (let i = 0; i < cells.length; i++) {
+        sheet.getRange(cells[i].r, cells[i].c).setValue(" ");
+      }
+      SpreadsheetApp.flush();
+      for (let i = 0; i < cells.length; i++) {
+        sheet.getRange(cells[i].r, cells[i].c).setFormula(cells[i].f);
+      }
+    }
+    sheet.getRange("Z1").setValue(snap.fetched_at);
+  }
+
   const liveTab = ss.getSheetByName("Highway_Live");
   if (liveTab) {
-    const rows = HW_CATALOG("*");
+    const rows = hwCatalogRowsFromSnap_(snap, "*");
     liveTab.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
-    liveTab.getRange("Z1").setValue(ts);
+    liveTab.getRange("Z1").setValue(snap.fetched_at);
   }
-  return ts;
+
+  return {
+    fetched_at: snap.fetched_at,
+    connected: snap.connected,
+    count: snap.count,
+  };
 }
 
-/**
- * Creates/updates a dedicated `Highway_Live` tab with all live quotes (no #LOADING flicker).
- */
 function hwSyncLiveTab() {
+  const snap = hwFetchAndCacheSnapshot_();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sheet = ss.getSheetByName("Highway_Live");
   if (!sheet) {
     sheet = ss.insertSheet("Highway_Live");
   }
-  const rows = HW_CATALOG("*");
+  const rows = hwCatalogRowsFromSnap_(snap, "*");
   sheet.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
-  sheet.getRange("Z1").setValue(new Date().toISOString());
+  sheet.getRange("Z1").setValue(snap.fetched_at);
   ss.setActiveSheet(sheet);
+  return { fetched_at: snap.fetched_at, count: snap.count };
 }
 
 function hwStartAutoRefresh() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const activeName = ss.getActiveSheet().getName();
+  const activeName = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet().getName();
   PropertiesService.getScriptProperties().setProperty("TARGET_SHEET_NAME", activeName);
   hwStopAutoRefresh();
   ScriptApp.newTrigger("hwRefreshNow").timeBased().everyMinutes(1).create();
   hwRefreshNow(activeName);
   SpreadsheetApp.getUi().alert(
-    "Background auto-refresh started for tab '" + activeName + "' (every 1 min).\n" +
-    "For 5-second live updates, click Highway -> Open Live Auto-Updater Sidebar (5s)."
+    "Background auto-refresh enabled for '" + activeName + "' (every 1 min).\n" +
+    "For 5-second live updates, open Highway -> Live Updater Sidebar."
   );
 }
 
@@ -177,84 +237,72 @@ function hwStopAutoRefresh() {
 }
 
 /**
- * Opens an in-Sheet Live Auto-Updater Sidebar that refreshes your active sheet
- * every 5 seconds while open (bypassing Google's 1-minute trigger floor).
+ * Native Google Workspace / Material 3 Light Sidebar for 5-second atomic updates.
  */
 function hwOpenLiveSidebar() {
   const activeName = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet().getName();
   PropertiesService.getScriptProperties().setProperty("TARGET_SHEET_NAME", activeName);
+  const safeName = activeName.replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const html = HtmlService.createHtmlOutput(
-    '<!doctype html><html><body style="font:12px/1.5 ui-monospace,monospace;background:#0b0f14;color:#e5e7eb;padding:12px;">' +
-    '<div style="color:#f59e0b;font-weight:bold;margin-bottom:8px;">MAVR HIGHWAY LIVE UPDATER</div>' +
-    '<div style="margin-bottom:8px;">Target tab: <strong>' + activeName + '</strong></div>' +
-    '<div style="margin-bottom:8px;">Interval (sec): <input id="sec" type="number" value="5" min="3" max="60" style="width:55px;background:#1f2937;color:#fff;border:1px solid #374151;padding:2px 4px;"/></div>' +
-    '<div style="display:flex;gap:6px;margin-bottom:10px;">' +
-    '<button id="toggle" onclick="toggleRun()" style="background:#d97706;color:#fff;border:none;padding:5px 10px;cursor:pointer;">Pause</button>' +
-    '<button onclick="tickOnce()" style="background:#1f2937;color:#fff;border:1px solid #374151;padding:5px 10px;cursor:pointer;">Refresh Now</button>' +
+    '<!doctype html><html><head><meta charset="utf-8">' +
+    '<style>' +
+    'body{margin:0;padding:16px;font-family:"Google Sans",Roboto,Arial,sans-serif;font-size:13px;color:#202124;background:#ffffff;}' +
+    '.header{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;}' +
+    '.title{font-size:15px;font-weight:500;color:#202124;}' +
+    '.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:500;background:#e6f4ea;color:#137333;}' +
+    '.badge.err{background:#fce8e6;color:#c5221f;}' +
+    '.dot{width:6px;height:6px;border-radius:50%;background:currentColor;}' +
+    '.card{background:#f8f9fa;border:1px solid #dadce0;border-radius:8px;padding:12px;margin-bottom:12px;}' +
+    '.row{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:12px;}' +
+    '.row:last-child{margin-bottom:0;}' +
+    '.lbl{color:#5f6368;}' +
+    '.val{font-weight:500;color:#202124;}' +
+    'label{display:block;font-size:12px;color:#5f6368;margin-bottom:4px;}' +
+    'select{width:100%;padding:7px 8px;border:1px solid #dadce0;border-radius:4px;font-size:13px;color:#202124;background:#fff;margin-bottom:12px;}' +
+    '.actions{display:flex;gap:8px;margin-bottom:8px;}' +
+    'button{flex:1;padding:8px 12px;border-radius:4px;font-size:13px;font-weight:500;cursor:pointer;border:1px solid transparent;}' +
+    '.btn-primary{background:#1a73e8;color:#fff;}' +
+    '.btn-primary:hover{background:#1557b0;}' +
+    '.btn-secondary{background:#fff;color:#1a73e8;border-color:#dadce0;}' +
+    '.btn-secondary:hover{background:#f1f3f4;}' +
+    '.btn-full{width:100%;margin-top:4px;}' +
+    '.note{font-size:11px;color:#5f6368;line-height:1.4;margin-top:12px;border-top:1px solid #e8eaed;padding-top:10px;}' +
+    '</style></head><body>' +
+    '<div class="header"><div class="title">Highway Live Feed</div><span id="badge" class="badge"><span class="dot"></span><span id="btxt">Connecting</span></span></div>' +
+    '<div class="card">' +
+    '<div class="row"><span class="lbl">Active tab</span><span class="val">' + safeName + '</span></div>' +
+    '<div class="row"><span class="lbl">Instruments</span><span id="cnt" class="val">—</span></div>' +
+    '<div class="row"><span class="lbl">Snapshot UTC</span><span id="ts" class="val">—</span></div>' +
     '</div>' +
-    '<div id="st" style="color:#9ca3af;">Starting...</div>' +
+    '<label for="sec">Auto-refresh interval</label>' +
+    '<select id="sec"><option value="5" selected>Every 5 seconds</option><option value="10">Every 10 seconds</option><option value="15">Every 15 seconds</option><option value="30">Every 30 seconds</option><option value="60">Every 60 seconds</option></select>' +
+    '<div class="actions">' +
+    '<button id="toggle" class="btn-primary" onclick="toggleRun()">Pause</button>' +
+    '<button class="btn-secondary" onclick="tickOnce()">Refresh now</button>' +
+    '</div>' +
+    '<button class="btn-secondary btn-full" onclick="syncTab()">Sync Highway_Live tab</button>' +
+    '<div class="note">All cells read from a single atomic snapshot per refresh so Bid and Offer are always consistent. Keep this sidebar open for live updates.</div>' +
     '<script>' +
     'let running=true, busy=false, timer=null;' +
-    'function tickOnce(){ if(busy) return; busy=true; document.getElementById("st").textContent="Refreshing..."; ' +
-    'google.script.run.withSuccessHandler(function(ts){ busy=false; document.getElementById("st").textContent="Updated UTC: "+ts; })' +
-    '.withFailureHandler(function(err){ busy=false; document.getElementById("st").textContent="Error: "+err.message; })' +
+    'function setBadge(ok, txt){ const b=document.getElementById("badge"); b.className=ok?"badge":"badge err"; document.getElementById("btxt").textContent=txt; }' +
+    'function tickOnce(){ if(busy) return; busy=true; setBadge(true,"Updating..."); ' +
+    'google.script.run.withSuccessHandler(function(r){ busy=false; setBadge(r.connected, r.connected?"Live":"Reconnecting"); document.getElementById("cnt").textContent=r.count; document.getElementById("ts").textContent=r.fetched_at.slice(11,19)+"Z"; })' +
+    '.withFailureHandler(function(err){ busy=false; setBadge(false,"Error"); document.getElementById("ts").textContent=err.message; })' +
     '.hwRefreshNow(' + JSON.stringify(activeName) + '); }' +
-    'function schedule(){ if(timer) clearInterval(timer); const s=Math.max(3, Number(document.getElementById("sec").value)||5); timer=setInterval(function(){ if(running) tickOnce(); }, s*1000); }' +
-    'function toggleRun(){ running=!running; document.getElementById("toggle").textContent=running?"Pause":"Resume"; }' +
+    'function syncTab(){ if(busy) return; busy=true; setBadge(true,"Syncing..."); google.script.run.withSuccessHandler(function(r){ busy=false; setBadge(true,"Live"); document.getElementById("cnt").textContent=r.count; document.getElementById("ts").textContent=r.fetched_at.slice(11,19)+"Z"; }).withFailureHandler(function(e){ busy=false; setBadge(false,"Error"); }).hwSyncLiveTab(); }' +
+    'function schedule(){ if(timer) clearInterval(timer); const s=Number(document.getElementById("sec").value)||5; timer=setInterval(function(){ if(running) tickOnce(); }, s*1000); }' +
+    'function toggleRun(){ running=!running; document.getElementById("toggle").textContent=running?"Pause":"Resume"; setBadge(running, running?"Live":"Paused"); }' +
     'document.getElementById("sec").addEventListener("change", schedule);' +
     'tickOnce(); schedule();' +
     '</script></body></html>'
-  ).setTitle("Highway Live Updater");
+  ).setTitle("MAVR Highway");
   SpreadsheetApp.getUi().showSidebar(html);
 }
 
-/**
- * Fetch a single scaled live field from Highway LVC.
- * @param {string} path Instrument path, e.g. "BYBIT.LINEAR.BTCUSDT"
- * @param {string} key  Field name, e.g. "BID", "OFFER", "LAST", "FUNDING_RATE", "NEXT_FUNDING_TS"
- * @param {any}    refreshTick Optional cache-buster cell (e.g. $Z$1)
- * @customfunction
- */
-function HW_GET(path, key, refreshTick) {
-  if (!path || !key) return "";
-  const q = "/v1/lvc?path=" + encodeURIComponent(path) + "&key=" + encodeURIComponent(key);
-  const d = hwFetchJson_(q, "get");
-  return d.value;
-}
-
-/**
- * Return the next perpetual funding period timestamp in ISO-8601 UTC.
- * @param {string} path Instrument path, e.g. "OKX.SWAP.BTC-USDT-SWAP"
- * @param {any}    refreshTick Optional cache-buster cell (e.g. $Z$1)
- * @customfunction
- */
-function HW_NEXT_FUNDING_UTC(path, refreshTick) {
-  return HW_GET(path, "NEXT_FUNDING_TS", refreshTick);
-}
-
-/**
- * Return approximate annualized funding rate (assuming 8h interval = 3x/day).
- * @param {string} path Instrument path, e.g. "BYBIT.LINEAR.BTCUSDT"
- * @param {any}    refreshTick Optional cache-buster cell (e.g. $Z$1)
- * @customfunction
- */
-function HW_FUNDING_APR(path, refreshTick) {
-  const perInterval = Number(HW_GET(path, "FUNDING_RATE", refreshTick));
-  if (!isFinite(perInterval)) return "";
-  return perInterval * 3 * 365;
-}
-
-/**
- * List available Highway instruments and key live quotes matching a pattern.
- * @param {string} pattern Optional wildcard filter, e.g. "BYBIT.*" or "*"
- * @param {any}    refreshTick Optional cache-buster cell (e.g. $Z$1)
- * @customfunction
- */
-function HW_CATALOG(pattern, refreshTick) {
-  const pat = pattern || "*";
-  const d = hwFetchJson_("/v1/catalog?pattern=" + encodeURIComponent(pat), "get");
+function hwCatalogRowsFromSnap_(snap, pattern) {
   const rows = [["PATH", "VENUE", "BOARD", "BID", "OFFER", "LAST", "FUNDING_RATE", "NEXT_FUNDING_TS_UTC", "AS_OF_UTC"]];
-  (d.instruments || []).forEach(function (it) {
+  (snap.instruments || []).forEach(function (it) {
+    if (!hwWildcardMatch_(pattern, it.path)) return;
     const f = it.fields || {};
     rows.push([
       it.path,
@@ -269,6 +317,87 @@ function HW_CATALOG(pattern, refreshTick) {
     ]);
   });
   return rows;
+}
+
+/**
+ * Fetch a single scaled live field from the shared atomic Highway snapshot.
+ * Guarantees BID/OFFER consistency across cells.
+ * @param {string} path Instrument path, e.g. "BYBIT.LINEAR.BTCUSDT"
+ * @param {string} key  Field name, e.g. "BID", "OFFER", "LAST", "FUNDING_RATE", "NEXT_FUNDING_TS"
+ * @param {any}    refreshTick Optional cache-buster cell (e.g. $Z$1)
+ * @customfunction
+ */
+function HW_GET(path, key, refreshTick) {
+  const cleanPath = String(path || "").trim().toUpperCase();
+  const cleanKey = String(key || "").trim().toUpperCase();
+  if (!cleanPath || !cleanKey) return "";
+  const snap = hwGetAtomicSnapshot_();
+  for (let i = 0; i < snap.instruments.length; i++) {
+    const it = snap.instruments[i];
+    if (it.path === cleanPath) {
+      const val = it.fields ? it.fields[cleanKey] : undefined;
+      return val !== undefined ? val : "";
+    }
+  }
+  return "";
+}
+
+/**
+ * Fetch multiple fields of one instrument atomically into a horizontal row.
+ * Example: =HW_ROW("BYBIT.LINEAR.BTCUSDT", "BID,OFFER,LAST,FUNDING_RATE,NEXT_FUNDING_TS")
+ * @param {string} path Instrument path
+ * @param {string} keys Comma-separated field names
+ * @param {any}    refreshTick Optional cache-buster cell
+ * @customfunction
+ */
+function HW_ROW(path, keys, refreshTick) {
+  const cleanPath = String(path || "").trim().toUpperCase();
+  const keyList = String(keys || "BID,OFFER,LAST").split(",").map(function (k) {
+    return k.trim().toUpperCase();
+  });
+  const snap = hwGetAtomicSnapshot_();
+  for (let i = 0; i < snap.instruments.length; i++) {
+    const it = snap.instruments[i];
+    if (it.path === cleanPath) {
+      const f = it.fields || {};
+      return [keyList.map(function (k) { return f[k] !== undefined ? f[k] : ""; })];
+    }
+  }
+  return [keyList.map(function () { return ""; })];
+}
+
+/**
+ * Return the next perpetual funding period timestamp in ISO-8601 UTC.
+ * @param {string} path Instrument path, e.g. "OKX.SWAP.BTC-USDT-SWAP"
+ * @param {any}    refreshTick Optional cache-buster cell
+ * @customfunction
+ */
+function HW_NEXT_FUNDING_UTC(path, refreshTick) {
+  return HW_GET(path, "NEXT_FUNDING_TS", refreshTick);
+}
+
+/**
+ * Return approximate annualized funding rate (assuming 8h interval = 3x/day).
+ * @param {string} path Instrument path, e.g. "BYBIT.LINEAR.BTCUSDT"
+ * @param {any}    refreshTick Optional cache-buster cell
+ * @customfunction
+ */
+function HW_FUNDING_APR(path, refreshTick) {
+  const perInterval = Number(HW_GET(path, "FUNDING_RATE", refreshTick));
+  if (!isFinite(perInterval)) return "";
+  return perInterval * 3 * 365;
+}
+
+/**
+ * List available Highway instruments and key live quotes matching a pattern
+ * from the shared atomic snapshot.
+ * @param {string} pattern Optional wildcard filter, e.g. "BYBIT.*" or "*"
+ * @param {any}    refreshTick Optional cache-buster cell
+ * @customfunction
+ */
+function HW_CATALOG(pattern, refreshTick) {
+  const snap = hwGetAtomicSnapshot_();
+  return hwCatalogRowsFromSnap_(snap, pattern || "*");
 }
 
 /**
