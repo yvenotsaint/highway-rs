@@ -49,8 +49,10 @@ namespace Highway.Excel
         private IntPtr _handle;
         private readonly HwKvCallback _cbPin;
         private readonly ConcurrentDictionary<(uint InstId, ushort KeyId), long> _cache = new();
+        private readonly ConcurrentDictionary<(string Path, string Key), long> _lastContributed = new();
         private readonly HttpClient _http = new();
         private readonly string _contribUrl;
+        private readonly string _token;
         private volatile bool _running;
         private Thread? _pumpThread;
 
@@ -60,8 +62,14 @@ namespace Highway.Excel
         public HighwayClient(string highwayAddr, string token, string contribBaseUrl = "http://127.0.0.1:7480")
         {
             _contribUrl = contribBaseUrl.TrimEnd('/');
+            _token = token ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(_token))
+            {
+                _http.DefaultRequestHeaders.Authorization =
+                    new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
+            }
             _cbPin = OnNativeKv;
-            _handle = hw_connect(highwayAddr, token, "hw-excel-rtd");
+            _handle = hw_connect(highwayAddr, _token, "hw-excel-rtd");
             if (_handle == IntPtr.Zero)
                 throw new InvalidOperationException($"Failed to connect to Highway at {highwayAddr}");
             _running = true;
@@ -110,14 +118,42 @@ namespace Highway.Excel
             return hw_get_book_field(_handle, path, field, out value) == 1;
         }
 
-        /// Backing call for `=hwContrib(path, key, value)` via `hw-adapter-contrib`.
+        /// Backing call for `=HW_CONTRIB(path, value)` or `=HW_CONTRIB(path, key, value)`.
+        /// Fires immediately when the user hits Enter in Excel (or when a referenced cell changes)
+        /// and pushes the fixed-point scale-4 value to `POST /v1/contrib`.
+        public string ContributeOnEnter(string path, object valueOrKey, object? maybeValue = null, string author = "excel")
+        {
+            var cleanPath = (path ?? string.Empty).Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(cleanPath)) return string.Empty;
+
+            string keyName = "VALUE";
+            object rawObj = valueOrKey;
+            if (maybeValue is not null && !string.IsNullOrWhiteSpace(maybeValue.ToString()))
+            {
+                keyName = (valueOrKey?.ToString() ?? "VALUE").Trim().ToUpperInvariant();
+                rawObj = maybeValue;
+            }
+            if (!double.TryParse(rawObj?.ToString(), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double num) || !double.IsFinite(num))
+            {
+                return $"#ERR: non-numeric value '{rawObj}'";
+            }
+
+            long scaled = (long)Math.Round(num * 10_000.0, MidpointRounding.AwayFromZero);
+            var ok = Contribute(cleanPath, keyName, scaled, author);
+            if (!ok) return $"#ERR: contrib POST failed for {cleanPath}";
+            _lastContributed[(cleanPath, keyName)] = scaled;
+            return $"OK: {num} ({keyName}) @ {DateTime.UtcNow:HH:mm:ss}Z";
+        }
+
+        /// Backing call for `=hwContrib(path, key, value)` via `hw-adapter-contrib` or `hw-http-gateway`.
         public bool Contribute(string path, string keyName, long scaledValue, string author = "excel")
         {
             var payload = JsonSerializer.Serialize(new
             {
-                path,
+                path = path.Trim().ToUpperInvariant(),
                 updated_by = author,
-                values = new System.Collections.Generic.Dictionary<string, long> { [keyName] = scaledValue }
+                values = new System.Collections.Generic.Dictionary<string, long> { [keyName.Trim().ToUpperInvariant()] = scaledValue }
             });
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
             var resp = _http.PostAsync($"{_contribUrl}/v1/contrib", content).GetAwaiter().GetResult();

@@ -175,6 +175,42 @@ function HW_CATALOG(pattern, refreshTick) {
 }
 
 /**
+ * Push a manual value to Highway Contrib immediately when the user hits Enter.
+ * Supports both:
+ *   =HW_CONTRIB("CONTRIB.TREASURY.RUB_ON", 13.75)          (defaults key to "VALUE")
+ *   =HW_CONTRIB("CONTRIB.TREASURY.RUB_ON", "VALUE", 13.75) (explicit key)
+ * Also triggers automatically whenever a referenced cell (e.g. B2) changes.
+ * @param {string} path       Dot-separated path, e.g. "CONTRIB.TREASURY.RUB_ON"
+ * @param {any}    valueOrKey Numeric value (2-arg form) or key name like "VALUE" (3-arg form)
+ * @param {any}    maybeValue Numeric value when 3-arg form is used
+ * @customfunction
+ */
+function HW_CONTRIB(path, valueOrKey, maybeValue) {
+  const cleanPath = String(path || "").trim().toUpperCase();
+  if (!cleanPath) return "";
+  let key = "VALUE";
+  let rawVal = valueOrKey;
+  if (maybeValue !== undefined && maybeValue !== "") {
+    key = String(valueOrKey || "VALUE").trim().toUpperCase();
+    rawVal = maybeValue;
+  }
+  const num = Number(rawVal);
+  if (!isFinite(num)) {
+    throw new Error("HW_CONTRIB requires a numeric value, got: " + rawVal);
+  }
+  // Highway ValueType::Rate uses fixed scale 4 (13.75 -> 137500)
+  const scaled = Math.round(num * 10000);
+  const values = {};
+  values[key] = scaled;
+  hwFetchJson_("/v1/contrib", "post", {
+    path: cleanPath,
+    updated_by: "gsheets",
+    values: values,
+  });
+  return "OK: " + num + " (" + key + ") @ " + new Date().toISOString().slice(11, 19) + "Z";
+}
+
+/**
  * Push manual rates from selected rows [PATH, RATE_PERCENT] into Highway Contrib.
  * Example row: | CONTRIB.TREASURY.RUB_ON | 13.75 |
  */
