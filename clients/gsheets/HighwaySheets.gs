@@ -49,9 +49,51 @@ function hwFetchJson_(pathAndQuery, method, payload) {
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu("Highway")
+    .addItem("Refresh Now", "hwRefreshNow")
+    .addItem("Sync Live Catalog to Active Sheet", "hwSyncActiveSheet")
+    .addSeparator()
+    .addItem("Start Auto-Refresh (every 1 min)", "hwStartAutoRefresh")
+    .addItem("Stop Auto-Refresh", "hwStopAutoRefresh")
+    .addSeparator()
     .addItem("Configure Gateway URL / Token", "hwPromptConfig")
     .addItem("Push Selected Manual Rates (CONTRIB.*)", "hwPushSelectedContrib")
     .addToUi();
+}
+
+/**
+ * Forces Google Sheets to recalculate any formula referencing cell Z1,
+ * e.g. =HW_CATALOG("*", $Z$1) or =HW_GET("BYBIT.LINEAR.BTCUSDT", "BID", $Z$1).
+ */
+function hwRefreshNow() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  sheet.getRange("Z1").setValue(new Date().toISOString());
+}
+
+/**
+ * Writes the live catalog directly into A1 of the active sheet (no #LOADING flicker).
+ * Also called by the 1-minute auto-refresh trigger.
+ */
+function hwSyncActiveSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName("Highway_Live") || ss.getActiveSheet();
+  const rows = HW_CATALOG("*");
+  sheet.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
+  sheet.getRange("Z1").setValue(new Date().toISOString());
+}
+
+function hwStartAutoRefresh() {
+  hwStopAutoRefresh();
+  ScriptApp.newTrigger("hwSyncActiveSheet").timeBased().everyMinutes(1).create();
+  hwSyncActiveSheet();
+  SpreadsheetApp.getUi().alert("Auto-refresh started (updates every 1 minute).");
+}
+
+function hwStopAutoRefresh() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === "hwSyncActiveSheet" || t.getHandlerFunction() === "hwRefreshNow") {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
 }
 
 function hwPromptConfig() {
@@ -69,11 +111,13 @@ function hwPromptConfig() {
 
 /**
  * Fetch a single scaled live field from Highway LVC.
+ * Pass optional `refreshTick` (e.g. $Z$1) to force recalculation on refresh.
  * @param {string} path Instrument path, e.g. "BYBIT.LINEAR.BTCUSDT"
  * @param {string} key  Field name, e.g. "BID", "OFFER", "LAST", "FUNDING_RATE", "NEXT_FUNDING_TS"
+ * @param {any}    refreshTick Optional cell reference (e.g. $Z$1) bumped by Highway -> Refresh Now
  * @customfunction
  */
-function HW_GET(path, key) {
+function HW_GET(path, key, refreshTick) {
   if (!path || !key) return "";
   const q = "/v1/lvc?path=" + encodeURIComponent(path) + "&key=" + encodeURIComponent(key);
   const d = hwFetchJson_(q, "get");
@@ -83,29 +127,33 @@ function HW_GET(path, key) {
 /**
  * Return the next perpetual funding period timestamp in ISO-8601 UTC.
  * @param {string} path Instrument path, e.g. "OKX.SWAP.BTC-USDT-SWAP"
+ * @param {any}    refreshTick Optional cell reference (e.g. $Z$1)
  * @customfunction
  */
-function HW_NEXT_FUNDING_UTC(path) {
-  return HW_GET(path, "NEXT_FUNDING_TS");
+function HW_NEXT_FUNDING_UTC(path, refreshTick) {
+  return HW_GET(path, "NEXT_FUNDING_TS", refreshTick);
 }
 
 /**
  * Return approximate annualized funding rate (assuming 8h interval = 3x/day).
  * @param {string} path Instrument path, e.g. "BYBIT.LINEAR.BTCUSDT"
+ * @param {any}    refreshTick Optional cell reference (e.g. $Z$1)
  * @customfunction
  */
-function HW_FUNDING_APR(path) {
-  const perInterval = Number(HW_GET(path, "FUNDING_RATE"));
+function HW_FUNDING_APR(path, refreshTick) {
+  const perInterval = Number(HW_GET(path, "FUNDING_RATE", refreshTick));
   if (!isFinite(perInterval)) return "";
   return perInterval * 3 * 365;
 }
 
 /**
  * List available Highway instruments and key live quotes matching a pattern.
+ * Pass optional `refreshTick` (e.g. $Z$1) to force recalculation on refresh.
  * @param {string} pattern Optional wildcard filter, e.g. "BYBIT.*" or "*"
+ * @param {any}    refreshTick Optional cell reference (e.g. $Z$1)
  * @customfunction
  */
-function HW_CATALOG(pattern) {
+function HW_CATALOG(pattern, refreshTick) {
   const pat = pattern || "*";
   const d = hwFetchJson_("/v1/catalog?pattern=" + encodeURIComponent(pat), "get");
   const rows = [["PATH", "VENUE", "BOARD", "BID", "OFFER", "LAST", "FUNDING_RATE", "NEXT_FUNDING_TS_UTC", "AS_OF_UTC"]];
