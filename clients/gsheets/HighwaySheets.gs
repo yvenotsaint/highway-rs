@@ -112,8 +112,8 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu("Highway")
     .addItem("Live Updater Sidebar", "hwOpenLiveSidebar")
-    .addItem("Refresh Now", "hwRefreshNow")
-    .addItem("Sync Live Table to Highway_Live Tab", "hwSyncLiveTab")
+    .addItem("Sync Highway_Live Now", "hwSyncLiveTab")
+    .addItem("Convert =HW_GET() to Instant VLOOKUP", "hwConvertFormulasToVlookup")
     .addSeparator()
     .addItem("Start Background Auto-Refresh (1 min)", "hwStartAutoRefresh")
     .addItem("Stop Background Auto-Refresh", "hwStopAutoRefresh")
@@ -138,68 +138,20 @@ function hwPromptConfig() {
 }
 
 /**
- * Ensures a formula like =HW_GET("A","B") includes $Z$1 as its final refreshTick
- * argument so changing Z1 triggers in-place recalculation WITHOUT erasing cells.
+ * Zero-flicker, zero-Loading... atomic refresh:
+ * Fetches ONE `/v1/catalog` snapshot and batch-writes `Highway_Live` in a single
+ * `setValues(rows)` call (~200ms). Never triggers custom-function `Loading...` storms.
  */
-function hwAttachTickArg_(formula) {
-  if (/\$?Z\$?1\s*\)\s*$/i.test(formula)) return formula;
-  const m = formula.match(/^(=HW_(GET|ROW|CATALOG|NEXT_FUNDING_UTC|FUNDING_APR)\()([\s\S]*)\)\s*$/i);
-  if (!m) return formula;
-  const prefix = m[1];
-  const fnName = m[2].toUpperCase();
-  const args = m[3].trim();
-  // Count top-level commas outside quotes
-  let commas = 0, inQ = false;
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === '"') inQ = !inQ;
-    else if (!inQ && args[i] === ',') commas++;
-  }
-  const needsTwoBase = (fnName === "GET" || fnName === "ROW");
-  if (needsTwoBase && commas >= 2) return formula; // already has 3rd arg
-  if (!needsTwoBase && commas >= 1) return formula; // already has 2nd arg
-  return prefix + (args ? args + ", $Z$1" : '"*", $Z$1') + ")";
-}
-
-/**
- * 1. Fetches ONE fresh atomic snapshot into DocumentCache.
- * 2. Zero-erase refresh: attaches $Z$1 ONCE to any =HW_* formula missing it,
- *    then only updates Z1 so Google Sheets recalculates in-place without blanking.
- * 3. Atomically batch-writes `Highway_Live` in a single `setValues(rows)` call
- *    (zero flicker, zero #LOADING, guaranteed BID <= OFFER).
- */
-function hwRefreshNow(targetSheetName) {
+function hwRefreshNow() {
   const snap = hwFetchAndCacheSnapshot_();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const props = PropertiesService.getScriptProperties();
-  const sheetName = targetSheetName || props.getProperty("TARGET_SHEET_NAME");
-  const sheet = (sheetName && ss.getSheetByName(sheetName)) || ss.getActiveSheet();
-
-  // One-time non-destructive upgrade: wire $Z$1 into any =HW_* formula missing it
-  const range = sheet.getDataRange();
-  const formulas = range.getFormulas();
-  const hwReadRegex = /^=HW_(GET|ROW|CATALOG|NEXT_FUNDING_UTC|FUNDING_APR)\(/i;
-  for (let r = 0; r < formulas.length; r++) {
-    for (let c = 0; c < formulas[r].length; c++) {
-      const f = formulas[r][c];
-      if (f && hwReadRegex.test(f)) {
-        const upgraded = hwAttachTickArg_(f);
-        if (upgraded !== f) {
-          sheet.getRange(r + 1, c + 1).setFormula(upgraded);
-        }
-      }
-    }
+  let liveTab = ss.getSheetByName("Highway_Live");
+  if (!liveTab) {
+    liveTab = ss.insertSheet("Highway_Live");
   }
-
-  // Single-cell tick bump: triggers in-place recalc WITHOUT erasing any cell
-  sheet.getRange("Z1").setValue(snap.fetched_at);
-
-  // Atomic batch write to Highway_Live tab (zero flicker, zero #LOADING)
-  const liveTab = ss.getSheetByName("Highway_Live");
-  if (liveTab) {
-    const rows = hwCatalogRowsFromSnap_(snap, "*");
-    liveTab.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
-    liveTab.getRange("Z1").setValue(snap.fetched_at);
-  }
+  const rows = hwCatalogRowsFromSnap_(snap, "*");
+  liveTab.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
+  liveTab.getRange("K1").setValue("Updated UTC: " + snap.fetched_at);
 
   return {
     fetched_at: snap.fetched_at,
@@ -208,18 +160,72 @@ function hwRefreshNow(targetSheetName) {
   };
 }
 
-function hwSyncLiveTab() {
-  const snap = hwFetchAndCacheSnapshot_();
+/**
+ * Converts any `=HW_GET("PATH","KEY")` / `=HW_NEXT_FUNDING_UTC("PATH")` /
+ * `=HW_FUNDING_APR("PATH")` on the active sheet into instant native `VLOOKUP`
+ * formulas referencing `Highway_Live!$A:$I` (zero `Loading...`, 0ms recalc).
+ */
+function hwConvertFormulasToVlookup() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  let sheet = ss.getSheetByName("Highway_Live");
-  if (!sheet) {
-    sheet = ss.insertSheet("Highway_Live");
+  if (!ss.getSheetByName("Highway_Live")) {
+    hwRefreshNow();
   }
-  const rows = hwCatalogRowsFromSnap_(snap, "*");
-  sheet.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
-  sheet.getRange("Z1").setValue(snap.fetched_at);
-  ss.setActiveSheet(sheet);
-  return { fetched_at: snap.fetched_at, count: snap.count };
+  const sheet = ss.getActiveSheet();
+  const range = sheet.getDataRange();
+  const formulas = range.getFormulas();
+  const colMap = {
+    VENUE: 2,
+    BOARD: 3,
+    BID: 4,
+    OFFER: 5,
+    LAST: 6,
+    FUNDING_RATE: 7,
+    FUNDING: 7,
+    NEXT_FUNDING_TS: 8,
+    AS_OF: 9,
+  };
+  let converted = 0;
+  for (let r = 0; r < formulas.length; r++) {
+    for (let c = 0; c < formulas[r].length; c++) {
+      const f = formulas[r][c];
+      if (!f) continue;
+      let m = f.match(/^=HW_GET\(\s*([^,]+?)\s*,\s*"([^"]+)"(?:\s*,.*)?\)\s*$/i);
+      if (m) {
+        const col = colMap[m[2].trim().toUpperCase()];
+        if (col) {
+          sheet.getRange(r + 1, c + 1).setFormula(
+            "=IFERROR(VLOOKUP(" + m[1].trim() + ", Highway_Live!$A:$I, " + col + ', FALSE), "")'
+          );
+          converted++;
+        }
+        continue;
+      }
+      m = f.match(/^=HW_NEXT_FUNDING_UTC\(\s*([^,)]+)(?:\s*,.*)?\)\s*$/i);
+      if (m) {
+        sheet.getRange(r + 1, c + 1).setFormula(
+          "=IFERROR(VLOOKUP(" + m[1].trim() + ', Highway_Live!$A:$I, 8, FALSE), "")'
+        );
+        converted++;
+        continue;
+      }
+      m = f.match(/^=HW_FUNDING_APR\(\s*([^,)]+)(?:\s*,.*)?\)\s*$/i);
+      if (m) {
+        sheet.getRange(r + 1, c + 1).setFormula(
+          "=IFERROR(VLOOKUP(" + m[1].trim() + ', Highway_Live!$A:$I, 7, FALSE)*3*365, "")'
+        );
+        converted++;
+      }
+    }
+  }
+  return converted;
+}
+
+function hwSyncLiveTab() {
+  const res = hwRefreshNow();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const liveTab = ss.getSheetByName("Highway_Live");
+  if (liveTab) ss.setActiveSheet(liveTab);
+  return res;
 }
 
 function hwStartAutoRefresh() {
@@ -287,15 +293,17 @@ function hwOpenLiveSidebar() {
     '<button id="toggle" class="btn-primary" onclick="toggleRun()">Pause</button>' +
     '<button class="btn-secondary" onclick="tickOnce()">Refresh now</button>' +
     '</div>' +
-    '<button class="btn-secondary btn-full" onclick="syncTab()">Sync Highway_Live tab</button>' +
-    '<div class="note">All cells read from a single atomic snapshot per refresh so Bid and Offer are always consistent. Keep this sidebar open for live updates.</div>' +
+    '<button class="btn-secondary btn-full" onclick="syncTab()">Open Highway_Live tab</button>' +
+    '<button class="btn-secondary btn-full" onclick="convertCells()">Convert =HW_GET to instant VLOOKUP</button>' +
+    '<div class="note">Updates <strong>Highway_Live</strong> in one atomic batch (zero <code>Loading...</code>, zero blanking, guaranteed Bid &le; Offer). Use native <code>=VLOOKUP("BYBIT.LINEAR.BTCUSDT", Highway_Live!$A:$I, 4, FALSE)</code> on any tab for instant updates.</div>' +
     '<script>' +
     'let running=true, busy=false, timer=null;' +
     'function setBadge(ok, txt){ const b=document.getElementById("badge"); b.className=ok?"badge":"badge err"; document.getElementById("btxt").textContent=txt; }' +
-    'function tickOnce(){ if(busy) return; busy=true; setBadge(true,"Updating..."); ' +
+    'function tickOnce(){ if(busy) return; busy=true; ' +
     'google.script.run.withSuccessHandler(function(r){ busy=false; setBadge(r.connected, r.connected?"Live":"Reconnecting"); document.getElementById("cnt").textContent=r.count; document.getElementById("ts").textContent=r.fetched_at.slice(11,19)+"Z"; })' +
     '.withFailureHandler(function(err){ busy=false; setBadge(false,"Error"); document.getElementById("ts").textContent=err.message; })' +
-    '.hwRefreshNow(' + JSON.stringify(activeName) + '); }' +
+    '.hwRefreshNow(); }' +
+    'function convertCells(){ if(busy) return; busy=true; google.script.run.withSuccessHandler(function(n){ busy=false; alert("Converted "+n+" formula(s) to instant VLOOKUP."); }).withFailureHandler(function(e){ busy=false; alert(e.message); }).hwConvertFormulasToVlookup(); }' +
     'function syncTab(){ if(busy) return; busy=true; setBadge(true,"Syncing..."); google.script.run.withSuccessHandler(function(r){ busy=false; setBadge(true,"Live"); document.getElementById("cnt").textContent=r.count; document.getElementById("ts").textContent=r.fetched_at.slice(11,19)+"Z"; }).withFailureHandler(function(e){ busy=false; setBadge(false,"Error"); }).hwSyncLiveTab(); }' +
     'function schedule(){ if(timer) clearInterval(timer); const s=Number(document.getElementById("sec").value)||5; timer=setInterval(function(){ if(running) tickOnce(); }, s*1000); }' +
     'function toggleRun(){ running=!running; document.getElementById("toggle").textContent=running?"Pause":"Resume"; setBadge(running, running?"Live":"Paused"); }' +
