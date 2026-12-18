@@ -138,55 +138,62 @@ function hwPromptConfig() {
 }
 
 /**
+ * Ensures a formula like =HW_GET("A","B") includes $Z$1 as its final refreshTick
+ * argument so changing Z1 triggers in-place recalculation WITHOUT erasing cells.
+ */
+function hwAttachTickArg_(formula) {
+  if (/\$?Z\$?1\s*\)\s*$/i.test(formula)) return formula;
+  const m = formula.match(/^(=HW_(GET|ROW|CATALOG|NEXT_FUNDING_UTC|FUNDING_APR)\()([\s\S]*)\)\s*$/i);
+  if (!m) return formula;
+  const prefix = m[1];
+  const fnName = m[2].toUpperCase();
+  const args = m[3].trim();
+  // Count top-level commas outside quotes
+  let commas = 0, inQ = false;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '"') inQ = !inQ;
+    else if (!inQ && args[i] === ',') commas++;
+  }
+  const needsTwoBase = (fnName === "GET" || fnName === "ROW");
+  if (needsTwoBase && commas >= 2) return formula; // already has 3rd arg
+  if (!needsTwoBase && commas >= 1) return formula; // already has 2nd arg
+  return prefix + (args ? args + ", $Z$1" : '"*", $Z$1') + ")";
+}
+
+/**
  * 1. Fetches ONE fresh atomic snapshot into DocumentCache.
- * 2. Force-recalculates ALL read-only `=HW_*` formulas (including `=HW_CATALOG`,
- *    `=HW_GET`, `=HW_ROW`, `=HW_NEXT_FUNDING_UTC`, `=HW_FUNDING_APR`) on the
- *    target sheet so every cell reads the exact same consistent snapshot.
- * 3. Updates `Highway_Live` tab if it exists.
+ * 2. Zero-erase refresh: attaches $Z$1 ONCE to any =HW_* formula missing it,
+ *    then only updates Z1 so Google Sheets recalculates in-place without blanking.
+ * 3. Atomically batch-writes `Highway_Live` in a single `setValues(rows)` call
+ *    (zero flicker, zero #LOADING, guaranteed BID <= OFFER).
  */
 function hwRefreshNow(targetSheetName) {
   const snap = hwFetchAndCacheSnapshot_();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const props = PropertiesService.getScriptProperties();
   const sheetName = targetSheetName || props.getProperty("TARGET_SHEET_NAME");
-  const sheetsToRefresh = [];
+  const sheet = (sheetName && ss.getSheetByName(sheetName)) || ss.getActiveSheet();
 
-  if (sheetName && ss.getSheetByName(sheetName)) {
-    sheetsToRefresh.push(ss.getSheetByName(sheetName));
-  } else {
-    sheetsToRefresh.push(ss.getActiveSheet());
-  }
-
+  // One-time non-destructive upgrade: wire $Z$1 into any =HW_* formula missing it
+  const range = sheet.getDataRange();
+  const formulas = range.getFormulas();
   const hwReadRegex = /^=HW_(GET|ROW|CATALOG|NEXT_FUNDING_UTC|FUNDING_APR)\(/i;
-
-  for (let s = 0; s < sheetsToRefresh.length; s++) {
-    const sheet = sheetsToRefresh[s];
-    const range = sheet.getDataRange();
-    const formulas = range.getFormulas();
-    const cells = [];
-
-    for (let r = 0; r < formulas.length; r++) {
-      for (let c = 0; c < formulas[r].length; c++) {
-        const f = formulas[r][c];
-        if (f && hwReadRegex.test(f)) {
-          cells.push({ r: r + 1, c: c + 1, f: f });
+  for (let r = 0; r < formulas.length; r++) {
+    for (let c = 0; c < formulas[r].length; c++) {
+      const f = formulas[r][c];
+      if (f && hwReadRegex.test(f)) {
+        const upgraded = hwAttachTickArg_(f);
+        if (upgraded !== f) {
+          sheet.getRange(r + 1, c + 1).setFormula(upgraded);
         }
       }
     }
-
-    if (cells.length > 0) {
-      // Temporarily park formulas then restore in one flush so Sheets re-reads DocumentCache
-      for (let i = 0; i < cells.length; i++) {
-        sheet.getRange(cells[i].r, cells[i].c).setValue(" ");
-      }
-      SpreadsheetApp.flush();
-      for (let i = 0; i < cells.length; i++) {
-        sheet.getRange(cells[i].r, cells[i].c).setFormula(cells[i].f);
-      }
-    }
-    sheet.getRange("Z1").setValue(snap.fetched_at);
   }
 
+  // Single-cell tick bump: triggers in-place recalc WITHOUT erasing any cell
+  sheet.getRange("Z1").setValue(snap.fetched_at);
+
+  // Atomic batch write to Highway_Live tab (zero flicker, zero #LOADING)
   const liveTab = ss.getSheetByName("Highway_Live");
   if (liveTab) {
     const rows = hwCatalogRowsFromSnap_(snap, "*");
@@ -275,7 +282,7 @@ function hwOpenLiveSidebar() {
     '<div class="row"><span class="lbl">Snapshot UTC</span><span id="ts" class="val">—</span></div>' +
     '</div>' +
     '<label for="sec">Auto-refresh interval</label>' +
-    '<select id="sec"><option value="5" selected>Every 5 seconds</option><option value="10">Every 10 seconds</option><option value="15">Every 15 seconds</option><option value="30">Every 30 seconds</option><option value="60">Every 60 seconds</option></select>' +
+    '<select id="sec"><option value="2">Every 2 seconds</option><option value="5" selected>Every 5 seconds</option><option value="10">Every 10 seconds</option><option value="15">Every 15 seconds</option><option value="30">Every 30 seconds</option><option value="60">Every 60 seconds</option></select>' +
     '<div class="actions">' +
     '<button id="toggle" class="btn-primary" onclick="toggleRun()">Pause</button>' +
     '<button class="btn-secondary" onclick="tickOnce()">Refresh now</button>' +
