@@ -93,7 +93,16 @@ function hwGetCachedInstrument_(cleanPath) {
   }
   // Fallback for first-time formula entry before a refresh cycle
   const d = hwFetchJson_("/v1/lvc?path=" + encodeURIComponent(cleanPath), "get");
-  return { path: d.path, fields: d.fields || {}, as_of: d.as_of };
+  const segs = String(d.path || cleanPath).split(".");
+  return {
+    path: d.path,
+    venue: segs[0] || "",
+    board: segs[1] || "",
+    decimals: d.decimals,
+    stale: d.stale,
+    fields: d.fields || {},
+    as_of: d.as_of,
+  };
 }
 
 function onOpen() {
@@ -292,10 +301,35 @@ function hwOpenLiveSidebar() {
   SpreadsheetApp.getUi().showSidebar(html);
 }
 
+function hwReadField_(it, cleanKey) {
+  if (!it) return "";
+  const f = it.fields || {};
+  switch (cleanKey) {
+    case "AS_OF_UTC":
+    case "AS_OF":
+      return it.as_of !== undefined ? it.as_of : "";
+    case "NEXT_FUNDING_TS_UTC":
+    case "NEXT_FUNDING_TS":
+      return f.NEXT_FUNDING_TS !== undefined ? f.NEXT_FUNDING_TS : "";
+    case "FUNDING":
+      return f.FUNDING_RATE !== undefined ? f.FUNDING_RATE : "";
+    case "VENUE":
+      return it.venue !== undefined ? it.venue : "";
+    case "BOARD":
+      return it.board !== undefined ? it.board : "";
+    case "STALE":
+      return it.stale !== undefined ? it.stale : "";
+    case "DECIMALS":
+      return it.decimals !== undefined ? it.decimals : "";
+    default:
+      return f[cleanKey] !== undefined ? f[cleanKey] : "";
+  }
+}
+
 /**
  * Fetch a single scaled live field from the shared atomic Highway snapshot.
  * @param {string} path Instrument path, e.g. "BYBIT.LINEAR.BTCUSDT"
- * @param {string} key  Field name, e.g. "BID", "OFFER", "LAST", "FUNDING_RATE", "NEXT_FUNDING_TS"
+ * @param {string} key  Field name, e.g. "BID", "OFFER", "LAST", "FUNDING_RATE", "NEXT_FUNDING_TS", "AS_OF_UTC"
  * @param {any}    refreshTick Optional cache-buster cell ($Z$1, auto-wired on refresh)
  * @customfunction
  */
@@ -304,13 +338,12 @@ function HW_GET(path, key, refreshTick) {
   const cleanKey = String(key || "").trim().toUpperCase();
   if (!cleanPath || !cleanKey) return "";
   const it = hwGetCachedInstrument_(cleanPath);
-  const val = it && it.fields ? it.fields[cleanKey] : undefined;
-  return val !== undefined ? val : "";
+  return hwReadField_(it, cleanKey);
 }
 
 /**
  * Fetch multiple fields of one instrument atomically into a horizontal row.
- * Example: =HW_ROW("BYBIT.LINEAR.BTCUSDT", "BID,OFFER,LAST,FUNDING_RATE,NEXT_FUNDING_TS")
+ * Example: =HW_ROW("BYBIT.LINEAR.BTCUSDT", "BID,OFFER,LAST,FUNDING_RATE,NEXT_FUNDING_TS,AS_OF_UTC")
  * @param {string} path Instrument path
  * @param {string} keys Comma-separated field names
  * @param {any}    refreshTick Optional cache-buster cell ($Z$1)
@@ -322,8 +355,7 @@ function HW_ROW(path, keys, refreshTick) {
     return k.trim().toUpperCase();
   });
   const it = hwGetCachedInstrument_(cleanPath);
-  const f = (it && it.fields) || {};
-  return [keyList.map(function (k) { return f[k] !== undefined ? f[k] : ""; })];
+  return [keyList.map(function (k) { return hwReadField_(it, k); })];
 }
 
 /**
