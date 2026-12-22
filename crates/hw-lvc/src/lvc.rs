@@ -12,11 +12,20 @@ use hw_types::keys::{
     KEY_QTY_DECIMALS, KEY_SEQ, KEY_SRC_STATUS, KEY_TIME, KEY_UPDATETIME,
 };
 use hw_types::{
-    BookDeltaPayload, BusSlot, InstrumentClass, InstrumentId, KeyId, KvUpdatePayload, RecordKind,
-    Seq, SourceId, SourceStatus, TradePayload, Ts, MAX_SLOTS,
+    BookDeltaPayload, BusSlot, Hdr, InstrumentClass, InstrumentId, KeyId, KvUpdatePayload,
+    RecordKind, Seq, SourceId, SourceStatus, TradePayload, Ts, MAX_SLOTS,
 };
 
 use crate::book::{OrderBook, DEFAULT_BOOK_DEPTH, MAX_BOOK_DEPTH};
+use crate::table_index;
+
+/// Mask bit of a key constant.
+const fn key_bit(key: KeyId) -> u128 {
+    1 << key
+}
+
+/// Keys every KV mutation sets from the slot header.
+const HEADER_KEYS: u128 = key_bit(KEY_UPDATETIME) | key_bit(KEY_SEQ) | key_bit(KEY_SRC_STATUS);
 
 /// Fixed-layout value record for one instrument (128 `i64` key slots).
 ///
@@ -45,38 +54,60 @@ impl Default for KvRecord {
 impl KvRecord {
     #[inline]
     pub fn populated_mask(&self) -> u128 {
-        (self.populated_lo as u128) | ((self.populated_hi as u128) << 64)
+        u128::from(self.populated_lo) | (u128::from(self.populated_hi) << 64)
     }
 
     #[inline]
     pub fn set_populated(&mut self, key: KeyId) {
-        let bit = key as usize;
-        if bit < 64 {
-            self.populated_lo |= 1u64 << bit;
-        } else if bit < MAX_SLOTS {
-            self.populated_hi |= 1u64 << (bit - 64);
+        match key {
+            0..=63 => self.populated_lo |= 1 << key,
+            64..=127 => self.populated_hi |= 1 << (key & 63),
+            _ => {}
         }
     }
 
     #[inline]
     pub fn set_slot(&mut self, key: KeyId, value: i64) {
-        let idx = key as usize;
-        if idx < MAX_SLOTS {
-            self.slots[idx] = value;
+        if let Some(slot) = self.slots.get_mut(usize::from(key)) {
+            *slot = value;
             self.set_populated(key);
         }
     }
 
     #[inline]
     pub fn get_slot(&self, key: KeyId) -> Option<i64> {
-        let idx = key as usize;
-        if idx < MAX_SLOTS && (self.populated_mask() & (1u128 << idx)) != 0 {
-            Some(self.slots[idx])
-        } else {
-            None
+        let value = self.slots.get(usize::from(key))?;
+        (self.populated_mask() & key_bit(key) != 0).then_some(*value)
+    }
+
+    /// Take over what a slot header says about this record. It wins over the slot's own
+    /// pairs, so it comes after them.
+    #[inline]
+    fn apply_header(&mut self, hdr: &Hdr) {
+        self.inst = hdr.inst;
+        self.seq = hdr.seq;
+        self.ts_recv = hdr.ts_recv;
+        if hdr.source != 0 {
+            self.source = hdr.source;
+        }
+        let online = SourceStatus::Online.as_u8();
+        self.status = online;
+        self.set_slot(KEY_UPDATETIME, hdr.ts_recv.cast_signed());
+        self.set_slot(KEY_SEQ, hdr.seq.cast_signed());
+        self.set_slot(KEY_SRC_STATUS, i64::from(online));
+    }
+
+    #[inline]
+    fn set_decimals(&mut self, decimals: u8, qty_decimals: u8) {
+        self.set_slot(KEY_DECIMALS, i64::from(decimals));
+        if qty_decimals > 0 {
+            self.set_slot(KEY_QTY_DECIMALS, i64::from(qty_decimals));
         }
     }
 }
+
+// `set_populated` and `populated_mask` cover exactly these slots.
+const _: () = assert!(MAX_SLOTS == 128);
 
 const NO_BOOK_SLOT: u32 = u32::MAX;
 pub const DEFAULT_MAX_BOOKS: usize = 4096;
@@ -101,7 +132,7 @@ impl Lvc {
 
     /// Allocate `capacity` slots with configurable `book_depth` (1..=50).
     pub fn with_book_depth(capacity: usize, book_depth: usize) -> Arc<Self> {
-        Self::with_book_config(capacity, book_depth, capacity.min(DEFAULT_MAX_BOOKS).max(1))
+        Self::with_book_config(capacity, book_depth, capacity.clamp(1, DEFAULT_MAX_BOOKS))
     }
 
     /// Allocate `capacity` KV slots and a bounded lazy slab of at most `max_books` books.
@@ -134,6 +165,7 @@ impl Lvc {
 
     #[inline]
     pub fn active_book_count(&self) -> usize {
+        // ORDERING: a statistic that guards no other data.
         self.active_books.load(Ordering::Relaxed)
     }
 
@@ -145,25 +177,26 @@ impl Lvc {
     /// Lock-free optimistic read of the latest `KvRecord` for `inst`.
     #[inline]
     pub fn read(&self, inst: InstrumentId) -> Option<KvRecord> {
-        self.records.get(inst as usize).map(SeqLock::read)
+        self.records.get(table_index(inst)).map(SeqLock::read)
     }
 
     /// Lock-free optimistic read of the latest `OrderBook` for `inst`, if any book data exists.
     #[inline]
     pub fn read_book(&self, inst: InstrumentId) -> Option<OrderBook> {
-        let slot = self.book_index.get(inst as usize)?.load(Ordering::Acquire);
-        if slot == NO_BOOK_SLOT {
-            return None;
-        }
+        let slot = self
+            .book_index
+            .get(table_index(inst))?
+            .load(Ordering::Acquire);
+        // `NO_BOOK_SLOT` is beyond the slab.
         self.book_slab
-            .get(slot as usize)
+            .get(table_index(slot))
             .and_then(OnceLock::get)
             .map(|b| b.read())
     }
 
     /// Directly overwrite a record (used during snapshot restore on startup).
     pub fn restore_record(&self, inst: InstrumentId, rec: KvRecord) {
-        if let Some(cell) = self.records.get(inst as usize) {
+        if let Some(cell) = self.records.get(table_index(inst)) {
             cell.write(rec);
         }
     }
@@ -177,7 +210,7 @@ impl Lvc {
                 let Some(kv) = slot.as_kv_update() else {
                     return 0;
                 };
-                self.apply_kv(slot.hdr.inst, slot.hdr.seq, slot.hdr.ts_recv, slot.hdr.source, &kv)
+                self.apply_kv(&slot.hdr, &kv)
             }
             RecordKind::Status => {
                 let Some(st) = slot.as_status() else {
@@ -198,164 +231,116 @@ impl Lvc {
                 let Some(tr) = slot.as_trade() else {
                     return 0;
                 };
-                self.apply_trade(slot.hdr.inst, slot.hdr.seq, slot.hdr.ts_venue, slot.hdr.ts_recv, slot.hdr.source, &tr)
+                self.apply_trade(&slot.hdr, &tr)
             }
             RecordKind::BookDelta => {
                 let Some(bd) = slot.as_book_delta() else {
                     return 0;
                 };
-                self.apply_book_delta(slot.hdr.inst, slot.hdr.seq, slot.hdr.ts_recv, slot.hdr.source, &bd)
+                self.apply_book_delta(&slot.hdr, &bd)
             }
             RecordKind::PathReg | RecordKind::Empty => 0,
         }
     }
 
-    fn apply_trade(
-        &self,
-        inst: InstrumentId,
-        seq: Seq,
-        ts_venue: Ts,
-        ts_recv: Ts,
-        source: u16,
-        tr: &TradePayload,
-    ) -> u128 {
-        let Some(cell) = self.records.get(inst as usize) else {
+    fn apply_trade(&self, hdr: &Hdr, trade: &TradePayload) -> u128 {
+        let Some(cell) = self.records.get(table_index(hdr.inst)) else {
             return 0;
         };
         cell.write_with(|rec| {
-            rec.inst = inst;
-            rec.seq = seq;
-            rec.ts_recv = ts_recv;
-            if source != 0 {
-                rec.source = source;
-            }
-            rec.status = SourceStatus::Online as u8;
-            rec.set_slot(KEY_LAST, tr.price);
-            rec.set_slot(KEY_QTY, tr.qty);
-            rec.set_slot(KEY_TIME, ts_venue as i64);
-            rec.set_slot(KEY_DECIMALS, tr.decimals as i64);
-            if tr.qty_decimals > 0 {
-                rec.set_slot(KEY_QTY_DECIMALS, tr.qty_decimals as i64);
-            }
-            rec.set_slot(KEY_UPDATETIME, ts_recv as i64);
-            rec.set_slot(KEY_SEQ, seq as i64);
-            rec.set_slot(KEY_SRC_STATUS, SourceStatus::Online as i64);
+            rec.set_slot(KEY_LAST, trade.price);
+            rec.set_slot(KEY_QTY, trade.qty);
+            rec.set_slot(KEY_TIME, hdr.ts_venue.cast_signed());
+            rec.set_decimals(trade.decimals, trade.qty_decimals);
+            rec.apply_header(hdr);
         });
-        (1u128 << KEY_LAST)
-            | (1u128 << KEY_QTY)
-            | (1u128 << KEY_TIME)
-            | (1u128 << KEY_UPDATETIME)
-            | (1u128 << KEY_SEQ)
-            | (1u128 << KEY_SRC_STATUS)
+        const { key_bit(KEY_LAST) | key_bit(KEY_QTY) | key_bit(KEY_TIME) | HEADER_KEYS }
     }
 
-    fn apply_book_delta(
-        &self,
-        inst: InstrumentId,
-        seq: Seq,
-        ts_recv: Ts,
-        source: u16,
-        bd: &BookDeltaPayload,
-    ) -> u128 {
-        let Some(idx_cell) = self.book_index.get(inst as usize) else {
-            return 0;
-        };
-        let mut slot = idx_cell.load(Ordering::Acquire);
+    /// The order book of `inst`, taken from the slab on first use. `None` once the slab is full.
+    #[inline]
+    fn book_cell(&self, inst: InstrumentId) -> Option<&SeqLock<OrderBook>> {
+        let index = self.book_index.get(table_index(inst))?;
+        let slot = index.load(Ordering::Acquire);
         if slot == NO_BOOK_SLOT {
-            let new_slot = self.next_book_slot.fetch_add(1, Ordering::AcqRel);
-            if (new_slot as usize) >= self.book_slab.len() {
-                return 0;
-            }
-            let depth = self.book_depth;
-            let _ = self.book_slab[new_slot as usize]
-                .set(Box::new(SeqLock::new(OrderBook::with_max_depth(depth))));
-            idx_cell.store(new_slot, Ordering::Release);
-            self.active_books.fetch_add(1, Ordering::Relaxed);
-            slot = new_slot;
+            return self.allocate_book(index);
         }
-        let Some(book_cell) = self.book_slab.get(slot as usize).and_then(OnceLock::get) else {
+        let book = self.book_slab.get(table_index(slot))?.get()?;
+        Some(book.as_ref())
+    }
+
+    fn allocate_book(&self, index: &AtomicU32) -> Option<&SeqLock<OrderBook>> {
+        // The counter stops at the slab's size. If it kept counting rejected books it would
+        // wrap in time and hand out slots that belong to other instruments.
+        let slot = self
+            .next_book_slot
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+                let is_free = table_index(next) < self.book_slab.len();
+                is_free.then_some(next.saturating_add(1))
+            })
+            .ok()?;
+        let book = self
+            .book_slab
+            .get(table_index(slot))?
+            .get_or_init(|| Box::new(SeqLock::new(OrderBook::with_max_depth(self.book_depth))));
+        index.store(slot, Ordering::Release);
+        // ORDERING: a statistic that guards no other data.
+        self.active_books.fetch_add(1, Ordering::Relaxed);
+        Some(book.as_ref())
+    }
+
+    fn apply_book_delta(&self, hdr: &Hdr, delta: &BookDeltaPayload) -> u128 {
+        let Some(book_cell) = self.book_cell(hdr.inst) else {
             return 0;
         };
         let mut best_bid = None;
         let mut best_ask = None;
-        book_cell.write_with(|b| {
-            b.apply_delta(inst, seq, ts_recv, bd);
-            best_bid = b.best_bid();
-            best_ask = b.best_ask();
+        book_cell.write_with(|book| {
+            book.apply_delta(hdr.inst, hdr.seq, hdr.ts_recv, delta);
+            best_bid = book.best_bid();
+            best_ask = book.best_ask();
         });
 
         // Automatically sync L1 BBO into KvRecord so KV-only clients get live FAST BBO.
-        let Some(cell) = self.records.get(inst as usize) else {
+        let Some(cell) = self.records.get(table_index(hdr.inst)) else {
             return 0;
         };
-        let mut mask = (1u128 << KEY_UPDATETIME) | (1u128 << KEY_SEQ) | (1u128 << KEY_SRC_STATUS);
+        let mut mask = HEADER_KEYS;
         cell.write_with(|rec| {
-            rec.inst = inst;
-            rec.seq = seq;
-            rec.ts_recv = ts_recv;
-            if source != 0 {
-                rec.source = source;
+            rec.set_decimals(delta.decimals, delta.qty_decimals);
+            if let Some(bid) = best_bid {
+                rec.set_slot(KEY_BID, bid.price);
+                rec.set_slot(KEY_BIDDEPTH, bid.qty);
+                mask |= key_bit(KEY_BID) | key_bit(KEY_BIDDEPTH);
             }
-            rec.status = SourceStatus::Online as u8;
-            rec.set_slot(KEY_DECIMALS, bd.decimals as i64);
-            if bd.qty_decimals > 0 {
-                rec.set_slot(KEY_QTY_DECIMALS, bd.qty_decimals as i64);
+            if let Some(ask) = best_ask {
+                rec.set_slot(KEY_OFFER, ask.price);
+                rec.set_slot(KEY_OFFERDEPTH, ask.qty);
+                mask |= key_bit(KEY_OFFER) | key_bit(KEY_OFFERDEPTH);
             }
-            if let Some(bb) = best_bid {
-                rec.set_slot(KEY_BID, bb.price);
-                rec.set_slot(KEY_BIDDEPTH, bb.qty);
-                mask |= (1u128 << KEY_BID) | (1u128 << KEY_BIDDEPTH);
-            }
-            if let Some(ba) = best_ask {
-                rec.set_slot(KEY_OFFER, ba.price);
-                rec.set_slot(KEY_OFFERDEPTH, ba.qty);
-                mask |= (1u128 << KEY_OFFER) | (1u128 << KEY_OFFERDEPTH);
-            }
-            rec.set_slot(KEY_UPDATETIME, ts_recv as i64);
-            rec.set_slot(KEY_SEQ, seq as i64);
-            rec.set_slot(KEY_SRC_STATUS, SourceStatus::Online as i64);
+            rec.apply_header(hdr);
         });
         mask
     }
 
     #[inline]
-    fn apply_kv(
-        &self,
-        inst: InstrumentId,
-        seq: Seq,
-        ts_recv: Ts,
-        source: u16,
-        kv: &KvUpdatePayload,
-    ) -> u128 {
-        let Some(cell) = self.records.get(inst as usize) else {
+    fn apply_kv(&self, hdr: &Hdr, kv: &KvUpdatePayload) -> u128 {
+        let Some(cell) = self.records.get(table_index(hdr.inst)) else {
             return 0;
         };
-        let mut changed_mask = 0u128;
-        let count = (kv.count as usize).min(hw_types::MAX_KV_PAIRS_PER_SLOT);
+        let mut changed_mask = HEADER_KEYS;
         cell.write_with(|rec| {
-            rec.inst = inst;
-            rec.seq = seq;
-            rec.ts_recv = ts_recv;
-            if source != 0 {
-                rec.source = source;
-            }
-            if kv.class != InstrumentClass::Unknown as u8 {
+            if kv.class != InstrumentClass::Unknown.as_u8() {
                 rec.class = kv.class;
             }
-            rec.status = SourceStatus::Online as u8;
-            for i in 0..count {
-                let k = kv.key_ids[i];
-                let v = kv.values[i];
-                if (k as usize) < MAX_SLOTS {
-                    rec.set_slot(k, v);
-                    changed_mask |= 1u128 << k;
+            let pairs = kv.key_ids.iter().zip(&kv.values);
+            for (&key, &value) in pairs.take(usize::from(kv.count)) {
+                if usize::from(key) < MAX_SLOTS {
+                    rec.set_slot(key, value);
+                    changed_mask |= key_bit(key);
                 }
             }
-            rec.set_slot(KEY_UPDATETIME, ts_recv as i64);
-            rec.set_slot(KEY_SEQ, seq as i64);
-            rec.set_slot(KEY_SRC_STATUS, SourceStatus::Online as i64);
-            changed_mask |=
-                (1u128 << KEY_UPDATETIME) | (1u128 << KEY_SEQ) | (1u128 << KEY_SRC_STATUS);
+            rec.apply_header(hdr);
         });
         changed_mask
     }
@@ -369,17 +354,17 @@ impl Lvc {
         ts_recv: Ts,
         status: SourceStatus,
     ) -> u128 {
-        let Some(cell) = self.records.get(inst as usize) else {
+        let Some(cell) = self.records.get(table_index(inst)) else {
             return 0;
         };
         cell.write_with(|rec| {
             rec.seq = seq;
             rec.ts_recv = ts_recv;
-            rec.status = status as u8;
-            rec.set_slot(KEY_SRC_STATUS, status as i64);
-            rec.set_slot(KEY_SEQ, seq as i64);
+            rec.status = status.as_u8();
+            rec.set_slot(KEY_SRC_STATUS, i64::from(status.as_u8()));
+            rec.set_slot(KEY_SEQ, seq.cast_signed());
         });
-        (1u128 << KEY_SRC_STATUS) | (1u128 << KEY_SEQ)
+        const { key_bit(KEY_SRC_STATUS) | key_bit(KEY_SEQ) }
     }
 
     /// Mark every populated instrument belonging to `source` as `status`
@@ -391,7 +376,7 @@ impl Lvc {
         ts_recv: Ts,
         status: SourceStatus,
     ) -> Vec<InstrumentId> {
-        self.mark_source_status_raw(source as u16, seq, ts_recv, status)
+        self.mark_source_status_raw(source.as_u16(), seq, ts_recv, status)
     }
 
     /// Mark every populated instrument belonging to a raw per-gate `source_id: u16` as `status`.
@@ -403,13 +388,81 @@ impl Lvc {
         status: SourceStatus,
     ) -> Vec<InstrumentId> {
         let mut affected = Vec::new();
-        for (idx, cell) in self.records.iter().enumerate() {
+        for (inst, cell) in (0..).zip(&self.records) {
             let cur = cell.read();
             if cur.populated_mask() != 0 && cur.source == source_id {
-                self.set_instrument_status(idx as InstrumentId, seq, ts_recv, status);
-                affected.push(idx as InstrumentId);
+                self.set_instrument_status(inst, seq, ts_recv, status);
+                affected.push(inst);
             }
         }
         affected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hw_types::{book_action, BookLevelOp};
+
+    fn delta(inst: InstrumentId, price: i64) -> BusSlot {
+        let op = BookLevelOp {
+            price,
+            qty: 7,
+            action: book_action::NEW,
+            ..BookLevelOp::default()
+        };
+        BusSlot::book_delta_scaled(SourceId::OkxSpot, inst, 1, 2, 0, 2, 3, 1, &[op])
+    }
+
+    #[test]
+    fn a_full_book_slab_never_hands_out_a_used_slot() {
+        let lvc = Lvc::with_book_config(8, 20, 2);
+        for inst in [1, 2] {
+            assert_ne!(lvc.apply(&delta(inst, 100 * i64::from(inst))), 0);
+        }
+        for _ in 0..3 {
+            assert_eq!(lvc.apply(&delta(3, 300)), 0);
+        }
+        // Counting on from here would reach a used slot again after 2^32 rejected books.
+        assert_eq!(lvc.next_book_slot.load(Ordering::Acquire), 2);
+        assert_eq!(lvc.active_book_count(), 2);
+        assert!(lvc.read_book(3).is_none());
+        for inst in [1, 2] {
+            let best = lvc.read_book(inst).unwrap().best_bid().unwrap();
+            assert_eq!(best.price, 100 * i64::from(inst));
+        }
+    }
+
+    #[test]
+    fn key_slots_and_the_populated_mask_agree() {
+        let mut rec = KvRecord::default();
+        for key in [0, 63, 64, 127] {
+            assert_eq!(rec.get_slot(key), None);
+            rec.set_slot(key, i64::from(key) + 1);
+            assert_eq!(rec.get_slot(key), Some(i64::from(key) + 1));
+        }
+        let mask = rec.populated_mask();
+        assert_eq!(mask, 1 | 1 << 63 | 1 << 64 | 1 << 127);
+        for key in [128, 200, u16::MAX] {
+            rec.set_slot(key, 1);
+            assert_eq!(rec.get_slot(key), None);
+        }
+        assert_eq!(rec.populated_mask(), mask);
+    }
+
+    #[test]
+    fn unknown_instruments_and_keys_change_nothing() {
+        let lvc = Lvc::new(4);
+        assert_eq!(lvc.apply(&delta(4, 1)), 0);
+        let class = InstrumentClass::Spot;
+        let kv =
+            |inst, key| BusSlot::kv_update(SourceId::OkxSpot, inst, class, 1, 2, 0, &[(key, 5)]);
+        assert_eq!(lvc.apply(&kv(4, KEY_BID)), 0);
+        assert_eq!(lvc.apply(&kv(u32::MAX, KEY_BID)), 0);
+        assert_eq!(lvc.apply(&kv(1, 128)), HEADER_KEYS);
+        assert_eq!(lvc.apply(&kv(1, KEY_BID)), HEADER_KEYS | key_bit(KEY_BID));
+        // The header wins over a pair for the same key.
+        lvc.apply(&kv(1, KEY_UPDATETIME));
+        assert_eq!(lvc.read(1).unwrap().get_slot(KEY_UPDATETIME), Some(2));
     }
 }

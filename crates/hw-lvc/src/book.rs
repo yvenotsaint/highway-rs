@@ -10,6 +10,11 @@ use hw_types::{book_action, BookDeltaPayload, BookLevelOp, InstrumentId, Seq, Ts
 pub const MAX_BOOK_DEPTH: usize = 50;
 pub const DEFAULT_BOOK_DEPTH: usize = 20;
 
+/// The two depths above, as the type `OrderBook` stores them in.
+const MAX_DEPTH: u8 = 50;
+const DEFAULT_DEPTH: u8 = 20;
+const _: () = assert!(MAX_BOOK_DEPTH == 50 && DEFAULT_BOOK_DEPTH == 20);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct PriceLevel {
@@ -39,7 +44,7 @@ pub struct OrderBook {
 impl Default for OrderBook {
     fn default() -> Self {
         let mut b = Self::zeroed();
-        b.max_depth = DEFAULT_BOOK_DEPTH as u8;
+        b.max_depth = DEFAULT_DEPTH;
         b
     }
 }
@@ -47,36 +52,40 @@ impl Default for OrderBook {
 impl OrderBook {
     pub fn with_max_depth(max_depth: usize) -> Self {
         let mut b = Self::zeroed();
-        b.max_depth = max_depth.clamp(1, MAX_BOOK_DEPTH) as u8;
+        b.max_depth = u8::try_from(max_depth)
+            .unwrap_or(u8::MAX)
+            .clamp(1, MAX_DEPTH);
         b
     }
 
     #[inline]
     pub fn best_bid(&self) -> Option<PriceLevel> {
-        if self.bid_len > 0 {
-            Some(self.bids[0])
-        } else {
-            None
-        }
+        self.bid_slice().first().copied()
     }
 
     #[inline]
     pub fn best_ask(&self) -> Option<PriceLevel> {
-        if self.ask_len > 0 {
-            Some(self.asks[0])
-        } else {
-            None
-        }
+        self.ask_slice().first().copied()
     }
 
     #[inline]
     pub fn bid_slice(&self) -> &[PriceLevel] {
-        &self.bids[..(self.bid_len as usize).min(MAX_BOOK_DEPTH)]
+        self.bids
+            .get(..usize::from(self.bid_len))
+            .unwrap_or(&self.bids)
     }
 
     #[inline]
     pub fn ask_slice(&self) -> &[PriceLevel] {
-        &self.asks[..(self.ask_len as usize).min(MAX_BOOK_DEPTH)]
+        self.asks
+            .get(..usize::from(self.ask_len))
+            .unwrap_or(&self.asks)
+    }
+
+    /// Levels this book keeps per side.
+    #[inline]
+    fn depth_limit(&self) -> u8 {
+        self.max_depth.clamp(1, MAX_DEPTH)
     }
 
     /// Apply a full `BookSnap` (sorted `(price, qty, num_orders)` slices) in place.
@@ -91,27 +100,9 @@ impl OrderBook {
         self.inst = inst;
         self.seq = seq;
         self.decimals = decimals;
-        let limit = (self.max_depth as usize).clamp(1, MAX_BOOK_DEPTH);
-        let nb = bids.len().min(limit);
-        for (i, &(price, qty, num_orders)) in bids[..nb].iter().enumerate() {
-            self.bids[i] = PriceLevel {
-                price,
-                qty,
-                num_orders,
-                _pad: 0,
-            };
-        }
-        self.bid_len = nb as u8;
-        let na = asks.len().min(limit);
-        for (i, &(price, qty, num_orders)) in asks[..na].iter().enumerate() {
-            self.asks[i] = PriceLevel {
-                price,
-                qty,
-                num_orders,
-                _pad: 0,
-            };
-        }
-        self.ask_len = na as u8;
+        let limit = self.depth_limit();
+        self.bid_len = fill_levels(&mut self.bids, bids, limit);
+        self.ask_len = fill_levels(&mut self.asks, asks, limit);
     }
 
     /// Apply a slice of `BookLevelOp`s (e.g. from `ServerMsg::BookDelta`) in place.
@@ -129,7 +120,7 @@ impl OrderBook {
         if rpt_seq > 0 {
             self.rpt_seq = rpt_seq;
         }
-        let limit = (self.max_depth as usize).clamp(1, MAX_BOOK_DEPTH);
+        let limit = self.depth_limit();
         for &op in ops {
             self.apply_op(op, limit);
         }
@@ -140,61 +131,49 @@ impl OrderBook {
     /// `"DECIMALS"`, `"BID_LEVELS"`, `"ASK_LEVELS"`, `"SEQ"`, `"RPT_SEQ"`.
     /// Level indices are 1-based (`1..=50`).
     pub fn get_field(&self, field: &str) -> Option<i64> {
-        let f = field.trim();
-        if f.eq_ignore_ascii_case("DECIMALS") {
-            return Some(self.decimals as i64);
-        }
-        if f.eq_ignore_ascii_case("QTY_DECIMALS") {
-            return Some(self.qty_decimals as i64);
-        }
-        if f.eq_ignore_ascii_case("BID_LEVELS") {
-            return Some(self.bid_len as i64);
-        }
-        if f.eq_ignore_ascii_case("ASK_LEVELS") || f.eq_ignore_ascii_case("OFFER_LEVELS") {
-            return Some(self.ask_len as i64);
-        }
-        if f.eq_ignore_ascii_case("SEQ") {
-            return Some(self.seq as i64);
-        }
-        if f.eq_ignore_ascii_case("RPT_SEQ") {
-            return Some(self.rpt_seq as i64);
-        }
+        let field = field.trim();
+        self.book_field(field).or_else(|| self.level_field(field))
+    }
 
-        let (prefix, idx_str) = f.rsplit_once('_')?;
-        let level_1based: usize = idx_str.parse().ok()?;
-        if level_1based == 0 || level_1based > MAX_BOOK_DEPTH {
-            return None;
+    /// Fields of the book as a whole.
+    fn book_field(&self, field: &str) -> Option<i64> {
+        let is = |names| is_any(field, names);
+        if is(&["DECIMALS"]) {
+            Some(i64::from(self.decimals))
+        } else if is(&["QTY_DECIMALS"]) {
+            Some(i64::from(self.qty_decimals))
+        } else if is(&["BID_LEVELS"]) {
+            Some(i64::from(self.bid_len))
+        } else if is(&["ASK_LEVELS", "OFFER_LEVELS"]) {
+            Some(i64::from(self.ask_len))
+        } else if is(&["SEQ"]) {
+            Some(self.seq.cast_signed())
+        } else if is(&["RPT_SEQ"]) {
+            Some(i64::from(self.rpt_seq))
+        } else {
+            None
         }
-        let idx = level_1based - 1;
+    }
 
-        if prefix.eq_ignore_ascii_case("BID_PX") || prefix.eq_ignore_ascii_case("BID") {
-            self.bid_slice().get(idx).map(|l| l.price)
-        } else if prefix.eq_ignore_ascii_case("BID_QTY")
-            || prefix.eq_ignore_ascii_case("BID_SIZE")
-            || prefix.eq_ignore_ascii_case("BIDDEPTH")
-        {
-            self.bid_slice().get(idx).map(|l| l.qty)
-        } else if prefix.eq_ignore_ascii_case("BID_CNT")
-            || prefix.eq_ignore_ascii_case("BID_ORDERS")
-        {
-            self.bid_slice().get(idx).map(|l| l.num_orders as i64)
-        } else if prefix.eq_ignore_ascii_case("ASK_PX")
-            || prefix.eq_ignore_ascii_case("OFFER_PX")
-            || prefix.eq_ignore_ascii_case("ASK")
-            || prefix.eq_ignore_ascii_case("OFFER")
-        {
-            self.ask_slice().get(idx).map(|l| l.price)
-        } else if prefix.eq_ignore_ascii_case("ASK_QTY")
-            || prefix.eq_ignore_ascii_case("OFFER_QTY")
-            || prefix.eq_ignore_ascii_case("ASK_SIZE")
-            || prefix.eq_ignore_ascii_case("OFFERDEPTH")
-        {
-            self.ask_slice().get(idx).map(|l| l.qty)
-        } else if prefix.eq_ignore_ascii_case("ASK_CNT")
-            || prefix.eq_ignore_ascii_case("OFFER_CNT")
-            || prefix.eq_ignore_ascii_case("ASK_ORDERS")
-        {
-            self.ask_slice().get(idx).map(|l| l.num_orders as i64)
+    /// Fields of one price level, `<NAME>_<1-based level>`.
+    fn level_field(&self, field: &str) -> Option<i64> {
+        let (name, level) = field.rsplit_once('_')?;
+        let index = level.parse::<usize>().ok()?.checked_sub(1)?;
+        let bid = || self.bid_slice().get(index);
+        let ask = || self.ask_slice().get(index);
+        let is = |names| is_any(name, names);
+        if is(&["BID_PX", "BID"]) {
+            bid().map(|l| l.price)
+        } else if is(&["BID_QTY", "BID_SIZE", "BIDDEPTH"]) {
+            bid().map(|l| l.qty)
+        } else if is(&["BID_CNT", "BID_ORDERS"]) {
+            bid().map(|l| i64::from(l.num_orders))
+        } else if is(&["ASK_PX", "OFFER_PX", "ASK", "OFFER"]) {
+            ask().map(|l| l.price)
+        } else if is(&["ASK_QTY", "OFFER_QTY", "ASK_SIZE", "OFFERDEPTH"]) {
+            ask().map(|l| l.qty)
+        } else if is(&["ASK_CNT", "OFFER_CNT", "ASK_ORDERS"]) {
+            ask().map(|l| i64::from(l.num_orders))
         } else {
             None
         }
@@ -210,52 +189,41 @@ impl OrderBook {
         if d.rpt_seq > 0 {
             self.rpt_seq = d.rpt_seq;
         }
-        let limit = (self.max_depth as usize).clamp(1, MAX_BOOK_DEPTH);
-        let count = (d.count as usize).min(hw_types::MAX_BOOK_OPS_PER_SLOT);
-        for i in 0..count {
-            self.apply_op(d.ops[i], limit);
+        let limit = self.depth_limit();
+        for &op in d.ops.iter().take(usize::from(d.count)) {
+            self.apply_op(op, limit);
         }
     }
 
-    fn apply_op(&mut self, op: BookLevelOp, limit: usize) {
+    fn apply_op(&mut self, op: BookLevelOp, limit: u8) {
+        let is_bid = op.side == 0;
+        let (levels, len) = if is_bid {
+            (&mut self.bids, &mut self.bid_len)
+        } else {
+            (&mut self.asks, &mut self.ask_len)
+        };
         match op.action {
             book_action::CLEAR_BOOK => {
                 self.bid_len = 0;
                 self.ask_len = 0;
             }
-            book_action::CLEAR_SIDE => {
-                if op.side == 0 {
-                    self.bid_len = 0;
-                } else {
-                    self.ask_len = 0;
-                }
-            }
-            book_action::DELETE => {
-                if op.side == 0 {
-                    delete_level(&mut self.bids, &mut self.bid_len, op.price);
-                } else {
-                    delete_level(&mut self.asks, &mut self.ask_len, op.price);
-                }
+            book_action::CLEAR_SIDE => *len = 0,
+            book_action::DELETE => delete_level(levels, len, op.price),
+            book_action::NEW | book_action::CHANGE if op.qty <= 0 => {
+                delete_level(levels, len, op.price);
             }
             book_action::NEW | book_action::CHANGE => {
-                if op.qty <= 0 {
-                    if op.side == 0 {
-                        delete_level(&mut self.bids, &mut self.bid_len, op.price);
-                    } else {
-                        delete_level(&mut self.asks, &mut self.ask_len, op.price);
-                    }
-                    return;
-                }
-                let lvl = PriceLevel {
+                let level = PriceLevel {
                     price: op.price,
                     qty: op.qty,
                     num_orders: op.num_orders,
                     _pad: 0,
                 };
-                if op.side == 0 {
-                    upsert_bid(&mut self.bids, &mut self.bid_len, lvl, limit);
+                // Index 0 is the best level: the highest bid, the lowest ask.
+                if is_bid {
+                    upsert_level(levels, len, level, limit, |new, old| new > old);
                 } else {
-                    upsert_ask(&mut self.asks, &mut self.ask_len, lvl, limit);
+                    upsert_level(levels, len, level, limit, |new, old| new < old);
                 }
             }
             _ => {}
@@ -263,60 +231,72 @@ impl OrderBook {
     }
 }
 
+fn is_any(text: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| text.eq_ignore_ascii_case(name))
+}
+
+/// Overwrite `levels` from the start with up to `limit` rows. Returns how many.
+fn fill_levels(levels: &mut [PriceLevel], rows: &[(i64, i64, u32)], limit: u8) -> u8 {
+    let count = u8::try_from(rows.len()).unwrap_or(u8::MAX).min(limit);
+    let targets = levels.iter_mut().take(usize::from(count));
+    for (level, &(price, qty, num_orders)) in targets.zip(rows) {
+        *level = PriceLevel {
+            price,
+            qty,
+            num_orders,
+            _pad: 0,
+        };
+    }
+    count
+}
+
 fn delete_level(levels: &mut [PriceLevel; MAX_BOOK_DEPTH], len: &mut u8, price: i64) {
-    let n = (*len as usize).min(MAX_BOOK_DEPTH);
-    if let Some(pos) = levels[..n].iter().position(|l| l.price == price) {
-        for i in pos..n.saturating_sub(1) {
-            levels[i] = levels[i + 1];
+    let count = (*len).min(MAX_DEPTH);
+    let live = levels.get_mut(..usize::from(count)).unwrap_or_default();
+    if let Some(position) = live.iter().position(|l| l.price == price) {
+        // Close the gap. In bounds: `position` is below the length.
+        live.copy_within(position.saturating_add(1).., position);
+        *len = count.saturating_sub(1);
+    }
+}
+
+/// Replace the level at the same price, or insert `level` before the first one it
+/// `is_better` than. The worst level drops out of a full book.
+#[inline]
+fn upsert_level(
+    levels: &mut [PriceLevel; MAX_BOOK_DEPTH],
+    len: &mut u8,
+    level: PriceLevel,
+    limit: u8,
+    is_better: impl Fn(i64, i64) -> bool,
+) {
+    let count = (*len).min(limit);
+    // At most `limit`, so the slice never falls back to the whole array.
+    let live = levels.get(..usize::from(count)).unwrap_or(levels);
+    if let Some(position) = live.iter().position(|l| l.price == level.price) {
+        if let Some(same_price) = levels.get_mut(position) {
+            *same_price = level;
         }
-        *len = (n - 1) as u8;
-    }
-}
-
-/// Bids are sorted descending by price (index 0 = highest bid).
-fn upsert_bid(levels: &mut [PriceLevel; MAX_BOOK_DEPTH], len: &mut u8, lvl: PriceLevel, limit: usize) {
-    let n = (*len as usize).min(limit);
-    // Update existing price level if present.
-    if let Some(pos) = levels[..n].iter().position(|l| l.price == lvl.price) {
-        levels[pos] = lvl;
         return;
     }
-    // Find insertion index (descending).
-    let pos = levels[..n]
+    let position = live
         .iter()
-        .position(|l| lvl.price > l.price)
-        .unwrap_or(n);
-    if pos >= limit {
+        .position(|l| is_better(level.price, l.price))
+        .unwrap_or(live.len());
+    let new_count = count.saturating_add(1).min(limit);
+    let tail = levels
+        .get_mut(position..usize::from(new_count))
+        .unwrap_or_default();
+    // Empty when the book is full of better levels.
+    let Some(last) = tail.len().checked_sub(1) else {
         return;
+    };
+    // Make room. In bounds: `last` is the last index.
+    tail.copy_within(..last, 1);
+    if let Some(slot) = tail.first_mut() {
+        *slot = level;
+        *len = new_count;
     }
-    let new_len = (n + 1).min(limit);
-    for i in (pos + 1..new_len).rev() {
-        levels[i] = levels[i - 1];
-    }
-    levels[pos] = lvl;
-    *len = new_len as u8;
-}
-
-/// Asks are sorted ascending by price (index 0 = lowest ask).
-fn upsert_ask(levels: &mut [PriceLevel; MAX_BOOK_DEPTH], len: &mut u8, lvl: PriceLevel, limit: usize) {
-    let n = (*len as usize).min(limit);
-    if let Some(pos) = levels[..n].iter().position(|l| l.price == lvl.price) {
-        levels[pos] = lvl;
-        return;
-    }
-    let pos = levels[..n]
-        .iter()
-        .position(|l| lvl.price < l.price)
-        .unwrap_or(n);
-    if pos >= limit {
-        return;
-    }
-    let new_len = (n + 1).min(limit);
-    for i in (pos + 1..new_len).rev() {
-        levels[i] = levels[i - 1];
-    }
-    levels[pos] = lvl;
-    *len = new_len as u8;
 }
 
 #[cfg(test)]
@@ -334,9 +314,33 @@ mod tests {
             rpt_seq: 10,
             _pad1: [0; 2],
             ops: [
-                BookLevelOp { price: 27700, qty: 10, num_orders: 1, side: 0, action: book_action::NEW, level: 0, _pad: 0 },
-                BookLevelOp { price: 27725, qty: 50, num_orders: 3, side: 0, action: book_action::NEW, level: 0, _pad: 0 },
-                BookLevelOp { price: 27730, qty: 20, num_orders: 2, side: 1, action: book_action::NEW, level: 0, _pad: 0 },
+                BookLevelOp {
+                    price: 27700,
+                    qty: 10,
+                    num_orders: 1,
+                    side: 0,
+                    action: book_action::NEW,
+                    level: 0,
+                    _pad: 0,
+                },
+                BookLevelOp {
+                    price: 27725,
+                    qty: 50,
+                    num_orders: 3,
+                    side: 0,
+                    action: book_action::NEW,
+                    level: 0,
+                    _pad: 0,
+                },
+                BookLevelOp {
+                    price: 27730,
+                    qty: 20,
+                    num_orders: 2,
+                    side: 1,
+                    action: book_action::NEW,
+                    level: 0,
+                    _pad: 0,
+                },
             ],
         };
         book.apply_delta(1, 1, 1000, &d);
@@ -353,7 +357,15 @@ mod tests {
             rpt_seq: 11,
             _pad1: [0; 2],
             ops: [
-                BookLevelOp { price: 27725, qty: 0, num_orders: 0, side: 0, action: book_action::DELETE, level: 0, _pad: 0 },
+                BookLevelOp {
+                    price: 27725,
+                    qty: 0,
+                    num_orders: 0,
+                    side: 0,
+                    action: book_action::DELETE,
+                    level: 0,
+                    _pad: 0,
+                },
                 BookLevelOp::default(),
                 BookLevelOp::default(),
             ],
@@ -367,5 +379,86 @@ mod tests {
         assert_eq!(book.get_field("ASK_PX_1"), Some(27730));
         assert_eq!(book.get_field("OFFER_QTY_1"), Some(20));
         assert_eq!(book.get_field("BID_PX_2"), None);
+    }
+
+    /// Random operations against a sorted list that is cut to the depth limit.
+    #[test]
+    fn books_match_a_simple_model() {
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = move |below: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            i64::try_from(x % below).unwrap()
+        };
+        for depth in [1, 2, 5, 50] {
+            let mut book = OrderBook::with_max_depth(depth);
+            let mut model: [Vec<(i64, i64)>; 2] = Default::default();
+            for step in 0..5_000 {
+                let (price, qty) = (random(80), random(6));
+                let action = [
+                    book_action::NEW,
+                    book_action::CHANGE,
+                    book_action::DELETE,
+                    if random(40) == 0 {
+                        book_action::CLEAR_SIDE
+                    } else {
+                        9
+                    },
+                ][usize::try_from(random(4)).unwrap()];
+                let side = usize::from(random(2) == 1);
+                let levels = &mut model[side];
+                match action {
+                    book_action::CLEAR_SIDE => levels.clear(),
+                    9 => {}
+                    _ => {
+                        let known = levels.iter().any(|l| l.0 == price);
+                        levels.retain(|l| l.0 != price);
+                        if action != book_action::DELETE && qty > 0 {
+                            levels.push((price, qty));
+                            levels.sort_by_key(|l| if side == 0 { -l.0 } else { l.0 });
+                            levels.truncate(depth);
+                            assert!(!known || levels.iter().any(|l| l.0 == price));
+                        }
+                    }
+                }
+                let op = BookLevelOp {
+                    price,
+                    qty,
+                    side: u8::try_from(side).unwrap(),
+                    action,
+                    ..BookLevelOp::default()
+                };
+                book.apply_ops(1, 2, 3, 4, &[op]);
+                let flat =
+                    |s: &[PriceLevel]| s.iter().map(|l| (l.price, l.qty)).collect::<Vec<_>>();
+                assert_eq!(
+                    flat(book.bid_slice()),
+                    model[0],
+                    "depth {depth}, step {step}"
+                );
+                assert_eq!(
+                    flat(book.ask_slice()),
+                    model[1],
+                    "depth {depth}, step {step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snapshots_are_cut_to_the_depth_and_bad_lengths_stay_in_bounds() {
+        let rows: Vec<(i64, i64, u32)> = (0..60).map(|i| (i, 1, 1)).collect();
+        for (depth, kept) in [(0, 1), (3, 3), (50, 50), (300, 50)] {
+            let mut book = OrderBook::with_max_depth(depth);
+            book.apply_snapshot(1, 2, 3, &rows, &rows[..2]);
+            assert_eq!(book.bid_slice().len(), kept);
+            assert_eq!(book.ask_slice().len(), kept.min(2));
+        }
+        let mut book = OrderBook::with_max_depth(50);
+        book.bid_len = 255;
+        assert_eq!(book.bid_slice().len(), MAX_BOOK_DEPTH);
+        assert_eq!(book.get_field("BID_PX_51"), None);
+        assert_eq!(book.get_field("BID_PX_0"), None);
     }
 }

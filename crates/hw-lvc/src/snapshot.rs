@@ -8,12 +8,12 @@
 //! - Keeps `SourceId::Contrib` paths `ONLINE` (also rehydrated authoritatively from Redis/JS KV).
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
 use hw_types::keys::KEY_SRC_STATUS;
-use hw_types::{InstrumentId, Seq, SourceId, SourceStatus};
+use hw_types::{Seq, SourceId, SourceStatus};
 use thiserror::Error;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -22,6 +22,8 @@ use crate::registry::{InstrumentRegistry, RegistrySnapshot};
 
 const LVC_SNAP_MAGIC: u64 = 0x4857_4C56_4353_3031; // "HWLVCS01"
 const LVC_SNAP_VERSION: u32 = 1;
+const HEADER_LEN: usize = std::mem::size_of::<LvcSnapHeader>();
+const RECORD_LEN: usize = std::mem::size_of::<KvRecord>();
 
 #[derive(Debug, Error)]
 pub enum SnapshotError {
@@ -64,8 +66,8 @@ pub fn save_snapshot(
 
     // 1. Registry snapshot (TOML, small & human-inspectable).
     let reg_snap = registry.export();
-    let reg_toml = toml::to_string(&reg_snap)
-        .map_err(|e| SnapshotError::RegistryFormat(e.to_string()))?;
+    let reg_toml =
+        toml::to_string(&reg_snap).map_err(|e| SnapshotError::RegistryFormat(e.to_string()))?;
     atomic_write(dir.join("registry.snap"), reg_toml.as_bytes())?;
 
     // 2. Dense binary LVC snapshot (only populated records).
@@ -80,15 +82,16 @@ pub fn save_snapshot(
 
     let body_bytes: &[u8] = bytemuck::cast_slice(&records);
     let checksum = xxh3_64(body_bytes);
+    let record_count = u32::try_from(records.len()).map_err(|_| SnapshotError::BadHeader)?;
     let hdr = LvcSnapHeader {
         magic: LVC_SNAP_MAGIC,
         version: LVC_SNAP_VERSION,
-        record_count: records.len() as u32,
+        record_count,
         seq,
         checksum,
     };
 
-    let mut buf = Vec::with_capacity(std::mem::size_of::<LvcSnapHeader>() + body_bytes.len());
+    let mut buf = Vec::with_capacity(HEADER_LEN.saturating_add(body_bytes.len()));
     buf.extend_from_slice(bytemuck::bytes_of(&hdr));
     buf.extend_from_slice(body_bytes);
     atomic_write(dir.join("lvc.snap"), &buf)?;
@@ -115,43 +118,23 @@ pub fn load_snapshot(
     }
 
     let reg_str = fs::read_to_string(&reg_path)?;
-    let reg_snap: RegistrySnapshot = toml::from_str(&reg_str)
-        .map_err(|e| SnapshotError::RegistryFormat(e.to_string()))?;
+    let reg_snap: RegistrySnapshot =
+        toml::from_str(&reg_str).map_err(|e| SnapshotError::RegistryFormat(e.to_string()))?;
     registry.import(reg_snap);
 
-    let mut raw = Vec::new();
-    File::open(&lvc_path)?.read_to_end(&mut raw)?;
-    let hdr_size = std::mem::size_of::<LvcSnapHeader>();
-    if raw.len() < hdr_size {
-        return Err(SnapshotError::BadHeader);
-    }
-    let hdr: LvcSnapHeader = *bytemuck::from_bytes(&raw[..hdr_size]);
-    if hdr.magic != LVC_SNAP_MAGIC || hdr.version != LVC_SNAP_VERSION {
-        return Err(SnapshotError::BadHeader);
-    }
-    let body = &raw[hdr_size..];
-    let expected_body_len = (hdr.record_count as usize) * std::mem::size_of::<KvRecord>();
-    if body.len() != expected_body_len {
-        return Err(SnapshotError::BadHeader);
-    }
-    let actual_checksum = xxh3_64(body);
-    if actual_checksum != hdr.checksum {
-        return Err(SnapshotError::ChecksumMismatch {
-            expected: hdr.checksum,
-            actual: actual_checksum,
-        });
-    }
-
-    let records: &[KvRecord] = bytemuck::cast_slice(body);
-    for &orig in records {
-        let mut rec = orig;
+    let raw = fs::read(&lvc_path)?;
+    let (hdr, records) = parse_lvc_snapshot(&raw)?;
+    for bytes in records {
+        // Unaligned, because a byte buffer promises no alignment.
+        let mut rec: KvRecord = bytemuck::pod_read_unaligned(bytes);
         // Live market feeds must start STALE until the adapter reconnects;
         // CONTRIB paths remain ONLINE.
-        if rec.source != SourceId::Contrib as u16 {
-            rec.status = SourceStatus::Stale as u8;
-            rec.set_slot(KEY_SRC_STATUS, SourceStatus::Stale as i64);
+        if rec.source != SourceId::Contrib.as_u16() {
+            let stale = SourceStatus::Stale.as_u8();
+            rec.status = stale;
+            rec.set_slot(KEY_SRC_STATUS, i64::from(stale));
         }
-        lvc.restore_record(rec.inst as InstrumentId, rec);
+        lvc.restore_record(rec.inst, rec);
     }
 
     Ok(Some(SnapshotStats {
@@ -159,6 +142,29 @@ pub fn load_snapshot(
         instruments_saved: records.len(),
         bytes_written: raw.len(),
     }))
+}
+
+/// Split `lvc.snap` into its header and records after checking size and checksum.
+fn parse_lvc_snapshot(raw: &[u8]) -> Result<(LvcSnapHeader, &[[u8; RECORD_LEN]]), SnapshotError> {
+    let (head, body) = raw
+        .split_first_chunk::<HEADER_LEN>()
+        .ok_or(SnapshotError::BadHeader)?;
+    let hdr: LvcSnapHeader = bytemuck::pod_read_unaligned(head);
+    if hdr.magic != LVC_SNAP_MAGIC || hdr.version != LVC_SNAP_VERSION {
+        return Err(SnapshotError::BadHeader);
+    }
+    let (records, rest) = body.as_chunks::<RECORD_LEN>();
+    if !rest.is_empty() || u32::try_from(records.len()) != Ok(hdr.record_count) {
+        return Err(SnapshotError::BadHeader);
+    }
+    let actual = xxh3_64(body);
+    if actual != hdr.checksum {
+        return Err(SnapshotError::ChecksumMismatch {
+            expected: hdr.checksum,
+            actual,
+        });
+    }
+    Ok((hdr, records))
 }
 
 fn atomic_write(path: impl AsRef<Path>, data: &[u8]) -> Result<(), SnapshotError> {
@@ -191,7 +197,11 @@ mod tests {
             .get_or_register("MOEX.TQBR.SBER", SourceId::AstsEq, InstrumentClass::Equity)
             .unwrap();
         let curve = reg
-            .get_or_register("ACME.CURVE.RUB_OIS", SourceId::Contrib, InstrumentClass::Curve)
+            .get_or_register(
+                "ACME.CURVE.RUB_OIS",
+                SourceId::Contrib,
+                InstrumentClass::Curve,
+            )
             .unwrap();
 
         let mut s1 = BusSlot::kv_update(
@@ -238,5 +248,41 @@ mod tests {
         assert_eq!(curve_rec.status, SourceStatus::Online as u8);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_snapshots_are_rejected() {
+        let rec = KvRecord {
+            inst: 1,
+            ..KvRecord::default()
+        };
+        let body = bytemuck::bytes_of(&rec);
+        let hdr = LvcSnapHeader {
+            magic: LVC_SNAP_MAGIC,
+            version: LVC_SNAP_VERSION,
+            record_count: 1,
+            seq: 9,
+            checksum: xxh3_64(body),
+        };
+        let good = [bytemuck::bytes_of(&hdr), body].concat();
+        // One byte in front makes the content unaligned.
+        let shifted = [&[0], good.as_slice()].concat();
+        for raw in [good.as_slice(), &shifted[1..]] {
+            let (hdr, records) = parse_lvc_snapshot(raw).unwrap();
+            assert_eq!((hdr.seq, records.len()), (9, 1));
+        }
+
+        for end in 0..good.len() {
+            let result = parse_lvc_snapshot(&good[..end]);
+            assert!(matches!(result, Err(SnapshotError::BadHeader)), "{end}");
+        }
+        let longer = [good.as_slice(), &[0]].concat();
+        assert!(parse_lvc_snapshot(&longer).is_err());
+        // Magic, version, record count, checksum and body. `seq` is not covered.
+        for at in [0, 8, 12, 24, 40, good.len() - 1] {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            assert!(parse_lvc_snapshot(&bad).is_err(), "byte {at}");
+        }
     }
 }
