@@ -7,6 +7,44 @@
 //! `| len u32| type u8| flags u8| payload (len - 6 bytes)   |`
 //! `+--------+--------+--------+----------------------------+`
 
+// CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
+// rather than in Cargo.toml because that table would bind the test targets too.
+#![deny(static_mut_refs, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::await_holding_lock,
+        clippy::cognitive_complexity,
+        clippy::else_if_without_else,
+        clippy::expect_used,
+        clippy::float_cmp,
+        clippy::host_endian_bytes,
+        clippy::indexing_slicing,
+        clippy::iter_over_hash_type,
+        clippy::large_futures,
+        clippy::large_stack_arrays,
+        clippy::let_underscore_future,
+        clippy::let_underscore_must_use,
+        clippy::mem_forget,
+        clippy::panic,
+        clippy::shadow_unrelated,
+        clippy::todo,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+        clippy::wildcard_enum_match_arm,
+        clippy::wildcard_imports,
+    )
+)]
+
+mod decode;
+
+pub use decode::{decode_client_msg, decode_server_msg, peek_frame};
+
 use hw_types::{stream_class, BookLevelOp, InstrumentId, KeyId, Seq, SourceStatus, Ts};
 use thiserror::Error;
 
@@ -31,6 +69,23 @@ pub enum MsgType {
 }
 
 impl MsgType {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Login => 0x01,
+            Self::LoginAck => 0x02,
+            Self::Subscribe => 0x10,
+            Self::Unsubscribe => 0x11,
+            Self::SubAck => 0x12,
+            Self::KvBatch => 0x20,
+            Self::PathInfo => 0x21,
+            Self::BookSnap => 0x22,
+            Self::BookDelta => 0x23,
+            Self::Trade => 0x24,
+            Self::Status => 0x30,
+            Self::Heartbeat => 0x40,
+        }
+    }
+
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
             0x01 => Some(Self::Login),
@@ -141,21 +196,76 @@ pub enum ServerMsg {
     },
 }
 
+/// `FRAME_HEADER_LEN` as the wire's integer type.
+const HEADER_LEN: u32 = 6;
+const _: () = assert!(FRAME_HEADER_LEN == 6);
+
 #[inline]
-fn write_header(buf: &mut Vec<u8>, msg_type: MsgType, flags: u8, payload_len: usize) {
-    let total = (FRAME_HEADER_LEN + payload_len) as u32;
+fn write_header(buf: &mut Vec<u8>, msg_type: MsgType, flags: u8, payload_len: u32) {
+    // Never saturates: the largest payload is two strings of 64 KiB.
+    let total = payload_len.saturating_add(HEADER_LEN);
     buf.extend_from_slice(&total.to_le_bytes());
-    buf.push(msg_type as u8);
+    buf.push(msg_type.code());
     buf.push(flags);
 }
 
+/// How many of `items` a frame carries: its count field is one byte, the rest is dropped.
+#[inline]
+fn frame_count<T>(items: &[T]) -> u8 {
+    u8::try_from(items.len()).unwrap_or(u8::MAX)
+}
+
+/// Payload size of `fixed` bytes plus `count` items of `item_len` bytes.
+#[inline]
+fn list_payload_len(fixed: u32, count: u32, item_len: u32) -> u32 {
+    count.saturating_mul(item_len).saturating_add(fixed)
+}
+
+/// Text whose length fits the wire's `u16` length field.
+struct WireStr<'a> {
+    len: u16,
+    text: &'a str,
+}
+
+impl<'a> WireStr<'a> {
+    /// Cuts `text` at the last whole character within 65,535 bytes.
+    #[inline]
+    fn new(text: &'a str) -> Self {
+        match u16::try_from(text.len()) {
+            Ok(len) => Self { len, text },
+            Err(_) => Self::cut(text),
+        }
+    }
+
+    #[cold]
+    fn cut(text: &'a str) -> Self {
+        // A character is at most 4 bytes long, so one of these is a boundary.
+        let len = (u16::MAX - 3..=u16::MAX)
+            .rev()
+            .find(|&end| text.is_char_boundary(usize::from(end)))
+            .unwrap_or(0);
+        let text = text.get(..usize::from(len)).unwrap_or_default();
+        Self { len, text }
+    }
+
+    /// Payload size of `fixed` bytes plus this text and its length field.
+    fn payload_len(&self, fixed: u32) -> u32 {
+        list_payload_len(fixed, u32::from(self.len), 1).saturating_add(2)
+    }
+
+    fn write(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&self.len.to_le_bytes());
+        buf.extend_from_slice(self.text.as_bytes());
+    }
+}
+
 pub fn encode_login(buf: &mut Vec<u8>, token: &str, client_name: &str) {
-    let payload_len = 2 + token.len() + 2 + client_name.len();
+    let token = WireStr::new(token);
+    let client_name = WireStr::new(client_name);
+    let payload_len = client_name.payload_len(token.payload_len(0));
     write_header(buf, MsgType::Login, 0, payload_len);
-    buf.extend_from_slice(&(token.len() as u16).to_le_bytes());
-    buf.extend_from_slice(token.as_bytes());
-    buf.extend_from_slice(&(client_name.len() as u16).to_le_bytes());
-    buf.extend_from_slice(client_name.as_bytes());
+    token.write(buf);
+    client_name.write(buf);
 }
 
 pub fn encode_login_ack(buf: &mut Vec<u8>, session_id: u32, heartbeat_ms: u32, ok: bool) {
@@ -183,13 +293,13 @@ pub fn encode_subscribe_classes(
     class_mask: u8,
     pattern: &str,
 ) {
-    let payload_len = 4 + 4 + 16 + 2 + pattern.len();
+    let pattern = WireStr::new(pattern);
+    let payload_len = pattern.payload_len(4 + 4 + 16);
     write_header(buf, MsgType::Subscribe, class_mask, payload_len);
     buf.extend_from_slice(&req_id.to_le_bytes());
     buf.extend_from_slice(&throttle_ms.to_le_bytes());
     buf.extend_from_slice(&key_mask.to_le_bytes());
-    buf.extend_from_slice(&(pattern.len() as u16).to_le_bytes());
-    buf.extend_from_slice(pattern.as_bytes());
+    pattern.write(buf);
 }
 
 pub fn encode_sub_ack(buf: &mut Vec<u8>, req_id: u32, resolved_count: u32, snapshot_seq: Seq) {
@@ -208,24 +318,23 @@ pub fn encode_kv_batch(
     frame_flags: u8,
     pairs: &[(KeyId, i64)],
 ) {
-    let n = pairs.len().min(255);
-    let payload_len = 4 + 8 + 1 + n * 10;
+    let count = frame_count(pairs);
+    let payload_len = list_payload_len(4 + 8 + 1, u32::from(count), 2 + 8);
     write_header(buf, MsgType::KvBatch, frame_flags, payload_len);
     buf.extend_from_slice(&inst.to_le_bytes());
     buf.extend_from_slice(&seq.to_le_bytes());
-    buf.push(n as u8);
-    for &(k, v) in pairs.iter().take(n) {
+    buf.push(count);
+    for &(k, v) in pairs.iter().take(usize::from(count)) {
         buf.extend_from_slice(&k.to_le_bytes());
         buf.extend_from_slice(&v.to_le_bytes());
     }
 }
 
 pub fn encode_path_info(buf: &mut Vec<u8>, inst: InstrumentId, path: &str) {
-    let payload_len = 4 + 2 + path.len();
-    write_header(buf, MsgType::PathInfo, 0, payload_len);
+    let path = WireStr::new(path);
+    write_header(buf, MsgType::PathInfo, 0, path.payload_len(4));
     buf.extend_from_slice(&inst.to_le_bytes());
-    buf.extend_from_slice(&(path.len() as u16).to_le_bytes());
-    buf.extend_from_slice(path.as_bytes());
+    path.write(buf);
 }
 
 pub fn encode_book_snap(
@@ -236,21 +345,22 @@ pub fn encode_book_snap(
     bids: &[(i64, i64, u32)],
     asks: &[(i64, i64, u32)],
 ) {
-    let bn = bids.len().min(255);
-    let an = asks.len().min(255);
-    let payload_len = 4 + 8 + 1 + 1 + 1 + (bn + an) * 20;
+    let bid_count = frame_count(bids);
+    let ask_count = frame_count(asks);
+    let level_count = u32::from(bid_count).saturating_add(u32::from(ask_count));
+    let payload_len = list_payload_len(4 + 8 + 1 + 1 + 1, level_count, 8 + 8 + 4);
     write_header(buf, MsgType::BookSnap, hw_types::flags::SNAPSHOT, payload_len);
     buf.extend_from_slice(&inst.to_le_bytes());
     buf.extend_from_slice(&seq.to_le_bytes());
     buf.push(decimals);
-    buf.push(bn as u8);
-    buf.push(an as u8);
-    for &(px, qty, orders) in bids.iter().take(bn) {
-        buf.extend_from_slice(&px.to_le_bytes());
-        buf.extend_from_slice(&qty.to_le_bytes());
-        buf.extend_from_slice(&orders.to_le_bytes());
-    }
-    for &(px, qty, orders) in asks.iter().take(an) {
+    buf.push(bid_count);
+    buf.push(ask_count);
+    write_levels(buf, bids, bid_count);
+    write_levels(buf, asks, ask_count);
+}
+
+fn write_levels(buf: &mut Vec<u8>, levels: &[(i64, i64, u32)], count: u8) {
+    for &(px, qty, orders) in levels.iter().take(usize::from(count)) {
         buf.extend_from_slice(&px.to_le_bytes());
         buf.extend_from_slice(&qty.to_le_bytes());
         buf.extend_from_slice(&orders.to_le_bytes());
@@ -265,15 +375,15 @@ pub fn encode_book_delta(
     decimals: u8,
     ops: &[BookLevelOp],
 ) {
-    let n = ops.len().min(255);
-    let payload_len = 4 + 8 + 4 + 1 + 1 + n * 23;
+    let count = frame_count(ops);
+    let payload_len = list_payload_len(4 + 8 + 4 + 1 + 1, u32::from(count), 8 + 8 + 4 + 3);
     write_header(buf, MsgType::BookDelta, 0, payload_len);
     buf.extend_from_slice(&inst.to_le_bytes());
     buf.extend_from_slice(&seq.to_le_bytes());
     buf.extend_from_slice(&rpt_seq.to_le_bytes());
     buf.push(decimals);
-    buf.push(n as u8);
-    for op in ops.iter().take(n) {
+    buf.push(count);
+    for op in ops.iter().take(usize::from(count)) {
         buf.extend_from_slice(&op.price.to_le_bytes());
         buf.extend_from_slice(&op.qty.to_le_bytes());
         buf.extend_from_slice(&op.num_orders.to_le_bytes());
@@ -283,7 +393,8 @@ pub fn encode_book_delta(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// WAIVER(CR-003): grouping the fields would break this published signature | Approved: yvenotsaint, yvenotsaint | Ticket: PR-9
+#[expect(clippy::too_many_arguments)]
 pub fn encode_trade(
     buf: &mut Vec<u8>,
     inst: InstrumentId,
@@ -310,272 +421,12 @@ pub fn encode_status(buf: &mut Vec<u8>, source: u16, inst: InstrumentId, status:
     write_header(buf, MsgType::Status, 0, 7);
     buf.extend_from_slice(&source.to_le_bytes());
     buf.extend_from_slice(&inst.to_le_bytes());
-    buf.push(status as u8);
+    buf.push(status.as_u8());
 }
 
 pub fn encode_heartbeat(buf: &mut Vec<u8>, ts_ns: u64) {
     write_header(buf, MsgType::Heartbeat, 0, 8);
     buf.extend_from_slice(&ts_ns.to_le_bytes());
-}
-
-/// Inspect the next complete frame in `buf`. Returns `(consumed_bytes, msg_type, flags, payload)`.
-pub fn peek_frame(buf: &[u8]) -> Result<(usize, MsgType, u8, &[u8]), ProtoError> {
-    if buf.len() < FRAME_HEADER_LEN {
-        return Err(ProtoError::Incomplete);
-    }
-    let total_len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
-    if !(FRAME_HEADER_LEN..=MAX_FRAME_LEN).contains(&total_len) {
-        return Err(ProtoError::InvalidLength(total_len));
-    }
-    if buf.len() < total_len {
-        return Err(ProtoError::Incomplete);
-    }
-    let msg_type = MsgType::from_u8(buf[4]).ok_or(ProtoError::UnknownMsgType(buf[4]))?;
-    let flags = buf[5];
-    Ok((total_len, msg_type, flags, &buf[FRAME_HEADER_LEN..total_len]))
-}
-
-pub fn decode_client_msg(buf: &[u8]) -> Result<(usize, ClientMsg), ProtoError> {
-    let (consumed, msg_type, hdr_flags, p) = peek_frame(buf)?;
-    let msg = match msg_type {
-        MsgType::Login => {
-            if p.len() < 2 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let tlen = u16::from_le_bytes(p[0..2].try_into().unwrap()) as usize;
-            if p.len() < 2 + tlen + 2 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let token = std::str::from_utf8(&p[2..2 + tlen])
-                .map_err(|_| ProtoError::MalformedPayload)?
-                .to_string();
-            let off = 2 + tlen;
-            let clen = u16::from_le_bytes(p[off..off + 2].try_into().unwrap()) as usize;
-            if p.len() < off + 2 + clen {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let client_name = std::str::from_utf8(&p[off + 2..off + 2 + clen])
-                .map_err(|_| ProtoError::MalformedPayload)?
-                .to_string();
-            ClientMsg::Login { token, client_name }
-        }
-        MsgType::Subscribe => {
-            if p.len() < 26 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let req_id = u32::from_le_bytes(p[0..4].try_into().unwrap());
-            let throttle_ms = u32::from_le_bytes(p[4..8].try_into().unwrap());
-            let key_mask = u128::from_le_bytes(p[8..24].try_into().unwrap());
-            let plen = u16::from_le_bytes(p[24..26].try_into().unwrap()) as usize;
-            if p.len() < 26 + plen {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let pattern = std::str::from_utf8(&p[26..26 + plen])
-                .map_err(|_| ProtoError::MalformedPayload)?
-                .to_string();
-            let class_mask = if hdr_flags == 0 {
-                stream_class::CLASS_KV
-            } else {
-                hdr_flags
-            };
-            ClientMsg::Subscribe {
-                req_id,
-                throttle_ms,
-                key_mask,
-                class_mask,
-                pattern,
-            }
-        }
-        MsgType::Unsubscribe => {
-            if p.len() < 4 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            ClientMsg::Unsubscribe {
-                req_id: u32::from_le_bytes(p[0..4].try_into().unwrap()),
-            }
-        }
-        MsgType::Heartbeat => {
-            if p.len() < 8 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            ClientMsg::Heartbeat {
-                ts_ns: u64::from_le_bytes(p[0..8].try_into().unwrap()),
-            }
-        }
-        _ => return Err(ProtoError::MalformedPayload),
-    };
-    Ok((consumed, msg))
-}
-
-pub fn decode_server_msg(buf: &[u8]) -> Result<(usize, ServerMsg), ProtoError> {
-    let (consumed, msg_type, flags, p) = peek_frame(buf)?;
-    let msg = match msg_type {
-        MsgType::LoginAck => {
-            if p.len() < 9 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            ServerMsg::LoginAck {
-                session_id: u32::from_le_bytes(p[0..4].try_into().unwrap()),
-                heartbeat_ms: u32::from_le_bytes(p[4..8].try_into().unwrap()),
-                ok: p[8] != 0,
-            }
-        }
-        MsgType::SubAck => {
-            if p.len() < 16 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            ServerMsg::SubAck {
-                req_id: u32::from_le_bytes(p[0..4].try_into().unwrap()),
-                resolved_count: u32::from_le_bytes(p[4..8].try_into().unwrap()),
-                snapshot_seq: u64::from_le_bytes(p[8..16].try_into().unwrap()),
-            }
-        }
-        MsgType::KvBatch => {
-            if p.len() < 13 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let inst = u32::from_le_bytes(p[0..4].try_into().unwrap());
-            let seq = u64::from_le_bytes(p[4..12].try_into().unwrap());
-            let n = p[12] as usize;
-            if p.len() < 13 + n * 10 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let mut pairs = Vec::with_capacity(n);
-            let mut off = 13;
-            for _ in 0..n {
-                let k = u16::from_le_bytes(p[off..off + 2].try_into().unwrap());
-                let v = i64::from_le_bytes(p[off + 2..off + 10].try_into().unwrap());
-                pairs.push((k, v));
-                off += 10;
-            }
-            ServerMsg::KvBatch {
-                inst,
-                seq,
-                flags,
-                pairs,
-            }
-        }
-        MsgType::PathInfo => {
-            if p.len() < 6 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let inst = u32::from_le_bytes(p[0..4].try_into().unwrap());
-            let plen = u16::from_le_bytes(p[4..6].try_into().unwrap()) as usize;
-            if p.len() < 6 + plen {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let path = std::str::from_utf8(&p[6..6 + plen])
-                .map_err(|_| ProtoError::MalformedPayload)?
-                .to_string();
-            ServerMsg::PathInfo { inst, path }
-        }
-        MsgType::BookSnap => {
-            if p.len() < 15 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let inst = u32::from_le_bytes(p[0..4].try_into().unwrap());
-            let seq = u64::from_le_bytes(p[4..12].try_into().unwrap());
-            let decimals = p[12];
-            let bn = p[13] as usize;
-            let an = p[14] as usize;
-            if p.len() < 15 + (bn + an) * 20 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let mut off = 15;
-            let mut bids = Vec::with_capacity(bn);
-            for _ in 0..bn {
-                let px = i64::from_le_bytes(p[off..off + 8].try_into().unwrap());
-                let qty = i64::from_le_bytes(p[off + 8..off + 16].try_into().unwrap());
-                let ord = u32::from_le_bytes(p[off + 16..off + 20].try_into().unwrap());
-                bids.push((px, qty, ord));
-                off += 20;
-            }
-            let mut asks = Vec::with_capacity(an);
-            for _ in 0..an {
-                let px = i64::from_le_bytes(p[off..off + 8].try_into().unwrap());
-                let qty = i64::from_le_bytes(p[off + 8..off + 16].try_into().unwrap());
-                let ord = u32::from_le_bytes(p[off + 16..off + 20].try_into().unwrap());
-                asks.push((px, qty, ord));
-                off += 20;
-            }
-            ServerMsg::BookSnap {
-                inst,
-                seq,
-                decimals,
-                bids,
-                asks,
-            }
-        }
-        MsgType::BookDelta => {
-            if p.len() < 18 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let inst = u32::from_le_bytes(p[0..4].try_into().unwrap());
-            let seq = u64::from_le_bytes(p[4..12].try_into().unwrap());
-            let rpt_seq = u32::from_le_bytes(p[12..16].try_into().unwrap());
-            let decimals = p[16];
-            let n = p[17] as usize;
-            if p.len() < 18 + n * 23 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            let mut off = 18;
-            let mut ops = Vec::with_capacity(n);
-            for _ in 0..n {
-                ops.push(BookLevelOp {
-                    price: i64::from_le_bytes(p[off..off + 8].try_into().unwrap()),
-                    qty: i64::from_le_bytes(p[off + 8..off + 16].try_into().unwrap()),
-                    num_orders: u32::from_le_bytes(p[off + 16..off + 20].try_into().unwrap()),
-                    side: p[off + 20],
-                    action: p[off + 21],
-                    level: p[off + 22],
-                    _pad: 0,
-                });
-                off += 23;
-            }
-            ServerMsg::BookDelta {
-                inst,
-                seq,
-                rpt_seq,
-                decimals,
-                ops,
-            }
-        }
-        MsgType::Trade => {
-            if p.len() < 46 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            ServerMsg::Trade {
-                inst: u32::from_le_bytes(p[0..4].try_into().unwrap()),
-                seq: u64::from_le_bytes(p[4..12].try_into().unwrap()),
-                ts_venue: u64::from_le_bytes(p[12..20].try_into().unwrap()),
-                trade_id: u64::from_le_bytes(p[20..28].try_into().unwrap()),
-                price: i64::from_le_bytes(p[28..36].try_into().unwrap()),
-                qty: i64::from_le_bytes(p[36..44].try_into().unwrap()),
-                aggressor_side: p[44],
-                decimals: p[45],
-            }
-        }
-        MsgType::Status => {
-            if p.len() < 7 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            ServerMsg::Status {
-                source: u16::from_le_bytes(p[0..2].try_into().unwrap()),
-                inst: u32::from_le_bytes(p[2..6].try_into().unwrap()),
-                status: SourceStatus::from_u8(p[6]),
-            }
-        }
-        MsgType::Heartbeat => {
-            if p.len() < 8 {
-                return Err(ProtoError::MalformedPayload);
-            }
-            ServerMsg::Heartbeat {
-                ts_ns: u64::from_le_bytes(p[0..8].try_into().unwrap()),
-            }
-        }
-        _ => return Err(ProtoError::MalformedPayload),
-    };
-    Ok((consumed, msg))
 }
 
 #[cfg(test)]

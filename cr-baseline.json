@@ -141,14 +141,6 @@
       "clippy::let_underscore_must_use": 1,
       "clippy::too_many_lines": 2
     },
-    "hw-proto": {
-      "clippy::arithmetic_side_effects": 46,
-      "clippy::as_conversions": 20,
-      "clippy::indexing_slicing": 64,
-      "clippy::too_many_lines": 2,
-      "clippy::unwrap_used": 43,
-      "clippy::wildcard_enum_match_arm": 2
-    },
     "hw-tap": {
       "clippy::indexing_slicing": 1,
       "clippy::let_underscore_must_use": 1,
@@ -158,6 +150,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 841,
-  "updated_utc": "2026-12-22T19:34:27Z"
+  "total": 664,
+  "updated_utc": "2026-12-22T19:49:12Z"
 }
