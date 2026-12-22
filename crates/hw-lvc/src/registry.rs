@@ -3,12 +3,14 @@
 //! Cold-path `InstrumentRegistry` mapping `EXCHANGE.BOARD.SYMBOL` paths and
 //! aliases to dense `InstrumentId`s, plus interned string storage.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LockResult, PoisonError, RwLock};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_types::{InstrumentClass, InstrumentId, InstrumentPath, SourceId};
 use serde::{Deserialize, Serialize};
+
+use crate::table_index;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstrumentMeta {
@@ -27,6 +29,12 @@ struct Inner {
     /// Interned string table (index 0 reserved for empty string).
     strings: Vec<String>,
     string_to_id: HashMap<String, u32, RandomState>,
+}
+
+/// Take the lock even if a thread panicked while holding it. The registry is still usable
+/// then: the code under the lock only inserts entries, and none of it panics by itself.
+fn ignore_poison<Guard>(lock: LockResult<Guard>) -> Guard {
+    lock.unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Thread-safe instrument & string registry (never accessed on the sequencer tick hot path
@@ -67,18 +75,26 @@ impl InstrumentRegistry {
         // Fast read path.
         {
             let g = self.inner.read().ok()?;
-            if let Some(&id) = g.by_path.get(canonical).or_else(|| g.aliases.get(canonical)) {
+            if let Some(&id) = g
+                .by_path
+                .get(canonical)
+                .or_else(|| g.aliases.get(canonical))
+            {
                 return Some(id);
             }
         }
 
         let mut g = self.inner.write().ok()?;
-        if let Some(&id) = g.by_path.get(canonical).or_else(|| g.aliases.get(canonical)) {
+        if let Some(&id) = g
+            .by_path
+            .get(canonical)
+            .or_else(|| g.aliases.get(canonical))
+        {
             return Some(id);
         }
         // Reserve id 0 as invalid/unassigned so real instruments start at 1.
-        let next_id = (g.meta.len() + 1) as InstrumentId;
-        if (next_id as usize) >= g.max_capacity {
+        let next_id = InstrumentId::try_from(g.meta.len()).ok()?.checked_add(1)?;
+        if table_index(next_id) >= g.max_capacity {
             return None;
         }
         let path_owned = canonical.to_string();
@@ -90,8 +106,8 @@ impl InstrumentRegistry {
         g.meta.push(InstrumentMeta {
             id: next_id,
             path: path_owned,
-            source: source as u16,
-            class: class as u8,
+            source: source.as_u16(),
+            class: class.as_u8(),
         });
         Some(next_id)
     }
@@ -107,10 +123,7 @@ impl InstrumentRegistry {
     pub fn resolve(&self, raw_path: &str) -> Option<InstrumentId> {
         let key = raw_path.trim().to_ascii_uppercase();
         let g = self.inner.read().ok()?;
-        g.by_path
-            .get(&key)
-            .or_else(|| g.aliases.get(&key))
-            .copied()
+        g.by_path.get(&key).or_else(|| g.aliases.get(&key)).copied()
     }
 
     /// Return all instruments matching a simple prefix or `*` pattern.
@@ -138,32 +151,36 @@ impl InstrumentRegistry {
 
     pub fn meta_for(&self, id: InstrumentId) -> Option<InstrumentMeta> {
         let g = self.inner.read().ok()?;
-        if id == 0 {
-            return None;
-        }
-        g.meta.get((id - 1) as usize).cloned()
+        // Ids start at 1.
+        g.meta.get(table_index(id).checked_sub(1)?).cloned()
     }
 
     pub fn intern_string(&self, s: &str) -> u32 {
-        {
-            if let Ok(g) = self.inner.read() {
-                if let Some(&id) = g.string_to_id.get(s) {
-                    return id;
-                }
+        if let Ok(g) = self.inner.read() {
+            if let Some(&id) = g.string_to_id.get(s) {
+                return id;
             }
         }
-        let mut g = self.inner.write().expect("registry lock");
+        let mut g = ignore_poison(self.inner.write());
         if let Some(&id) = g.string_to_id.get(s) {
             return id;
         }
-        let id = g.strings.len() as u32;
+        // A table of 2^32 strings does not fit in memory; 0 is the empty string.
+        let Ok(id) = u32::try_from(g.strings.len()) else {
+            return 0;
+        };
         g.strings.push(s.to_string());
         g.string_to_id.insert(s.to_string(), id);
         id
     }
 
     pub fn get_string(&self, id: u32) -> Option<String> {
-        self.inner.read().ok()?.strings.get(id as usize).cloned()
+        self.inner
+            .read()
+            .ok()?
+            .strings
+            .get(table_index(id))
+            .cloned()
     }
 
     pub fn len(&self) -> usize {
@@ -176,7 +193,7 @@ impl InstrumentRegistry {
 
     /// Export full registry state for atomic snapshot persistence.
     pub(crate) fn export(&self) -> RegistrySnapshot {
-        let g = self.inner.read().expect("registry lock");
+        let g = ignore_poison(self.inner.read());
         RegistrySnapshot {
             instruments: g.meta.clone(),
             aliases: g.aliases.iter().map(|(k, &v)| (k.clone(), v)).collect(),
@@ -186,7 +203,7 @@ impl InstrumentRegistry {
 
     /// Restore registry state from snapshot (preserving exact `InstrumentId`s).
     pub(crate) fn import(&self, snap: RegistrySnapshot) {
-        let mut g = self.inner.write().expect("registry lock");
+        let mut g = ignore_poison(self.inner.write());
         let inner = &mut *g;
         inner.by_path.clear();
         inner.aliases.clear();
@@ -203,8 +220,8 @@ impl InstrumentRegistry {
             snap.strings
         };
         inner.string_to_id.clear();
-        for (i, s) in inner.strings.iter().enumerate() {
-            inner.string_to_id.insert(s.clone(), i as u32);
+        for (id, s) in (0..).zip(&inner.strings) {
+            inner.string_to_id.insert(s.clone(), id);
         }
     }
 }
@@ -214,4 +231,50 @@ pub(crate) struct RegistrySnapshot {
     pub instruments: Vec<InstrumentMeta>,
     pub aliases: Vec<(String, InstrumentId)>,
     pub strings: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_start_at_one_and_stop_below_the_capacity() {
+        let reg = InstrumentRegistry::new(3);
+        let add = |path| reg.get_or_register(path, SourceId::AstsEq, InstrumentClass::Equity);
+        assert_eq!(add("MOEX.TQBR.SBER"), Some(1));
+        assert_eq!(add("MOEX.ROPT.X"), Some(2));
+        assert_eq!(add("MOEX.TQBR.GAZP"), None);
+        assert_eq!(reg.resolve("MOEX.ROPD.X"), Some(2));
+        let meta = reg.meta_for(1).unwrap();
+        assert_eq!((meta.source, meta.class), (1, 1));
+        for id in [0, 3, u32::MAX] {
+            assert!(reg.meta_for(id).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn strings_survive_export_and_import() {
+        let reg = InstrumentRegistry::new(8);
+        assert_eq!(reg.intern_string(""), 0);
+        assert_eq!(reg.intern_string("RUB"), 1);
+        assert_eq!(reg.intern_string("USD"), 2);
+        let copy = InstrumentRegistry::new(8);
+        copy.import(reg.export());
+        assert_eq!(copy.intern_string("USD"), 2);
+        assert_eq!(copy.intern_string("EUR"), 3);
+        assert_eq!(copy.get_string(1).as_deref(), Some("RUB"));
+        assert_eq!(copy.get_string(4), None);
+    }
+
+    #[test]
+    fn a_poisoned_lock_still_interns() {
+        let reg = InstrumentRegistry::new(8);
+        let other = reg.clone();
+        let thread = std::thread::spawn(move || {
+            let _guard = other.inner.write().unwrap();
+            panic!("poisons the lock on purpose");
+        });
+        assert!(thread.join().is_err());
+        assert_eq!(reg.intern_string("RUB"), 1);
+    }
 }
