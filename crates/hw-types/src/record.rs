@@ -754,7 +754,8 @@ mod tests {
         let source = SourceId::Contrib;
         let slot = BusSlot::trade_scaled(source, 1, 2, 3, 4, 5, 6, 7, 8, 9);
         let hdr = slot.hdr;
-        assert_eq!((hdr.source, hdr.inst, hdr.ts_venue, hdr.ts_recv), (8, 1, 2, 3));
+        assert_eq!((hdr.source, hdr.inst), (8, 1));
+        assert_eq!((hdr.ts_venue, hdr.ts_recv), (2, 3));
         let t = slot.as_trade().unwrap();
         assert_eq!((t.price, t.qty, t.trade_id), (4, 5, 6));
         assert_eq!((t.aggressor_side, t.decimals, t.qty_decimals), (7, 8, 9));
@@ -764,7 +765,8 @@ mod tests {
 
         let slot = BusSlot::book_delta_scaled(source, 1, 2, 3, 4, 5, 6, 7, &[]);
         let hdr = slot.hdr;
-        assert_eq!((hdr.source, hdr.inst, hdr.ts_venue, hdr.ts_recv), (8, 1, 2, 3));
+        assert_eq!((hdr.source, hdr.inst), (8, 1));
+        assert_eq!((hdr.ts_venue, hdr.ts_recv), (2, 3));
         let d = slot.as_book_delta().unwrap();
         assert_eq!((hdr.flags, d.decimals, d.qty_decimals, d.rpt_seq), (4, 5, 6, 7));
         let plain = BusSlot::book_delta(source, 1, 2, 3, 4, 5, 7, &[]);
