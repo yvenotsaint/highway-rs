@@ -153,16 +153,11 @@
       "clippy::indexing_slicing": 1,
       "clippy::let_underscore_must_use": 1,
       "clippy::too_many_lines": 1
-    },
-    "hw-types": {
-      "clippy::arithmetic_side_effects": 1,
-      "clippy::as_conversions": 26,
-      "clippy::indexing_slicing": 7
     }
   },
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 875,
-  "updated_utc": "2026-12-22T10:43:49Z"
+  "total": 841,
+  "updated_utc": "2026-12-22T19:34:27Z"
 }

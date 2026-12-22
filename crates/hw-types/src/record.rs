@@ -2,7 +2,7 @@
 
 //! Fixed-size 128-byte cache-line-aligned bus records (`bytemuck::Pod`).
 
-use bytemuck::{Pod, Zeroable};
+use bytemuck::{NoUninit, Pod, Zeroable};
 
 use crate::{InstrumentId, KeyId, Seq, Ts};
 
@@ -39,7 +39,7 @@ pub mod flags {
 }
 
 /// Identifies the producing adapter / source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, NoUninit)]
 #[repr(u16)]
 pub enum SourceId {
     Unknown = 0,
@@ -75,6 +75,13 @@ pub enum SourceId {
 }
 
 impl SourceId {
+    /// The code carried on the wire.
+    #[inline]
+    #[must_use]
+    pub fn as_u16(self) -> u16 {
+        bytemuck::cast(self)
+    }
+
     #[inline]
     pub const fn from_u16(v: u16) -> Self {
         match v {
@@ -113,7 +120,7 @@ impl SourceId {
 }
 
 /// Instrument class / layout identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, NoUninit)]
 #[repr(u8)]
 pub enum InstrumentClass {
     Unknown = 0,
@@ -128,6 +135,13 @@ pub enum InstrumentClass {
 }
 
 impl InstrumentClass {
+    /// The code carried on the wire.
+    #[inline]
+    #[must_use]
+    pub fn as_u8(self) -> u8 {
+        bytemuck::cast(self)
+    }
+
     #[inline]
     pub const fn from_u8(v: u8) -> Self {
         match v {
@@ -145,7 +159,7 @@ impl InstrumentClass {
 }
 
 /// Discriminator in `Hdr::kind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, NoUninit)]
 #[repr(u8)]
 pub enum RecordKind {
     Empty = 0,
@@ -159,6 +173,13 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
+    /// The code carried on the wire.
+    #[inline]
+    #[must_use]
+    pub fn as_u8(self) -> u8 {
+        bytemuck::cast(self)
+    }
+
     #[inline]
     pub const fn from_u8(v: u8) -> Self {
         match v {
@@ -173,7 +194,7 @@ impl RecordKind {
 }
 
 /// Source / instrument health states carried in `KEY_SRC_STATUS` and `StatusPayload`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, NoUninit)]
 #[repr(u8)]
 pub enum SourceStatus {
     Online = 0,
@@ -185,6 +206,13 @@ pub enum SourceStatus {
 }
 
 impl SourceStatus {
+    /// The code carried on the wire.
+    #[inline]
+    #[must_use]
+    pub fn as_u8(self) -> u8 {
+        bytemuck::cast(self)
+    }
+
     #[inline]
     pub const fn from_u8(v: u8) -> Self {
         match v {
@@ -257,19 +285,26 @@ impl Default for PathRegPayload {
 impl PathRegPayload {
     pub fn from_path(path: &str, class: InstrumentClass) -> Option<Self> {
         let bytes = path.as_bytes();
-        if bytes.is_empty() || bytes.len() > 64 {
+        if bytes.is_empty() {
             return None;
         }
         let mut out = Self::zeroed();
-        out.path_len = bytes.len() as u8;
-        out.class = class as u8;
-        out.path_bytes[..bytes.len()].copy_from_slice(bytes);
+        out.path_len = u8::try_from(bytes.len()).ok()?;
+        out.class = class.as_u8();
+        // `None` for a path longer than the field.
+        out.path_bytes
+            .get_mut(..bytes.len())?
+            .copy_from_slice(bytes);
         Some(out)
     }
 
     pub fn path_str(&self) -> Option<&str> {
-        let len = (self.path_len as usize).min(64);
-        std::str::from_utf8(&self.path_bytes[..len]).ok()
+        // A length beyond the field means the whole field.
+        let bytes = self
+            .path_bytes
+            .get(..usize::from(self.path_len))
+            .unwrap_or(&self.path_bytes);
+        std::str::from_utf8(bytes).ok()
     }
 }
 
@@ -353,21 +388,21 @@ impl BusSlot {
         pairs: &[(KeyId, i64)],
     ) -> Self {
         let mut payload = KvUpdatePayload::zeroed();
-        let n = pairs.len().min(MAX_KV_PAIRS_PER_SLOT);
-        payload.count = n as u8;
-        payload.class = class as u8;
-        for (i, &(k, v)) in pairs.iter().take(n).enumerate() {
-            payload.key_ids[i] = k;
-            payload.values[i] = v;
+        payload.class = class.as_u8();
+        // Pairs beyond the slot's capacity are dropped.
+        let slots = payload.key_ids.iter_mut().zip(&mut payload.values);
+        for (count, ((key_id, value), &pair)) in (1..).zip(slots.zip(pairs)) {
+            (*key_id, *value) = pair;
+            payload.count = count;
         }
         Self {
             hdr: Hdr {
                 seq: 0,
                 ts_venue,
                 ts_recv,
-                kind: RecordKind::KvUpdate as u8,
+                kind: RecordKind::KvUpdate.as_u8(),
                 flags: slot_flags,
-                source: source as u16,
+                source: source.as_u16(),
                 inst,
             },
             payload: bytemuck::cast(payload),
@@ -384,7 +419,7 @@ impl BusSlot {
         ts_recv: Ts,
     ) -> Self {
         let payload = StatusPayload {
-            status: status as u8,
+            status: status.as_u8(),
             scope,
             _pad0: [0; 6],
             epoch,
@@ -396,9 +431,9 @@ impl BusSlot {
                 seq: 0,
                 ts_venue: ts_recv,
                 ts_recv,
-                kind: RecordKind::Status as u8,
+                kind: RecordKind::Status.as_u8(),
                 flags: flags::LAST_IN_TXN,
-                source: source as u16,
+                source: source.as_u16(),
                 inst,
             },
             payload: bytemuck::cast(payload),
@@ -419,9 +454,9 @@ impl BusSlot {
                 seq: 0,
                 ts_venue: ts_recv,
                 ts_recv,
-                kind: RecordKind::PathReg as u8,
+                kind: RecordKind::PathReg.as_u8(),
                 flags: flags::LAST_IN_TXN,
-                source: source as u16,
+                source: source.as_u16(),
                 inst,
             },
             payload: bytemuck::cast(payload),
@@ -484,9 +519,9 @@ impl BusSlot {
                 seq: 0,
                 ts_venue,
                 ts_recv,
-                kind: RecordKind::Trade as u8,
+                kind: RecordKind::Trade.as_u8(),
                 flags: flags::LAST_IN_TXN,
-                source: source as u16,
+                source: source.as_u16(),
                 inst,
             },
             payload: bytemuck::cast(payload),
@@ -532,22 +567,22 @@ impl BusSlot {
         ops: &[BookLevelOp],
     ) -> Self {
         let mut payload = BookDeltaPayload::zeroed();
-        let n = ops.len().min(MAX_BOOK_OPS_PER_SLOT);
-        payload.count = n as u8;
         payload.decimals = decimals;
         payload.qty_decimals = qty_decimals;
         payload.rpt_seq = rpt_seq;
-        for (i, &op) in ops.iter().take(n).enumerate() {
-            payload.ops[i] = op;
+        // Operations beyond the slot's capacity are dropped.
+        for (count, (slot, &op)) in (1..).zip(payload.ops.iter_mut().zip(ops)) {
+            *slot = op;
+            payload.count = count;
         }
         Self {
             hdr: Hdr {
                 seq: 0,
                 ts_venue,
                 ts_recv,
-                kind: RecordKind::BookDelta as u8,
+                kind: RecordKind::BookDelta.as_u8(),
                 flags: slot_flags,
-                source: source as u16,
+                source: source.as_u16(),
                 inst,
             },
             payload: bytemuck::cast(payload),
@@ -639,5 +674,73 @@ mod tests {
         assert_eq!(kv.values[0], 27725);
         assert_eq!(kv.key_ids[1], KEY_OFFER);
         assert_eq!(kv.values[1], 27726);
+    }
+
+    #[test]
+    fn slots_hold_what_fits_and_count_it() {
+        let pairs: Vec<(KeyId, i64)> = (0..12).map(|i| (i, i64::from(i) * 10)).collect();
+        for len in 0..=pairs.len() {
+            let class = InstrumentClass::Bond;
+            let slot = BusSlot::kv_update(SourceId::Contrib, 1, class, 2, 3, 0, &pairs[..len]);
+            let kv = slot.as_kv_update().unwrap();
+            let kept = len.min(MAX_KV_PAIRS_PER_SLOT);
+            assert_eq!(usize::from(kv.count), kept);
+            assert_eq!(kv.class, 2);
+            let mut want = [(0, 0); MAX_KV_PAIRS_PER_SLOT];
+            want[..kept].copy_from_slice(&pairs[..kept]);
+            assert_eq!(kv.key_ids, want.map(|(key_id, _)| key_id));
+            assert_eq!(kv.values, want.map(|(_, value)| value));
+        }
+
+        let ops: Vec<BookLevelOp> = (1..=5)
+            .map(|price| BookLevelOp {
+                price,
+                ..BookLevelOp::default()
+            })
+            .collect();
+        for len in 0..=ops.len() {
+            let slot = BusSlot::book_delta(SourceId::Contrib, 1, 2, 3, 0, 4, 5, &ops[..len]);
+            let delta = slot.as_book_delta().unwrap();
+            let kept = len.min(MAX_BOOK_OPS_PER_SLOT);
+            assert_eq!(usize::from(delta.count), kept);
+            let mut want = [BookLevelOp::default(); MAX_BOOK_OPS_PER_SLOT];
+            want[..kept].copy_from_slice(&ops[..kept]);
+            assert_eq!(delta.ops, want);
+        }
+    }
+
+    #[test]
+    fn path_reg_accepts_1_to_64_bytes_and_survives_a_bad_length() {
+        let reg = |path: &str| PathRegPayload::from_path(path, InstrumentClass::Fx);
+        for len in [1, 63, 64] {
+            let path = "A".repeat(len);
+            assert_eq!(reg(&path).unwrap().path_str(), Some(path.as_str()));
+        }
+        for len in [0, 65, 255, 256, 300] {
+            assert!(reg(&"A".repeat(len)).is_none(), "{len}");
+        }
+        let mut payload = reg(&"A".repeat(64)).unwrap();
+        payload.path_len = 255;
+        assert_eq!(payload.path_str(), Some("A".repeat(64).as_str()));
+    }
+
+    #[test]
+    fn enum_codes_match_the_declared_discriminants() {
+        for v in 0..=u16::MAX {
+            let source = SourceId::from_u16(v);
+            assert_eq!(source.as_u16(), source as u16);
+            assert!(source.as_u16() == v || source == SourceId::Unknown);
+        }
+        for v in 0..=u8::MAX {
+            let class = InstrumentClass::from_u8(v);
+            assert_eq!(class.as_u8(), class as u8);
+            assert!(class.as_u8() == v || class == InstrumentClass::Unknown);
+            let kind = RecordKind::from_u8(v);
+            assert_eq!(kind.as_u8(), kind as u8);
+            assert!(kind.as_u8() == v || kind == RecordKind::Empty);
+            let status = SourceStatus::from_u8(v);
+            assert_eq!(status.as_u8(), status as u8);
+            assert!(status.as_u8() == v || status == SourceStatus::Stale);
+        }
     }
 }

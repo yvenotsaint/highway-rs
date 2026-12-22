@@ -330,14 +330,14 @@ pub fn lookup_key(name: &str) -> Option<KeyId> {
 /// Look up key metadata by `KeyId`.
 #[inline]
 pub fn key_def(id: KeyId) -> Option<&'static KeyDef> {
-    KEY_DICT.get(id as usize).filter(|d| d.id == id)
+    KEY_DICT.get(usize::from(id)).filter(|d| d.id == id)
 }
 
 /// Precomputed bitmask for all keys in a given `KeyClass`.
 pub fn class_mask(class: KeyClass) -> u128 {
     let mut mask = 0u128;
     for def in KEY_DICT {
-        if def.class == class && (def.id as usize) < MAX_SLOTS {
+        if def.class == class && usize::from(def.id) < MAX_SLOTS {
             mask |= 1u128 << def.id;
         }
     }
@@ -348,7 +348,7 @@ pub fn class_mask(class: KeyClass) -> u128 {
 pub fn all_keys_mask() -> u128 {
     let mut mask = 0u128;
     for def in KEY_DICT {
-        if (def.id as usize) < MAX_SLOTS {
+        if usize::from(def.id) < MAX_SLOTS {
             mask |= 1u128 << def.id;
         }
     }
