@@ -20,6 +20,13 @@ thiserror       = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 
+# Only for `RUSTFLAGS="--cfg loom"`, see scripts/verify-hw-ring.sh.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
 [[bench]]
 name = "ring_bench"
 harness = false

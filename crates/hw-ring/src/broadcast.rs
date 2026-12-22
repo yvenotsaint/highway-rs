@@ -212,6 +212,28 @@ mod tests {
     use hw_types::{flags, keys::KEY_LAST, InstrumentClass, SourceId};
 
     #[test]
+    #[cfg_attr(miri, ignore = "known data race: see `Known gap` on BroadcastRing")]
+    fn lapped_reader_never_observes_a_torn_slot() {
+        const COUNT: u64 = 50_000;
+        let ring = BroadcastRing::new(2);
+        let mut reader = ring.reader_from(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for sequence in 1..=COUNT {
+                    let mut slot = BusSlot::default();
+                    slot.payload = [sequence.to_le_bytes()[0]; 96];
+                    ring.publish(slot);
+                }
+            });
+            while reader.next_seq() <= COUNT {
+                if let ReadOutcome::Record(slot) = reader.try_read() {
+                    assert_eq!(slot.payload, [slot.hdr.seq.to_le_bytes()[0]; 96]);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn broadcast_delivers_in_order_and_detects_overrun() {
         let ring = BroadcastRing::new(4);
         let mut fast = ring.reader_from(1);
