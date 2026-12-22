@@ -5,12 +5,16 @@
 //! trigger a cache resync without ever seeing a torn `BusSlot`.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crossbeam_utils::CachePadded;
 use hw_types::BusSlot;
 
+use crate::protocol::{slot_index, stamp_begin_write, stamp_end_write, stamp_unchanged, widen};
+
+// INVARIANT: `stamp` is odd while `slot` is being written and even otherwise. Only the
+// single producer stores either field, and only in `BroadcastRing::publish`.
 #[repr(C, align(64))]
 struct StampedSlot {
     /// `0` = empty; `seq * 2 - 1` = writing `seq`; `seq * 2` = published `seq`.
@@ -18,9 +22,12 @@ struct StampedSlot {
     slot: UnsafeCell<BusSlot>,
 }
 
-// SAFETY: Single producer writes slots; concurrent readers verify stamp before & after copy.
+// `Send` is automatic: both fields are `Send`.
+//
+// SAFETY: `stamp` is atomic. `slot` is written only by the single producer the caller
+// guarantees, and readers use a copy only after `stamp_unchanged` shows that no write
+// overlapped it.
 unsafe impl Sync for StampedSlot {}
-unsafe impl Send for StampedSlot {}
 
 /// Result of attempting to read the next sequence from the Broadcast Ring.
 #[derive(Debug)]
@@ -34,14 +41,23 @@ pub enum ReadOutcome {
 }
 
 /// Shared non-blocking broadcast ring.
+///
+/// Known gap: a `try_read` that overlaps the overwrite of its slot copies the slot while
+/// it changes. The stamp check discards the copy, but the Rust memory model still calls
+/// the two plain accesses a data race, volatile or not.
+// INVARIANT: `slots.len() == mask + 1`, a power of two, fixed by `new`.
 pub struct BroadcastRing {
     slots: Box<[StampedSlot]>,
-    mask: usize,
+    mask: u64,
     published_seq: CachePadded<AtomicU64>,
 }
 
 impl BroadcastRing {
     /// Allocate a broadcast ring with `capacity` (must be a non-zero power of two).
+    ///
+    /// # Panics
+    ///
+    /// If `capacity` is zero or not a power of two.
     pub fn new(capacity: usize) -> Arc<Self> {
         assert!(
             capacity > 0 && capacity.is_power_of_two(),
@@ -56,9 +72,18 @@ impl BroadcastRing {
         }
         Arc::new(Self {
             slots: v.into_boxed_slice(),
-            mask: capacity - 1,
+            mask: widen(capacity).wrapping_sub(1),
             published_seq: CachePadded::new(AtomicU64::new(0)),
         })
+    }
+
+    /// The slot that holds `sequence`. Never `None`: `slot_index` is at most `mask`.
+    #[inline]
+    fn cell(&self, sequence: u64) -> Option<&StampedSlot> {
+        match slot_index(sequence, self.mask) {
+            Ok(index) => self.slots.get(index),
+            Err(_) => None,
+        }
     }
 
     #[inline]
@@ -76,22 +101,19 @@ impl BroadcastRing {
     /// Caller must enforce single-producer access (sequencer thread only).
     #[inline]
     pub fn publish(&self, mut slot: BusSlot) -> u64 {
+        // ORDERING: only this producer stores `published_seq`, so it reads its own last write.
         let next_seq = self.published_seq.load(Ordering::Relaxed).wrapping_add(1);
         slot.hdr.seq = next_seq;
-        let idx = (next_seq as usize) & self.mask;
-        let cell = &self.slots[idx];
-
-        // Odd stamp signals write-in-progress for `next_seq`.
-        let writing_stamp = next_seq.wrapping_mul(2).wrapping_sub(1);
         let ready_stamp = next_seq.wrapping_mul(2);
-        cell.stamp.store(writing_stamp, Ordering::Relaxed);
-        fence(Ordering::Release);
-        // SAFETY: Single-writer contract; readers verify `stamp == ready_stamp` before and after.
-        unsafe {
-            std::ptr::write_volatile(cell.slot.get(), slot);
+        if let Some(cell) = self.cell(next_seq) {
+            stamp_begin_write(&cell.stamp, ready_stamp.wrapping_sub(1));
+            // SAFETY: `cell.slot` is owned by the ring, so valid and aligned. The caller
+            // guarantees a single producer; overlapping readers discard their copy.
+            unsafe { cell.slot.get().write_volatile(slot) };
+            stamp_end_write(&cell.stamp, ready_stamp);
+        } else {
+            debug_assert!(false, "slot_index is at most mask");
         }
-        fence(Ordering::Release);
-        cell.stamp.store(ready_stamp, Ordering::Release);
         self.published_seq.store(next_seq, Ordering::Release);
         next_seq
     }
@@ -139,8 +161,7 @@ impl BroadcastReader {
         if self.next_seq > latest {
             return ReadOutcome::Empty;
         }
-        let cap = self.ring.capacity() as u64;
-        if latest.saturating_sub(self.next_seq) >= cap {
+        if latest.saturating_sub(self.next_seq) > self.ring.mask {
             let missed = self.next_seq;
             self.next_seq = latest.wrapping_add(1);
             return ReadOutcome::Overrun {
@@ -149,8 +170,9 @@ impl BroadcastReader {
             };
         }
 
-        let idx = (self.next_seq as usize) & self.ring.mask;
-        let cell = &self.ring.slots[idx];
+        let Some(cell) = self.ring.cell(self.next_seq) else {
+            return ReadOutcome::Empty;
+        };
         let expected = self.next_seq.wrapping_mul(2);
 
         let s1 = cell.stamp.load(Ordering::Acquire);
@@ -166,11 +188,10 @@ impl BroadcastReader {
             }
             return ReadOutcome::Empty;
         }
-        // SAFETY: Verified `s1 == expected`; re-checked after volatile copy.
-        let slot = unsafe { std::ptr::read_volatile(cell.slot.get()) };
-        fence(Ordering::Acquire);
-        let s2 = cell.stamp.load(Ordering::Relaxed);
-        if s2 != expected {
+        // SAFETY: `cell.slot` is owned by the ring, so valid and aligned, and any bytes are
+        // a valid `BusSlot`, even torn ones. See "Known gap" for an overlapping write.
+        let slot = unsafe { cell.slot.get().read_volatile() };
+        if !stamp_unchanged(&cell.stamp, expected) {
             let missed = self.next_seq;
             let latest_now = self.ring.latest_seq();
             self.next_seq = latest_now.wrapping_add(1);
