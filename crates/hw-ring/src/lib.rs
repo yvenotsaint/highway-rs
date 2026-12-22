@@ -4,6 +4,7 @@
 //! - `BroadcastRing`: single-writer, non-blocking multi-consumer ring with overrun detection
 
 pub mod broadcast;
+mod protocol;
 pub mod seqlock;
 pub mod shm_spsc;
 

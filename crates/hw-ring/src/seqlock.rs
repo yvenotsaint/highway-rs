@@ -2,21 +2,33 @@
 
 use std::cell::UnsafeCell;
 use std::hint::spin_loop;
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::protocol::{stamp_begin_write, stamp_end_write, stamp_unchanged};
 
 /// Cache-line-aligned seqlock protecting a `Copy` payload `T`.
 ///
 /// Safety contract: **only one writer thread** may call `write` / `write_with`.
 /// Any number of reader threads may call `read` concurrently without blocking the writer.
+///
+/// Known gap: a `read` that overlaps a `write` copies `data` while it changes. The version
+/// check discards the copy, but the Rust memory model still calls the two plain accesses
+/// a data race, volatile or not. Closing it needs atomic word copies and a `T` without
+/// padding.
+// INVARIANT: `version` is odd while `data` is being written and even otherwise. Only the
+// single writer stores either field, and only through `write` and `write_with`.
 #[repr(C, align(64))]
 pub struct SeqLock<T: Copy> {
     version: AtomicU64,
     data: UnsafeCell<T>,
 }
 
-// SAFETY: Concurrent readers only perform torn-read-checked copies; single-writer
-// discipline is enforced by the caller (the sequencer thread).
-unsafe impl<T: Copy + Send> Send for SeqLock<T> {}
+// `Send` is automatic: both fields are `Send` when `T` is.
+//
+// SAFETY: `version` is atomic. `data` is written only by the single writer the caller
+// guarantees, and readers use a copy only after `stamp_unchanged` shows that no write
+// overlapped it. `T: Send` because `read` hands out copies on other threads.
 unsafe impl<T: Copy + Send> Sync for SeqLock<T> {}
 
 impl<T: Copy + Default> Default for SeqLock<T> {
@@ -42,33 +54,28 @@ impl<T: Copy> SeqLock<T> {
     /// Overwrite the value. Caller must guarantee exclusive writer access.
     #[inline]
     pub fn write(&self, value: T) {
+        // ORDERING: only this writer stores `version`, so it reads its own last write.
         let v = self.version.load(Ordering::Relaxed);
-        // Mark odd (write in progress).
-        self.version.store(v.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        // SAFETY: Single-writer contract; readers detect odd/changed version.
-        unsafe {
-            std::ptr::write_volatile(self.data.get(), value);
-        }
-        fence(Ordering::Release);
-        // Mark even (write complete).
-        self.version.store(v.wrapping_add(2), Ordering::Release);
+        stamp_begin_write(&self.version, v.wrapping_add(1));
+        // SAFETY: `data` is owned by `self`, so valid and aligned. The caller guarantees
+        // a single writer; overlapping readers discard their copy.
+        unsafe { self.data.get().write_volatile(value) };
+        stamp_end_write(&self.version, v.wrapping_add(2));
     }
 
     /// Mutate the value in place via closure. Caller must guarantee exclusive writer access.
     #[inline]
     pub fn write_with<F: FnOnce(&mut T)>(&self, f: F) {
+        // ORDERING: only this writer stores `version`, so it reads its own last write.
         let v = self.version.load(Ordering::Relaxed);
-        self.version.store(v.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        // SAFETY: Single-writer contract; readers retry if version is odd or changed.
-        unsafe {
-            let mut copy = std::ptr::read_volatile(self.data.get());
-            f(&mut copy);
-            std::ptr::write_volatile(self.data.get(), copy);
-        }
-        fence(Ordering::Release);
-        self.version.store(v.wrapping_add(2), Ordering::Release);
+        stamp_begin_write(&self.version, v.wrapping_add(1));
+        // SAFETY: `data` is owned by `self`, so valid, aligned and initialized. The caller
+        // guarantees a single writer, so nobody writes it during this read.
+        let mut copy = unsafe { self.data.get().read_volatile() };
+        f(&mut copy);
+        // SAFETY: as in `write`.
+        unsafe { self.data.get().write_volatile(copy) };
+        stamp_end_write(&self.version, v.wrapping_add(2));
     }
 
     /// Lock-free optimistic read. Retries until a consistent snapshot is observed.
@@ -80,13 +87,14 @@ impl<T: Copy> SeqLock<T> {
                 spin_loop();
                 continue;
             }
-            // SAFETY: Volatile read prevents compiler from hoisting/sinking across fences.
-            // If a concurrent write tears the value, v1 != v2 triggers a retry.
-            let val = unsafe { std::ptr::read_volatile(self.data.get()) };
-            fence(Ordering::Acquire);
-            let v2 = self.version.load(Ordering::Relaxed);
-            if v1 == v2 {
-                return val;
+            // A torn copy may not be a valid `T`, so it stays `MaybeUninit` until checked.
+            // SAFETY: `data` is owned by `self`, so valid and aligned, and any bytes are a
+            // valid `MaybeUninit<T>`. See "Known gap" for an overlapping write.
+            let copy = unsafe { self.data.get().cast::<MaybeUninit<T>>().read_volatile() };
+            if stamp_unchanged(&self.version, v1) {
+                // SAFETY: the version was even and did not change, so no write overlapped
+                // the copy: it holds the complete `T` stored by the last write or `new`.
+                return unsafe { copy.assume_init() };
             }
             spin_loop();
         }
@@ -103,6 +111,20 @@ mod tests {
     struct Pair {
         a: u64,
         b: u64,
+    }
+
+    #[test]
+    fn write_with_updates_in_place_and_keeps_the_version_even() {
+        let lock = SeqLock::new(Pair { a: 1, b: 2 });
+        lock.write_with(|pair| pair.b = 3);
+        assert_eq!(lock.read(), Pair { a: 1, b: 3 });
+        assert_eq!(lock.version(), 2);
+    }
+
+    #[test]
+    fn seqlock_stays_send_and_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<SeqLock<Pair>>();
     }
 
     #[test]
