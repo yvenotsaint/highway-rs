@@ -904,6 +904,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-http-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hw-proto",
+ "hw-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hw-lvc"
 version = "0.1.0"
 dependencies = [

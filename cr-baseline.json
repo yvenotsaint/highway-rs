@@ -1,0 +1,175 @@
+{
+  "all_targets": false,
+  "crates": {
+    "hw-adapter-binance": {
+      "clippy::arithmetic_side_effects": 8,
+      "clippy::as_conversions": 4,
+      "clippy::too_many_lines": 1
+    },
+    "hw-adapter-bitget": {
+      "clippy::arithmetic_side_effects": 4,
+      "clippy::as_conversions": 6,
+      "clippy::else_if_without_else": 1,
+      "clippy::let_underscore_must_use": 3,
+      "clippy::too_many_lines": 2,
+      "clippy::wildcard_enum_match_arm": 2
+    },
+    "hw-adapter-bybit": {
+      "clippy::arithmetic_side_effects": 4,
+      "clippy::as_conversions": 3,
+      "clippy::else_if_without_else": 2,
+      "clippy::let_underscore_must_use": 1,
+      "clippy::shadow_unrelated": 1,
+      "clippy::too_many_lines": 2,
+      "clippy::wildcard_enum_match_arm": 2
+    },
+    "hw-adapter-contrib": {
+      "clippy::as_conversions": 1,
+      "clippy::else_if_without_else": 1,
+      "clippy::indexing_slicing": 1,
+      "clippy::let_underscore_must_use": 3,
+      "clippy::too_many_lines": 1
+    },
+    "hw-adapter-databento": {
+      "clippy::arithmetic_side_effects": 3,
+      "clippy::as_conversions": 4,
+      "clippy::indexing_slicing": 2,
+      "clippy::too_many_lines": 1
+    },
+    "hw-adapter-deribit": {
+      "clippy::arithmetic_side_effects": 8,
+      "clippy::as_conversions": 2,
+      "clippy::else_if_without_else": 1,
+      "clippy::indexing_slicing": 6,
+      "clippy::let_underscore_must_use": 5,
+      "clippy::too_many_lines": 1,
+      "clippy::wildcard_enum_match_arm": 1
+    },
+    "hw-adapter-hyperliquid": {
+      "clippy::arithmetic_side_effects": 3,
+      "clippy::as_conversions": 3,
+      "clippy::let_underscore_must_use": 1,
+      "clippy::too_many_lines": 1
+    },
+    "hw-adapter-okx": {
+      "clippy::arithmetic_side_effects": 8,
+      "clippy::as_conversions": 6,
+      "clippy::else_if_without_else": 1,
+      "clippy::indexing_slicing": 2,
+      "clippy::let_underscore_must_use": 3,
+      "clippy::too_many_lines": 2,
+      "clippy::wildcard_enum_match_arm": 1
+    },
+    "hw-adapter-sim": {
+      "clippy::arithmetic_side_effects": 19,
+      "clippy::as_conversions": 12,
+      "clippy::too_many_lines": 2
+    },
+    "hw-client": {
+      "clippy::arithmetic_side_effects": 9,
+      "clippy::as_conversions": 12,
+      "clippy::indexing_slicing": 1,
+      "clippy::let_underscore_must_use": 3,
+      "clippy::too_many_lines": 1,
+      "clippy::wildcard_enum_match_arm": 2
+    },
+    "hw-client-c": {
+      "clippy::as_conversions": 4,
+      "clippy::let_underscore_must_use": 1,
+      "clippy::missing_safety_doc": 6
+    },
+    "hw-contrib": {
+      "clippy::arithmetic_side_effects": 2,
+      "clippy::as_conversions": 4,
+      "clippy::expect_used": 3
+    },
+    "hw-core": {
+      "clippy::arithmetic_side_effects": 2,
+      "clippy::as_conversions": 3,
+      "clippy::cognitive_complexity": 1,
+      "clippy::indexing_slicing": 2,
+      "clippy::let_underscore_must_use": 3,
+      "clippy::too_many_lines": 1
+    },
+    "hw-crypto": {
+      "clippy::arithmetic_side_effects": 22,
+      "clippy::as_conversions": 22,
+      "clippy::cognitive_complexity": 1,
+      "clippy::indexing_slicing": 7,
+      "clippy::let_underscore_must_use": 2,
+      "clippy::too_many_lines": 3,
+      "clippy::wildcard_enum_match_arm": 1
+    },
+    "hw-eod-marks": {
+      "clippy::arithmetic_side_effects": 2
+    },
+    "hw-fast": {
+      "clippy::arithmetic_side_effects": 70,
+      "clippy::as_conversions": 18,
+      "clippy::indexing_slicing": 31,
+      "clippy::too_many_lines": 4,
+      "clippy::unwrap_used": 1,
+      "clippy::wildcard_enum_match_arm": 7
+    },
+    "hw-gateway": {
+      "clippy::arithmetic_side_effects": 20,
+      "clippy::as_conversions": 18,
+      "clippy::cognitive_complexity": 1,
+      "clippy::else_if_without_else": 2,
+      "clippy::indexing_slicing": 27,
+      "clippy::let_underscore_must_use": 4,
+      "clippy::too_many_lines": 3,
+      "clippy::unwrap_used": 1
+    },
+    "hw-http-gateway": {
+      "clippy::arithmetic_side_effects": 18,
+      "clippy::as_conversions": 14,
+      "clippy::else_if_without_else": 2,
+      "clippy::indexing_slicing": 5,
+      "clippy::large_stack_arrays": 1,
+      "clippy::let_underscore_must_use": 6,
+      "clippy::too_many_lines": 2,
+      "clippy::unwrap_used": 3,
+      "clippy::wildcard_enum_match_arm": 1
+    },
+    "hw-lvc": {
+      "clippy::arithmetic_side_effects": 14,
+      "clippy::as_conversions": 81,
+      "clippy::else_if_without_else": 1,
+      "clippy::expect_used": 3,
+      "clippy::indexing_slicing": 29,
+      "clippy::let_underscore_must_use": 1,
+      "clippy::too_many_lines": 2
+    },
+    "hw-proto": {
+      "clippy::arithmetic_side_effects": 46,
+      "clippy::as_conversions": 20,
+      "clippy::indexing_slicing": 64,
+      "clippy::too_many_lines": 2,
+      "clippy::unwrap_used": 43,
+      "clippy::wildcard_enum_match_arm": 2
+    },
+    "hw-ring": {
+      "clippy::arithmetic_side_effects": 4,
+      "clippy::as_conversions": 19,
+      "clippy::indexing_slicing": 2,
+      "clippy::multiple_unsafe_ops_per_block": 7,
+      "clippy::undocumented_unsafe_blocks": 2
+    },
+    "hw-tap": {
+      "clippy::indexing_slicing": 1,
+      "clippy::let_underscore_must_use": 1,
+      "clippy::too_many_lines": 1
+    },
+    "hw-types": {
+      "clippy::arithmetic_side_effects": 1,
+      "clippy::as_conversions": 26,
+      "clippy::indexing_slicing": 7
+    }
+  },
+  "schema_version": 1,
+  "scope": "workspace",
+  "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
+  "total": 909,
+  "updated_utc": "2026-12-22T10:36:34Z"
+}
