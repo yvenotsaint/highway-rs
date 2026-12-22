@@ -4,7 +4,8 @@
 //! justified once.
 
 use std::num::TryFromIntError;
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+
+use super::atomics::{fence, AtomicU64, Ordering};
 
 const _: () = assert!(usize::BITS <= u64::BITS, "`widen` must be lossless");
 

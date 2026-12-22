@@ -374,6 +374,7 @@ mod tests {
     use hw_types::{flags, keys::KEY_BID, InstrumentClass, SourceId};
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot map files; heap_ring_* run the same RingView code")]
     fn shm_spsc_round_trip_and_backpressure() {
         let path = std::env::temp_dir().join(format!(
             "hw-spsc-test-{}.ring",
@@ -442,6 +443,97 @@ mod tests {
             validate_header(&header(SHM_MAGIC, 8), len - 1),
             Err(RingError::Truncated)
         ));
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C, align(64))]
+    struct CacheLine([u8; 64]);
+
+    /// A ring over heap memory, for Miri. The memory starts dirty, like a reused file.
+    struct HeapRing(*mut [CacheLine]);
+
+    impl HeapRing {
+        fn new(capacity: usize, source_id: u16) -> Self {
+            let len = total_bytes(capacity).unwrap();
+            let lines = vec![CacheLine([0xAA; 64]); len / 64].into_boxed_slice();
+            let ring = Self(Box::into_raw(lines));
+            // SAFETY: the allocation is 64-byte aligned, `len` bytes long and not shared yet.
+            unsafe { RingView::initialize(ring.0.cast(), len, capacity, source_id) };
+            ring
+        }
+
+        /// What `ShmSpscProducer::open` does after mapping the file.
+        fn view(&self) -> RingView {
+            // SAFETY: `new` initialized the header, and nobody writes it afterwards.
+            let header = unsafe { RingView::read_static_header(self.0.cast()) };
+            let len = self.0.len() * 64;
+            let capacity = validate_header(&header, len).unwrap();
+            // SAFETY: the allocation holds the validated ring and outlives the view in
+            // every test. Each test uses one view to push and one to pop.
+            unsafe { RingView::new(self.0.cast(), capacity) }
+        }
+    }
+
+    impl Drop for HeapRing {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from `Box::into_raw` in `new` and is freed only here.
+            drop(unsafe { Box::from_raw(self.0) });
+        }
+    }
+
+    fn numbered(sequence: u64) -> BusSlot {
+        let mut slot = BusSlot {
+            payload: [sequence.to_le_bytes()[0]; 96],
+            ..BusSlot::default()
+        };
+        slot.hdr.seq = sequence;
+        slot
+    }
+
+    #[test]
+    fn heap_ring_wraps_and_reports_full_and_empty() {
+        let ring = HeapRing::new(4, 7);
+        let (mut producer, mut consumer) = (ring.view(), ring.view());
+        assert_eq!(consumer.static_header().source_id, 7);
+        assert!(consumer.pop().is_none());
+        for lap in 0..3 {
+            for i in 0..4 {
+                assert!(producer.push(numbered(lap * 4 + i)));
+            }
+            assert!(!producer.push(numbered(99)), "a full ring rejects the push");
+            for i in 0..4 {
+                assert_eq!(consumer.pop().unwrap().hdr.seq, lap * 4 + i);
+            }
+            assert!(consumer.pop().is_none());
+        }
+        // ORDERING: single-threaded test.
+        assert_eq!(consumer.producer().drop_count.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn heap_ring_transfers_across_threads_without_a_race() {
+        const COUNT: u64 = if cfg!(miri) { 200 } else { 100_000 };
+        let ring = HeapRing::new(4, 7);
+        let (mut producer, mut consumer) = (ring.view(), ring.view());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for sequence in 0..COUNT {
+                    while !producer.push(numbered(sequence)) {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            for sequence in 0..COUNT {
+                let slot = loop {
+                    match consumer.pop() {
+                        Some(slot) => break slot,
+                        None => std::thread::yield_now(),
+                    }
+                };
+                assert_eq!(slot.hdr.seq, sequence);
+                assert_eq!(slot.payload, numbered(sequence).payload);
+            }
+        });
     }
 
     #[test]

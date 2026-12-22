@@ -63,6 +63,7 @@ fi
 
 run_gate "clippy" cargo clippy ${CARGO_EXTRA[@]+"${CARGO_EXTRA[@]}"} --locked --workspace --all-targets
 run_gate "tests" cargo test ${CARGO_EXTRA[@]+"${CARGO_EXTRA[@]}"} --locked --workspace
+run_gate "hw-ring Miri and loom" bash scripts/verify-hw-ring.sh
 
 echo
 if [ "$fail" -eq 0 ]; then
