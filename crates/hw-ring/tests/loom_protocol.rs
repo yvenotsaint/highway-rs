@@ -99,9 +99,9 @@ fn loom_spsc_wraps_a_two_slot_ring_safely() {
     check_spsc(2, 3);
 }
 
-/// `SeqLock` or one broadcast slot, with a two-word payload. The words are atomics: loom
-/// would reject the plain racing copy that the real code makes (its "Known gap"), so this
-/// model proves the stamps and fences, not that copy.
+/// `SeqLock` or one broadcast slot, with a two-word payload. The words are
+/// relaxed atomics, as in `src/payload.rs`, which loom cannot compile because it casts a
+/// pointer to `std` atomics.
 struct Stamped {
     stamp: AtomicU64,
     words: [AtomicU64; 2],

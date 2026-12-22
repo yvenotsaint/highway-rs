@@ -958,6 +958,7 @@ dependencies = [
 name = "hw-ring"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "criterion",
  "crossbeam-utils",
  "hw-types",

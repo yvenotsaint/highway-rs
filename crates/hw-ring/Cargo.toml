@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+bytemuck        = { workspace = true }
 crossbeam-utils = { workspace = true }
 hw-types        = { workspace = true }
 memmap2         = { workspace = true }
