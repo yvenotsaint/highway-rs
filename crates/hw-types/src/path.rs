@@ -97,7 +97,10 @@ impl InstrumentPath {
 /// Returns `true` if `path` is in the RBAC-protected `PRIV.` namespace.
 #[inline]
 pub fn is_private_path(path: &str) -> bool {
-    path.len() >= 5 && path[..5].eq_ignore_ascii_case("PRIV.")
+    // As bytes, because byte 5 may lie inside a multi-byte character.
+    path.as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"PRIV."))
 }
 
 fn validate_segment(
@@ -181,6 +184,22 @@ mod tests {
         ] {
             let parsed = InstrumentPath::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
             assert_eq!(parsed.as_str(), raw);
+        }
+    }
+
+    #[test]
+    fn private_prefix_check_accepts_any_utf8() {
+        assert!(is_private_path("priv."));
+        assert!(is_private_path("PRIV.DESK1.ACC01.POS_\u{e9}"));
+        for path in [
+            "",
+            "PRIV",
+            "PRIVATE.X",
+            "PRIV\u{e9}",
+            "PRI\u{20ac}.X",
+            "\u{1f600}\u{1f600}",
+        ] {
+            assert!(!is_private_path(path), "{path}");
         }
     }
 
