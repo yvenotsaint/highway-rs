@@ -464,7 +464,8 @@ impl BusSlot {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
+    // WAIVER(CR-003): grouping the fields would break this published signature | Approved: yvenotsaint, yvenotsaint | Ticket: PR-8
+    #[expect(clippy::too_many_arguments)]
     pub fn trade(
         source: SourceId,
         inst: InstrumentId,
@@ -491,7 +492,8 @@ impl BusSlot {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
+    // WAIVER(CR-003): grouping the fields would break this published signature | Approved: yvenotsaint, yvenotsaint | Ticket: PR-8
+    #[expect(clippy::too_many_arguments)]
     pub fn trade_scaled(
         source: SourceId,
         inst: InstrumentId,
@@ -529,7 +531,8 @@ impl BusSlot {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
+    // WAIVER(CR-003): grouping the fields would break this published signature | Approved: yvenotsaint, yvenotsaint | Ticket: PR-8
+    #[expect(clippy::too_many_arguments)]
     pub fn book_delta(
         source: SourceId,
         inst: InstrumentId,
@@ -554,7 +557,8 @@ impl BusSlot {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
+    // WAIVER(CR-003): grouping the fields would break this published signature | Approved: yvenotsaint, yvenotsaint | Ticket: PR-8
+    #[expect(clippy::too_many_arguments)]
     pub fn book_delta_scaled(
         source: SourceId,
         inst: InstrumentId,
@@ -742,5 +746,29 @@ mod tests {
             assert_eq!(status.as_u8(), status as u8);
             assert!(status.as_u8() == v || status == SourceStatus::Stale);
         }
+    }
+
+    /// Regression test for the CR-003 waivers: every positional argument lands in its field.
+    #[test]
+    fn long_constructors_keep_their_argument_order() {
+        let source = SourceId::Contrib;
+        let slot = BusSlot::trade_scaled(source, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+        let hdr = slot.hdr;
+        assert_eq!((hdr.source, hdr.inst, hdr.ts_venue, hdr.ts_recv), (8, 1, 2, 3));
+        let t = slot.as_trade().unwrap();
+        assert_eq!((t.price, t.qty, t.trade_id), (4, 5, 6));
+        assert_eq!((t.aggressor_side, t.decimals, t.qty_decimals), (7, 8, 9));
+        let plain = BusSlot::trade(source, 1, 2, 3, 4, 5, 6, 7, 8);
+        let scaled = BusSlot::trade_scaled(source, 1, 2, 3, 4, 5, 6, 7, 8, 0);
+        assert_eq!(bytemuck::bytes_of(&plain), bytemuck::bytes_of(&scaled));
+
+        let slot = BusSlot::book_delta_scaled(source, 1, 2, 3, 4, 5, 6, 7, &[]);
+        let hdr = slot.hdr;
+        assert_eq!((hdr.source, hdr.inst, hdr.ts_venue, hdr.ts_recv), (8, 1, 2, 3));
+        let d = slot.as_book_delta().unwrap();
+        assert_eq!((hdr.flags, d.decimals, d.qty_decimals, d.rpt_seq), (4, 5, 6, 7));
+        let plain = BusSlot::book_delta(source, 1, 2, 3, 4, 5, 7, &[]);
+        let scaled = BusSlot::book_delta_scaled(source, 1, 2, 3, 4, 5, 0, 7, &[]);
+        assert_eq!(bytemuck::bytes_of(&plain), bytemuck::bytes_of(&scaled));
     }
 }
