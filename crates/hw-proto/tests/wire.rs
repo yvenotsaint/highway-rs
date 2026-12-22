@@ -129,6 +129,25 @@ fn frame_bytes_are_pinned() {
     );
 }
 
+/// Regression test for the CR-003 waiver: every positional argument lands in its field.
+#[test]
+fn encode_trade_keeps_its_argument_order() {
+    let buf = encoded(|b| encode_trade(b, 1, 2, 3, 4, 5, 6, 7, 8));
+    assert_eq!(
+        decode_server_msg(&buf).unwrap().1,
+        ServerMsg::Trade {
+            inst: 1,
+            seq: 2,
+            ts_venue: 3,
+            trade_id: 4,
+            price: 5,
+            qty: 6,
+            aggressor_side: 7,
+            decimals: 8,
+        }
+    );
+}
+
 #[test]
 fn bad_headers() {
     for len in [0, 5, MAX_FRAME_LEN + 1, 0xFFFF_FFFF] {

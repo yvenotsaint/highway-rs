@@ -393,7 +393,8 @@ pub fn encode_book_delta(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// WAIVER(CR-003): grouping the fields would break this published signature | Approved: yvenotsaint, yvenotsaint | Ticket: PR-9
+#[expect(clippy::too_many_arguments)]
 pub fn encode_trade(
     buf: &mut Vec<u8>,
     inst: InstrumentId,

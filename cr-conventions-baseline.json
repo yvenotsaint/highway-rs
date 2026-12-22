@@ -1,6 +1,6 @@
 {
   "counts": {
-    "CR-005_waiver": 1,
+    "CR-005_waiver": 0,
     "CR-010_orphan_module": 0,
     "CR-019_commented_code": 0,
     "CR-063_invariant": 1,
@@ -8,6 +8,6 @@
     "CR-077_ordering": 16
   },
   "schema_version": 1,
-  "total": 35,
-  "updated_utc": "2026-12-22T20:36:54Z"
+  "total": 34,
+  "updated_utc": "2026-12-22T20:36:55Z"
 }
