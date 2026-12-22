@@ -137,6 +137,7 @@ impl BroadcastRing {
 }
 
 /// Independent per-consumer cursor over `BroadcastRing`.
+// INVARIANT: none. No `unsafe` code relies on `next_seq`: `cell` masks any value.
 pub struct BroadcastReader {
     ring: Arc<BroadcastRing>,
     next_seq: u64,

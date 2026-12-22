@@ -7,14 +7,21 @@
 //! - Bytes 192..: `capacity` contiguous 128-byte `BusSlot` records
 
 use std::fs::OpenOptions;
+use std::num::TryFromIntError;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use hw_types::BusSlot;
-use memmap2::{MmapMut, MmapOptions};
+use memmap2::{MmapOptions, MmapRaw};
 use thiserror::Error;
 
+use crate::protocol::{
+    slot_index, spsc_next_free, spsc_next_ready, spsc_publish, spsc_release, widen,
+};
+
 const SHM_MAGIC: u64 = 0x4857_5350_5343_3031; // "HWSPSC01"
+const PRODUCER_OFFSET: usize = 64;
+const CONSUMER_OFFSET: usize = 128;
 const HEADER_SIZE: usize = 192; // 3 × 64-byte cache lines
 
 #[derive(Debug, Error)]
@@ -29,6 +36,8 @@ pub enum RingError {
     Truncated,
 }
 
+// INVARIANT: 64 bytes, no implicit padding, every bit pattern valid. Written once by
+// `RingView::initialize`, before any producer attaches.
 #[repr(C, align(64))]
 struct StaticHeader {
     magic: u64,
@@ -37,6 +46,7 @@ struct StaticHeader {
     _pad: [u8; 46],
 }
 
+// INVARIANT: 64 bytes, every bit pattern valid. All shared fields are atomics.
 #[repr(C, align(64))]
 struct ProducerHeader {
     tail: AtomicU64,
@@ -47,6 +57,7 @@ struct ProducerHeader {
     _pad: [u8; 28],
 }
 
+// INVARIANT: 64 bytes, every bit pattern valid. All shared fields are atomics.
 #[repr(C, align(64))]
 struct ConsumerHeader {
     head: AtomicU64,
@@ -56,113 +67,227 @@ struct ConsumerHeader {
 const _: () = assert!(std::mem::size_of::<StaticHeader>() == 64);
 const _: () = assert!(std::mem::size_of::<ProducerHeader>() == 64);
 const _: () = assert!(std::mem::size_of::<ConsumerHeader>() == 64);
+const _: () = assert!(HEADER_SIZE % std::mem::align_of::<BusSlot>() == 0);
 
-fn total_bytes(capacity: usize) -> usize {
-    HEADER_SIZE + capacity * std::mem::size_of::<BusSlot>()
+/// Bytes a ring of `capacity` slots occupies, or `None` if that overflows `usize`.
+fn total_bytes(capacity: usize) -> Option<usize> {
+    capacity
+        .checked_mul(std::mem::size_of::<BusSlot>())?
+        .checked_add(HEADER_SIZE)
+}
+
+/// Raw view of one ring in memory it does not own. The only code here that touches
+/// raw pointers, and independent of `mmap`, so Miri can run it over heap memory.
+///
+/// `base` is 64-byte aligned and valid for reads and writes of `total_bytes(mask + 1)`
+/// bytes for as long as the view exists, and `mask + 1` is a power of two. `base` comes
+/// from a raw pointer, never from a `&[u8]` or `&mut [u8]` over the ring: such a reference
+/// would claim that the peer process does not write the memory.
+// INVARIANT: `base` and `mask` are as documented above, set by `new` and never changed.
+struct RingView {
+    base: *mut u8,
+    mask: u64,
+}
+
+// SAFETY: `base` points to memory that is not tied to a thread, and `mask` is an integer.
+unsafe impl Send for RingView {}
+// SAFETY: every `&self` method either touches atomics only or reads the static header,
+// which nobody writes once the ring is shared. Slot access needs `&mut self`.
+unsafe impl Sync for RingView {}
+
+impl RingView {
+    /// # Safety
+    ///
+    /// - `base` is 64-byte aligned, and valid for reads and writes of
+    ///   `total_bytes(capacity)` bytes for as long as the view exists.
+    /// - `capacity` is a non-zero power of two.
+    /// - At most one view, in any process, calls `push`, and at most one calls `pop`.
+    unsafe fn new(base: *mut u8, capacity: usize) -> Self {
+        Self {
+            base,
+            mask: widen(capacity).wrapping_sub(1),
+        }
+    }
+
+    /// Zero the ring, then write its static header.
+    ///
+    /// # Safety
+    ///
+    /// `base` is 64-byte aligned and valid for writes of `len` bytes, `len` is at least
+    /// `HEADER_SIZE`, and nobody else accesses the memory during the call.
+    unsafe fn initialize(base: *mut u8, len: usize, capacity: usize, source_id: u16) {
+        // SAFETY: the caller guarantees `len` writable bytes with no other access.
+        unsafe { base.write_bytes(0, len) };
+        let header = StaticHeader {
+            magic: SHM_MAGIC,
+            capacity: widen(capacity),
+            source_id,
+            _pad: [0; 46],
+        };
+        // SAFETY: the caller guarantees alignment, `len >= 64` and no other access.
+        unsafe { base.cast::<StaticHeader>().write(header) };
+    }
+
+    /// Copy the static header out of a ring that may not be valid yet.
+    ///
+    /// # Safety
+    ///
+    /// `base` is 64-byte aligned and valid for reads of `HEADER_SIZE` bytes, and nobody
+    /// writes the static header during the call.
+    unsafe fn read_static_header(base: *const u8) -> StaticHeader {
+        // SAFETY: guaranteed by the caller; every bit pattern is a valid `StaticHeader`.
+        unsafe { base.cast::<StaticHeader>().read() }
+    }
+
+    fn static_header(&self) -> StaticHeader {
+        // SAFETY: by the INVARIANT `base` is aligned and covers the header, which nobody
+        // writes once a view exists.
+        unsafe { Self::read_static_header(self.base) }
+    }
+
+    #[inline]
+    fn producer(&self) -> &ProducerHeader {
+        // SAFETY: by the INVARIANT the header lies inside the allocation.
+        let header = unsafe { self.base.add(PRODUCER_OFFSET) }.cast::<ProducerHeader>();
+        // SAFETY: `header` is aligned (64 divides the offset) and valid while `self` is
+        // borrowed. All shared fields are atomics, so concurrent writes are allowed.
+        unsafe { &*header }
+    }
+
+    #[inline]
+    fn consumer(&self) -> &ConsumerHeader {
+        // SAFETY: by the INVARIANT the header lies inside the allocation.
+        let header = unsafe { self.base.add(CONSUMER_OFFSET) }.cast::<ConsumerHeader>();
+        // SAFETY: `header` is aligned (64 divides the offset) and valid while `self` is
+        // borrowed. All shared fields are atomics, so concurrent writes are allowed.
+        unsafe { &*header }
+    }
+
+    /// Pointer to the slot of `sequence`: always in bounds and aligned. Never fails,
+    /// because `mask` came from a `usize`.
+    #[inline]
+    fn slot(&self, sequence: u64) -> Result<*mut BusSlot, TryFromIntError> {
+        let index = slot_index(sequence, self.mask)?;
+        // SAFETY: by the INVARIANT the slot array starts inside the allocation.
+        let slots = unsafe { self.base.add(HEADER_SIZE) }.cast::<BusSlot>();
+        // SAFETY: `index` is at most `mask`, so this stays inside the slot array.
+        Ok(unsafe { slots.add(index) })
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<BusSlot> {
+        let head = &self.consumer().head;
+        let sequence = spsc_next_ready(head, &self.producer().tail)?;
+        let Ok(source) = self.slot(sequence) else {
+            return None;
+        };
+        // SAFETY: `source` is in bounds and aligned, and any bit pattern is a valid
+        // `BusSlot`. `spsc_next_ready` saw the slot published, and the producer does not
+        // write it again before `spsc_release`.
+        let slot = unsafe { source.read_volatile() };
+        spsc_release(head, sequence);
+        Some(slot)
+    }
+
+    #[inline]
+    fn push(&mut self, slot: BusSlot) -> bool {
+        let producer = self.producer();
+        let Some(sequence) = spsc_next_free(&producer.tail, &self.consumer().head, self.mask)
+        else {
+            // ORDERING: standalone statistic; nothing is synchronized through it.
+            producer.drop_count.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let Ok(target) = self.slot(sequence) else {
+            return false;
+        };
+        // SAFETY: `target` is in bounds and aligned. `spsc_next_free` saw that the consumer
+        // released this slot, and it does not read it again before `spsc_publish`.
+        unsafe { target.write_volatile(slot) };
+        spsc_publish(&producer.tail, sequence);
+        true
+    }
 }
 
 /// Consumer side owned by `hw-core` (creates/initializes the SHM file).
+// INVARIANT: `view` points into `_mapping`, which lives as long as this struct.
 pub struct ShmSpscConsumer {
-    mmap: MmapMut,
+    view: RingView,
     capacity: usize,
-    mask: usize,
+    _mapping: MmapRaw,
 }
-
-// SAFETY: Exclusive consumer ownership; synchronized with producer via Release/Acquire atomics.
-unsafe impl Send for ShmSpscConsumer {}
 
 impl ShmSpscConsumer {
     /// Create or reset an SHM SPSC ring file at `path`.
-    pub fn create(path: impl AsRef<Path>, capacity: usize, source_id: u16) -> Result<Self, RingError> {
-        if capacity == 0 || !capacity.is_power_of_two() {
+    ///
+    /// # Errors
+    ///
+    /// `InvalidCapacity` if `capacity` is not a non-zero power of two or its size in
+    /// bytes overflows; `Io` if the file cannot be created, sized or mapped.
+    pub fn create(
+        path: impl AsRef<Path>,
+        capacity: usize,
+        source_id: u16,
+    ) -> Result<Self, RingError> {
+        if !capacity.is_power_of_two() {
             return Err(RingError::InvalidCapacity(capacity));
         }
+        let len = total_bytes(capacity).ok_or(RingError::InvalidCapacity(capacity))?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(path)?;
-        let len = total_bytes(capacity);
-        file.set_len(len as u64)?;
-        // SAFETY: File is sized to `len` bytes and exclusively initialized before adapters attach.
-        let mut mmap = unsafe { MmapOptions::new().len(len).map_mut(&file)? };
-        mmap.fill(0);
-
-        // SAFETY: Buffer is page-aligned (>= 64 B) and at least `HEADER_SIZE` bytes.
-        unsafe {
-            let hdr = &mut *(mmap.as_mut_ptr() as *mut StaticHeader);
-            hdr.magic = SHM_MAGIC;
-            hdr.capacity = capacity as u64;
-            hdr.source_id = source_id;
-        }
+        file.set_len(widen(len))?;
+        let mapping = MmapOptions::new().len(len).map_raw(&file)?;
+        // SAFETY: the mapping is page-aligned and `len >= HEADER_SIZE` bytes long. That no
+        // adapter uses the ring yet is the caller's protocol; nothing here can check it.
+        unsafe { RingView::initialize(mapping.as_mut_ptr(), len, capacity, source_id) };
+        // SAFETY: page-aligned, `total_bytes(capacity)` long and kept alive by `_mapping`;
+        // `capacity` was checked above. One consumer per ring is the caller's protocol.
+        let view = unsafe { RingView::new(mapping.as_mut_ptr(), capacity) };
         Ok(Self {
-            mmap,
+            view,
             capacity,
-            mask: capacity - 1,
+            _mapping: mapping,
         })
-    }
-
-    #[inline]
-    fn producer_hdr(&self) -> &ProducerHeader {
-        // SAFETY: Offset 64 is within HEADER_SIZE and 64-byte aligned.
-        unsafe { &*(self.mmap.as_ptr().add(64) as *const ProducerHeader) }
-    }
-
-    #[inline]
-    fn consumer_hdr(&self) -> &ConsumerHeader {
-        // SAFETY: Offset 128 is within HEADER_SIZE and 64-byte aligned.
-        unsafe { &*(self.mmap.as_ptr().add(128) as *const ConsumerHeader) }
-    }
-
-    #[inline]
-    fn slot_ptr(&self, idx: usize) -> *const BusSlot {
-        // SAFETY: HEADER_SIZE (192) is a multiple of 64; idx < capacity is in bounds.
-        unsafe { (self.mmap.as_ptr().add(HEADER_SIZE) as *const BusSlot).add(idx) }
     }
 
     /// Pop the next `BusSlot`, if available (zero allocations, non-blocking).
     #[inline]
     pub fn pop(&mut self) -> Option<BusSlot> {
-        let head = self.consumer_hdr().head.load(Ordering::Relaxed);
-        let tail = self.producer_hdr().tail.load(Ordering::Acquire);
-        if head >= tail {
-            return None;
-        }
-        let idx = (head as usize) & self.mask;
-        // SAFETY: `head < tail` guarantees the producer has published this slot with Release.
-        let slot = unsafe { std::ptr::read_volatile(self.slot_ptr(idx)) };
-        self.consumer_hdr()
-            .head
-            .store(head.wrapping_add(1), Ordering::Release);
-        Some(slot)
+        self.view.pop()
     }
 
     /// Adapter liveness metadata.
     #[inline]
     pub fn last_heartbeat_ns(&self) -> u64 {
-        self.producer_hdr().last_heartbeat_ns.load(Ordering::Acquire)
+        self.view
+            .producer()
+            .last_heartbeat_ns
+            .load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn epoch(&self) -> u64 {
-        self.producer_hdr().epoch.load(Ordering::Acquire)
+        self.view.producer().epoch.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn adapter_pid(&self) -> u32 {
-        self.producer_hdr().adapter_pid.load(Ordering::Acquire)
+        self.view.producer().adapter_pid.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn drop_count(&self) -> u64 {
-        self.producer_hdr().drop_count.load(Ordering::Relaxed)
+        // ORDERING: standalone statistic; nothing is synchronized through it.
+        self.view.producer().drop_count.load(Ordering::Relaxed)
     }
 
     #[inline]
     pub fn source_id(&self) -> u16 {
-        // SAFETY: Offset 0 is StaticHeader.
-        unsafe { (*(self.mmap.as_ptr() as *const StaticHeader)).source_id }
+        self.view.static_header().source_id
     }
 
     #[inline]
@@ -172,64 +297,43 @@ impl ShmSpscConsumer {
 }
 
 /// Producer side opened by an isolated adapter process.
+// INVARIANT: `view` points into `_mapping`, which lives as long as this struct.
 pub struct ShmSpscProducer {
-    mmap: MmapMut,
-    capacity: usize,
-    mask: usize,
+    view: RingView,
+    _mapping: MmapRaw,
 }
-
-// SAFETY: Exclusive producer ownership; synchronized with consumer via Release/Acquire atomics.
-unsafe impl Send for ShmSpscProducer {}
 
 impl ShmSpscProducer {
     /// Attach to an existing SHM SPSC ring created by `hw-core`.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the file cannot be opened or mapped, `BadMagic` if it is not a ring, and
+    /// `Truncated` if it is shorter than its header says or its capacity is invalid.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RingError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let len = file.metadata()?.len() as usize;
+        let len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::FileTooLarge))?;
         if len < HEADER_SIZE {
             return Err(RingError::Truncated);
         }
-        // SAFETY: Validated minimum file length; memory-mapped RW for SPSC producer.
-        let mmap = unsafe { MmapOptions::new().len(len).map_mut(&file)? };
-        // SAFETY: Offset 0 is StaticHeader.
-        let (magic, cap) = unsafe {
-            let hdr = &*(mmap.as_ptr() as *const StaticHeader);
-            (hdr.magic, hdr.capacity as usize)
-        };
-        if magic != SHM_MAGIC {
-            return Err(RingError::BadMagic);
-        }
-        if cap == 0 || !cap.is_power_of_two() || len < total_bytes(cap) {
-            return Err(RingError::Truncated);
-        }
+        let mapping = MmapOptions::new().len(len).map_raw(&file)?;
+        // SAFETY: the mapping is page-aligned and at least `HEADER_SIZE` bytes long. That
+        // `hw-core` finished `create` first is the caller's protocol.
+        let header = unsafe { RingView::read_static_header(mapping.as_ptr()) };
+        let capacity = validate_header(&header, len)?;
+        // SAFETY: page-aligned, at least `total_bytes(capacity)` long as just validated,
+        // and kept alive by `_mapping`. One producer per ring is the caller's protocol.
+        let view = unsafe { RingView::new(mapping.as_mut_ptr(), capacity) };
         Ok(Self {
-            mmap,
-            capacity: cap,
-            mask: cap - 1,
+            view,
+            _mapping: mapping,
         })
-    }
-
-    #[inline]
-    fn producer_hdr(&self) -> &ProducerHeader {
-        // SAFETY: Offset 64 is ProducerHeader.
-        unsafe { &*(self.mmap.as_ptr().add(64) as *const ProducerHeader) }
-    }
-
-    #[inline]
-    fn consumer_hdr(&self) -> &ConsumerHeader {
-        // SAFETY: Offset 128 is ConsumerHeader.
-        unsafe { &*(self.mmap.as_ptr().add(128) as *const ConsumerHeader) }
-    }
-
-    #[inline]
-    fn slot_ptr_mut(&mut self, idx: usize) -> *mut BusSlot {
-        // SAFETY: HEADER_SIZE (192) is 64-byte aligned; idx < capacity is in bounds.
-        unsafe { (self.mmap.as_mut_ptr().add(HEADER_SIZE) as *mut BusSlot).add(idx) }
     }
 
     /// Announce adapter startup (bumps epoch, records PID and initial heartbeat).
     pub fn register_adapter(&self, now_ns: u64) -> u64 {
-        let hdr = self.producer_hdr();
+        let hdr = self.view.producer();
         hdr.adapter_pid.store(std::process::id(), Ordering::Release);
         hdr.last_heartbeat_ns.store(now_ns, Ordering::Release);
         hdr.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
@@ -238,7 +342,8 @@ impl ShmSpscProducer {
     /// Refresh adapter heartbeat timestamp.
     #[inline]
     pub fn heartbeat(&self, now_ns: u64) {
-        self.producer_hdr()
+        self.view
+            .producer()
             .last_heartbeat_ns
             .store(now_ns, Ordering::Release);
     }
@@ -246,22 +351,21 @@ impl ShmSpscProducer {
     /// Push a `BusSlot` into the ring. Returns `false` if full (increments `drop_count`).
     #[inline]
     pub fn push(&mut self, slot: BusSlot) -> bool {
-        let tail = self.producer_hdr().tail.load(Ordering::Relaxed);
-        let head = self.consumer_hdr().head.load(Ordering::Acquire);
-        if tail.wrapping_sub(head) >= self.capacity as u64 {
-            self.producer_hdr().drop_count.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let idx = (tail as usize) & self.mask;
-        // SAFETY: Slot is free because `tail - head < capacity`.
-        unsafe {
-            std::ptr::write_volatile(self.slot_ptr_mut(idx), slot);
-        }
-        self.producer_hdr()
-            .tail
-            .store(tail.wrapping_add(1), Ordering::Release);
-        true
+        self.view.push(slot)
     }
+}
+
+/// Capacity stored in `header`, checked against a mapping of `len` bytes.
+fn validate_header(header: &StaticHeader, len: usize) -> Result<usize, RingError> {
+    if header.magic != SHM_MAGIC {
+        return Err(RingError::BadMagic);
+    }
+    let capacity = usize::try_from(header.capacity).map_err(|_| RingError::Truncated)?;
+    let needed = total_bytes(capacity).ok_or(RingError::Truncated)?;
+    if !capacity.is_power_of_two() || len < needed {
+        return Err(RingError::Truncated);
+    }
+    Ok(capacity)
 }
 
 #[cfg(test)]
@@ -305,5 +409,45 @@ mod tests {
         }
         assert!(consumer.pop().is_none());
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn header(magic: u64, capacity: u64) -> StaticHeader {
+        StaticHeader {
+            magic,
+            capacity,
+            source_id: 7,
+            _pad: [0; 46],
+        }
+    }
+
+    #[test]
+    fn header_validation_rejects_every_ring_that_does_not_fit() {
+        let len = total_bytes(8).unwrap();
+        assert_eq!(validate_header(&header(SHM_MAGIC, 8), len).unwrap(), 8);
+        assert!(matches!(
+            validate_header(&header(0, 8), len),
+            Err(RingError::BadMagic)
+        ));
+        // 1 << 57 slots of 128 bytes is exactly 1 << 64, which wraps to 0 if unchecked.
+        for capacity in [0, 3, 16, 1 << 57, 1 << 63, u64::MAX] {
+            assert!(
+                matches!(
+                    validate_header(&header(SHM_MAGIC, capacity), len),
+                    Err(RingError::Truncated)
+                ),
+                "capacity {capacity} must be rejected"
+            );
+        }
+        assert!(matches!(
+            validate_header(&header(SHM_MAGIC, 8), len - 1),
+            Err(RingError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn handles_stay_send_and_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<ShmSpscConsumer>();
+        check::<ShmSpscProducer>();
     }
 }
