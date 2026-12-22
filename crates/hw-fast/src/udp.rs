@@ -31,7 +31,7 @@ impl MulticastReceiver {
     /// Receive the next UDP datagram slice, or `Ok(None)` if `WouldBlock`.
     pub fn try_recv(&mut self) -> io::Result<Option<&[u8]>> {
         match self.socket.recv(&mut self.buf) {
-            Ok(n) => Ok(Some(&self.buf[..n])),
+            Ok(n) => Ok(Some(self.buf.get(..n).unwrap_or(&self.buf))),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(e),
         }

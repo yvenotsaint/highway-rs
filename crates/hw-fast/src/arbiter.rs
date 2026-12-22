@@ -3,6 +3,7 @@
 //! A/B UDP multicast feed arbitration (`MsgSeqNum` dedup) and Snapshot + Incremental
 //! gap recovery state machine.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,18 +43,22 @@ impl FeedArbitrator {
             self.next_expected = Some(seq.wrapping_add(1));
             return ArbiterAction::Process(seq);
         };
-        if seq == exp {
-            self.next_expected = Some(seq.wrapping_add(1));
-            ArbiterAction::Process(seq)
-        } else if seq < exp {
-            self.duplicates += 1;
-            ArbiterAction::Duplicate
-        } else {
-            self.gaps += 1;
-            self.next_expected = Some(seq.wrapping_add(1));
-            ArbiterAction::Gap {
-                expected: exp,
-                got: seq,
+        match seq.cmp(&exp) {
+            Ordering::Equal => {
+                self.next_expected = Some(seq.wrapping_add(1));
+                ArbiterAction::Process(seq)
+            }
+            Ordering::Less => {
+                self.duplicates = self.duplicates.saturating_add(1);
+                ArbiterAction::Duplicate
+            }
+            Ordering::Greater => {
+                self.gaps = self.gaps.saturating_add(1);
+                self.next_expected = Some(seq.wrapping_add(1));
+                ArbiterAction::Gap {
+                    expected: exp,
+                    got: seq,
+                }
             }
         }
     }
