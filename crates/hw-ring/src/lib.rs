@@ -51,6 +51,7 @@ mod atomics {
     pub(crate) use std::sync::atomic::{fence, AtomicU64, Ordering};
 }
 pub mod broadcast;
+mod payload;
 mod protocol;
 pub mod seqlock;
 pub mod shm_spsc;
