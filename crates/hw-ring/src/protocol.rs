@@ -2,6 +2,7 @@
 //!
 //! Every ordering that decides whether a payload copy is safe lives here, so it is
 //! justified once.
+#![forbid(unsafe_code)]
 
 use std::num::TryFromIntError;
 
