@@ -57,3 +57,36 @@ pub(crate) fn stamp_unchanged(stamp: &AtomicU64, seen: u64) -> bool {
     // pairs with the Release fence in `stamp_begin_write`.
     stamp.load(Ordering::Relaxed) == seen
 }
+
+/// Producer: the sequence of the next free slot, or `None` if the ring is full.
+#[inline]
+pub(crate) fn spsc_next_free(tail: &AtomicU64, head: &AtomicU64, mask: u64) -> Option<u64> {
+    // ORDERING: only this producer stores `tail`, so it reads its own last write.
+    let next = tail.load(Ordering::Relaxed);
+    // Acquire pairs with `spsc_release`: the consumer has finished copying every slot
+    // below `head`, so the producer may overwrite them.
+    let oldest = head.load(Ordering::Acquire);
+    (next.wrapping_sub(oldest) <= mask).then_some(next)
+}
+
+/// Producer: publish the slot at `sequence`, which must already be written.
+#[inline]
+pub(crate) fn spsc_publish(tail: &AtomicU64, sequence: u64) {
+    tail.store(sequence.wrapping_add(1), Ordering::Release);
+}
+
+/// Consumer: the sequence of the oldest unread slot, or `None` if the ring is empty.
+#[inline]
+pub(crate) fn spsc_next_ready(head: &AtomicU64, tail: &AtomicU64) -> Option<u64> {
+    // ORDERING: only this consumer stores `head`, so it reads its own last write.
+    let next = head.load(Ordering::Relaxed);
+    // Acquire pairs with `spsc_publish`: every slot below `tail` is fully written.
+    let end = tail.load(Ordering::Acquire);
+    (next < end).then_some(next)
+}
+
+/// Consumer: hand the slot at `sequence` back, once it has been copied out.
+#[inline]
+pub(crate) fn spsc_release(head: &AtomicU64, sequence: u64) {
+    head.store(sequence.wrapping_add(1), Ordering::Release);
+}
