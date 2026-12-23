@@ -67,16 +67,11 @@
     },
     "hw-eod-marks": {
       "clippy::arithmetic_side_effects": 2
-    },
-    "hw-tap": {
-      "clippy::indexing_slicing": 1,
-      "clippy::let_underscore_must_use": 1,
-      "clippy::too_many_lines": 1
     }
   },
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 156,
-  "updated_utc": "2026-12-23T12:16:46Z"
+  "total": 153,
+  "updated_utc": "2026-12-23T12:52:41Z"
 }
