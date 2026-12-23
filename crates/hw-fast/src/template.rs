@@ -81,230 +81,202 @@ impl TemplateRegistry {
     }
 }
 
+/// Deepest nesting of groups and sequences in a template.
+pub(crate) const MAX_NESTING: usize = 16;
+
 /// Parse a MOEX FAST 1.1 `<templates>...</templates>` XML document into a `TemplateRegistry`.
 pub fn parse_templates_xml(xml: &str) -> Result<TemplateRegistry, TemplateError> {
     let mut reg = TemplateRegistry::default();
-    let mut cursor = 0usize;
-    let bytes = xml.as_bytes();
+    let mut rest = xml;
 
-    while let Some(pos) = find_tag(bytes, cursor, b"<template ") {
-        let end_open = find_byte(bytes, pos, b'>')
+    while let Some((_, after)) = rest.split_once("<template ") {
+        let (open_tag, after_open) = after
+            .split_once('>')
             .ok_or_else(|| TemplateError::Malformed("unclosed <template> tag".into()))?;
-        let open_tag = &xml[pos..=end_open];
         let id: u32 = attr(open_tag, "id")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let name = attr(open_tag, "name").unwrap_or_default().to_string();
 
-        let close_pos = find_tag(bytes, end_open + 1, b"</template>")
+        let (inner, after_close) = after_open
+            .split_once("</template>")
             .ok_or_else(|| TemplateError::Malformed(format!("missing </template> for {name}")))?;
-        let inner = &xml[end_open + 1..close_pos];
-        let fields = parse_field_list(inner);
         if id > 0 {
+            let fields = parse_field_list(inner, 0)?;
             reg.insert(FastTemplate { id, name, fields });
         }
-        cursor = close_pos + "</template>".len();
+        rest = after_close;
     }
     Ok(reg)
 }
 
-fn parse_field_list(xml: &str) -> Vec<FastFieldDef> {
+/// `depth` counts the groups and sequences around these fields.
+fn parse_field_list(xml: &str, depth: usize) -> Result<Vec<FastFieldDef>, TemplateError> {
+    if depth > MAX_NESTING {
+        let limit = format!("fields are nested more than {MAX_NESTING} deep");
+        return Err(TemplateError::Malformed(limit));
+    }
     let mut fields = Vec::new();
-    let bytes = xml.as_bytes();
-    let mut i = 0usize;
+    let mut rest = xml;
 
-    while i < bytes.len() {
-        let Some(lt) = find_byte(bytes, i, b'<') else {
-            break;
+    while let Some((_, after_lt)) = rest.split_once('<') {
+        // Skip comments `<!-- ... -->`, processing instructions `<? ... ?>` and closing tags.
+        let skipped = if let Some(comment) = after_lt.strip_prefix("!--") {
+            Some(comment.split_once("-->"))
+        } else {
+            after_lt
+                .strip_prefix(['?', '/'])
+                .map(|tag| tag.split_once('>'))
         };
-        // Skip comments `<!-- ... -->` and processing instructions `<? ... ?>`.
-        if bytes[lt..].starts_with(b"<!--") {
-            if let Some(end) = find_tag(bytes, lt + 4, b"-->") {
-                i = end + 3;
-                continue;
-            }
-            break;
-        }
-        if bytes[lt..].starts_with(b"<?") || bytes[lt..].starts_with(b"</") {
-            if let Some(gt) = find_byte(bytes, lt + 2, b'>') {
-                i = gt + 1;
-                continue;
-            }
-            break;
+        if let Some(end) = skipped {
+            let Some((_, next)) = end else { break };
+            rest = next;
+            continue;
         }
 
-        let Some(gt) = find_byte(bytes, lt + 1, b'>') else {
+        let Some((tag, after_tag)) = after_lt.split_once('>') else {
             break;
         };
-        let self_closing = bytes[gt.saturating_sub(1)] == b'/';
-        let tag_slice = &xml[lt + 1..gt];
-        let tag_name = tag_slice
+        let tag_name = tag
             .split(|c: char| c.is_ascii_whitespace() || c == '/')
             .next()
             .unwrap_or("");
-
-        // Find matching closing tag if not self-closing.
-        let (body, next_i) = if self_closing {
-            ("", gt + 1)
-        } else if let Some((body_end, after_close)) = find_matching_close(xml, gt + 1, tag_name) {
-            (&xml[gt + 1..body_end], after_close)
+        let without_body = ("", after_tag);
+        let (body, next) = if tag.ends_with('/') {
+            without_body
         } else {
-            ("", gt + 1)
+            split_at_close(after_tag, tag_name).unwrap_or(without_body)
         };
-        i = next_i;
-
-        let name = attr(tag_slice, "name").unwrap_or_default().to_string();
-        let id = attr(tag_slice, "id")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let optional = attr(tag_slice, "presence")
-            .map(|p| p.eq_ignore_ascii_case("optional"))
-            .unwrap_or(false);
-
-        let ftype = match tag_name {
-            "uInt32" | "length" => FastFieldType::UInt32,
-            "int32" => FastFieldType::Int32,
-            "uInt64" => FastFieldType::UInt64,
-            "int64" => FastFieldType::Int64,
-            "decimal" => FastFieldType::Decimal,
-            "string" => {
-                if attr(tag_slice, "charset").is_some_and(|c| c.eq_ignore_ascii_case("unicode")) {
-                    FastFieldType::Utf8String
-                } else {
-                    FastFieldType::AsciiString
-                }
-            }
-            "byteVector" => FastFieldType::ByteVector,
-            "sequence" => FastFieldType::Sequence(parse_field_list(body)),
-            "group" => FastFieldType::Group(parse_field_list(body)),
-            _ => continue,
-        };
-
-        let (operator, exp_operator, mant_operator) = if ftype == FastFieldType::Decimal {
-            let exp = extract_child_operator(body, "exponent");
-            let mant = extract_child_operator(body, "mantissa");
-            let top = if exp.is_none() && mant.is_none() {
-                parse_operator(body)
-            } else {
-                FastOperator::None
-            };
-            (top, exp, mant)
-        } else if matches!(ftype, FastFieldType::Sequence(_) | FastFieldType::Group(_)) {
-            (FastOperator::None, None, None)
-        } else {
-            (parse_operator(body), None, None)
-        };
-
-        fields.push(FastFieldDef {
-            name,
-            id,
-            field_type: ftype,
-            optional,
-            operator,
-            exp_operator,
-            mant_operator,
-        });
+        rest = next;
+        fields.extend(parse_field(tag_name, tag, body, depth)?);
     }
-    fields
+    Ok(fields)
+}
+
+/// One field from its opening tag and body. `None` when the tag is no FAST field type.
+fn parse_field(
+    tag_name: &str,
+    tag: &str,
+    body: &str,
+    depth: usize,
+) -> Result<Option<FastFieldDef>, TemplateError> {
+    let parse_children = || parse_field_list(body, depth.saturating_add(1));
+    let is_attr = |key, value| attr(tag, key).is_some_and(|v| v.eq_ignore_ascii_case(value));
+    let field_type = match tag_name {
+        "uInt32" | "length" => FastFieldType::UInt32,
+        "int32" => FastFieldType::Int32,
+        "uInt64" => FastFieldType::UInt64,
+        "int64" => FastFieldType::Int64,
+        "decimal" => FastFieldType::Decimal,
+        "string" if is_attr("charset", "unicode") => FastFieldType::Utf8String,
+        "string" => FastFieldType::AsciiString,
+        "byteVector" => FastFieldType::ByteVector,
+        "sequence" => FastFieldType::Sequence(parse_children()?),
+        "group" => FastFieldType::Group(parse_children()?),
+        _ => return Ok(None),
+    };
+
+    let (exp_operator, mant_operator) = if field_type == FastFieldType::Decimal {
+        (
+            extract_child_operator(body, "exponent"),
+            extract_child_operator(body, "mantissa"),
+        )
+    } else {
+        (None, None)
+    };
+    let has_children = exp_operator.is_some()
+        || mant_operator.is_some()
+        || matches!(
+            field_type,
+            FastFieldType::Sequence(_) | FastFieldType::Group(_)
+        );
+
+    Ok(Some(FastFieldDef {
+        name: attr(tag, "name").unwrap_or_default().to_string(),
+        id: attr(tag, "id").and_then(|v| v.parse().ok()).unwrap_or(0),
+        field_type,
+        optional: is_attr("presence", "optional"),
+        operator: if has_children {
+            FastOperator::None
+        } else {
+            parse_operator(body)
+        },
+        exp_operator,
+        mant_operator,
+    }))
 }
 
 fn extract_child_operator(body: &str, child_tag: &str) -> Option<FastOperator> {
-    let needle = format!("<{child_tag}");
-    let start = body.find(&needle)?;
-    let gt = body[start..].find('>')? + start;
-    if body.as_bytes()[gt.saturating_sub(1)] == b'/' {
+    let (_, after) = body.split_once(&format!("<{child_tag}"))?;
+    let (tag, inner) = after.split_once('>')?;
+    if tag.ends_with('/') {
         return Some(FastOperator::None);
     }
-    let close = format!("</{child_tag}>");
-    let end = body[gt + 1..].find(&close)? + gt + 1;
-    Some(parse_operator(&body[gt + 1..end]))
+    let (operator, _) = inner.split_once(&format!("</{child_tag}>"))?;
+    Some(parse_operator(operator))
 }
+
+/// Builds an operator from its `value` attribute.
+type MakeOperator = fn(Option<String>) -> FastOperator;
+
+const OPERATORS: [(&str, MakeOperator); 6] = [
+    ("<constant", |v| {
+        FastOperator::Constant(v.unwrap_or_default())
+    }),
+    ("<default", FastOperator::Default),
+    ("<copy", FastOperator::Copy),
+    ("<increment", |v| {
+        FastOperator::Increment(v.and_then(|s| s.parse().ok()))
+    }),
+    ("<delta", FastOperator::Delta),
+    ("<tail", FastOperator::Tail),
+];
 
 fn parse_operator(body: &str) -> FastOperator {
-    for (tag, kind) in [
-        ("<constant", "constant"),
-        ("<default", "default"),
-        ("<copy", "copy"),
-        ("<increment", "increment"),
-        ("<delta", "delta"),
-        ("<tail", "tail"),
-    ] {
-        if let Some(pos) = body.find(tag) {
-            if let Some(gt) = body[pos..].find('>') {
-                let slice = &body[pos..pos + gt];
-                let val = attr(slice, "value").map(str::to_string);
-                return match kind {
-                    "constant" => FastOperator::Constant(val.unwrap_or_default()),
-                    "default" => FastOperator::Default(val),
-                    "copy" => FastOperator::Copy(val),
-                    "increment" => FastOperator::Increment(val.and_then(|s| s.parse().ok())),
-                    "delta" => FastOperator::Delta(val),
-                    "tail" => FastOperator::Tail(val),
-                    _ => FastOperator::None,
-                };
-            }
-        }
-    }
-    FastOperator::None
+    OPERATORS
+        .iter()
+        .find_map(|(tag, make)| {
+            let (_, after) = body.split_once(tag)?;
+            let (attrs, _) = after.split_once('>')?;
+            Some(make(attr(attrs, "value").map(str::to_string)))
+        })
+        .unwrap_or(FastOperator::None)
 }
 
-fn find_matching_close(xml: &str, start: usize, tag_name: &str) -> Option<(usize, usize)> {
-    let open_pat = format!("<{tag_name}");
-    let close_pat = format!("</{tag_name}>");
+/// Split the text after an opening tag at its closing tag: the body, and what follows the
+/// closing tag. Nested tags of the same name are skipped.
+fn split_at_close<'a>(xml: &'a str, tag_name: &str) -> Option<(&'a str, &'a str)> {
+    let open = format!("<{tag_name}");
+    let close = format!("</{tag_name}>");
     let mut depth = 1usize;
-    let mut i = start;
-    while i < xml.len() {
-        let next_close = xml[i..].find(&close_pat).map(|p| i + p)?;
-        let next_open = xml[i..next_close].find(&open_pat).map(|p| i + p);
-        if let Some(op) = next_open {
-            // Confirm it's a real opening tag (followed by whitespace or `>` or `/`) and not self-closing.
-            let after = op + open_pat.len();
-            let valid_delim = xml
-                .as_bytes()
-                .get(after)
-                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/');
-            if valid_delim {
-                if let Some(gt) = xml[op..].find('>') {
-                    let is_self = xml.as_bytes()[op + gt - 1] == b'/';
-                    if !is_self {
-                        depth += 1;
-                    }
-                    i = op + gt + 1;
-                    continue;
+    let mut rest = xml;
+    loop {
+        let (before_close, after_close) = rest.split_once(&close)?;
+        if before_close.contains(&open) {
+            let (_, after_open) = rest.split_once(&open)?;
+            rest = after_open;
+            // `<foo` may also be the start of `<foobar`.
+            if after_open.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
+                let (attrs, next) = after_open.split_once('>')?;
+                if !attrs.ends_with('/') {
+                    depth = depth.saturating_add(1);
                 }
+                rest = next;
             }
-            i = after;
             continue;
         }
-        depth -= 1;
+        depth = depth.saturating_sub(1);
         if depth == 0 {
-            return Some((next_close, next_close + close_pat.len()));
+            let tail = close.len().saturating_add(after_close.len());
+            return Some((xml.get(..xml.len().checked_sub(tail)?)?, after_close));
         }
-        i = next_close + close_pat.len();
+        rest = after_close;
     }
-    None
 }
 
 fn attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("{key}=\"");
-    let pos = tag.find(&needle)?;
-    let rest = &tag[pos + needle.len()..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
-}
-
-fn find_byte(bytes: &[u8], start: usize, target: u8) -> Option<usize> {
-    bytes[start..]
-        .iter()
-        .position(|&b| b == target)
-        .map(|p| start + p)
-}
-
-fn find_tag(bytes: &[u8], start: usize, pat: &[u8]) -> Option<usize> {
-    bytes[start..]
-        .windows(pat.len())
-        .position(|w| w == pat)
-        .map(|p| start + p)
+    let (_, value) = tag.split_once(&format!("{key}=\""))?;
+    Some(value.split_once('"')?.0)
 }
 
 #[cfg(test)]
