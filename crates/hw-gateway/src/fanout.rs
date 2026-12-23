@@ -48,10 +48,10 @@ impl GatewayServer {
         }
     }
 
-    /// Tell every session about the gap and resend the stored state it subscribed to.
+    /// Tell every logged-in session about the gap and resend the stored state it subscribed to.
     #[cold]
     fn resync(&self, sessions: &mut Sessions) {
-        for sess in sessions.values_mut() {
+        for sess in sessions.values_mut().filter(|s| s.authenticated) {
             let system = SourceId::System.as_u16();
             encode_status(&mut sess.out_buf, system, 0, SourceStatus::Gap);
             let subs: Vec<(InstrumentId, SubEntry)> =
@@ -274,7 +274,7 @@ fn fan_out_status(slot: &BusSlot, sessions: &mut Sessions) {
         return;
     };
     let status = SourceStatus::from_u8(payload.status);
-    for sess in sessions.values_mut() {
+    for sess in sessions.values_mut().filter(|s| s.authenticated) {
         if sess.has_room() {
             encode_status(&mut sess.out_buf, slot.hdr.source, slot.hdr.inst, status);
         }

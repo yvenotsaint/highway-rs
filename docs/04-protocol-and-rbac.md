@@ -13,6 +13,8 @@ Every TCP frame starts with a 6-byte little-endian header:
 - **Client frames:** `Login (0x01)`, `Subscribe (0x10)`, `Unsubscribe (0x11)`, `Heartbeat (0x40)`
 - **Server frames:** `LoginAck (0x02)`, `SubAck (0x12)`, `KvBatch (0x20)`, `PathInfo (0x21)`, `BookSnap (0x22)`, `BookDelta (0x23)`, `Trade (0x24)`, `Status (0x30)`, `Heartbeat (0x40)`
 
+A session must log in before it can subscribe. Until a `Login` is accepted, every `Subscribe` gets a `SubAck` with a resolved count of 0 and the session receives no data or `Status` frames. A client may send `Subscribe` right behind `Login` without waiting for the `LoginAck`. A later `Login` on the same connection replaces the access rights: subscriptions the new login does not cover end, and a rejected one ends them all.
+
 ## Per-Key Filtering & Dirty-Bitset Conflation (`hw-gateway`)
 
 - Each `Subscribe` carries a `u128` `key_mask`, a `class_mask` (`CLASS_KV`, `CLASS_BOOK`, `CLASS_TRADE`), and `throttle_ms`.

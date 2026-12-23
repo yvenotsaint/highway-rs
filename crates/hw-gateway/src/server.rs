@@ -11,6 +11,7 @@ use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_lvc::{InstrumentRegistry, Lvc};
 use hw_ring::{BroadcastReader, BroadcastRing};
+use hw_types::InstrumentId;
 use log::{debug, info, warn};
 use mio::event::Event;
 use mio::net::{TcpListener, TcpStream};
@@ -186,11 +187,16 @@ impl GatewayServer {
             debug!("session={tok} was not polled: {e}");
         }
         for &inst in sess.subs.keys() {
-            if let Some(list) = self.sub_index.get_mut(table_index(inst)) {
-                list.retain(|t| *t != tok);
-            }
+            self.unindex(tok, inst);
         }
         debug!("client disconnected session={tok}");
+    }
+
+    /// Stop the fan-out of `inst` to the session behind `tok`.
+    pub(crate) fn unindex(&mut self, tok: usize, inst: InstrumentId) {
+        if let Some(list) = self.sub_index.get_mut(table_index(inst)) {
+            list.retain(|t| *t != tok);
+        }
     }
 }
 

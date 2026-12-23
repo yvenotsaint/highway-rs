@@ -89,6 +89,13 @@ impl Session {
         self.throttle_ms > 0 || self.pending_bytes() >= HIGH_WATERMARK_BYTES
     }
 
+    /// End the subscription of `inst` and forget what is waiting to be sent for it.
+    pub(crate) fn remove_sub(&mut self, inst: InstrumentId) {
+        self.subs.remove(&inst);
+        self.dirty.remove(&inst);
+        self.dirty_books.remove(&inst);
+    }
+
     /// Queue `mask` for the next conflated flush.
     #[inline]
     pub(crate) fn mark_dirty(&mut self, inst: InstrumentId, mask: u128) {
