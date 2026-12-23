@@ -1,6 +1,8 @@
 //! Starts and stops the parts of the hub.
 
+use std::fs::Metadata;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -87,12 +89,44 @@ impl Store {
     }
 }
 
+/// Create a ring in a new file and move it to its path in one step.
+///
+/// An adapter that outlived the previous `hw-core` still writes to the old file. Its local
+/// ids mean nothing to this process, so its records must not get here.
+fn create_ring(adapter: &AdapterRingConfig) -> Result<ShmSpscConsumer> {
+    // Replace what a symbolic link points to, not the link.
+    let path = std::fs::canonicalize(&adapter.shm_path).unwrap_or(adapter.shm_path.clone());
+    let mut new_path = path.clone().into_os_string();
+    new_path.push(".new");
+    let ring = ShmSpscConsumer::create(&new_path, adapter.capacity, adapter.source_id)?;
+    if let Ok(old) = std::fs::metadata(&path) {
+        keep_access(&old, Path::new(&new_path));
+    }
+    std::fs::rename(&new_path, &path)?;
+    Ok(ring)
+}
+
+/// Give a new ring file the group and mode of the old one, so that adapters running as
+/// another user can still open it.
+fn keep_access(old: &Metadata, new_path: &Path) {
+    #[cfg(unix)]
+    let group = {
+        use std::os::unix::fs::{chown, MetadataExt};
+        chown(new_path, None, Some(old.gid()))
+    };
+    #[cfg(not(unix))]
+    let group = std::io::Result::Ok(());
+    if let Err(e) = group.and_then(|()| std::fs::set_permissions(new_path, old.permissions())) {
+        warn!("cannot copy the permissions of the old ring: {e}");
+    }
+}
+
 /// Create the ring that an adapter process writes to.
 fn open_adapter(adapter: &AdapterRingConfig) -> Result<AdapterLink> {
     if let Some(parent) = adapter.shm_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let ring = ShmSpscConsumer::create(&adapter.shm_path, adapter.capacity, adapter.source_id)
+    let ring = create_ring(adapter)
         .with_context(|| format!("create SHM ring for adapter {}", adapter.name))?;
     info!(
         "SHM SPSC ring ready adapter={} shm={} cap={}",
@@ -544,5 +578,76 @@ mod tests {
         shutdown.store(true, Ordering::Relaxed);
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Two adapters keep running while the hub restarts. Both use local id 1.
+    #[test]
+    #[cfg(unix)]
+    fn an_adapter_from_before_a_restart_cannot_write_to_another_instrument() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hw-core-restart-{}", std::process::id()));
+        let config = format!(
+            "runtime = {{}}\n[node]\nname = 'n'\nsnapshot_dir = '{0}/snap'\ninstrument_capacity = 8\n\
+             [gateway]\ntcp = '127.0.0.1:0'\n\
+             [[adapters]]\nname = 'a'\nsource_id = 1\nshm_path = '{0}/a'\ncapacity = 64\n\
+             [[adapters]]\nname = 'b'\nsource_id = 2\nshm_path = '{0}/b'\ncapacity = 64\n",
+            dir.display()
+        );
+        let run_while = |action: &mut dyn FnMut()| {
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cfg = toml::from_str(&config).unwrap();
+            let stop = Arc::clone(&shutdown);
+            let hub = thread::spawn(move || run_core(cfg, stop, Some(tx)).unwrap());
+            rx.recv().unwrap();
+            action();
+            thread::sleep(Duration::from_millis(100));
+            shutdown.store(true, Ordering::Relaxed);
+            hub.join().unwrap();
+        };
+        let bid = |value| {
+            let class = InstrumentClass::Equity;
+            BusSlot::kv_update(SourceId::AstsEq, 1, class, 1, 1, 0, &[(0, value)])
+        };
+        let attach = |ring: &str, path: &str, value| {
+            let mut producer = hw_ring::ShmSpscProducer::open(dir.join(ring)).unwrap();
+            producer.register_adapter(now_ns());
+            let class = InstrumentClass::Equity;
+            let reg = BusSlot::path_reg(SourceId::AstsEq, 1, path, class, 1).unwrap();
+            assert!(producer.push(reg) && producer.push(bid(value)));
+            producer
+        };
+        let stored = || {
+            let (registry, lvc) = (InstrumentRegistry::new(8), Lvc::new(8));
+            load_snapshot(dir.join("snap"), &registry, &lvc).unwrap();
+            ["TEST.MAIN.A", "TEST.MAIN.B"].map(|path| {
+                let inst = registry.resolve(path)?;
+                lvc.read(inst)?.get_slot(0)
+            })
+        };
+
+        let mut old_b = None;
+        run_while(&mut || {
+            let _a = attach("a", "TEST.MAIN.A", 100);
+            thread::sleep(Duration::from_millis(50));
+            old_b = Some(attach("b", "TEST.MAIN.B", 200));
+        });
+        assert_eq!(stored(), [Some(100), Some(200)]);
+        let mut old_b = old_b.unwrap();
+        assert!(!old_b.ring_replaced());
+        let private = std::fs::Permissions::from_mode(0o640);
+        std::fs::set_permissions(dir.join("b"), private).unwrap();
+
+        run_while(&mut || {
+            assert!(old_b.push(bid(201)));
+            assert!(old_b.ring_replaced());
+        });
+        assert_eq!(stored(), [Some(100), Some(200)]);
+        let mode = std::fs::metadata(dir.join("b")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o640);
+
+        run_while(&mut || drop(attach("b", "TEST.MAIN.B", 202)));
+        assert_eq!(stored(), [Some(100), Some(202)]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

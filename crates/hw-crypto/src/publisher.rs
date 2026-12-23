@@ -96,6 +96,16 @@ impl CryptoShmPublisher {
         self.sink.heartbeat(now_ns());
     }
 
+    /// Whether `hw-core` has restarted. Start over with a new publisher then: this one's
+    /// records no longer arrive.
+    #[must_use]
+    pub fn hub_restarted(&self) -> bool {
+        match &self.sink {
+            Sink::Shm(p) => p.ring_replaced(),
+            Sink::Mem(_) => false,
+        }
+    }
+
     pub fn emit_status(&mut self, status: SourceStatus) {
         let slot = BusSlot::status(self.default_source, 0, status, 0, self.epoch, now_ns());
         let _ = self.sink.push(slot);

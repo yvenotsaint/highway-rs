@@ -126,6 +126,13 @@ impl Category {
     }
 }
 
+/// Why a session with `hw-core` ended.
+#[derive(PartialEq, Eq)]
+enum Ended {
+    Finished,
+    HubRestarted,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "hw-adapter-bybit", about = "Isolated Bybit v5 Highway market-data adapter")]
 struct Cli {
@@ -441,6 +448,13 @@ async fn fetch_secdef(
 async fn main() -> Result<()> {
     init_stderr_logger();
     let cli = Cli::parse();
+    while run(&cli).await? == Ended::HubRestarted {
+        info!("[bybit] hw-core restarted; starting over");
+    }
+    Ok(())
+}
+
+async fn run(cli: &Cli) -> Result<Ended> {
     let category = Category::parse(&cli.category)?;
     let net = Network::parse(&cli.network);
     let symbols: Vec<String> = cli
@@ -469,7 +483,7 @@ async fn main() -> Result<()> {
             }
         }
         mapper.pub_shm.heartbeat();
-        return Ok(());
+        return Ok(Ended::Finished);
     }
 
     let (ws_url, rest_base) = category.endpoints(net);
@@ -505,17 +519,19 @@ async fn main() -> Result<()> {
 
     let batch_limit = category.subscribe_batch_limit();
     let mut hb_tick = tokio::time::interval(Duration::from_millis(500));
-    loop {
+    let ended = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                shutdown.store(true, Ordering::Relaxed);
-                break;
+                break Ended::Finished;
             }
             _ = hb_tick.tick() => {
                 mapper.pub_shm.heartbeat();
+                if mapper.pub_shm.hub_restarted() {
+                    break Ended::HubRestarted;
+                }
             }
             ev = ev_rx.recv() => {
-                let Some(ev) = ev else { break };
+                let Some(ev) = ev else { break Ended::Finished };
                 match ev {
                     WsEvent::Connected => {
                         mapper.reset_all_books();
@@ -536,8 +552,10 @@ async fn main() -> Result<()> {
                 }
             }
         }
-    }
-    Ok(())
+    };
+    // ORDERING: a plain stop flag for the websocket task; no other data goes with it.
+    shutdown.store(true, Ordering::Relaxed);
+    Ok(ended)
 }
 
 #[cfg(test)]

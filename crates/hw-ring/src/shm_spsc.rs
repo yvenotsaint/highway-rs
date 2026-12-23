@@ -6,9 +6,9 @@
 //! - Cache line 2 (bytes 128..192): consumer cache line (`head`)
 //! - Bytes 192..: `capacity` contiguous 128-byte `BusSlot` records
 
-use std::fs::OpenOptions;
+use std::fs::{Metadata, OpenOptions};
 use std::num::TryFromIntError;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use hw_types::BusSlot;
@@ -300,7 +300,24 @@ impl ShmSpscConsumer {
 // INVARIANT: `view` points into `_mapping`, which lives as long as this struct.
 pub struct ShmSpscProducer {
     view: RingView,
+    path: PathBuf,
+    file_id: Option<FileId>,
     _mapping: MmapRaw,
+}
+
+/// Tells files apart, also after another file took over the path.
+type FileId = (u64, u64);
+
+/// `None` on systems where the standard library offers no such id.
+#[cfg(unix)]
+fn file_id(metadata: &Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &Metadata) -> Option<FileId> {
+    None
 }
 
 impl ShmSpscProducer {
@@ -311,8 +328,10 @@ impl ShmSpscProducer {
     /// `Io` if the file cannot be opened or mapped, `BadMagic` if it is not a ring, and
     /// `Truncated` if it is shorter than its header says or its capacity is invalid.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RingError> {
+        let path = path.as_ref();
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let len = usize::try_from(file.metadata()?.len())
+        let metadata = file.metadata()?;
+        let len = usize::try_from(metadata.len())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::FileTooLarge))?;
         if len < HEADER_SIZE {
             return Err(RingError::Truncated);
@@ -327,8 +346,21 @@ impl ShmSpscProducer {
         let view = unsafe { RingView::new(mapping.as_mut_ptr(), capacity) };
         Ok(Self {
             view,
+            path: path.to_path_buf(),
+            file_id: file_id(&metadata),
             _mapping: mapping,
         })
+    }
+
+    /// Whether `hw-core` has restarted and made a new ring at this path. It then no longer
+    /// reads this ring. Open the path again, register every instrument again and send all
+    /// current values and books.
+    ///
+    /// This asks the file system, so call it with the heartbeat, not for every record.
+    /// Always `false` on systems other than Unix.
+    #[must_use]
+    pub fn ring_replaced(&self) -> bool {
+        std::fs::metadata(&self.path).is_ok_and(|now| file_id(&now) != self.file_id)
     }
 
     /// Announce adapter startup (bumps epoch, records PID and initial heartbeat).
@@ -410,6 +442,30 @@ mod tests {
         }
         assert!(consumer.pop().is_none());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "Miri cannot map files")]
+    fn a_producer_notices_a_new_ring_at_its_path() {
+        let path = std::env::temp_dir().join(format!("hw-replaced-{}.ring", std::process::id()));
+        let new_path = path.with_extension("new");
+        let mut old = ShmSpscConsumer::create(&path, 8, 1).unwrap();
+        let mut producer = ShmSpscProducer::open(&path).unwrap();
+        assert!(!producer.ring_replaced());
+
+        let mut new = ShmSpscConsumer::create(&new_path, 8, 1).unwrap();
+        assert!(!producer.ring_replaced());
+        std::fs::rename(&new_path, &path).unwrap();
+        assert!(producer.ring_replaced());
+        assert!(producer.push(BusSlot::default()));
+        assert!(new.pop().is_none());
+        assert!(old.pop().is_some());
+        assert!(!ShmSpscProducer::open(&path).unwrap().ring_replaced());
+
+        // No ring at all: there is nothing to attach to yet.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!producer.ring_replaced());
     }
 
     fn header(magic: u64, capacity: u64) -> StaticHeader {

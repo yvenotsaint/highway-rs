@@ -208,6 +208,25 @@ impl<S: ContribStore> ContribPublisher<S> {
         self.ring.heartbeat(now_ns());
     }
 
+    /// Whether `hw-core` has restarted. Call [`reattach`](Self::reattach) then.
+    #[must_use]
+    pub fn hub_restarted(&self) -> bool {
+        self.ring.ring_replaced()
+    }
+
+    /// Switch to the ring of a restarted `hw-core` and send every stored value again.
+    ///
+    /// # Errors
+    ///
+    /// If the store cannot be read or the ring is full.
+    pub fn reattach(&mut self, ring: ShmSpscProducer) -> Result<usize, ContribError> {
+        ring.register_adapter(now_ns());
+        self.ring = ring;
+        self.path_to_local.clear();
+        self.next_local_id = 1;
+        self.replay_all()
+    }
+
     pub fn store(&self) -> &S {
         &self.store
     }
@@ -363,5 +382,45 @@ mod tests {
         assert_eq!(kv.values[1], 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_restarted_hub_gets_every_value_again() {
+        let dir = std::env::temp_dir().join(format!("hw-contrib-restart-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, new_path) = (dir.join("ring"), dir.join("ring.new"));
+        let _old = ShmSpscConsumer::create(&path, 32, SourceId::Contrib.as_u16()).unwrap();
+        let store = FileContribStore::open(dir.join("contrib.json")).unwrap();
+        let mut publisher = ContribPublisher::new(store, ShmSpscProducer::open(&path).unwrap());
+        let contribute = |publisher: &mut ContribPublisher<_>, name: &str, value| {
+            let pairs = vec![(KEY_CONTRIB_VALUE, value)];
+            publisher.contribute(name, InstrumentClass::Curve, "t", pairs).unwrap();
+        };
+        contribute(&mut publisher, "ACME.CURVE.A", 1);
+        assert!(!publisher.hub_restarted());
+
+        let mut ring = ShmSpscConsumer::create(&new_path, 32, SourceId::Contrib.as_u16()).unwrap();
+        fs::rename(&new_path, &path).unwrap();
+        // Sent before the restart is noticed, so only the store has it.
+        contribute(&mut publisher, "ACME.CURVE.B", 2);
+        assert!(publisher.hub_restarted());
+        assert_eq!(publisher.reattach(ShmSpscProducer::open(&path).unwrap()).unwrap(), 2);
+        assert!(!publisher.hub_restarted());
+
+        let mut paths = Vec::new();
+        let mut values = Vec::new();
+        while let Some(slot) = ring.pop() {
+            if let Some(reg) = slot.as_path_reg() {
+                paths.push(reg.path_str().unwrap().to_owned());
+            } else if let Some(kv) = slot.as_kv_update() {
+                values.push(kv.values[0]);
+            }
+        }
+        paths.sort();
+        values.sort();
+        assert_eq!(paths, ["ACME.CURVE.A", "ACME.CURVE.B"]);
+        assert_eq!(values, [1, 2]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

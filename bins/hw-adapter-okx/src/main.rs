@@ -93,6 +93,13 @@ impl InstType {
     }
 }
 
+/// Why a session with `hw-core` ended.
+#[derive(PartialEq, Eq)]
+enum Ended {
+    Finished,
+    HubRestarted,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "hw-adapter-okx", about = "Isolated OKX v5 Highway market-data adapter")]
 struct Cli {
@@ -573,6 +580,41 @@ async fn fetch_secdef(
 async fn main() -> Result<()> {
     init_stderr_logger();
     let cli = Cli::parse();
+    while run(&cli).await? == Ended::HubRestarted {
+        info!("[okx] hw-core restarted; starting over");
+    }
+    Ok(())
+}
+
+fn subscription_args(inst_type: InstType, symbols: &[String]) -> Vec<Value> {
+    let mut args = Vec::new();
+    let mut families = std::collections::BTreeSet::new();
+    for sym in symbols {
+        args.push(json!({"channel": "books", "instId": sym}));
+        args.push(json!({"channel": "trades", "instId": sym}));
+        if inst_type != InstType::Spot {
+            args.push(json!({"channel": "mark-price", "instId": sym}));
+            args.push(json!({"channel": "open-interest", "instId": sym}));
+        }
+        if inst_type == InstType::Swap {
+            args.push(json!({"channel": "funding-rate", "instId": sym}));
+        }
+        let parts: Vec<&str> = sym.split('-').collect();
+        if parts.len() >= 2 {
+            let fam = format!("{}-{}", parts[0], parts[1]);
+            families.insert(fam);
+        }
+    }
+    for fam in &families {
+        args.push(json!({"channel": "index-tickers", "instId": fam}));
+        if inst_type == InstType::Option {
+            args.push(json!({"channel": "opt-summary", "instFamily": fam}));
+        }
+    }
+    args
+}
+
+async fn run(cli: &Cli) -> Result<Ended> {
     let inst_type = InstType::parse(&cli.inst_type)?;
     let net = Network::parse(&cli.network);
     let symbols: Vec<String> = cli
@@ -601,7 +643,7 @@ async fn main() -> Result<()> {
             }
         }
         mapper.pub_shm.heartbeat();
-        return Ok(());
+        return Ok(Ended::Finished);
     }
 
     let client = build_rest_client(10)?;
@@ -613,30 +655,7 @@ async fn main() -> Result<()> {
         symbols.len()
     );
 
-    let mut args = Vec::new();
-    let mut families = std::collections::BTreeSet::new();
-    for sym in &symbols {
-        args.push(json!({"channel": "books", "instId": sym}));
-        args.push(json!({"channel": "trades", "instId": sym}));
-        if inst_type != InstType::Spot {
-            args.push(json!({"channel": "mark-price", "instId": sym}));
-            args.push(json!({"channel": "open-interest", "instId": sym}));
-        }
-        if inst_type == InstType::Swap {
-            args.push(json!({"channel": "funding-rate", "instId": sym}));
-        }
-        let parts: Vec<&str> = sym.split('-').collect();
-        if parts.len() >= 2 {
-            let fam = format!("{}-{}", parts[0], parts[1]);
-            families.insert(fam);
-        }
-    }
-    for fam in &families {
-        args.push(json!({"channel": "index-tickers", "instId": fam}));
-        if inst_type == InstType::Option {
-            args.push(json!({"channel": "opt-summary", "instFamily": fam}));
-        }
-    }
+    let args = subscription_args(inst_type, &symbols);
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -652,17 +671,19 @@ async fn main() -> Result<()> {
     });
 
     let mut hb_tick = tokio::time::interval(Duration::from_millis(500));
-    loop {
+    let ended = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                shutdown.store(true, Ordering::Relaxed);
-                break;
+                break Ended::Finished;
             }
             _ = hb_tick.tick() => {
                 mapper.pub_shm.heartbeat();
+                if mapper.pub_shm.hub_restarted() {
+                    break Ended::HubRestarted;
+                }
             }
             ev = ev_rx.recv() => {
-                let Some(ev) = ev else { break };
+                let Some(ev) = ev else { break Ended::Finished };
                 match ev {
                     WsEvent::Connected => {
                         mapper.reset_all_books();
@@ -689,8 +710,10 @@ async fn main() -> Result<()> {
                 }
             }
         }
-    }
-    Ok(())
+    };
+    // ORDERING: a plain stop flag for the websocket task; no other data goes with it.
+    shutdown.store(true, Ordering::Relaxed);
+    Ok(ended)
 }
 
 #[cfg(test)]
