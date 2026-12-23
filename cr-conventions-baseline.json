@@ -5,9 +5,9 @@
     "CR-019_commented_code": 0,
     "CR-063_invariant": 1,
     "CR-075_cancel_safe": 12,
-    "CR-077_ordering": 13
+    "CR-077_ordering": 11
   },
   "schema_version": 1,
-  "total": 26,
-  "updated_utc": "2026-12-23T08:59:05Z"
+  "total": 24,
+  "updated_utc": "2026-12-23T10:16:50Z"
 }

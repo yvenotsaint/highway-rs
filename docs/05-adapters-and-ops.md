@@ -6,7 +6,7 @@ See `bins/hw-adapter-sim/src/main.rs` for a complete zero-`tokio` reference impl
 
 1. Declare an `[[adapters]]` ring entry in `hw-core`'s TOML config (pick any custom `source_id` in `100..=65535`).
 2. Attach with `ShmSpscProducer::open(&shm_path)` and call `register_adapter(now_ns())`.
-3. Emit `BusSlot::path_reg(...)` for each instrument using an adapter-local ID (`hw-core` remaps it to a canonical global `InstrumentId` in O(1)).
+3. Emit `BusSlot::path_reg(...)` for each instrument using an adapter-local ID (`hw-core` remaps it to a canonical global `InstrumentId` in O(1)). IDs start at 1 and must be below 16,777,216. If a path is refused, `hw-core` logs a warning and ignores the records with that ID.
 4. Push `BusSlot::kv_update`, `BusSlot::book_delta`, or `BusSlot::trade` records and call `prod.heartbeat(now_ns())` at least once per second.
 
 ## Using `hw-fast` for FIX/FAST 1.1 Feeds

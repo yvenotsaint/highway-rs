@@ -1,0 +1,142 @@
+//! The TOML configuration file.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use hw_gateway::RbacConfig;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CoreConfig {
+    pub(crate) node: NodeConfig,
+    pub(crate) runtime: RuntimeConfig,
+    pub(crate) gateway: GatewaySection,
+    #[serde(default)]
+    pub(crate) adapters: Vec<AdapterRingConfig>,
+    #[serde(default)]
+    pub(crate) rbac: RbacConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct NodeConfig {
+    pub(crate) name: String,
+    #[serde(default = "default_instrument_capacity")]
+    pub(crate) instrument_capacity: usize,
+    #[serde(default = "default_broadcast_capacity")]
+    pub(crate) broadcast_capacity: usize,
+    /// Order book depth per instrument (1..=50, default 20; configurable on restart).
+    #[serde(default = "default_book_depth")]
+    pub(crate) book_depth: usize,
+    /// Maximum concurrent instruments with active L2 order books (default 16384).
+    #[serde(default = "default_max_books")]
+    pub(crate) max_books: usize,
+    pub(crate) snapshot_dir: PathBuf,
+    #[serde(default = "default_snapshot_interval_s")]
+    pub(crate) snapshot_interval_s: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RuntimeConfig {
+    #[serde(default = "default_profile")]
+    pub(crate) profile: String,
+    #[serde(default = "default_idle_strategy")]
+    pub(crate) idle_strategy: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct GatewaySection {
+    pub(crate) tcp: SocketAddr,
+    #[serde(default = "default_max_sessions")]
+    pub(crate) max_sessions: usize,
+    #[serde(default = "default_heartbeat_ms")]
+    pub(crate) heartbeat_ms: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct AdapterRingConfig {
+    pub(crate) name: String,
+    pub(crate) source_id: u16,
+    pub(crate) shm_path: PathBuf,
+    #[serde(default = "default_spsc_capacity")]
+    pub(crate) capacity: usize,
+}
+
+fn default_instrument_capacity() -> usize {
+    262_144
+}
+
+fn default_broadcast_capacity() -> usize {
+    65_536
+}
+
+fn default_book_depth() -> usize {
+    hw_lvc::DEFAULT_BOOK_DEPTH
+}
+
+fn default_max_books() -> usize {
+    16_384
+}
+
+fn default_snapshot_interval_s() -> u64 {
+    60
+}
+
+fn default_profile() -> String {
+    "vm".into()
+}
+
+fn default_idle_strategy() -> String {
+    "spin_then_yield".into()
+}
+
+fn default_max_sessions() -> usize {
+    1200
+}
+
+fn default_heartbeat_ms() -> u32 {
+    1000
+}
+
+fn default_spsc_capacity() -> usize {
+    65_536
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_example_files_are_valid() {
+        for text in [
+            include_str!("../../../deploy/highway.example.toml"),
+            include_str!("../../../deploy/highway.baremetal.toml"),
+        ] {
+            let cfg: CoreConfig = toml::from_str(text).unwrap();
+            assert!(!cfg.adapters.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_few_settings_are_required() {
+        let text =
+            "runtime = {}\n[node]\nname = 'n'\nsnapshot_dir = 'd'\n[gateway]\ntcp = '127.0.0.1:1'";
+        let cfg: CoreConfig = toml::from_str(text).unwrap();
+        assert_eq!(cfg.node.instrument_capacity, 262_144);
+        assert_eq!(cfg.node.broadcast_capacity, 65_536);
+        assert_eq!((cfg.node.book_depth, cfg.node.max_books), (20, 16_384));
+        assert_eq!(cfg.node.snapshot_interval_s, 60);
+        assert_eq!(cfg.runtime.idle_strategy, "spin_then_yield");
+        assert_eq!(
+            (cfg.gateway.max_sessions, cfg.gateway.heartbeat_ms),
+            (1200, 1000)
+        );
+        assert!(cfg.adapters.is_empty());
+
+        for bad in [
+            text.replace("127.0.0.1:1", "nowhere"),
+            text.replace("name = 'n'", ""),
+        ] {
+            assert!(toml::from_str::<CoreConfig>(&bad).is_err());
+        }
+    }
+}
