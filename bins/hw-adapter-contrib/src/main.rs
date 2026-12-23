@@ -11,7 +11,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -48,7 +48,7 @@ fn default_author() -> String {
     "api".into()
 }
 
-fn run_server<S: ContribStore>(mut publisher: ContribPublisher<S>, bind: &str) -> Result<()> {
+fn run_server<S: ContribStore>(mut publisher: ContribPublisher<S>, shm_path: &Path, bind: &str) -> Result<()> {
     let replayed = publisher.replay_all()?;
     eprintln!("[hw-adapter-contrib] replayed {replayed} latest contrib records into SHM");
 
@@ -60,6 +60,10 @@ fn run_server<S: ContribStore>(mut publisher: ContribPublisher<S>, bind: &str) -
     loop {
         if last_hb.elapsed() >= Duration::from_millis(500) {
             publisher.heartbeat();
+            if publisher.hub_restarted() {
+                let count = publisher.reattach(open_ring(shm_path)?)?;
+                eprintln!("[hw-adapter-contrib] hw-core restarted; sent {count} records again");
+            }
             last_hb = Instant::now();
         }
         match listener.accept() {
@@ -160,16 +164,19 @@ fn handle_http<S: ContribStore>(req: &str, publisher: &mut ContribPublisher<S>) 
     }
 }
 
+fn open_ring(path: &Path) -> Result<ShmSpscProducer> {
+    ShmSpscProducer::open(path).with_context(|| format!("open SHM ring {}", path.display()))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let ring = ShmSpscProducer::open(&cli.shm_path)
-        .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
+    let ring = open_ring(&cli.shm_path)?;
 
     if let Some(ref url) = cli.redis_url {
         let store = RedisContribStore::connect(url)?;
-        run_server(ContribPublisher::new(store, ring), &cli.http_bind)
+        run_server(ContribPublisher::new(store, ring), &cli.shm_path, &cli.http_bind)
     } else {
         let store = FileContribStore::open(&cli.file_store)?;
-        run_server(ContribPublisher::new(store, ring), &cli.http_bind)
+        run_server(ContribPublisher::new(store, ring), &cli.shm_path, &cli.http_bind)
     }
 }

@@ -93,8 +93,14 @@ impl Rng {
 
 fn push_with_retry(prod: &mut ShmSpscProducer, mut slot: BusSlot, source_id: u16) {
     slot.hdr.source = source_id;
+    let mut spins: u16 = 0;
     while !prod.push(slot) {
         std::hint::spin_loop();
+        spins = spins.wrapping_add(1);
+        // Nobody will empty a ring that was replaced. The main loop attaches to the new one.
+        if spins == 0 && prod.ring_replaced() {
+            return;
+        }
     }
 }
 
@@ -212,6 +218,14 @@ fn publish_book_snapshot(
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    loop {
+        run_until_hub_restarts(&cli)?;
+        eprintln!("[hw-adapter-sim] hw-core restarted; starting over");
+    }
+}
+
+/// Register the instruments and publish ticks until `hw-core` makes a new ring.
+fn run_until_hub_restarts(cli: &Cli) -> Result<()> {
     let depth = cli.depth.clamp(1, 20);
     let mut instruments = build_instruments(&cli.symbols);
     anyhow::ensure!(!instruments.is_empty(), "at least one symbol is required");
@@ -335,6 +349,9 @@ fn main() -> Result<()> {
 
         if last_hb.elapsed() >= Duration::from_millis(500) {
             prod.heartbeat(now_ns());
+            if prod.ring_replaced() {
+                return Ok(());
+            }
             last_hb = Instant::now();
         }
 

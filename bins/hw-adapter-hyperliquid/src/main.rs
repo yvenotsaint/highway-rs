@@ -41,6 +41,13 @@ use tokio::sync::mpsc;
 
 const RATE_SCALE: u8 = 8;
 
+/// Why a session with `hw-core` ended.
+#[derive(PartialEq, Eq)]
+enum Ended {
+    Finished,
+    HubRestarted,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "hw-adapter-hyperliquid", about = "Isolated Hyperliquid (HL) Highway market-data adapter")]
 struct Cli {
@@ -312,6 +319,13 @@ async fn fetch_secdef(
 async fn main() -> Result<()> {
     init_stderr_logger();
     let cli = Cli::parse();
+    while run(&cli).await? == Ended::HubRestarted {
+        info!("[hyperliquid] hw-core restarted; starting over");
+    }
+    Ok(())
+}
+
+async fn run(cli: &Cli) -> Result<Ended> {
     let net = Network::parse(&cli.network);
     let coins: Vec<String> = cli
         .coins
@@ -339,7 +353,7 @@ async fn main() -> Result<()> {
             }
         }
         mapper.pub_shm.heartbeat();
-        return Ok(());
+        return Ok(Ended::Finished);
     }
 
     let (ws_url, rest_base) = endpoints(net);
@@ -362,17 +376,19 @@ async fn main() -> Result<()> {
     });
 
     let mut hb_tick = tokio::time::interval(Duration::from_millis(500));
-    loop {
+    let ended = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                shutdown.store(true, Ordering::Relaxed);
-                break;
+                break Ended::Finished;
             }
             _ = hb_tick.tick() => {
                 mapper.pub_shm.heartbeat();
+                if mapper.pub_shm.hub_restarted() {
+                    break Ended::HubRestarted;
+                }
             }
             ev = ev_rx.recv() => {
-                let Some(ev) = ev else { break };
+                let Some(ev) = ev else { break Ended::Finished };
                 match ev {
                     WsEvent::Connected => {
                         mapper.pub_shm.emit_status(SourceStatus::ResyncBegin);
@@ -397,8 +413,10 @@ async fn main() -> Result<()> {
                 }
             }
         }
-    }
-    Ok(())
+    };
+    // ORDERING: a plain stop flag for the websocket task; no other data goes with it.
+    shutdown.store(true, Ordering::Relaxed);
+    Ok(ended)
 }
 
 #[cfg(test)]

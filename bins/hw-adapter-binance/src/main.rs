@@ -122,6 +122,13 @@ impl Product {
     }
 }
 
+/// Why a session with `hw-core` ended.
+#[derive(PartialEq, Eq)]
+enum Ended {
+    Finished,
+    HubRestarted,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "hw-adapter-binance", about = "Isolated Binance Highway market-data adapter")]
 struct Cli {
@@ -510,6 +517,30 @@ async fn fetch_depth_snapshot(
 async fn main() -> Result<()> {
     init_stderr_logger();
     let cli = Cli::parse();
+    while run(&cli).await? == Ended::HubRestarted {
+        info!("[binance] hw-core restarted; starting over");
+    }
+    Ok(())
+}
+
+async fn publish_depth_snapshots(
+    client: &reqwest::Client,
+    rest_base: &str,
+    depth_path: &str,
+    symbols: &[String],
+    mapper: &mut BinanceMapper,
+) {
+    for sym in symbols {
+        match fetch_depth_snapshot(client, rest_base, depth_path, sym).await {
+            Ok((last_id, bids, asks)) => {
+                mapper.on_rest_snapshot(sym, last_id, &bids, &asks);
+            }
+            Err(e) => warn!("[binance] snapshot {sym} failed: {e}"),
+        }
+    }
+}
+
+async fn run(cli: &Cli) -> Result<Ended> {
     let product = Product::parse(&cli.product)?;
     let net = Network::parse(&cli.network);
     let symbols: Vec<String> = cli
@@ -538,7 +569,7 @@ async fn main() -> Result<()> {
             }
         }
         mapper.pub_shm.heartbeat();
-        return Ok(());
+        return Ok(Ended::Finished);
     }
 
     let (ws_base, rest_base, info_path, depth_path) = product.endpoints(net);
@@ -577,29 +608,24 @@ async fn main() -> Result<()> {
     });
 
     let mut hb_tick = tokio::time::interval(Duration::from_millis(500));
-    loop {
+    let ended = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                shutdown.store(true, Ordering::Relaxed);
-                break;
+                break Ended::Finished;
             }
             _ = hb_tick.tick() => {
                 mapper.pub_shm.heartbeat();
+                if mapper.pub_shm.hub_restarted() {
+                    break Ended::HubRestarted;
+                }
             }
             ev = ev_rx.recv() => {
-                let Some(ev) = ev else { break };
+                let Some(ev) = ev else { break Ended::Finished };
                 match ev {
                     WsEvent::Connected => {
                         mapper.reset_all_books();
                         mapper.pub_shm.emit_status(SourceStatus::ResyncBegin);
-                        for sym in &symbols {
-                            match fetch_depth_snapshot(&client, rest_base, depth_path, sym).await {
-                                Ok((last_id, bids, asks)) => {
-                                    mapper.on_rest_snapshot(sym, last_id, &bids, &asks);
-                                }
-                                Err(e) => warn!("[binance] snapshot {sym} failed: {e}"),
-                            }
-                        }
+                        publish_depth_snapshots(&client, rest_base, depth_path, &symbols, &mut mapper).await;
                         mapper.pub_shm.emit_status(SourceStatus::ResyncEnd);
                         mapper.pub_shm.emit_status(SourceStatus::Online);
                     }
@@ -621,8 +647,10 @@ async fn main() -> Result<()> {
                 }
             }
         }
-    }
-    Ok(())
+    };
+    // ORDERING: a plain stop flag for the websocket task; no other data goes with it.
+    shutdown.store(true, Ordering::Relaxed);
+    Ok(ended)
 }
 
 #[cfg(test)]
