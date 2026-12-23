@@ -10,11 +10,13 @@ use hw_types::{
     flags, BookLevelOp, BusSlot, InstrumentClass, KeyId, SourceId, SourceStatus,
     MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT, MAX_SLOTS,
 };
+use log::warn;
 
 use crate::now_ns;
 
 enum Sink {
-    Shm(ShmSpscProducer),
+    /// The flag says that the last record did not fit.
+    Shm(ShmSpscProducer, bool),
     Mem(Vec<BusSlot>),
 }
 
@@ -22,7 +24,14 @@ impl Sink {
     #[inline]
     fn push(&mut self, slot: BusSlot) -> bool {
         match self {
-            Sink::Shm(p) => p.push(slot),
+            Sink::Shm(ring, full) => {
+                let pushed = ring.push(slot);
+                if !pushed && !*full {
+                    warn!("the ring to hw-core is full; records are lost");
+                }
+                *full = !pushed;
+                pushed
+            }
             Sink::Mem(v) => {
                 v.push(slot);
                 true
@@ -32,7 +41,7 @@ impl Sink {
 
     #[inline]
     fn heartbeat(&self, ts_ns: u64) {
-        if let Sink::Shm(p) = self {
+        if let Sink::Shm(p, _) = self {
             p.heartbeat(ts_ns);
         }
     }
@@ -47,6 +56,74 @@ pub struct InstMeta {
     pub px_decimals: u8,
     pub qty_decimals: u8,
     last: [Option<i64>; MAX_SLOTS],
+    /// Whether `hw-core` got the path of `local_id`. Without it, it would take the id for
+    /// another instrument, so nothing else may be sent before.
+    registered: bool,
+    /// Bit `k` is set while `hw-core` still needs `last[k]`, because the ring was full.
+    unsent: u128,
+}
+
+/// The bit of `key` in [`InstMeta::unsent`].
+fn key_bit(key: KeyId) -> u128 {
+    1u128.checked_shl(u32::from(key)).unwrap_or(0)
+}
+
+impl InstMeta {
+    /// Send what did not fit earlier. Returns whether records may be sent now.
+    #[inline]
+    fn prepare(&mut self, sink: &mut Sink) -> bool {
+        if self.registered && self.unsent == 0 {
+            return true;
+        }
+        self.catch_up(sink)
+    }
+
+    #[cold]
+    fn catch_up(&mut self, sink: &mut Sink) -> bool {
+        let ts = now_ns();
+        if !self.registered {
+            let reg = BusSlot::path_reg(self.source, self.local_id, &self.path, self.class, ts);
+            self.registered = reg.is_some_and(|reg| sink.push(reg));
+        }
+        if self.registered && self.unsent != 0 {
+            let values: Vec<_> = (0..)
+                .zip(&self.last)
+                .filter(|(key, _)| self.unsent & key_bit(*key) != 0)
+                .filter_map(|(key, value)| Some((key, (*value)?)))
+                .collect();
+            self.unsent = 0;
+            self.send_values(sink, ts, &values);
+        }
+        self.registered
+    }
+
+    fn send_values(&mut self, sink: &mut Sink, ts_venue: u64, values: &[(KeyId, i64)]) {
+        let ts_recv = now_ns();
+        let mut chunks = values.chunks(MAX_KV_PAIRS_PER_SLOT).peekable();
+        while let Some(chunk) = chunks.next() {
+            let pushed = sink.push(BusSlot::kv_update(
+                self.source,
+                self.local_id,
+                self.class,
+                ts_venue,
+                ts_recv,
+                last_flag(chunks.peek().is_none()),
+                chunk,
+            ));
+            if !pushed {
+                self.unsent |= chunk.iter().fold(0, |bits, (key, _)| bits | key_bit(*key));
+            }
+        }
+    }
+}
+
+/// Flags of a record that may be the last one of its update.
+fn last_flag(is_last: bool) -> u8 {
+    if is_last {
+        flags::LAST_IN_TXN
+    } else {
+        0
+    }
 }
 
 /// Manages instrument registration, per-key diffing, and chunked `BusSlot` emission.
@@ -63,7 +140,7 @@ impl CryptoShmPublisher {
     pub fn from_shm(ring: ShmSpscProducer, default_source: SourceId) -> Self {
         let epoch = ring.register_adapter(now_ns());
         Self {
-            sink: Sink::Shm(ring),
+            sink: Sink::Shm(ring, false),
             default_source,
             epoch,
             next_local_id: 1,
@@ -87,7 +164,7 @@ impl CryptoShmPublisher {
     pub fn take_mem_slots(&mut self) -> Vec<BusSlot> {
         match &mut self.sink {
             Sink::Mem(v) => std::mem::take(v),
-            Sink::Shm(_) => Vec::new(),
+            Sink::Shm(..) => Vec::new(),
         }
     }
 
@@ -101,14 +178,15 @@ impl CryptoShmPublisher {
     #[must_use]
     pub fn hub_restarted(&self) -> bool {
         match &self.sink {
-            Sink::Shm(p) => p.ring_replaced(),
+            Sink::Shm(p, _) => p.ring_replaced(),
             Sink::Mem(_) => false,
         }
     }
 
     pub fn emit_status(&mut self, status: SourceStatus) {
         let slot = BusSlot::status(self.default_source, 0, status, 0, self.epoch, now_ns());
-        let _ = self.sink.push(slot);
+        // The next status replaces a lost one.
+        self.sink.push(slot);
     }
 
     pub fn meta(&self, local_id: u32) -> Option<&InstMeta> {
@@ -136,10 +214,10 @@ impl CryptoShmPublisher {
             return existing;
         }
         let local_id = self.next_local_id;
-        self.next_local_id += 1;
+        self.next_local_id = local_id.saturating_add(1);
         let ts = now_ns();
-        if let Some(reg) = BusSlot::path_reg(source, local_id, path, class, ts) {
-            let _ = self.sink.push(reg);
+        if BusSlot::path_reg(source, local_id, path, class, ts).is_none() {
+            warn!("the path {path:?} is empty or too long; nothing is sent for it");
         }
         self.by_path.insert(path.to_string(), local_id);
         self.by_local_id.insert(
@@ -152,48 +230,48 @@ impl CryptoShmPublisher {
                 px_decimals,
                 qty_decimals,
                 last: [None; MAX_SLOTS],
+                registered: false,
+                unsent: 0,
             },
         );
 
-        let mut init_pairs = Vec::with_capacity(2 + ref_pairs.len());
-        init_pairs.push((KEY_DECIMALS, px_decimals as i64));
-        init_pairs.push((KEY_QTY_DECIMALS, qty_decimals as i64));
+        let mut init_pairs = vec![
+            (KEY_DECIMALS, i64::from(px_decimals)),
+            (KEY_QTY_DECIMALS, i64::from(qty_decimals)),
+        ];
         init_pairs.extend_from_slice(ref_pairs);
         self.emit_kv_diffed(local_id, ts, &init_pairs);
         local_id
     }
 
     /// Emit only changed `(KeyId, i64)` pairs, chunked into 128 B `KvUpdate` slots.
-    pub fn emit_kv_diffed(&mut self, local_id: u32, ts_venue: u64, pairs: &[(KeyId, i64)]) -> usize {
+    /// Returns how many changed. Values that find the ring full are sent again with the next
+    /// record of the instrument.
+    pub fn emit_kv_diffed(
+        &mut self,
+        local_id: u32,
+        ts_venue: u64,
+        pairs: &[(KeyId, i64)],
+    ) -> usize {
         let Some(meta) = self.by_local_id.get_mut(&local_id) else {
             return 0;
         };
+        let ready = meta.prepare(&mut self.sink);
         let mut changed = Vec::with_capacity(pairs.len());
-        for &(k, v) in pairs {
-            let idx = k as usize;
-            if idx < MAX_SLOTS && meta.last[idx] != Some(v) {
-                meta.last[idx] = Some(v);
-                changed.push((k, v));
+        for &(key, value) in pairs {
+            if let Some(last) = meta.last.get_mut(usize::from(key)) {
+                if *last != Some(value) {
+                    *last = Some(value);
+                    changed.push((key, value));
+                }
             }
         }
-        if changed.is_empty() {
-            return 0;
-        }
-        let ts_recv = now_ns();
-        let (source, class) = (meta.source, meta.class);
-        let chunks = changed.chunks(MAX_KV_PAIRS_PER_SLOT);
-        let total = chunks.len();
-        for (i, chunk) in chunks.enumerate() {
-            let slot_flags = if i + 1 == total { flags::LAST_IN_TXN } else { 0 };
-            let _ = self.sink.push(BusSlot::kv_update(
-                source,
-                local_id,
-                class,
-                ts_venue,
-                ts_recv,
-                slot_flags,
-                chunk,
-            ));
+        if ready {
+            meta.send_values(&mut self.sink, ts_venue, &changed);
+        } else {
+            meta.unsent |= changed
+                .iter()
+                .fold(0, |bits, (key, _)| bits | key_bit(*key));
         }
         changed.len()
     }
@@ -209,23 +287,23 @@ impl CryptoShmPublisher {
         if ops.is_empty() {
             return;
         }
-        let Some(meta) = self.by_local_id.get(&local_id) else {
+        let Some(meta) = self.by_local_id.get_mut(&local_id) else {
             return;
         };
-        let (source, px_dec, qty_dec) = (meta.source, meta.px_decimals, meta.qty_decimals);
+        if !meta.prepare(&mut self.sink) {
+            return;
+        }
         let ts_recv = now_ns();
-        let chunks = ops.chunks(MAX_BOOK_OPS_PER_SLOT);
-        let total = chunks.len();
-        for (i, chunk) in chunks.enumerate() {
-            let slot_flags = if i + 1 == total { flags::LAST_IN_TXN } else { 0 };
-            let _ = self.sink.push(BusSlot::book_delta_scaled(
-                source,
+        let mut chunks = ops.chunks(MAX_BOOK_OPS_PER_SLOT).peekable();
+        while let Some(chunk) = chunks.next() {
+            self.sink.push(BusSlot::book_delta_scaled(
+                meta.source,
                 local_id,
                 ts_venue,
                 ts_recv,
-                slot_flags,
-                px_dec,
-                qty_dec,
+                last_flag(chunks.peek().is_none()),
+                meta.px_decimals,
+                meta.qty_decimals,
                 rpt_seq,
                 chunk,
             ));
@@ -242,10 +320,13 @@ impl CryptoShmPublisher {
         trade_id: u64,
         aggressor_side: u8,
     ) {
-        let Some(meta) = self.by_local_id.get(&local_id) else {
+        let Some(meta) = self.by_local_id.get_mut(&local_id) else {
             return;
         };
-        let slot = BusSlot::trade_scaled(
+        if !meta.prepare(&mut self.sink) {
+            return;
+        }
+        self.sink.push(BusSlot::trade_scaled(
             meta.source,
             local_id,
             ts_venue,
@@ -256,7 +337,101 @@ impl CryptoShmPublisher {
             aggressor_side,
             meta.px_decimals,
             meta.qty_decimals,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use hw_ring::ShmSpscConsumer;
+    use hw_types::RecordKind;
+
+    const SOURCE: SourceId = SourceId::OkxSpot;
+
+    /// A publisher on a ring with room for 4 records.
+    fn small_ring(name: &str) -> (CryptoShmPublisher, ShmSpscConsumer) {
+        let path = std::env::temp_dir().join(format!("hw-crypto-{name}-{}", std::process::id()));
+        let hub = ShmSpscConsumer::create(&path, 4, SOURCE.as_u16()).unwrap();
+        let ring = ShmSpscProducer::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        (CryptoShmPublisher::from_shm(ring, SOURCE), hub)
+    }
+
+    type Sent = (RecordKind, u32, Vec<(KeyId, i64)>);
+
+    /// Kind, instrument and values of every record in the ring.
+    fn drain(hub: &mut ShmSpscConsumer) -> Vec<Sent> {
+        std::iter::from_fn(|| hub.pop())
+            .map(|slot| {
+                let values = slot.as_kv_update().map_or(Vec::new(), |kv| {
+                    let pairs = kv.key_ids.into_iter().zip(kv.values);
+                    pairs.take(usize::from(kv.count)).collect()
+                });
+                (slot.kind(), slot.hdr.inst, values)
+            })
+            .collect()
+    }
+
+    fn register(publisher: &mut CryptoShmPublisher, path: &str) -> u32 {
+        publisher.register_instrument(path, SOURCE, InstrumentClass::Spot, 2, 3, &[])
+    }
+
+    const DECIMALS: [(KeyId, i64); 2] = [(KEY_DECIMALS, 2), (KEY_QTY_DECIMALS, 3)];
+
+    #[test]
+    fn a_registration_that_did_not_fit_is_sent_before_anything_else() {
+        let (mut publisher, mut hub) = small_ring("register");
+        let a = register(&mut publisher, "OKX.SPOT.A");
+        let b = register(&mut publisher, "OKX.SPOT.B");
+        let c = register(&mut publisher, "OKX.SPOT.C");
+        assert_eq!(drain(&mut hub).len(), 4);
+        assert_eq!((a, b, c), (1, 2, 3));
+
+        publisher.emit_trade(c, 1, 100, 1, 7, 1);
+        let (reg, kv, trade) = (RecordKind::PathReg, RecordKind::KvUpdate, RecordKind::Trade);
+        let expected = [
+            (reg, c, vec![]),
+            (kv, c, DECIMALS.to_vec()),
+            (trade, c, vec![]),
+        ];
+        assert_eq!(drain(&mut hub), expected);
+        publisher.emit_trade(c, 1, 100, 1, 8, 1);
+        assert_eq!(drain(&mut hub), [(trade, c, vec![])]);
+    }
+
+    #[test]
+    fn values_that_did_not_fit_are_sent_again() {
+        let (mut publisher, mut hub) = small_ring("values");
+        let a = register(&mut publisher, "OKX.SPOT.A");
+        assert_eq!(publisher.emit_kv_diffed(a, 1, &[(0, 10)]), 1);
+        assert_eq!(publisher.emit_kv_diffed(a, 1, &[(1, 20)]), 1);
+        // The ring is full now.
+        assert_eq!(
+            publisher.emit_kv_diffed(a, 1, &[(0, 11), (127, 5), (500, 1)]),
+            2
         );
-        let _ = self.sink.push(slot);
+        assert_eq!(publisher.emit_kv_diffed(a, 1, &[(0, 12)]), 1);
+        assert_eq!(drain(&mut hub).len(), 4);
+
+        // Nothing changed, but the hub still lacks two values.
+        assert_eq!(publisher.emit_kv_diffed(a, 1, &[(0, 12)]), 0);
+        let expected = [(RecordKind::KvUpdate, a, vec![(0, 12), (127, 5)])];
+        assert_eq!(drain(&mut hub), expected);
+        assert_eq!(publisher.emit_kv_diffed(a, 1, &[(0, 12)]), 0);
+        assert!(drain(&mut hub).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_sent_for_a_path_that_cannot_be_registered() {
+        let mut publisher = CryptoShmPublisher::in_memory(SOURCE);
+        for path in ["", &"X".repeat(65)] {
+            let id = register(&mut publisher, path);
+            publisher.emit_kv_diffed(id, 1, &[(0, 1)]);
+            publisher.emit_trade(id, 1, 1, 1, 1, 1);
+            publisher.emit_book_ops(id, 1, 1, &[BookLevelOp::default()]);
+        }
+        assert!(publisher.take_mem_slots().is_empty());
     }
 }

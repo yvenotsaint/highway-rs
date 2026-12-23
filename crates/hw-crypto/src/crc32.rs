@@ -4,9 +4,10 @@
 
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
+    let mut rest: &mut [u32] = &mut table;
+    let mut byte = 0u32;
+    while let Some((entry, tail)) = rest.split_first_mut() {
+        let mut c = byte;
         let mut k = 0;
         while k < 8 {
             if c & 1 != 0 {
@@ -16,8 +17,9 @@ const CRC32_TABLE: [u32; 256] = {
             }
             k += 1;
         }
-        table[i] = c;
-        i += 1;
+        *entry = c;
+        rest = tail;
+        byte += 1;
     }
     table
 };
@@ -27,8 +29,10 @@ const CRC32_TABLE: [u32; 256] = {
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in bytes {
-        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = CRC32_TABLE[idx] ^ (crc >> 8);
+        let [low, ..] = crc.to_le_bytes();
+        // A `u8` is always inside the table.
+        let entry = CRC32_TABLE.get(usize::from(low ^ b)).copied();
+        crc = entry.unwrap_or_default() ^ (crc >> 8);
     }
     !crc
 }
@@ -45,15 +49,7 @@ pub fn okx_bitget_book_checksum<'a>(
     let mut a_iter = asks.into_iter().take(25);
     let mut buf = String::with_capacity(512);
     for _ in 0..25 {
-        if let Some((px, sz)) = b_iter.next() {
-            if !buf.is_empty() {
-                buf.push(':');
-            }
-            buf.push_str(px);
-            buf.push(':');
-            buf.push_str(sz);
-        }
-        if let Some((px, sz)) = a_iter.next() {
+        for (px, sz) in [b_iter.next(), a_iter.next()].into_iter().flatten() {
             if !buf.is_empty() {
                 buf.push(':');
             }
@@ -62,7 +58,7 @@ pub fn okx_bitget_book_checksum<'a>(
             buf.push_str(sz);
         }
     }
-    crc32_ieee(buf.as_bytes()) as i32
+    crc32_ieee(buf.as_bytes()).cast_signed()
 }
 
 #[cfg(test)]
