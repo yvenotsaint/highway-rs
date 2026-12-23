@@ -7,6 +7,40 @@
 //! synchronization, diffed SHM SPSC publishing, and managed WebSocket
 //! reconnection with heartbeat & read-idle watchdogs.
 
+// CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
+// rather than in Cargo.toml because that table would bind the test targets too.
+#![deny(static_mut_refs, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::await_holding_lock,
+        clippy::cognitive_complexity,
+        clippy::else_if_without_else,
+        clippy::expect_used,
+        clippy::float_cmp,
+        clippy::host_endian_bytes,
+        clippy::indexing_slicing,
+        clippy::iter_over_hash_type,
+        clippy::large_futures,
+        clippy::large_stack_arrays,
+        clippy::let_underscore_future,
+        clippy::let_underscore_must_use,
+        clippy::mem_forget,
+        clippy::panic,
+        clippy::shadow_unrelated,
+        clippy::todo,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+        clippy::wildcard_enum_match_arm,
+        clippy::wildcard_imports,
+    )
+)]
+
 pub mod book;
 pub mod crc32;
 pub mod decimal;
@@ -54,12 +88,11 @@ impl Network {
 pub fn now_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// Normalize an exchange symbol for Highway's `EXCHANGE.BOARD.SYMBOL` grammar:
-/// upper-cases ASCII, replaces `/` and `:` with `_`, keeps `[A-Z0-9_-]`, truncates to 32 bytes.
+/// upper-cases ASCII, replaces `/`, `:` and `.` with `_`, keeps `[A-Z0-9_-]`, truncates to 32 bytes.
 pub fn sanitize_symbol(raw: &str) -> String {
     raw.trim()
         .chars()
@@ -82,7 +115,11 @@ pub fn normalize_trade_id(raw: &str) -> u64 {
         }
     }
     let h = xxh3_64(trimmed.as_bytes());
-    if h == 0 { 1 } else { h }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
 }
 
 /// Build a hardened shared `reqwest::Client` with explicit connect/request timeouts.
@@ -104,13 +141,19 @@ pub fn init_stderr_logger() {
         }
         fn log(&self, record: &log::Record) {
             if self.enabled(record.metadata()) {
-                eprintln!("[{}] {}: {}", record.level(), record.target(), record.args());
+                eprintln!(
+                    "[{}] {}: {}",
+                    record.level(),
+                    record.target(),
+                    record.args()
+                );
             }
         }
         fn flush(&self) {}
     }
     static LOGGER: StderrLogger = StderrLogger;
-    let _ = log::set_logger(&LOGGER);
+    // Fails if the program has set a logger already; that one stays.
+    drop(log::set_logger(&LOGGER));
     log::set_max_level(log::LevelFilter::Info);
 }
 
@@ -122,7 +165,10 @@ mod tests {
     fn sanitize_symbol_handles_hl_spot_hip3_and_deribit() {
         assert_eq!(sanitize_symbol("PURR/USDC"), "PURR_USDC");
         assert_eq!(sanitize_symbol("xyz:BRENTOIL"), "XYZ_BRENTOIL");
-        assert_eq!(sanitize_symbol("BTC-26DEC26-100000-C"), "BTC-26DEC26-100000-C");
+        assert_eq!(
+            sanitize_symbol("BTC-26DEC26-100000-C"),
+            "BTC-26DEC26-100000-C"
+        );
         assert_eq!(sanitize_symbol("btc-usdt-swap"), "BTC-USDT-SWAP");
     }
 

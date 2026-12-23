@@ -70,15 +70,6 @@
       "clippy::as_conversions": 4,
       "clippy::expect_used": 3
     },
-    "hw-crypto": {
-      "clippy::arithmetic_side_effects": 22,
-      "clippy::as_conversions": 22,
-      "clippy::cognitive_complexity": 1,
-      "clippy::indexing_slicing": 7,
-      "clippy::let_underscore_must_use": 2,
-      "clippy::too_many_lines": 3,
-      "clippy::wildcard_enum_match_arm": 1
-    },
     "hw-eod-marks": {
       "clippy::arithmetic_side_effects": 2
     },
@@ -91,6 +82,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 223,
-  "updated_utc": "2026-12-23T10:16:49Z"
+  "total": 165,
+  "updated_utc": "2026-12-23T11:45:34Z"
 }

@@ -5,93 +5,69 @@
 //! Handles sign prefixes, arbitrary fractional lengths, and scientific notation
 //! (e.g. `"1e-5"`, `"-2.5E-8"`, `"1.2e3"`).
 
-use hw_types::pow10;
 use serde_json::Value;
 
 /// Parse a decimal string (including scientific notation) into a fixed-point `i64`
-/// scaled by `10^scale` (rounding half-up on excess fractional digits).
+/// scaled by `10^scale` (rounding half away from zero on excess fractional digits).
+/// `None` if it is not a number or does not fit.
 pub fn parse_fixed_decimal(raw: &str, scale: u8) -> Option<i64> {
     let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-
-    let (neg, body) = match s.strip_prefix('-') {
+    let (negative, body) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
-
-    // Split optional exponent (`e` / `E`).
-    let (mantissa_str, exp_shift): (&str, i32) =
-        if let Some(pos) = body.find(['e', 'E']) {
-            let exp: i32 = body[pos + 1..].parse().ok()?;
-            (&body[..pos], exp)
-        } else {
-            (body, 0)
-        };
-
-    let (whole_str, frac_str) = match mantissa_str.split_once('.') {
-        Some((w, f)) => (w, f),
-        None => (mantissa_str, ""),
+    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (body, 0),
     };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
 
-    if whole_str.is_empty() && frac_str.is_empty() {
+    // The value is these digits times 10^(exponent - fraction.len()).
+    let digits = [whole.as_bytes(), fraction.as_bytes()].concat();
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    if !whole_str.bytes().all(|b| b.is_ascii_digit())
-        || !frac_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-
-    // Collect all significant digits without the decimal point.
-    // Value = digits * 10^(exp_shift - frac_str.len()).
-    // Target scaled value = value * 10^scale = digits * 10^(exp_shift - frac_str.len() + scale).
-    let mut digits = Vec::with_capacity(whole_str.len() + frac_str.len());
-    digits.extend_from_slice(whole_str.as_bytes());
-    digits.extend_from_slice(frac_str.as_bytes());
-
-    // Trim leading zeros.
-    let first_nz = digits.iter().position(|&b| b != b'0');
-    let Some(start) = first_nz else {
+    let Some(first) = digits.iter().position(|&digit| digit != b'0') else {
         return Some(0);
     };
-    let sig = &digits[start..];
+    let significant = digits.get(first..)?;
+    let shift = i64::from(exponent)
+        .saturating_add(i64::from(scale))
+        .saturating_sub(i64::try_from(fraction.len()).ok()?);
 
-    let net_shift: i32 = exp_shift - (frac_str.len() as i32) + (scale as i32);
-
-    let scaled: i128 = if net_shift >= 0 {
-        let mut acc: i128 = 0;
-        for &b in sig {
-            acc = acc.checked_mul(10)?.checked_add((b - b'0') as i128)?;
-        }
-        let mut shift = net_shift as u32;
-        while shift > 0 {
-            let step = shift.min(12) as u8;
-            acc = acc.checked_mul(pow10(step) as i128)?;
-            shift -= step as u32;
-        }
-        acc
-    } else {
-        let drop = (-net_shift) as usize;
-        if drop > sig.len() {
-            // Completely below 0.5 ULP unless drop == sig.len() + 1? No, drop > sig.len() means < 0.1.
-            return Some(0);
-        }
-        let keep = sig.len() - drop;
-        let mut acc: i128 = 0;
-        for &b in &sig[..keep] {
-            acc = acc.checked_mul(10)?.checked_add((b - b'0') as i128)?;
-        }
-        // Round half-up using the first dropped digit.
-        if drop > 0 && sig[keep] >= b'5' {
-            acc = acc.checked_add(1)?;
-        }
-        acc
+    let magnitude = match u32::try_from(shift) {
+        Ok(zeros) => digits_value(significant)?.checked_mul(10i128.checked_pow(zeros)?)?,
+        Err(_) => round_off(significant, shift.unsigned_abs())?,
     };
-
-    let signed = if neg { -scaled } else { scaled };
+    let signed = if negative {
+        magnitude.checked_neg()?
+    } else {
+        magnitude
+    };
     i64::try_from(signed).ok()
+}
+
+/// The number that `digits` (ASCII) spell. `None` if it does not fit.
+fn digits_value(digits: &[u8]) -> Option<i128> {
+    digits.iter().try_fold(0i128, |value, digit| {
+        value
+            .checked_mul(10)?
+            .checked_add(i128::from(digit.checked_sub(b'0')?))
+    })
+}
+
+/// The number that `digits` spell without the last `dropped` ones, rounded half up.
+fn round_off(digits: &[u8], dropped: u64) -> Option<i128> {
+    let kept = usize::try_from(dropped)
+        .ok()
+        .and_then(|dropped| digits.len().checked_sub(dropped));
+    let Some(kept) = kept else {
+        // Less than a tenth of the last place.
+        return Some(0);
+    };
+    let (kept, rest) = digits.split_at_checked(kept)?;
+    let round_up = rest.first().is_some_and(|&digit| digit >= b'5');
+    digits_value(kept)?.checked_add(i128::from(round_up))
 }
 
 /// Parse a `serde_json::Value` (String or Number) into a fixed-point `i64` at `scale`.
@@ -100,30 +76,25 @@ pub fn parse_json_decimal(val: &Value, scale: u8) -> Option<i64> {
     match val {
         Value::String(s) => parse_fixed_decimal(s, scale),
         Value::Number(n) => parse_fixed_decimal(&n.to_string(), scale),
-        _ => None,
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
     }
 }
 
 /// Infer decimal places from an exchange tickSize / stepSize string (e.g. `"0.001000"` -> `3`, `"1e-5"` -> `5`).
+/// At most 12.
 pub fn decimals_from_step(raw: &str) -> u8 {
     let s = raw.trim();
-    if s.is_empty() {
-        return 0;
-    }
-    if let Some(pos) = s.find(['e', 'E']) {
-        let base = &s[..pos];
-        let exp: i32 = s[pos + 1..].parse().unwrap_or(0);
-        let frac = base
-            .split_once('.')
-            .map(|(_, f)| f.trim_end_matches('0').len() as i32)
-            .unwrap_or(0);
-        return (frac - exp).clamp(0, 12) as u8;
-    }
-    if let Some((_, frac)) = s.split_once('.') {
-        let trimmed = frac.trim_end_matches('0');
-        return (trimmed.len() as u8).min(12);
-    }
-    0
+    let (mantissa, exponent) = match s.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().unwrap_or(0)),
+        None => (s, 0),
+    };
+    let fraction = mantissa
+        .split_once('.')
+        .map_or("", |(_, fraction)| fraction);
+    let places = i64::try_from(fraction.trim_end_matches('0').len())
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::from(exponent));
+    u8::try_from(places.clamp(0, 12)).unwrap_or(12)
 }
 
 #[cfg(test)]
@@ -148,5 +119,56 @@ mod tests {
         assert_eq!(decimals_from_step("1"), 0);
         assert_eq!(decimals_from_step("1e-5"), 5);
         assert_eq!(decimals_from_step("2.5e-4"), 5);
+    }
+
+    #[test]
+    fn extreme_and_malformed_numbers_do_not_overflow() {
+        let nines = "9".repeat(400);
+        for (raw, scale, expected) in [
+            ("1e2147483647", 12, None),
+            ("1e-2147483648", 0, Some(0)),
+            ("0.5e-2147483648", 255, Some(0)),
+            ("0e2147483647", 12, Some(0)),
+            ("9223372036854775807", 0, Some(i64::MAX)),
+            ("9223372036854775808", 0, None),
+            ("-9223372036854775808", 0, Some(i64::MIN)),
+            ("922337203685477580.65", 1, Some(9_223_372_036_854_775_807)),
+            (&nines, 0, None),
+            ("0.5", 0, Some(1)),
+            ("-0.5", 0, Some(-1)),
+            ("0.49", 0, Some(0)),
+            ("0.05", 0, Some(0)),
+            (".5", 1, Some(5)),
+            ("5.", 1, Some(50)),
+            ("+1e+2", 0, Some(100)),
+        ] {
+            assert_eq!(
+                parse_fixed_decimal(raw, scale),
+                expected,
+                "{raw} at {scale}"
+            );
+        }
+        let bad = [
+            ".", "-", "+", "e5", "1e", "1e5e5", "--1", "+-1", "1 2", "1,5", "NaN", "inf", "\u{661}",
+        ];
+        for raw in bad {
+            assert_eq!(parse_fixed_decimal(raw, 2), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn steps_never_need_more_than_12_decimals() {
+        let long = format!("0.{}1", "0".repeat(256));
+        for (raw, expected) in [
+            (long.as_str(), 12),
+            ("1e-2147483648", 12),
+            ("1e2147483647", 0),
+            ("1e-18", 12),
+            ("1e3", 0),
+            ("1e", 0),
+            ("", 0),
+        ] {
+            assert_eq!(decimals_from_step(raw), expected, "{raw}");
+        }
     }
 }
