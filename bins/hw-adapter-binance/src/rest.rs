@@ -1,23 +1,39 @@
 //! What the adapter asks the exchange over HTTP.
 
+use std::time::Duration;
+
 use ahash::RandomState;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use hashbrown::HashMap;
 use hw_crypto::{build_rest_client, decimals_from_step, parse_fixed_decimal, BookLevelRaw};
 use log::warn;
+use reqwest::StatusCode;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::mapper::BinanceMapper;
-use crate::product::Endpoints;
+use crate::product::{Endpoints, Product};
 
-/// Smallest steps of price and quantity for a symbol that is not listed.
-const DEFAULT_TICK: &str = "0.01";
-const DEFAULT_LOT: &str = "0.001";
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const LAST_RETRY: Duration = Duration::from_secs(30);
+
+/// The list of all futures is large.
+const LISTING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Symbols in one question to the spot market.
+const SYMBOLS_PER_REQUEST: usize = 100;
+
+/// Order books that are fetched at the same time.
+const MAX_SNAPSHOTS: usize = 4;
+
+type Listing = HashMap<String, Steps, RandomState>;
 
 pub(crate) struct Rest {
     client: reqwest::Client,
+    product: Product,
     endpoints: Endpoints,
+    snapshots: Semaphore,
 }
 
 pub(crate) struct DepthSnapshot {
@@ -36,46 +52,88 @@ struct RestDepthSnap {
 
 /// The smallest steps of price and quantity that the exchange lists for a symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Steps {
+pub(crate) struct Steps {
     tick: Option<String>,
     lot: Option<String>,
 }
 
 impl Rest {
-    pub(crate) fn new(endpoints: Endpoints) -> Result<Self> {
+    pub(crate) fn new(product: Product, endpoints: Endpoints) -> Result<Self> {
         Ok(Self {
             client: build_rest_client(10)?,
+            product,
             endpoints,
+            snapshots: Semaphore::new(MAX_SNAPSHOTS),
         })
     }
 
-    /// Register every symbol, with the steps that the exchange lists for it.
-    pub(crate) async fn register_symbols(&self, symbols: &[String], mapper: &mut BinanceMapper) {
-        let listed = match self.exchange_info().await {
-            Ok(info) => listed_steps(&info),
-            Err(e) => {
-                warn!("[binance] exchangeInfo failed: {e}");
-                HashMap::default()
-            }
-        };
-        for sym in symbols {
-            let steps = listed.get(sym).cloned().unwrap_or_else(|| {
-                warn!("[binance] {sym} is not listed; its decimal places are a guess");
-                Steps {
-                    tick: Some(DEFAULT_TICK.into()),
-                    lot: Some(DEFAULT_LOT.into()),
+    /// The steps of each symbol. Asks until the exchange answers, and leaves out symbols
+    /// that it does not list.
+    pub(crate) async fn listed_symbols(&self, symbols: &[String]) -> Vec<(String, Steps)> {
+        let mut wait = FIRST_RETRY;
+        let listing = loop {
+            match self.listing(symbols).await {
+                Ok(listing) => break listing,
+                Err(e) => {
+                    warn!("[binance] no list of symbols, asking again in {wait:?}: {e:#}");
                 }
-            });
-            let (px_decimals, tick) = scaled_step(steps.tick.as_deref(), 2);
-            let (qty_decimals, lot) = scaled_step(steps.lot.as_deref(), 3);
-            mapper.register_symbol(sym, px_decimals, qty_decimals, tick, lot);
-        }
+            }
+            tokio::time::sleep(wait).await;
+            wait = wait.saturating_mul(2).min(LAST_RETRY);
+        };
+        symbols
+            .iter()
+            .filter_map(|sym| match listing.get(sym) {
+                Some(steps) if steps.usable() => Some((sym.clone(), steps.clone())),
+                Some(_) => {
+                    warn!("[binance] {sym} has no price or quantity step and is left out");
+                    None
+                }
+                None => {
+                    warn!("[binance] {sym} is not listed and left out");
+                    None
+                }
+            })
+            .collect()
     }
 
-    async fn exchange_info(&self) -> reqwest::Result<Value> {
+    async fn listing(&self, symbols: &[String]) -> Result<Listing> {
+        if self.product != Product::Spot {
+            // Futures have one list, with all symbols.
+            let info = self.exchange_info(None).await?;
+            return steps_of(info.as_ref());
+        }
+        // The list of the whole spot market is too large to wait for.
+        let mut listing = Listing::default();
+        for part in symbols.chunks(SYMBOLS_PER_REQUEST) {
+            if let Some(info) = self.exchange_info(Some(part)).await? {
+                listing.extend(steps_of(Some(&info))?);
+                continue;
+            }
+            // One unknown symbol is enough to refuse all of them.
+            for sym in part {
+                if let Some(info) = self.exchange_info(Some(std::slice::from_ref(sym))).await? {
+                    listing.extend(steps_of(Some(&info))?);
+                }
+            }
+        }
+        Ok(listing)
+    }
+
+    /// What the exchange lists, for all symbols or only `symbols`. `None` if it does not
+    /// know one of these.
+    async fn exchange_info(&self, symbols: Option<&[String]>) -> reqwest::Result<Option<Value>> {
         let url = format!("{}{}", self.endpoints.rest_base, self.endpoints.info_path);
-        let answer = self.client.get(&url).send().await?.error_for_status()?;
-        answer.json().await
+        let mut request = self.client.get(&url).timeout(LISTING_TIMEOUT);
+        // CANCEL-SAFE: after a timeout the unfinished answer is dropped, and asked for again.
+        if let Some(symbols) = symbols {
+            request = request.query(&[("symbols", json!(symbols).to_string())]);
+        }
+        let answer = request.send().await?;
+        if symbols.is_some() && answer.status() == StatusCode::BAD_REQUEST {
+            return Ok(None);
+        }
+        answer.error_for_status()?.json().await.map(Some)
     }
 
     pub(crate) async fn depth_snapshot(&self, symbol: &str) -> reqwest::Result<DepthSnapshot> {
@@ -85,6 +143,8 @@ impl Rest {
             ..
         } = self.endpoints;
         let url = format!("{rest_base}{depth_path}?symbol={symbol}&limit=100");
+        // It is never closed. Without a permit there would only be more requests at once.
+        let _permit = self.snapshots.acquire().await;
         let answer = self.client.get(&url).send().await?.error_for_status()?;
         let snapshot: RestDepthSnap = answer.json().await?;
         Ok(DepthSnapshot {
@@ -93,6 +153,27 @@ impl Rest {
             asks: levels(snapshot.asks),
         })
     }
+}
+
+impl Steps {
+    fn usable(&self) -> bool {
+        [&self.tick, &self.lot].into_iter().all(|step| {
+            let (_, value) = scaled_step(step.as_deref(), 0);
+            value.is_some_and(|value| value > 0)
+        })
+    }
+
+    pub(crate) fn register(&self, sym: &str, mapper: &mut BinanceMapper) {
+        let (px_decimals, tick) = scaled_step(self.tick.as_deref(), 2);
+        let (qty_decimals, lot) = scaled_step(self.lot.as_deref(), 3);
+        mapper.register_symbol(sym, px_decimals, qty_decimals, tick, lot);
+    }
+}
+
+fn steps_of(info: Option<&Value>) -> Result<Listing> {
+    info.filter(|info| info.get("symbols").is_some_and(Value::is_array))
+        .map(listed_steps)
+        .context("the answer has no list of symbols")
 }
 
 fn levels(rows: Vec<[String; 2]>) -> Vec<BookLevelRaw> {
@@ -110,7 +191,7 @@ fn scaled_step(step: Option<&str>, default_decimals: u8) -> (u8, Option<i64>) {
     )
 }
 
-fn listed_steps(info: &Value) -> HashMap<String, Steps, RandomState> {
+fn listed_steps(info: &Value) -> Listing {
     let symbols = info.get("symbols").and_then(Value::as_array);
     symbols
         .into_iter()
@@ -135,9 +216,11 @@ fn filter_value(item: &Value, filter_type: &str, name: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn reads_the_steps_of_each_symbol() {
@@ -158,5 +241,76 @@ mod tests {
         let steps = &listed["NOFILTERS"];
         assert_eq!(scaled_step(steps.tick.as_deref(), 2), (2, None));
         assert!(listed_steps(&json!([])).is_empty());
+    }
+
+    /// An exchange that gives `answers`, one per request, and the first lines it was sent.
+    pub(crate) async fn exchange(
+        answers: Vec<(u16, &'static str)>,
+    ) -> (&'static str, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            for (status, body) in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                log.lock()
+                    .unwrap()
+                    .push(request.lines().next().unwrap().to_owned());
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (base.leak(), asked)
+    }
+
+    pub(crate) fn rest(product: Product, rest_base: &'static str) -> Rest {
+        let endpoints = Endpoints {
+            ws_base: "",
+            market_ws_base: None,
+            rest_base,
+            info_path: "/info",
+            depth_path: "/depth",
+        };
+        Rest::new(product, endpoints).unwrap()
+    }
+
+    const BTC: &str = r#"{"symbols":[{"symbol":"BTC","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.1"}]},{"symbol":"NOSTEP"}]}"#;
+    const UNKNOWN: (u16, &str) = (400, r#"{"code":-1121,"msg":"Invalid symbol."}"#);
+
+    #[tokio::test]
+    async fn spot_asks_only_for_its_symbols_and_leaves_out_unknown_ones() {
+        let (base, asked) = exchange(vec![UNKNOWN, UNKNOWN, (200, BTC)]).await;
+        let listed = rest(Product::Spot, base)
+            .listed_symbols(&["NOPE".into(), "BTC".into()])
+            .await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "BTC");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                "GET /info?symbols=%5B%22NOPE%22%2C%22BTC%22%5D HTTP/1.1",
+                "GET /info?symbols=%5B%22NOPE%22%5D HTTP/1.1",
+                "GET /info?symbols=%5B%22BTC%22%5D HTTP/1.1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn futures_ask_again_until_there_is_a_list() {
+        let (base, asked) = exchange(vec![(503, ""), (200, BTC)]).await;
+        let listed = rest(Product::Usdm, base)
+            .listed_symbols(&["BTC".into(), "NOSTEP".into(), "NOPE".into()])
+            .await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(*asked.lock().unwrap(), ["GET /info HTTP/1.1"; 2]);
     }
 }
