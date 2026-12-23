@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.3.0
+
+Fixes data reaching the wrong instruments. Upgrade if you run `hw-core`. **Upgrade the adapters first, then `hw-core`** (see Upgrading).
+
+Why 0.3.0: no public function was removed or changed, but adapters now have a new duty. An adapter that does not follow it stops delivering data when `hw-core` restarts.
+
+### Fixes
+
+- **After a restart of `hw-core`, a running adapter could write to the wrong instruments.** `hw-core` reused the ring file, so the adapter kept sending ids that the new process did not know, and those were taken as other instruments. In a test, prices of one simulated instrument were published under another. Every start now makes a new ring file, and the adapters notice it and start over by themselves. (#22)
+- **An instrument that `hw-core` refused could overwrite another one.** This happened when its path was invalid or the registry was full. Its records are now ignored, with a warning. (#21)
+- An adapter could make `hw-core` allocate up to 16 GB by registering a very large id. Ids must now be below 16,777,216. (#21)
+- Adapters no longer see a half-written ring file while `hw-core` starts. (#22)
+
+### New functions
+
+- `hw_ring::ShmSpscProducer::ring_replaced`: whether `hw-core` has made a new ring at this path
+- `hw_crypto::CryptoShmPublisher::hub_restarted` and `hw_contrib::ContribPublisher::hub_restarted`: the same for the publishers
+- `hw_contrib::ContribPublisher::reattach`: switch to the new ring and send every stored value again
+
+### Behaviour changes
+
+- The exchange adapters, `hw-adapter-contrib` and `hw-adapter-sim` start over when `hw-core` restarts. The exchange adapters connect to the exchange again to get complete order books.
+- If an adapter registers an id again with a path that is refused, the id no longer keeps its earlier instrument.
+- `hw-core` must be allowed to create and rename files in the ring directory. A new ring file keeps the group and mode of the old one.
+
+### Upgrading
+
+1. **Your own adapters:** check `ring_replaced()` after each heartbeat. When it returns `true`, open the ring again, register every instrument again and send all current values and complete books. The adapter guide (`docs/05-adapters-and-ops.md`) has the steps. Without this check, restart the adapter after every restart of `hw-core`.
+2. Upgrade and restart the adapters.
+3. Upgrade and restart `hw-core`. Adapters on 0.3.0 connect to it by themselves.
+
+What happens to a running adapter when `hw-core` restarts (two simulators, macOS):
+
+| `hw-core` after the restart | Adapters on 0.2.1 | Adapters on 0.3.0 |
+|---|---|---|
+| 0.3.0 | no data until the adapter restarts | recover by themselves |
+| 0.2.1 | data on wrong instruments | data on wrong instruments |
+
+So if you go back to `hw-core` 0.2.1, restart every adapter right after it.
+
+Clients can be upgraded at any time. The wire format, the shared memory layout, the snapshot files and the configuration did not change, and `hw-tap` 0.2.1 and 0.3.0 gave the same results.
+
+**Not tested:** restarts on Linux with real adapters (only the automatic tests ran there), and speed on x86-64. On Apple Silicon there was no measurable difference. The new check works on Unix only.
+
+### Known problems
+
+- If the client gateway fails, for example because its port is in use, `hw-core` logs a warning and keeps running without serving clients.
+- The known problems listed under 0.2.0 remain, except that `hw-core` no longer resets a ring file that adapters have open.
+
+### Pull requests
+
+- #21 `hw-core`: brought to the coding standard, with tests
+- #22 New ring file for each start of `hw-core`
+
 ## 0.2.1
 
 Fixes for the Rust, C and Excel clients. Upgrade if you use any of them. `hw-core`, the gateways and the adapters have no changes besides the version number.
