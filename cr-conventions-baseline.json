@@ -4,10 +4,10 @@
     "CR-010_orphan_module": 0,
     "CR-019_commented_code": 0,
     "CR-063_invariant": 1,
-    "CR-075_cancel_safe": 13,
+    "CR-075_cancel_safe": 12,
     "CR-077_ordering": 13
   },
   "schema_version": 1,
-  "total": 27,
-  "updated_utc": "2026-12-23T08:21:58Z"
+  "total": 26,
+  "updated_utc": "2026-12-23T08:59:05Z"
 }
