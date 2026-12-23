@@ -12,24 +12,24 @@ use hw_types::keys::{
 use hw_types::{InstrumentClass, KeyId, SourceId};
 use serde_json::Value;
 
+use crate::listing::Market;
+
 const RATE_SCALE: u8 = 8;
 const NS_PER_MS: u64 = 1_000_000;
 
 fn coin_board_and_class(coin: &str) -> (&'static str, SourceId, InstrumentClass) {
-    if coin.contains(':') {
-        (
-            "HIP3",
-            SourceId::HyperliquidPerp,
-            InstrumentClass::Perpetual,
-        )
-    } else if coin.contains('/') || coin.starts_with('@') {
-        ("SPOT", SourceId::HyperliquidSpot, InstrumentClass::Spot)
-    } else {
-        (
+    match Market::of(coin) {
+        Market::Perp => (
             "PERP",
             SourceId::HyperliquidPerp,
             InstrumentClass::Perpetual,
-        )
+        ),
+        Market::Spot => ("SPOT", SourceId::HyperliquidSpot, InstrumentClass::Spot),
+        Market::Builder(_) => (
+            "HIP3",
+            SourceId::HyperliquidPerp,
+            InstrumentClass::Perpetual,
+        ),
     }
 }
 

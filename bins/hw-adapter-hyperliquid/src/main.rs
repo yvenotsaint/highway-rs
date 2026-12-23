@@ -47,6 +47,7 @@
     )
 )]
 
+mod listing;
 mod mapper;
 
 use std::fs::File;
@@ -56,24 +57,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ahash::RandomState;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use hashbrown::HashMap;
 use hw_crypto::{
     build_rest_client, init_stderr_logger, run_managed_ws, CryptoShmPublisher, ManagedWsConfig,
     Network, PingStrategy, WsEvent,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::{SourceId, SourceStatus};
-use log::{info, warn};
-use serde_json::{json, Value};
+use log::info;
+use serde_json::json;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::mapper::HyperliquidMapper;
-
-/// Decimal places of a quantity when the exchange does not list the coin.
-const DEFAULT_QTY_DECIMALS: u8 = 4;
 
 /// Why a session with `hw-core` ended.
 #[derive(PartialEq, Eq)]
@@ -115,50 +111,6 @@ fn endpoints(net: Network) -> (&'static str, &'static str) {
     }
 }
 
-/// Register every coin, with the decimal places that the exchange lists for it.
-async fn register_coins(
-    client: &reqwest::Client,
-    rest_base: &str,
-    coins: &[String],
-    mapper: &mut HyperliquidMapper,
-) {
-    let listed = match fetch_qty_decimals(client, rest_base).await {
-        Ok(listed) => listed,
-        Err(e) => {
-            warn!("[hl] no list of coins: {e}");
-            HashMap::default()
-        }
-    };
-    for coin in coins {
-        let qty_decimals = listed.get(coin).copied().unwrap_or_else(|| {
-            warn!("[hl] {coin} is not listed; its decimal places are a guess");
-            DEFAULT_QTY_DECIMALS
-        });
-        // Hyperliquid perp price decimals rule: max_decimals(6) - szDecimals (min 1).
-        let px_decimals = 6u8.saturating_sub(qty_decimals).max(1);
-        mapper.register_coin(coin, px_decimals, qty_decimals);
-    }
-}
-
-async fn fetch_qty_decimals(
-    client: &reqwest::Client,
-    rest_base: &str,
-) -> reqwest::Result<HashMap<String, u8, RandomState>> {
-    let url = format!("{rest_base}/info");
-    let request = client.post(&url).json(&json!({"type": "meta"}));
-    let meta: Value = request.send().await?.json().await?;
-    let universe = meta.get("universe").and_then(Value::as_array);
-    Ok(universe
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let name = item.get("name")?.as_str()?;
-            let decimals = u8::try_from(item.get("szDecimals")?.as_u64()?).ok()?;
-            Some((name.to_string(), decimals))
-        })
-        .collect())
-}
-
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     init_stderr_logger();
@@ -171,29 +123,38 @@ async fn main() -> Result<()> {
 
 async fn run(cli: &Cli) -> Result<Ended> {
     let net = Network::parse(&cli.network);
-    let coins: Vec<String> = cli
+    let requested: Vec<String> = cli
         .coins
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if coins.is_empty() {
+    if requested.is_empty() {
         bail!("--coins must contain at least one coin");
     }
 
-    let ring = ShmSpscProducer::open(&cli.shm_path)
-        .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
-    let pub_shm = CryptoShmPublisher::from_shm(ring, SourceId::HyperliquidPerp);
-    let mut mapper = HyperliquidMapper::new(cli.book_depth, pub_shm);
-
     if let Some(path) = &cli.replay {
-        replay(path, &coins, &mut mapper)?;
+        replay(path, &requested, &mut open_mapper(cli)?)?;
         return Ok(Ended::Finished);
     }
 
     let (ws_url, rest_base) = endpoints(net);
     let client = build_rest_client(10)?;
-    register_coins(&client, rest_base, &coins, &mut mapper).await;
+    let listed = tokio::select! {
+        // CANCEL-SAFE: nothing has been sent to `hw-core` yet.
+        _ = tokio::signal::ctrl_c() => return Ok(Ended::Finished),
+        listed = listing::fetch(&client, rest_base, &requested) => listed,
+    };
+    if listed.is_empty() {
+        bail!("the exchange lists none of --coins {}", cli.coins);
+    }
+    // Only now, because an open ring needs heartbeats.
+    let mut mapper = open_mapper(cli)?;
+    let mut coins = Vec::with_capacity(listed.len());
+    for (coin, decimals) in listed {
+        mapper.register_coin(&coin, decimals.px, decimals.qty);
+        coins.push(coin);
+    }
     info!("[hl] network={:?} registered {} coins", net, coins.len());
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -211,6 +172,13 @@ async fn run(cli: &Cli) -> Result<Ended> {
     // ORDERING: a plain stop flag for the websocket task; no other data goes with it.
     shutdown.store(true, Ordering::Relaxed);
     Ok(ended)
+}
+
+fn open_mapper(cli: &Cli) -> Result<HyperliquidMapper> {
+    let ring = ShmSpscProducer::open(&cli.shm_path)
+        .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
+    let pub_shm = CryptoShmPublisher::from_shm(ring, SourceId::HyperliquidPerp);
+    Ok(HyperliquidMapper::new(cli.book_depth, pub_shm))
 }
 
 /// Publish the recorded messages of a file, one per line.
