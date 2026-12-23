@@ -14,6 +14,10 @@ See `bins/hw-adapter-sim/src/main.rs` for a complete zero-`tokio` reference impl
 
 `hw-fast` provides a pure-Rust, zero-`tokio` FAST 1.1 XML template loader (`parse_templates_xml`), stop-bit/PMAP/decimal decoder (`FastDecoder`), A/B UDP feed arbitrator + gap recovery state machine (`FeedArbitrator`, `RecoveryStateMachine`), and `mio` multicast receiver (`MulticastReceiver`), including optional 4-byte UDP preamble decoding (`decode_moex_preamble`).
 
+`FeedArbitrator` reports a gap at once, so a packet that then comes on the slower line is a duplicate. `FeedSequencer` first holds the packets after the hole for a short time (`gap_wait_ns`) and returns all packets in order. It also notices when the sender starts its numbers again.
+
+Some senders leave out the template id when it is the same as in the datagram before. Decode the datagrams of each channel in order and pass `last_template()` of one to `reset_with_template()` for the next.
+
 ## Production Operations
 
 - **VM vs. Bare-Metal:** Set `idle_strategy = "spin_then_yield"` on VMs and `"busy_spin"` with isolated CPU cores and `/dev/shm` rings on bare metal.
