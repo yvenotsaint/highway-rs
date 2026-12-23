@@ -5,7 +5,7 @@ use hw_proto::{
     ClientMsg, ProtoError,
 };
 use hw_types::{is_private_path, stream_class, InstrumentId};
-use log::{info, warn};
+use log::{debug, info, warn};
 
 use crate::server::GatewayServer;
 use crate::session::Session;
@@ -40,7 +40,7 @@ impl GatewayServer {
 
     fn handle_client_msg(&mut self, tok: usize, sess: &mut Session, msg: ClientMsg) {
         match msg {
-            ClientMsg::Login { token, client_name } => self.login(sess, &token, &client_name),
+            ClientMsg::Login { token, client_name } => self.login(tok, sess, &token, &client_name),
             ClientMsg::Subscribe {
                 req_id,
                 throttle_ms,
@@ -48,6 +48,10 @@ impl GatewayServer {
                 class_mask,
                 pattern,
             } => {
+                if !sess.authenticated {
+                    self.refuse_subscribe(sess, req_id);
+                    return;
+                }
                 sess.throttle_ms = throttle_ms;
                 let request = Request {
                     key_mask,
@@ -61,7 +65,19 @@ impl GatewayServer {
         }
     }
 
-    fn login(&self, sess: &mut Session, token: &str, client_name: &str) {
+    /// Answer as for a pattern that matches nothing: clients may send `Subscribe` right behind
+    /// `Login`, without waiting to learn that it was rejected.
+    fn refuse_subscribe(&self, sess: &mut Session, req_id: u32) {
+        debug!("session={} subscribe refused: not logged in", sess.id);
+        encode_sub_ack(&mut sess.out_buf, req_id, 0, self.snapshot_seq());
+    }
+
+    /// The last ring record that is part of the snapshots sent now.
+    fn snapshot_seq(&self) -> u64 {
+        self.reader.next_seq().saturating_sub(1)
+    }
+
+    fn login(&mut self, tok: usize, sess: &mut Session, token: &str, client_name: &str) {
         let acl = self.cfg.rbac.authenticate(token, client_name);
         let accepted = acl.is_some();
         if let Some(acl) = acl {
@@ -74,7 +90,27 @@ impl GatewayServer {
             warn!("session={} login rejected client={client_name}", sess.id);
         }
         sess.authenticated = accepted;
+        self.drop_unauthorized_subs(tok, sess);
         encode_login_ack(&mut sess.out_buf, sess.id, self.cfg.heartbeat_ms, accepted);
+    }
+
+    /// End the subscriptions that the last login does not cover: all of them if it was rejected.
+    fn drop_unauthorized_subs(&mut self, tok: usize, sess: &mut Session) {
+        let mut dropped = Vec::new();
+        for &inst in sess.subs.keys() {
+            let allowed = sess.authenticated
+                && self
+                    .registry
+                    .meta_for(inst)
+                    .is_some_and(|m| sess.acl.allows_path(&m.path));
+            if !allowed {
+                dropped.push(inst);
+            }
+        }
+        for inst in dropped {
+            sess.remove_sub(inst);
+            self.unindex(tok, inst);
+        }
     }
 
     fn subscribe(
@@ -103,7 +139,7 @@ impl GatewayServer {
                 ids.len()
             );
         }
-        let snap_seq = self.reader.next_seq().saturating_sub(1);
+        let snap_seq = self.snapshot_seq();
         // Always fits: instrument ids are `u32`.
         let resolved = u32::try_from(ids.len()).unwrap_or(u32::MAX);
         encode_sub_ack(&mut sess.out_buf, req_id, resolved, snap_seq);

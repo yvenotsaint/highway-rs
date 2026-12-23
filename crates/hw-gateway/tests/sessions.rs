@@ -7,7 +7,9 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hw_gateway::{GatewayConfig, GatewayServer, RbacPolicy};
+use hw_gateway::{
+    GatewayConfig, GatewayServer, RbacConfig, RbacMode, RbacPolicy, RoleConfig, TokenConfig,
+};
 use hw_lvc::{InstrumentRegistry, Lvc};
 use hw_proto::{
     decode_server_msg, encode_heartbeat, encode_login, encode_subscribe_classes, MsgType,
@@ -26,6 +28,7 @@ struct Gateway {
     addr: SocketAddr,
     inst: InstrumentId,
     lvc: Arc<Lvc>,
+    registry: Arc<InstrumentRegistry>,
     ring: Arc<BroadcastRing>,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<std::io::Result<()>>>,
@@ -37,6 +40,10 @@ impl Gateway {
     }
 
     fn with_limits(max_sessions: usize, ring_capacity: usize) -> Self {
+        Self::with_policy(max_sessions, ring_capacity, RbacPolicy::open())
+    }
+
+    fn with_policy(max_sessions: usize, ring_capacity: usize, rbac: RbacPolicy) -> Self {
         let lvc = Lvc::new(64);
         let registry = InstrumentRegistry::new(64);
         let inst = registry
@@ -47,9 +54,9 @@ impl Gateway {
             bind_addr: "127.0.0.1:0".parse().expect("address"),
             max_sessions,
             heartbeat_ms: 1000,
-            rbac: RbacPolicy::open(),
+            rbac,
         };
-        let server = GatewayServer::new(cfg, Arc::clone(&lvc), registry, &ring);
+        let server = GatewayServer::new(cfg, Arc::clone(&lvc), Arc::clone(&registry), &ring);
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);
         let (tx, rx) = mpsc::channel();
@@ -59,6 +66,7 @@ impl Gateway {
             addr,
             inst,
             lvc,
+            registry,
             ring,
             shutdown,
             worker: Some(worker),
@@ -90,7 +98,14 @@ struct Client {
 }
 
 impl Client {
+    /// Connect and log in.
     fn connect(gateway: &Gateway) -> Self {
+        let mut client = Self::connect_only(gateway);
+        client.login("token", true);
+        client
+    }
+
+    fn connect_only(gateway: &Gateway) -> Self {
         let stream = TcpStream::connect(gateway.addr).expect("connect");
         stream.set_nodelay(true).expect("nodelay");
         limit_reads(&stream, Duration::from_millis(20));
@@ -102,6 +117,13 @@ impl Client {
 
     fn send(&mut self, bytes: &[u8]) {
         self.stream.write_all(bytes).expect("send");
+    }
+
+    fn login(&mut self, token: &str, accepted: bool) {
+        let mut buf = Vec::new();
+        encode_login(&mut buf, token, "client");
+        self.send(&buf);
+        assert!(matches!(self.next(), ServerMsg::LoginAck { ok, .. } if ok == accepted));
     }
 
     fn subscribe(&mut self, key_mask: u128, classes: u8, throttle_ms: u32, pattern: &str) {
@@ -218,7 +240,7 @@ fn malformed_frames_leave_the_session_usable() {
 #[test]
 fn frames_may_arrive_byte_by_byte() {
     let gateway = Gateway::start();
-    let mut client = Client::connect(&gateway);
+    let mut client = Client::connect_only(&gateway);
     let mut buf = Vec::new();
     encode_login(&mut buf, "token", "client");
     encode_subscribe_classes(&mut buf, 7, 0, u128::MAX, stream_class::CLASS_KV, PATH);
@@ -359,7 +381,7 @@ fn a_connection_over_the_limit_is_closed() {
     drop(first);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let mut third = Client::connect(&gateway);
+        let mut third = Client::connect_only(&gateway);
         limit_reads(&third.stream, Duration::from_secs(1));
         let mut buf = Vec::new();
         encode_heartbeat(&mut buf, 3);
@@ -370,5 +392,133 @@ fn a_connection_over_the_limit_is_closed() {
         }
         assert!(Instant::now() < deadline, "the place was not freed");
     }
+    gateway.stop();
+}
+
+const PRIVATE_PATH: &str = "PRIV.DESK.CASH";
+
+/// Knows the tokens `desk`, which may read `PRIV.*`, and `guest`, which may not.
+fn restricted_gateway() -> (Gateway, InstrumentId) {
+    let token = |name: &str, roles: Vec<String>| TokenConfig {
+        token: Some(name.into()),
+        token_sha256: None,
+        principal: name.into(),
+        roles,
+    };
+    let policy = RbacPolicy::from_config(&RbacConfig {
+        mode: RbacMode::Enforced,
+        allow_anonymous_market_data: false,
+        scope_contrib_reads: true,
+        roles: vec![RoleConfig {
+            name: "private".into(),
+            allow: vec!["PRIV.*".into()],
+            deny: vec![],
+        }],
+        tokens: vec![
+            token("desk", vec!["private".into()]),
+            token("guest", vec![]),
+        ],
+    });
+    let gateway = Gateway::with_policy(16, 1024, policy);
+    let private = gateway
+        .registry
+        .get_or_register(PRIVATE_PATH, SourceId::System, InstrumentClass::Unknown)
+        .expect("valid path");
+    (gateway, private)
+}
+
+/// Publish one update per instrument and a source status, and let the worker handle them.
+fn publish_to_all(gateway: &Gateway, instruments: &[InstrumentId]) {
+    for &inst in instruments {
+        let mut slot = kv(gateway, &[(KEY_LAST, 5)]);
+        slot.hdr.inst = inst;
+        gateway.publish(slot);
+    }
+    let online = SourceStatus::Online;
+    gateway.publish(BusSlot::status(SourceId::System, 0, online, 0, 1, 2));
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+#[test]
+fn a_client_that_never_logged_in_receives_nothing() {
+    // Open mode needs no valid token, but it does need a login.
+    for gateway in [Gateway::start(), restricted_gateway().0] {
+        let mut client = Client::connect_only(&gateway);
+        for pattern in ["*", PATH, &format!("OB.{PATH}")] {
+            client.subscribe(u128::MAX, stream_class::CLASS_ALL, 0, pattern);
+            client.expect_ack(0);
+        }
+        publish_to_all(&gateway, &[gateway.inst]);
+        client.ping(1);
+
+        client.login("guest", true);
+        client.subscribe(u128::MAX, stream_class::CLASS_KV, 0, PATH);
+        client.expect_ack(1);
+        gateway.stop();
+    }
+}
+
+#[test]
+fn a_rejected_client_receives_nothing() {
+    let (gateway, _) = restricted_gateway();
+    let mut client = Client::connect_only(&gateway);
+    // Both frames at once, as the clients in this repository send them.
+    let mut buf = Vec::new();
+    encode_login(&mut buf, "wrong", "client");
+    encode_subscribe_classes(&mut buf, 7, 0, u128::MAX, stream_class::CLASS_ALL, "*");
+    client.send(&buf);
+    assert!(matches!(
+        client.next(),
+        ServerMsg::LoginAck { ok: false, .. }
+    ));
+    client.expect_ack(0);
+    publish_to_all(&gateway, &[gateway.inst]);
+    client.ping(1);
+    gateway.stop();
+}
+
+#[test]
+fn a_rejected_second_login_ends_every_subscription() {
+    // Throttled as well, so that an update is waiting when the login is rejected.
+    for throttle_ms in [0, 1000] {
+        let (gateway, private) = restricted_gateway();
+        let mut client = Client::connect_only(&gateway);
+        client.login("desk", true);
+        client.subscribe(
+            1 << KEY_LAST,
+            stream_class::CLASS_KV,
+            throttle_ms,
+            PRIVATE_PATH,
+        );
+        client.expect_ack(1);
+        assert!(matches!(client.next(), ServerMsg::PathInfo { .. }));
+        if throttle_ms > 0 {
+            let mut slot = kv(&gateway, &[(KEY_LAST, 1)]);
+            slot.hdr.inst = private;
+            gateway.publish(slot);
+        }
+        client.login("wrong", false);
+        publish_to_all(&gateway, &[gateway.inst, private]);
+        std::thread::sleep(Duration::from_millis(u64::from(throttle_ms)));
+        client.ping(1);
+        gateway.stop();
+    }
+}
+
+#[test]
+fn a_second_login_keeps_only_what_it_covers() {
+    let (gateway, private) = restricted_gateway();
+    let mut client = Client::connect_only(&gateway);
+    client.login("desk", true);
+    client.subscribe(1 << KEY_LAST, stream_class::CLASS_KV, 0, "*");
+    client.expect_ack(2);
+    for _ in 0..2 {
+        assert!(matches!(client.next(), ServerMsg::PathInfo { .. }));
+    }
+    client.login("guest", true);
+    publish_to_all(&gateway, &[private, gateway.inst]);
+    assert!(matches!(client.next(), ServerMsg::KvBatch { inst, .. } if inst == gateway.inst));
+    assert!(matches!(client.next(), ServerMsg::Status { .. }));
+    client.ping(1);
     gateway.stop();
 }
