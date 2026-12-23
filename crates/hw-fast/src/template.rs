@@ -162,6 +162,7 @@ fn parse_field(
 ) -> Result<Option<FastFieldDef>, TemplateError> {
     let parse_children = || parse_field_list(body, depth.saturating_add(1));
     let is_attr = |key, value| attr(tag, key).is_some_and(|v| v.eq_ignore_ascii_case(value));
+    let optional = is_attr("presence", "optional");
     let field_type = match tag_name {
         "uInt32" | "length" => FastFieldType::UInt32,
         "int32" => FastFieldType::Int32,
@@ -171,7 +172,15 @@ fn parse_field(
         "string" if is_attr("charset", "unicode") => FastFieldType::Utf8String,
         "string" => FastFieldType::AsciiString,
         "byteVector" => FastFieldType::ByteVector,
-        "sequence" => FastFieldType::Sequence(parse_children()?),
+        "sequence" => {
+            let mut children = parse_children()?;
+            // The length says whether an optional sequence is there. Templates do not repeat
+            // the presence on it.
+            if let Some(length) = children.first_mut() {
+                length.optional |= optional;
+            }
+            FastFieldType::Sequence(children)
+        }
         "group" => FastFieldType::Group(parse_children()?),
         _ => return Ok(None),
     };
@@ -195,7 +204,7 @@ fn parse_field(
         name: attr(tag, "name").unwrap_or_default().to_string(),
         id: attr(tag, "id").and_then(|v| v.parse().ok()).unwrap_or(0),
         field_type,
-        optional: is_attr("presence", "optional"),
+        optional,
         operator: if has_children {
             FastOperator::None
         } else {

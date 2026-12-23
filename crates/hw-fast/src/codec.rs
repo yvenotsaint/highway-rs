@@ -214,6 +214,23 @@ impl<'a> Input<'a> {
         })
     }
 
+    /// Bytes after their length.
+    fn sized_bytes(&mut self, optional: bool) -> Result<Option<&'a [u8]>, FastError> {
+        let Some(len) = self.nullable_unsigned(optional)? else {
+            return Ok(None);
+        };
+        let len = usize::try_from(len).map_err(|_| FastError::Truncated)?;
+        self.take(len).map(Some)
+    }
+
+    /// A unicode string is sent as sized UTF-8 bytes, without stop bits.
+    fn unicode(&mut self, optional: bool) -> Result<Option<String>, FastError> {
+        self.sized_bytes(optional)?
+            .map(|bytes| String::from_utf8(bytes.to_vec()))
+            .transpose()
+            .map_err(|_| FastError::InvalidString)
+    }
+
     fn ascii(&mut self, optional: bool) -> Result<Option<String>, FastError> {
         let bytes = self.take_to_stop_bit()?;
         if optional && bytes == [0x80] {
@@ -231,6 +248,56 @@ impl<'a> Input<'a> {
             bytes: self.take_to_stop_bit()?,
             mask: PmapReader::FIRST_BIT,
         })
+    }
+
+    /// The presence map of a group or of one sequence item. It is on the wire only if one of
+    /// the fields uses a bit of it (FAST 1.1, 10.5.1).
+    fn pmap_for(&mut self, fields: &[FastFieldDef]) -> Result<PmapReader<'a>, FastError> {
+        if fields.iter().any(uses_pmap_bit) {
+            self.pmap()
+        } else {
+            Ok(PmapReader {
+                bytes: &[],
+                mask: PmapReader::FIRST_BIT,
+            })
+        }
+    }
+}
+
+/// Whether `f` takes a bit in the presence map around it. What is inside a group or a sequence
+/// item has a presence map of its own.
+fn uses_pmap_bit(f: &FastFieldDef) -> bool {
+    match &f.field_type {
+        FastFieldType::Group(_) => f.optional,
+        FastFieldType::Sequence(sub_fields) => sub_fields.first().is_some_and(uses_pmap_bit),
+        FastFieldType::Decimal
+        | FastFieldType::UInt32
+        | FastFieldType::Int32
+        | FastFieldType::UInt64
+        | FastFieldType::Int64
+        | FastFieldType::AsciiString
+        | FastFieldType::Utf8String
+        | FastFieldType::ByteVector => {
+            let part = |operator: &Option<FastOperator>, optional| {
+                operator
+                    .as_ref()
+                    .is_some_and(|op| operator_uses_pmap_bit(op, optional))
+            };
+            operator_uses_pmap_bit(&f.operator, f.optional)
+                || part(&f.exp_operator, f.optional)
+                || part(&f.mant_operator, false)
+        }
+    }
+}
+
+fn operator_uses_pmap_bit(operator: &FastOperator, optional: bool) -> bool {
+    match operator {
+        FastOperator::None | FastOperator::Delta(_) => false,
+        FastOperator::Constant(_) => optional,
+        FastOperator::Default(_)
+        | FastOperator::Copy(_)
+        | FastOperator::Increment(_)
+        | FastOperator::Tail(_) => true,
     }
 }
 
@@ -280,6 +347,7 @@ impl FastDecoder {
         self.prev_template = 0;
         self.prev.ints.clear();
         self.prev.strings.clear();
+        self.prev.decimals.clear();
     }
 
     /// Decode one FAST message from `buf`, returning `(DecodedFastMsg, bytes_consumed)`.
@@ -310,19 +378,44 @@ impl FastDecoder {
 
 /// Previous field values, which the copy, increment and delta operators build on.
 /// Unsigned values are stored with the same bits.
+///
+/// `None` is a previous value that was sent as absent: the next copy is absent too. This is not
+/// the same as no entry at all, for which the initial value of the template applies.
 #[derive(Default)]
 struct Dictionary {
-    ints: HashMap<String, i64, RandomState>,
-    strings: HashMap<String, String, RandomState>,
+    ints: Previous<i64>,
+    strings: Previous<String>,
+    /// Of decimals with one operator for both parts. Otherwise each part is in `ints`.
+    decimals: Previous<(i64, i8)>,
 }
 
+type Previous<V> = HashMap<String, Option<V>, RandomState>;
+
 /// Replace the value under `name`. Copies the name only the first time.
-fn remember<V>(values: &mut HashMap<String, V, RandomState>, name: &str, value: V) {
+fn remember<V>(values: &mut Previous<V>, name: &str, value: Option<V>) {
     if let Some(known) = values.get_mut(name) {
         *known = value;
     } else {
         values.insert(name.to_string(), value);
     }
+}
+
+/// The value of a copy field that is not in the message.
+fn copied<V: Clone>(
+    values: &Previous<V>,
+    name: &str,
+    initial: impl FnOnce() -> Option<V>,
+) -> Option<V> {
+    values.get(name).cloned().unwrap_or_else(initial)
+}
+
+/// Mantissa and exponent of a decimal in a template, such as `-0.25`.
+fn parse_decimal(text: Option<&String>) -> Option<(i64, i8)> {
+    let text = text?.trim();
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let mantissa = format!("{whole}{fraction}").parse().ok()?;
+    let exponent = i8::try_from(fraction.len()).ok()?.checked_neg()?;
+    Some((mantissa, exponent))
 }
 
 fn parse_initial<T: FromStr>(text: Option<&String>) -> Option<T> {
@@ -343,7 +436,7 @@ impl Dictionary {
             if let FastFieldType::Group(sub_fields) = &f.field_type {
                 // The fields of a group belong to the message around it.
                 if !f.optional || pmap.next_bit() {
-                    let mut group_pmap = input.pmap()?;
+                    let mut group_pmap = input.pmap_for(sub_fields)?;
                     self.decode_fields(sub_fields, input, &mut group_pmap, out)?;
                 }
             } else if let Some(value) = self.decode_value(f, input, pmap)? {
@@ -372,13 +465,9 @@ impl Dictionary {
             FastFieldType::AsciiString | FastFieldType::Utf8String => {
                 self.decode_str(f, input, pmap)?.map(FastValue::Str)
             }
-            FastFieldType::ByteVector => match input.nullable_unsigned(f.optional)? {
-                Some(len) => {
-                    let len = usize::try_from(len).map_err(|_| FastError::Truncated)?;
-                    Some(FastValue::Bytes(input.take(len)?.to_vec()))
-                }
-                None => None,
-            },
+            FastFieldType::ByteVector => input
+                .sized_bytes(f.optional)?
+                .map(|bytes| FastValue::Bytes(bytes.to_vec())),
             FastFieldType::Sequence(sub_fields) => self
                 .decode_sequence(sub_fields, input, pmap)?
                 .map(FastValue::Sequence),
@@ -400,13 +489,15 @@ impl Dictionary {
         let Some(count) = self.decode_uint(len_def, input, pmap)? else {
             return Ok(None);
         };
-        // The count comes from the network. An item takes at least one byte, so reserve no
-        // more than the input can hold.
-        let max_items = input.rest.len();
-        let capacity = usize::try_from(count).map_or(max_items, |n| n.min(max_items));
-        let mut items = Vec::with_capacity(capacity);
+        // The count comes from the network. Every item takes at least one byte, unless it has
+        // nothing but constants, which would be pointless and is not supported.
+        let count = usize::try_from(count)
+            .ok()
+            .filter(|&n| n <= input.rest.len())
+            .ok_or(FastError::Truncated)?;
+        let mut items = Vec::with_capacity(count);
         for _ in 0..count {
-            let mut item_pmap = input.pmap()?;
+            let mut item_pmap = input.pmap_for(item_fields)?;
             let mut item = DecodedFastMsg::default();
             self.decode_fields(item_fields, input, &mut item_pmap, &mut item)?;
             items.push(item);
@@ -426,24 +517,15 @@ impl Dictionary {
             FastOperator::Default(def) if !pmap.next_bit() => Ok(parse_initial(def.as_ref())),
             FastOperator::Copy(_) | FastOperator::Increment(_) if pmap.next_bit() => {
                 let value = input.nullable_unsigned(f.optional)?;
-                if let Some(v) = value {
-                    remember(&mut self.ints, &f.name, v.cast_signed());
-                }
+                remember(&mut self.ints, &f.name, value.map(u64::cast_signed));
                 Ok(value)
             }
-            FastOperator::Copy(init) => Ok(match self.ints.get(&f.name) {
-                Some(v) => Some(v.cast_unsigned()),
-                None => parse_initial(init.as_ref()),
-            }),
+            FastOperator::Copy(init) => {
+                let initial = || parse_initial(init.as_ref()).map(u64::cast_signed);
+                Ok(copied(&self.ints, &f.name, initial).map(i64::cast_unsigned))
+            }
             FastOperator::Increment(init) => {
-                let next = match self.ints.get(&f.name) {
-                    Some(v) => Some(v.wrapping_add(1)),
-                    None => *init,
-                };
-                if let Some(v) = next {
-                    remember(&mut self.ints, &f.name, v);
-                }
-                Ok(next.map(i64::cast_unsigned))
+                Ok(self.incremented(&f.name, *init).map(i64::cast_unsigned))
             }
             FastOperator::Delta(init) => Ok(self
                 .decode_delta(&f.name, f.optional, init.as_ref(), input)?
@@ -452,6 +534,16 @@ impl Dictionary {
                 input.nullable_unsigned(f.optional)
             }
         }
+    }
+
+    /// The value of an increment field that is not in the message.
+    fn incremented(&mut self, name: &str, init: Option<i64>) -> Option<i64> {
+        let next = match self.ints.get(name) {
+            Some(previous) => previous.map(|v| v.wrapping_add(1)),
+            None => init,
+        };
+        remember(&mut self.ints, name, next);
+        next
     }
 
     fn decode_int(
@@ -466,22 +558,19 @@ impl Dictionary {
             FastOperator::Constant(_) if optional && !pmap.next_bit() => Ok(None),
             FastOperator::Constant(s) => Ok(s.parse().ok()),
             FastOperator::Default(def) if !pmap.next_bit() => Ok(parse_initial(def.as_ref())),
-            FastOperator::Copy(_) if pmap.next_bit() => {
+            FastOperator::Copy(_) | FastOperator::Increment(_) if pmap.next_bit() => {
                 let value = input.nullable_signed(optional)?;
-                if let Some(v) = value {
-                    remember(&mut self.ints, name, v);
-                }
+                remember(&mut self.ints, name, value);
                 Ok(value)
             }
-            FastOperator::Copy(init) => Ok(match self.ints.get(name) {
-                Some(v) => Some(*v),
-                None => parse_initial(init.as_ref()),
-            }),
+            FastOperator::Copy(init) => {
+                Ok(copied(&self.ints, name, || parse_initial(init.as_ref())))
+            }
+            FastOperator::Increment(init) => Ok(self.incremented(name, *init)),
             FastOperator::Delta(init) => self.decode_delta(name, optional, init.as_ref(), input),
-            FastOperator::Default(_)
-            | FastOperator::None
-            | FastOperator::Increment(_)
-            | FastOperator::Tail(_) => input.nullable_signed(optional),
+            FastOperator::Default(_) | FastOperator::None | FastOperator::Tail(_) => {
+                input.nullable_signed(optional)
+            }
         }
     }
 
@@ -495,12 +584,9 @@ impl Dictionary {
         let Some(delta) = input.nullable_signed(optional)? else {
             return Ok(None);
         };
-        let base = match self.ints.get(name) {
-            Some(v) => *v,
-            None => parse_initial(init).unwrap_or(0),
-        };
+        let base = copied(&self.ints, name, || parse_initial(init)).unwrap_or(0);
         let value = base.wrapping_add(delta);
-        remember(&mut self.ints, name, value);
+        remember(&mut self.ints, name, Some(value));
         Ok(Some(value))
     }
 
@@ -510,6 +596,35 @@ impl Dictionary {
         input: &mut Input<'_>,
         pmap: &mut PmapReader<'_>,
     ) -> Result<Option<FastValue>, FastError> {
+        // One operator for both parts takes one presence map bit.
+        let parts = match &f.operator {
+            FastOperator::Constant(_) if f.optional && !pmap.next_bit() => None,
+            FastOperator::Constant(s) => parse_decimal(Some(s)),
+            FastOperator::Default(init) if !pmap.next_bit() => parse_decimal(init.as_ref()),
+            FastOperator::Copy(init) if !pmap.next_bit() => {
+                copied(&self.decimals, &f.name, || parse_decimal(init.as_ref()))
+            }
+            FastOperator::Copy(_) => {
+                let parts = self.read_decimal(f, input, pmap)?;
+                remember(&mut self.decimals, &f.name, parts);
+                parts
+            }
+            FastOperator::Delta(init) => self.decode_decimal_delta(f, init.as_ref(), input)?,
+            FastOperator::None
+            | FastOperator::Default(_)
+            | FastOperator::Increment(_)
+            | FastOperator::Tail(_) => self.read_decimal(f, input, pmap)?,
+        };
+        Ok(parts.map(|(mantissa, exponent)| FastValue::Decimal { mantissa, exponent }))
+    }
+
+    /// Both parts from the wire. Each may have an operator of its own.
+    fn read_decimal(
+        &mut self,
+        f: &FastFieldDef,
+        input: &mut Input<'_>,
+        pmap: &mut PmapReader<'_>,
+    ) -> Result<Option<(i64, i8)>, FastError> {
         let plain = &FastOperator::None;
         let exp_name = format!("{}.exp", f.name);
         let exp_operator = f.exp_operator.as_ref().unwrap_or(plain);
@@ -523,7 +638,27 @@ impl Dictionary {
         };
         // Wrapping the exponent would turn a broken message into a plausible price.
         let exponent = i8::try_from(exp).map_err(|_| FastError::Truncated)?;
-        Ok(Some(FastValue::Decimal { mantissa, exponent }))
+        Ok(Some((mantissa, exponent)))
+    }
+
+    /// Differences of both parts to the previous decimal.
+    fn decode_decimal_delta(
+        &mut self,
+        f: &FastFieldDef,
+        init: Option<&String>,
+        input: &mut Input<'_>,
+    ) -> Result<Option<(i64, i8)>, FastError> {
+        let Some(exp_delta) = input.nullable_signed(f.optional)? else {
+            return Ok(None);
+        };
+        let mant_delta = input.signed()?;
+        let (mantissa, exponent) =
+            copied(&self.decimals, &f.name, || parse_decimal(init)).unwrap_or((0, 0));
+        let exponent = i8::try_from(i64::from(exponent).wrapping_add(exp_delta))
+            .map_err(|_| FastError::Truncated)?;
+        let parts = Some((mantissa.wrapping_add(mant_delta), exponent));
+        remember(&mut self.decimals, &f.name, parts);
+        Ok(parts)
     }
 
     fn decode_str(
@@ -532,23 +667,26 @@ impl Dictionary {
         input: &mut Input<'_>,
         pmap: &mut PmapReader<'_>,
     ) -> Result<Option<String>, FastError> {
+        let read = if f.field_type == FastFieldType::Utf8String {
+            Input::unicode
+        } else {
+            Input::ascii
+        };
         match &f.operator {
             FastOperator::Constant(_) if f.optional && !pmap.next_bit() => Ok(None),
             FastOperator::Constant(s) => Ok(Some(s.clone())),
             FastOperator::Default(def) if !pmap.next_bit() => Ok(def.clone()),
             FastOperator::Copy(_) if pmap.next_bit() => {
-                let value = input.ascii(f.optional)?;
-                if let Some(v) = &value {
-                    remember(&mut self.strings, &f.name, v.clone());
-                }
+                let value = read(input, f.optional)?;
+                remember(&mut self.strings, &f.name, value.clone());
                 Ok(value)
             }
-            FastOperator::Copy(init) => Ok(self.strings.get(&f.name).or(init.as_ref()).cloned()),
+            FastOperator::Copy(init) => Ok(copied(&self.strings, &f.name, || init.clone())),
             FastOperator::Default(_)
             | FastOperator::None
             | FastOperator::Increment(_)
             | FastOperator::Delta(_)
-            | FastOperator::Tail(_) => input.ascii(f.optional),
+            | FastOperator::Tail(_) => read(input, f.optional),
         }
     }
 }
