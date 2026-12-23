@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.3.1
+
+Fixes the FAST decoder and order books from the exchange adapters. Upgrade if you use `hw-fast`, `hw-crypto` or one of the exchange adapters. `hw-core`, `hw-tap`, the gateways and the clients have no changes besides the version number.
+
+### Fixes
+
+**FAST decoder (`hw-fast`)**, all #24
+- **Messages with a sequence could be read wrongly from its first item on.** The decoder read a presence map in front of every item. FAST has one there only if a field of the item needs it. Groups had the same fault.
+- Unicode strings were read as ASCII with stop bits. They are UTF-8 with a length.
+- Constant fields: an optional one uses a bit of the presence map, a mandatory one does not.
+- The length of an optional sequence can be absent.
+- A copy field after an absent value could repeat an older value. It is now absent.
+- One operator for a whole decimal, and the increment operator on `int32` and `int64`, now work.
+
+**Exchange adapters (`hw-crypto`)**, all #25
+- **Order book levels could be missing in `hw-core`.** When one update deleted several visible levels, only one of the levels that moved up was sent. The others stayed missing until they changed or a new snapshot came.
+- If the ring to `hw-core` was full, the registration of an instrument was never sent again, and a value not until it changed. Both are now sent with the next record of the instrument.
+- `1e2147483647` was read as 0 and is now refused. A step size with 256 or more decimals gave a wrong number of decimals.
+- A ping interval of zero no longer panics.
+
+### Behaviour changes
+
+Nothing in the public API was removed or changed. These results differ:
+
+- `hw-fast` returns `FastError::Truncated` for a sequence that announces more items than there are bytes left. This also refuses a sequence whose items hold only constants, because such items take no bytes.
+- An update from an exchange adapter that deletes several levels can produce more book operations than before.
+- The exchange adapters send nothing for an instrument whose path is empty or too long. `hw-core` ignored those records already. A full ring is now logged.
+
+### Upgrading
+
+Upgrade and restart the exchange adapters. `hw-core` 0.3.0 can stay. If you worked around the old FAST decoder, for example with a presence map byte in your own test messages, remove that.
+
+**Not tested:** the FAST decoder on a live feed, and FAST sequences without presence maps against recorded messages. Those were tested with messages written from the rules. The presence map rule comes from quotes of the FAST 1.1 specification, not from its full text. The exchange adapters ran against test and demo exchanges only.
+
+### Known problems
+
+- Book updates and trades of the exchange adapters that find the ring full are still lost. A lost book update can leave the book wrong until the next snapshot.
+- `hw-fast` does not support the tail operator, operators on byte vectors, or delta on strings.
+- The known problems listed under 0.3.0 remain.
+
+### Pull requests
+
+- #24 `hw-fast`: presence maps and absent values as in FAST 1.1
+- #25 `hw-crypto`: brought to the coding standard, with tests
+
 ## 0.3.0
 
 Fixes data reaching the wrong instruments. Upgrade if you run `hw-core`. **Upgrade the adapters first, then `hw-core`** (see Upgrading).
