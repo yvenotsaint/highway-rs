@@ -9,8 +9,8 @@ use serde_json::json;
 /// Largest request, head and body together. More than `hw-http-gateway` forwards.
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
-/// Time a client has to send its whole request, and again to take the response. No
-/// heartbeat is sent meanwhile.
+/// Time a client has to send its whole request, and again to take the response. Each is
+/// spent without a heartbeat, and `hw-core` calls an adapter stale after 3 seconds.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq)]

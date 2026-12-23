@@ -128,10 +128,13 @@ fn serve<S: ContribStore>(
 ) -> io::Result<()> {
     // Some systems pass the listener's mode on to its connections.
     stream.set_nonblocking(false)?;
-    match http::read_request(stream) {
-        Some(request) => api::handle(&request, publisher).send(stream),
-        None => Ok(()),
-    }
+    let Some(request) = http::read_request(stream) else {
+        return Ok(());
+    };
+    let response = api::handle(&request, publisher);
+    // A slow client may take its full time twice, longer than `hw-core` waits for one.
+    publisher.heartbeat();
+    response.send(stream)
 }
 
 fn open_ring(path: &Path) -> Result<ShmSpscProducer> {
