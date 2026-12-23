@@ -44,8 +44,17 @@ impl Gateway {
     }
 
     fn with_policy(max_sessions: usize, ring_capacity: usize, rbac: RbacPolicy) -> Self {
-        let lvc = Lvc::new(64);
-        let registry = InstrumentRegistry::new(64);
+        Self::with_capacity(max_sessions, ring_capacity, rbac, 64)
+    }
+
+    fn with_capacity(
+        max_sessions: usize,
+        ring_capacity: usize,
+        rbac: RbacPolicy,
+        instruments: usize,
+    ) -> Self {
+        let lvc = Lvc::new(instruments);
+        let registry = InstrumentRegistry::new(instruments);
         let inst = registry
             .get_or_register(PATH, SourceId::System, InstrumentClass::Unknown)
             .expect("valid path");
@@ -519,6 +528,128 @@ fn a_second_login_keeps_only_what_it_covers() {
     publish_to_all(&gateway, &[private, gateway.inst]);
     assert!(matches!(client.next(), ServerMsg::KvBatch { inst, .. } if inst == gateway.inst));
     assert!(matches!(client.next(), ServerMsg::Status { .. }));
+    client.ping(1);
+    gateway.stop();
+}
+
+#[test]
+fn requests_wait_while_the_client_does_not_read() {
+    const FRAME_LEN: usize = 14;
+    // Far more than the socket buffers of both sides and the gateway's queue can hold.
+    const TOO_MUCH: usize = 64 * 1024 * 1024;
+    let gateway = Gateway::start();
+    let mut client = Client::connect(&gateway);
+    client.stream.set_nonblocking(true).expect("nonblocking");
+    let mut frames = Vec::new();
+    for ts_ns in 0..4096 {
+        encode_heartbeat(&mut frames, ts_ns);
+    }
+
+    let mut sent = 0;
+    let mut last_progress = Instant::now();
+    while last_progress.elapsed() < Duration::from_secs(1) {
+        assert!(sent < TOO_MUCH, "the gateway took {sent} bytes of requests");
+        match client.stream.write(&frames[sent % frames.len()..]) {
+            Ok(n) => {
+                sent += n;
+                last_progress = Instant::now();
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("send failed: {e}"),
+        }
+    }
+
+    // Every request is answered once the client reads.
+    client.stream.set_nonblocking(false).expect("blocking");
+    let expected = sent / FRAME_LEN * FRAME_LEN;
+    let mut answers = vec![0u8; expected];
+    limit_reads(&client.stream, Duration::from_secs(10));
+    client.stream.read_exact(&mut answers).expect("answers");
+    for chunk in answers.chunks(frames.len()) {
+        assert!(chunk == &frames[..chunk.len()], "wrong answer");
+    }
+    gateway.stop();
+}
+
+#[test]
+fn a_client_that_never_reads_is_disconnected() {
+    let gateway = Gateway::start();
+    let mut stuck = Client::connect(&gateway);
+    stuck.subscribe(0, stream_class::CLASS_TRADE, 0, PATH);
+    let mut healthy = Client::connect(&gateway);
+    let mut heartbeat = Vec::new();
+    encode_heartbeat(&mut heartbeat, 1);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    // Writing fails once the gateway has closed the connection.
+    while stuck.stream.write_all(&heartbeat).is_ok() {
+        assert!(Instant::now() < deadline, "still connected");
+        for id in 0..1000 {
+            gateway.publish(BusSlot::trade(
+                SourceId::System,
+                gateway.inst,
+                1,
+                2,
+                100,
+                5,
+                id,
+                1,
+                2,
+            ));
+        }
+        // The answer also proves that the worker is keeping up.
+        healthy.ping(7);
+    }
+    healthy.ping(8);
+    gateway.stop();
+}
+
+#[test]
+fn a_slow_reader_gets_the_answer_to_every_large_subscribe() {
+    const INSTRUMENTS: usize = 20_000;
+    const SUBSCRIBES: usize = 8;
+    let gateway = Gateway::with_capacity(16, 1024, RbacPolicy::open(), INSTRUMENTS + 1);
+    for i in 1..INSTRUMENTS {
+        gateway
+            .registry
+            .get_or_register(
+                &format!("MOEX.TQBR.TEST{i}"),
+                SourceId::System,
+                InstrumentClass::Unknown,
+            )
+            .expect("valid path");
+    }
+    let mut client = Client::connect(&gateway);
+    for _ in 0..SUBSCRIBES {
+        client.subscribe(0, stream_class::CLASS_KV, 0, "*");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // Decoded from one slice: `Client::next` moves the rest forward for every message.
+    limit_reads(&client.stream, Duration::from_secs(10));
+    let (mut acks, mut paths) = (0, 0);
+    let mut chunk = vec![0u8; 256 * 1024];
+    while paths < INSTRUMENTS * SUBSCRIBES {
+        let n = client.stream.read(&mut chunk).expect("answers");
+        assert!(n > 0, "disconnected after {paths} paths");
+        client.received.extend_from_slice(&chunk[..n]);
+        let mut used = 0;
+        while let Ok((len, msg)) = decode_server_msg(&client.received[used..]) {
+            used += len;
+            match msg {
+                ServerMsg::SubAck { resolved_count, .. } => {
+                    assert_eq!(resolved_count, 20_000);
+                    acks += 1;
+                }
+                ServerMsg::PathInfo { .. } => paths += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        client.received.drain(..used);
+    }
+    assert_eq!(acks, SUBSCRIBES);
+    client.received.clear();
+    limit_reads(&client.stream, Duration::from_millis(20));
     client.ping(1);
     gateway.stop();
 }

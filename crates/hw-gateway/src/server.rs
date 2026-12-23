@@ -19,10 +19,13 @@ use mio::{Events, Interest, Poll, Registry, Token};
 use smallvec::SmallVec;
 
 use crate::rbac::RbacPolicy;
-use crate::session::{Session, Sessions};
+use crate::session::{close_limit, Session, Sessions};
 use crate::table_index;
 
 const LISTENER_TOKEN: Token = Token(0);
+
+/// Reads of one session in one loop pass, so that a fast sender cannot hold up the others.
+const MAX_READS_PER_PASS: usize = 64;
 
 /// Tokens of the sessions to close at the end of a loop pass. May hold one twice.
 type Closing = SmallVec<[usize; 8]>;
@@ -44,6 +47,8 @@ pub struct GatewayServer {
     /// Reverse index: `InstrumentId -> list of session tokens`.
     pub(crate) sub_index: Vec<SmallVec<[usize; 4]>>,
     next_token: usize,
+    /// Queued output above which a session is closed.
+    close_limit: usize,
 }
 
 impl GatewayServer {
@@ -61,6 +66,7 @@ impl GatewayServer {
             reader: ring.reader(),
             sub_index: vec![SmallVec::new(); cap],
             next_token: 1,
+            close_limit: close_limit(cap),
         }
     }
 
@@ -100,6 +106,7 @@ impl GatewayServer {
                     self.serve_client(event, &mut sessions, &mut closing);
                 }
             }
+            self.resume_input(&mut sessions, &mut closing);
             self.drain_ring(&mut sessions);
             self.flush_sessions(&mut sessions, &mut closing);
             for tok in closing {
@@ -158,22 +165,58 @@ impl GatewayServer {
             return;
         };
         if event.is_readable() {
-            if !read_available(sess) {
-                closing.push(tok);
-            }
-            self.process_client_frames(tok, sess);
+            sess.input_waiting = true;
         }
         if event.is_writable() && sess.flush_socket().is_err() {
             closing.push(tok);
         }
     }
 
-    /// Encode conflated state that is due and flush every socket.
+    /// Serve the input of every session that has some, as far as its output has room.
+    fn resume_input(&mut self, sessions: &mut Sessions, closing: &mut Closing) {
+        for (&tok, sess) in sessions.iter_mut() {
+            if sess.input_waiting && !self.serve_input(tok, sess) {
+                closing.push(tok);
+            }
+        }
+    }
+
+    /// Read and handle input. Returns `false` if the connection is finished.
+    ///
+    /// Input is left in the socket while the client does not take its output, which in turn
+    /// makes the client wait: its requests cannot pile up here.
+    fn serve_input(&mut self, tok: usize, sess: &mut Session) -> bool {
+        let mut chunk = [0u8; 4096];
+        for _ in 0..MAX_READS_PER_PASS {
+            self.process_client_frames(tok, sess);
+            if !sess.has_room() {
+                return true;
+            }
+            match sess.stream.read(&mut chunk) {
+                Ok(0) => return false,
+                // Always in range: a read returns at most the length of its buffer.
+                Ok(n) => sess
+                    .in_buf
+                    .extend_from_slice(chunk.get(..n).unwrap_or(&chunk)),
+                Err(e) => {
+                    sess.input_waiting = false;
+                    return e.kind() == io::ErrorKind::WouldBlock;
+                }
+            }
+        }
+        true
+    }
+
+    /// Encode conflated state that is due, flush every socket and give up on stuck clients.
     fn flush_sessions(&self, sessions: &mut Sessions, closing: &mut Closing) {
         let now = Instant::now();
         for (&tok, sess) in sessions.iter_mut() {
             sess.flush_dirty(&self.lvc, now);
             if sess.flush_pending().is_err() {
+                closing.push(tok);
+            }
+            if sess.pending_bytes() > self.close_limit {
+                warn!("closing session={tok}: it does not read its output");
                 closing.push(tok);
             }
         }
@@ -204,19 +247,4 @@ impl GatewayServer {
 fn wire_session_id(tok: usize) -> u32 {
     const LOW_BITS: usize = 0xFFFF_FFFF;
     u32::try_from(tok & LOW_BITS).unwrap_or(u32::MAX)
-}
-
-/// Read until the socket would block. Returns `false` if the connection is finished.
-fn read_available(sess: &mut Session) -> bool {
-    let mut chunk = [0u8; 4096];
-    loop {
-        match sess.stream.read(&mut chunk) {
-            Ok(0) => return false,
-            // Always in range: a read returns at most the length of its buffer.
-            Ok(n) => sess
-                .in_buf
-                .extend_from_slice(chunk.get(..n).unwrap_or(&chunk)),
-            Err(e) => return e.kind() == io::ErrorKind::WouldBlock,
-        }
-    }
 }

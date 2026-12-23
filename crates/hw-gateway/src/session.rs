@@ -8,6 +8,7 @@ use hashbrown::{HashMap, HashSet};
 use hw_lvc::book::PriceLevel;
 use hw_lvc::Lvc;
 use hw_proto::{encode_book_snap, encode_kv_batch};
+use hw_types::path::MAX_PATH_LEN;
 use hw_types::{flags, InstrumentId, KeyId, MAX_SLOTS};
 use mio::net::TcpStream;
 
@@ -16,6 +17,20 @@ use crate::rbac::SessionAcl;
 const INITIAL_OUT_BUF_CAP: usize = 64 * 1024;
 const HIGH_WATERMARK_BYTES: usize = 768 * 1024;
 const MAX_OUT_BUF_BYTES: usize = 1024 * 1024;
+
+/// Size of the largest `PathInfo` frame: header, instrument id, length field and path.
+const MAX_PATH_INFO_BYTES: usize = 6 + 4 + 2 + MAX_PATH_LEN;
+
+/// Queued output above which a session is closed, for a gateway of `instruments` instruments.
+///
+/// Requests alone never get a session here: they wait while `MAX_OUT_BUF_BYTES` are
+/// queued, so they add at most one `Subscribe` to that, which names each instrument once.
+/// The rest is room for the loss notices that follow while it catches up.
+pub(crate) fn close_limit(instruments: usize) -> usize {
+    instruments
+        .saturating_mul(MAX_PATH_INFO_BYTES)
+        .saturating_add(2 * MAX_OUT_BUF_BYTES)
+}
 
 /// Sessions by their poll token.
 pub(crate) type Sessions = HashMap<usize, Session, RandomState>;
@@ -39,6 +54,8 @@ pub(crate) struct Session {
     pub(crate) id: u32,
     pub(crate) stream: TcpStream,
     pub(crate) in_buf: Vec<u8>,
+    /// Input may be waiting that no readiness event will announce again.
+    pub(crate) input_waiting: bool,
     pub(crate) out_buf: Vec<u8>,
     out_head: usize,
     pub(crate) throttle_ms: u32,
@@ -61,6 +78,7 @@ impl Session {
             id,
             stream,
             in_buf: Vec::with_capacity(4096),
+            input_waiting: false,
             out_buf: Vec::with_capacity(INITIAL_OUT_BUF_CAP),
             out_head: 0,
             throttle_ms: 0,
@@ -75,7 +93,7 @@ impl Session {
     }
 
     #[inline]
-    fn pending_bytes(&self) -> usize {
+    pub(crate) fn pending_bytes(&self) -> usize {
         self.out_buf.len().saturating_sub(self.out_head)
     }
 
