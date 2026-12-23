@@ -48,7 +48,9 @@ impl Response {
 fn write_within(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
     while !bytes.is_empty() {
         let left = deadline.saturating_duration_since(Instant::now());
-        // Fails for a timeout of zero, which is what ends a response that takes too long.
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         stream.set_write_timeout(Some(left))?;
         // CANCEL-SAFE: a response cut short is followed by closing the connection.
         match stream.write(bytes) {
