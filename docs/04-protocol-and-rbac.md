@@ -20,6 +20,7 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 - Each `Subscribe` carries a `u128` `key_mask`, a `class_mask` (`CLASS_KV`, `CLASS_BOOK`, `CLASS_TRADE`), and `throttle_ms`.
 - Live fan-out filters fields in a single bitwise AND (`changed_mask & sub.key_mask`).
 - If `throttle_ms > 0` or a session's output buffer exceeds `HIGH_WATERMARK_BYTES` (768 KB, capped at 1 MB), state updates (`KvUpdate`, `BookDelta`) are folded into per-session dirty bitsets and flushed from the LVC on the next interval.
+- A client that does not read is slowed down, then disconnected. While 1 MB of output is queued for a session, the gateway leaves its further requests unread. If the queue grows past 2 MB plus 76 bytes per instrument of capacity, it closes the connection.
 - `CLASS_TRADE` events are **never conflated**; buffer overflow emits explicit `SlowConsumer` + `Gap` status frames.
 
 ## Zero-Per-Tick Path RBAC (`hw-gateway::rbac`)

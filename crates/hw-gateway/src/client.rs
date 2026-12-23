@@ -21,9 +21,9 @@ struct Request {
 }
 
 impl GatewayServer {
-    /// Handle every complete frame in the session's input buffer.
+    /// Handle the complete frames in the session's input buffer while its output has room.
     pub(crate) fn process_client_frames(&mut self, tok: usize, sess: &mut Session) {
-        loop {
+        while sess.has_room() {
             match decode_client_msg(&sess.in_buf) {
                 Ok((consumed, msg)) => {
                     sess.in_buf.drain(..consumed);
