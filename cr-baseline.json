@@ -65,14 +65,6 @@
       "clippy::as_conversions": 12,
       "clippy::too_many_lines": 2
     },
-    "hw-client": {
-      "clippy::arithmetic_side_effects": 9,
-      "clippy::as_conversions": 12,
-      "clippy::indexing_slicing": 1,
-      "clippy::let_underscore_must_use": 3,
-      "clippy::too_many_lines": 1,
-      "clippy::wildcard_enum_match_arm": 2
-    },
     "hw-client-c": {
       "clippy::as_conversions": 4,
       "clippy::let_underscore_must_use": 1,
@@ -112,6 +104,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 274,
-  "updated_utc": "2026-12-23T07:37:06Z"
+  "total": 246,
+  "updated_utc": "2026-12-23T08:14:49Z"
 }
