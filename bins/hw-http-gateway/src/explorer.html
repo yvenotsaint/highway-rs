@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>MAVR Highway Explorer</title>
+<style>
+  body { margin:0; font:12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; background:#0b0f14; color:#e5e7eb; display:flex; flex-direction:column; height:100vh; }
+  header { padding:8px 14px; background:#111827; border-bottom:1px solid #1f2937; display:flex; gap:12px; align-items:center; justify-content:space-between; }
+  main { flex:1; display:grid; grid-template-columns:280px 1fr; min-height:0; }
+  aside { border-right:1px solid #1f2937; overflow:auto; padding:8px; }
+  section { overflow:auto; padding:12px; }
+  input, button { background:#1f2937; color:#f9fafb; border:1px solid #374151; padding:4px 8px; font:inherit; }
+  button { cursor:pointer; }
+  button:hover { border-color:#f59e0b; color:#fbbf24; }
+  .item { padding:5px 8px; cursor:pointer; border-bottom:1px solid #1f2937; }
+  .item:hover, .item.sel { background:#1e293b; color:#fbbf24; }
+  table { width:100%; border-collapse:collapse; margin-top:8px; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid #1f2937; }
+  th { color:#9ca3af; font-size:11px; text-transform:uppercase; }
+  .pill { display:inline-block; padding:1px 6px; border:1px solid #374151; margin-right:4px; font-size:11px; }
+</style>
+</head>
+<body>
+<header>
+  <div><strong style="color:#f59e0b">MAVR HIGHWAY EXPLORER</strong> <span id="status" class="pill">connecting...</span></div>
+  <div><input id="q" placeholder="Filter (BYBIT, OKX, BTC, CONTRIB)..." style="width:260px" /></div>
+</header>
+<main>
+  <aside id="list"></aside>
+  <section id="detail"><div style="color:#9ca3af">Select an instrument on the left to inspect live scaled fields and copy Excel / Google Sheets formulas.</div></section>
+</main>
+<script>
+let catalog = [], selected = null;
+async function refresh() {
+  const r = await fetch('/v1/catalog');
+  const d = await r.json();
+  document.getElementById('status').textContent = (d.connected ? 'LIVE' : 'RECONNECTING') + ' · ' + d.count + ' instruments';
+  catalog = d.instruments || [];
+  renderList();
+  if (selected) renderDetail(catalog.find(x => x.path === selected));
+}
+function renderList() {
+  const f = document.getElementById('q').value.trim().toUpperCase();
+  const el = document.getElementById('list');
+  el.innerHTML = '';
+  for (const it of catalog) {
+    if (f && !it.path.includes(f)) continue;
+    const div = document.createElement('div');
+    div.className = 'item' + (it.path === selected ? ' sel' : '');
+    div.textContent = it.path;
+    div.onclick = () => { selected = it.path; renderList(); renderDetail(it); };
+    el.appendChild(div);
+  }
+}
+function copyText(t) { navigator.clipboard.writeText(t); }
+function renderDetail(it) {
+  if (!it) return;
+  const rows = Object.entries(it.fields).map(([k, v]) => {
+    const excelF = `=hwGet("${it.path}", "${k}")`;
+    const gsF = `=HW_GET("${it.path}", "${k}")`;
+    return `<tr><td><strong>${k}</strong></td><td>${v}</td><td><button onclick='copyText(${JSON.stringify(excelF)})'>Copy Excel</button> <button onclick='copyText(${JSON.stringify(gsF)})'>Copy GSheets</button></td></tr>`;
+  }).join('');
+  document.getElementById('detail').innerHTML = `
+    <h3 style="margin:0 0 6px;color:#fbbf24">${it.path}</h3>
+    <div style="color:#9ca3af;margin-bottom:8px">Venue: ${it.venue} · Board: ${it.board} · Decimals: ${it.decimals} · As Of UTC: ${it.as_of} · Stale: ${it.stale}</div>
+    <table><thead><tr><th>Field</th><th>Scaled Value</th><th>Formulas</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+document.getElementById('q').addEventListener('input', renderList);
+refresh();
+setInterval(refresh, 1500);
+</script>
+</body>
+</html>
