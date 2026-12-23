@@ -27,7 +27,7 @@ members = [
 ]
 
 [workspace.package]
-version      = "0.3.1"
+version      = "0.3.2"
 edition      = "2021"
 rust-version = "1.88"
 license      = "MIT OR Apache-2.0"
@@ -38,15 +38,15 @@ keywords     = ["market-data", "trading", "low-latency", "lock-free", "orderbook
 categories   = ["finance", "network-programming", "concurrency"]
 
 [workspace.dependencies]
-hw-types   = { version = "0.3.1", path = "crates/hw-types" }
-hw-ring    = { version = "0.3.1", path = "crates/hw-ring" }
-hw-lvc     = { version = "0.3.1", path = "crates/hw-lvc" }
-hw-proto   = { version = "0.3.1", path = "crates/hw-proto" }
-hw-gateway = { version = "0.3.1", path = "crates/hw-gateway" }
-hw-contrib = { version = "0.3.1", path = "crates/hw-contrib" }
-hw-client  = { version = "0.3.1", path = "crates/hw-client" }
-hw-fast    = { version = "0.3.1", path = "crates/hw-fast" }
-hw-crypto  = { version = "0.3.1", path = "crates/hw-crypto" }
+hw-types   = { version = "0.3.2", path = "crates/hw-types" }
+hw-ring    = { version = "0.3.2", path = "crates/hw-ring" }
+hw-lvc     = { version = "0.3.2", path = "crates/hw-lvc" }
+hw-proto   = { version = "0.3.2", path = "crates/hw-proto" }
+hw-gateway = { version = "0.3.2", path = "crates/hw-gateway" }
+hw-contrib = { version = "0.3.2", path = "crates/hw-contrib" }
+hw-client  = { version = "0.3.2", path = "crates/hw-client" }
+hw-fast    = { version = "0.3.2", path = "crates/hw-fast" }
+hw-crypto  = { version = "0.3.2", path = "crates/hw-crypto" }
 
 ahash              = "0.8"
 anyhow             = "1.0"

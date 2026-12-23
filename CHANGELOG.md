@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.3.2
+
+Adds a packet sequencer to the FAST library and fixes two faults in contributed values. Upgrade if you use `hw-contrib` or `hw-adapter-contrib`, or if you read redundant FAST lines. `hw-core`, `hw-tap`, the gateways, the clients and the exchange adapters have no changes besides the version number.
+
+### New functions
+
+All in `hw-fast` (#27):
+
+- `FeedSequencer`: puts the packets of two redundant lines into one order. `FeedArbitrator` reports a gap at once, so a packet that then comes on the slower line is dropped as a duplicate, and a loss on one line becomes a loss on both. `FeedSequencer` first waits for the other line, by default up to 5 ms or 1024 packets. It also notices when the sender starts its numbers again.
+- `FastDecoder::reset_with_template` and `FastDecoder::last_template`: for senders that leave out the template id when it is the same as in the datagram before. Such a datagram gave `UnknownTemplate(0)`.
+
+`FeedArbitrator`, `RecoveryStateMachine` and `FastDecoder::reset` work as before.
+
+### Fixes
+
+All in `hw-contrib` (#28):
+
+- **A value that could not be stored was still served.** If the file store could not write its file, the caller got an error, but later reads returned the value. The store now goes back to the previous value.
+- **A full ring refused a value at once**, so sending all stored values again could fail although `hw-core` was reading. Each record now gets up to 100 ms for `hw-core` to make room.
+
+### Behaviour changes
+
+Nothing in the public API was removed or changed. One result differs:
+
+- `contribute`, `replay_all` and `reattach` in `hw-contrib` can block for up to 100 ms per record while the ring is full. If `hw-core` does not read at all, they return the error after the first 100 ms.
+
+### Upgrading
+
+Upgrade and restart `hw-adapter-contrib`. `hw-core` 0.3.0 and later can stay. To use `FeedSequencer`, replace `FeedArbitrator` in your own adapter; `docs/05-adapters-and-ops.md` describes both.
+
+**Not tested:** `FeedSequencer` on a live feed. The 5 ms are an estimate, not a measured delay between two lines, and the cost of holding packets was not measured. The Redis store of `hw-contrib` did not change and was not run against a server.
+
+### Known problems
+
+- The file store of `hw-contrib` does not force its data to disk, so a power loss can lose or damage the file.
+- The Redis store of `hw-contrib` has no time limits. If the Redis host stops answering, `hw-adapter-contrib` hangs.
+- One stored value with an invalid path stops `replay_all`. This needs a store that was edited by hand.
+- The known problems listed under 0.3.1 remain.
+
+### Pull requests
+
+- #27 `hw-fast`: `FeedSequencer`, and the template id of the datagram before
+- #28 `hw-contrib`: brought to the coding standard, with tests
+
 ## 0.3.1
 
 Fixes the FAST decoder and order books from the exchange adapters. Upgrade if you use `hw-fast`, `hw-crypto` or one of the exchange adapters. `hw-core`, `hw-tap`, the gateways and the clients have no changes besides the version number.
