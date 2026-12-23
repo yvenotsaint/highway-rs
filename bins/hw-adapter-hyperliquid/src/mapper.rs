@@ -1,0 +1,298 @@
+//! Turns the messages of the exchange into records for `hw-core`.
+
+use ahash::RandomState;
+use hashbrown::HashMap;
+use hw_crypto::{
+    now_ns, parse_fixed_decimal, sanitize_symbol, BookLevelRaw, CryptoShmPublisher, LocalOrderBook,
+};
+use hw_types::keys::{
+    KEY_BID, KEY_BIDDEPTH, KEY_FUNDING_RATE, KEY_INDEX_PRICE, KEY_MARK_PRICE, KEY_OFFER,
+    KEY_OFFERDEPTH, KEY_OPENPOSITION,
+};
+use hw_types::{InstrumentClass, KeyId, SourceId};
+use serde_json::Value;
+
+const RATE_SCALE: u8 = 8;
+const NS_PER_MS: u64 = 1_000_000;
+
+fn coin_board_and_class(coin: &str) -> (&'static str, SourceId, InstrumentClass) {
+    if coin.contains(':') {
+        (
+            "HIP3",
+            SourceId::HyperliquidPerp,
+            InstrumentClass::Perpetual,
+        )
+    } else if coin.contains('/') || coin.starts_with('@') {
+        ("SPOT", SourceId::HyperliquidSpot, InstrumentClass::Spot)
+    } else {
+        (
+            "PERP",
+            SourceId::HyperliquidPerp,
+            InstrumentClass::Perpetual,
+        )
+    }
+}
+
+struct CoinState {
+    local_id: u32,
+    book: LocalOrderBook,
+}
+
+pub(crate) struct HyperliquidMapper {
+    book_depth: usize,
+    pub(crate) pub_shm: CryptoShmPublisher,
+    by_coin: HashMap<String, CoinState, RandomState>,
+}
+
+impl HyperliquidMapper {
+    pub(crate) fn new(book_depth: usize, pub_shm: CryptoShmPublisher) -> Self {
+        Self {
+            book_depth,
+            pub_shm,
+            by_coin: HashMap::with_hasher(RandomState::new()),
+        }
+    }
+
+    pub(crate) fn register_coin(&mut self, coin: &str, px_decimals: u8, qty_decimals: u8) -> u32 {
+        let key = coin.trim().to_string();
+        if let Some(st) = self.by_coin.get(&key) {
+            return st.local_id;
+        }
+        let (board, source, class) = coin_board_and_class(&key);
+        let path = format!("HL.{board}.{}", sanitize_symbol(&key));
+        let local_id =
+            self.pub_shm
+                .register_instrument(&path, source, class, px_decimals, qty_decimals, &[]);
+        self.by_coin.insert(
+            key,
+            CoinState {
+                local_id,
+                book: LocalOrderBook::new(px_decimals, qty_decimals, self.book_depth),
+            },
+        );
+        local_id
+    }
+
+    pub(crate) fn on_ws_text(&mut self, raw: &str) {
+        let Ok(message) = serde_json::from_str::<Value>(raw) else {
+            return;
+        };
+        let (Some(channel), Some(data)) = (text(&message, "channel"), message.get("data")) else {
+            return;
+        };
+        // A message that lacks something is skipped.
+        let _handled = match channel {
+            "l2Book" => self.handle_l2_book(data),
+            "trades" => self.handle_trades(data),
+            "bbo" => self.handle_bbo(data),
+            "activeAssetCtx" | "activeSpotAssetCtx" => self.handle_asset_ctx(data),
+            _ => None,
+        };
+    }
+
+    fn handle_l2_book(&mut self, data: &Value) -> Option<()> {
+        let coin = self.by_coin.get_mut(text(data, "coin")?)?;
+        let levels = data.get("levels")?.as_array()?;
+        let bids = parse_side(levels.first());
+        let asks = parse_side(levels.get(1));
+        let seq = coin.book.last_seq.wrapping_add(1);
+        let ops = coin.book.apply_snapshot(seq, &bids, &asks);
+        self.pub_shm
+            .emit_book_ops(coin.local_id, time_ns(data), low_word(seq), &ops);
+        Some(())
+    }
+
+    fn handle_trades(&mut self, data: &Value) -> Option<()> {
+        for row in data.as_array()? {
+            self.handle_trade(row);
+        }
+        Some(())
+    }
+
+    fn handle_trade(&mut self, row: &Value) -> Option<()> {
+        let coin = self.by_coin.get(text(row, "coin")?)?;
+        let px = decimal(row, "px", coin.book.px_decimals)?;
+        let qty = decimal(row, "sz", coin.book.qty_decimals)?;
+        let trade_id = row.get("tid").and_then(Value::as_u64).unwrap_or(0);
+        let side = match text(row, "side") {
+            Some("B") => 1,
+            Some("A") => 2,
+            _ => 0,
+        };
+        self.pub_shm
+            .emit_trade(coin.local_id, time_ns(row), px, qty, trade_id, side);
+        Some(())
+    }
+
+    fn handle_bbo(&mut self, data: &Value) -> Option<()> {
+        let coin = self.by_coin.get(text(data, "coin")?)?;
+        // `[Level | null, Level | null]`
+        let bbo = data.get("bbo")?.as_array()?;
+        let mut pairs: Vec<(KeyId, i64)> = Vec::with_capacity(4);
+        for (level, px_key, qty_key) in [
+            (bbo.first(), KEY_BID, KEY_BIDDEPTH),
+            (bbo.get(1), KEY_OFFER, KEY_OFFERDEPTH),
+        ] {
+            let Some(level) = level else { continue };
+            pairs.extend(decimal(level, "px", coin.book.px_decimals).map(|px| (px_key, px)));
+            pairs.extend(decimal(level, "sz", coin.book.qty_decimals).map(|qty| (qty_key, qty)));
+        }
+        self.pub_shm
+            .emit_kv_diffed(coin.local_id, time_ns(data), &pairs);
+        Some(())
+    }
+
+    fn handle_asset_ctx(&mut self, data: &Value) -> Option<()> {
+        let coin = self.by_coin.get(text(data, "coin")?)?;
+        let ctx = data.get("ctx")?;
+        let (px_decimals, qty_decimals) = (coin.book.px_decimals, coin.book.qty_decimals);
+        let pairs: Vec<(KeyId, i64)> = [
+            ("markPx", KEY_MARK_PRICE, px_decimals),
+            ("oraclePx", KEY_INDEX_PRICE, px_decimals),
+            ("funding", KEY_FUNDING_RATE, RATE_SCALE),
+            ("openInterest", KEY_OPENPOSITION, qty_decimals),
+        ]
+        .into_iter()
+        .filter_map(|(name, key, scale)| Some((key, decimal(ctx, name, scale)?)))
+        .collect();
+        self.pub_shm.emit_kv_diffed(coin.local_id, now_ns(), &pairs);
+        Some(())
+    }
+}
+
+fn text<'a>(object: &'a Value, name: &str) -> Option<&'a str> {
+    object.get(name)?.as_str()
+}
+
+/// A number that the exchange sends as text.
+fn decimal(object: &Value, name: &str, scale: u8) -> Option<i64> {
+    parse_fixed_decimal(text(object, name)?, scale)
+}
+
+/// `time` in nanoseconds, or 0 if it is missing.
+fn time_ns(object: &Value) -> u64 {
+    let ms = object.get("time").and_then(Value::as_u64).unwrap_or(0);
+    ms.saturating_mul(NS_PER_MS)
+}
+
+/// The lowest 32 bits. The sequence number of a record starts over after them.
+fn low_word(seq: u64) -> u32 {
+    let [a, b, c, d, ..] = seq.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
+fn parse_side(side: Option<&Value>) -> Vec<BookLevelRaw> {
+    let levels = side.and_then(Value::as_array).into_iter().flatten();
+    levels
+        .filter_map(|level| {
+            let orders = level.get("n").and_then(Value::as_u64).unwrap_or(0);
+            let orders = u32::try_from(orders).unwrap_or(u32::MAX);
+            Some(BookLevelRaw::new(
+                text(level, "px")?,
+                text(level, "sz")?,
+                orders,
+            ))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hl_l2book_null_bbo_trades_and_oracle_ctx() {
+        let mut mapper =
+            HyperliquidMapper::new(20, CryptoShmPublisher::in_memory(SourceId::HyperliquidPerp));
+        let id = mapper.register_coin("BTC", 1, 5);
+        assert_eq!(mapper.pub_shm.meta(id).unwrap().path, "HL.PERP.BTC");
+
+        // Null ask side in BBO must NOT panic or fail deserialization!
+        let bbo_null = r#"{"channel":"bbo","data":{"coin":"BTC","time":1700000001000,"bbo":[{"px":"95000.5","sz":"1.25000","n":3},null]}}"#;
+        mapper.on_ws_text(bbo_null);
+
+        // l2Book snapshot
+        let l2 = r#"{"channel":"l2Book","data":{"coin":"BTC","time":1700000002000,"levels":[[{"px":"95000.0","sz":"2.00000","n":2}],[{"px":"95001.0","sz":"1.50000","n":1}]]}}"#;
+        mapper.on_ws_text(l2);
+        assert_eq!(
+            mapper.by_coin["BTC"].book.best_bid(),
+            Some((950_000, 200_000))
+        );
+        assert_eq!(
+            mapper.by_coin["BTC"].book.best_ask(),
+            Some((950_010, 150_000))
+        );
+
+        // activeAssetCtx emits oraclePx as KEY_INDEX_PRICE
+        let ctx = r#"{"channel":"activeAssetCtx","data":{"coin":"BTC","ctx":{"markPx":"95000.4","oraclePx":"94999.8","funding":"0.0000125","openInterest":"500.12345"}}}"#;
+        mapper.on_ws_text(ctx);
+
+        // trades with real tid
+        let tr = r#"{"channel":"trades","data":[{"coin":"BTC","side":"B","px":"95001.0","sz":"0.01000","time":1700000003000,"tid":987654321}]}"#;
+        mapper.on_ws_text(tr);
+
+        let slots = mapper.pub_shm.take_mem_slots();
+        let trades: Vec<_> = slots.iter().filter_map(|s| s.as_trade()).collect();
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].trade_id, 987654321);
+        assert_eq!(trades[0].qty, 1_000);
+        assert_eq!(trades[0].qty_decimals, 5);
+        assert!(slots.iter().any(|s| {
+            s.as_kv_update().is_some_and(|kv| {
+                (0..kv.count as usize)
+                    .any(|i| kv.key_ids[i] == KEY_INDEX_PRICE && kv.values[i] == 949_998)
+            })
+        }));
+    }
+
+    #[test]
+    fn unusable_messages_send_nothing() {
+        let mut mapper =
+            HyperliquidMapper::new(20, CryptoShmPublisher::in_memory(SourceId::HyperliquidPerp));
+        mapper.register_coin("BTC", 1, 5);
+        mapper.pub_shm.take_mem_slots();
+        for raw in [
+            "",
+            "{",
+            "[]",
+            r#"{"channel":"pong"}"#,
+            r#"{"channel":"other","data":{"coin":"BTC"}}"#,
+            r#"{"channel":"l2Book","data":{"coin":"BTC"}}"#,
+            r#"{"channel":"l2Book","data":{"coin":"ETH","levels":[[],[]]}}"#,
+            r#"{"channel":"trades","data":[{"coin":"BTC","px":"x","sz":"1"},7]}"#,
+            r#"{"channel":"bbo","data":{"coin":"BTC","bbo":[null,null]}}"#,
+            r#"{"channel":"activeAssetCtx","data":{"coin":"BTC","ctx":{"markPx":1}}}"#,
+        ] {
+            mapper.on_ws_text(raw);
+            assert!(mapper.pub_shm.take_mem_slots().is_empty(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn extreme_numbers_do_not_wrap() {
+        assert_eq!(time_ns(&serde_json::json!({ "time": u64::MAX })), u64::MAX);
+        assert_eq!(time_ns(&serde_json::json!({})), 0);
+        assert_eq!(low_word(0x1_0000_0002), 2);
+        let side = serde_json::json!([{ "px": "1", "sz": "2", "n": u64::MAX }, { "px": "1" }]);
+        let levels = parse_side(Some(&side));
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0].num_orders, u32::MAX);
+    }
+
+    #[test]
+    fn coins_go_to_their_board() {
+        for (coin, path) in [
+            ("BTC", "HL.PERP.BTC"),
+            ("PURR/USDC", "HL.SPOT.PURR_USDC"),
+            ("xyz:TSLA", "HL.HIP3.XYZ_TSLA"),
+        ] {
+            let mut mapper = HyperliquidMapper::new(
+                20,
+                CryptoShmPublisher::in_memory(SourceId::HyperliquidPerp),
+            );
+            let id = mapper.register_coin(coin, 2, 4);
+            assert_eq!(mapper.register_coin(coin, 2, 4), id);
+            assert_eq!(mapper.pub_shm.meta(id).unwrap().path, path);
+        }
+    }
+}
