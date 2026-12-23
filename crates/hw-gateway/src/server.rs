@@ -1,0 +1,216 @@
+//! The gateway's event loop: accepts clients, reads their frames and flushes their output.
+
+use std::io::{self, Read};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ahash::RandomState;
+use hashbrown::HashMap;
+use hw_lvc::{InstrumentRegistry, Lvc};
+use hw_ring::{BroadcastReader, BroadcastRing};
+use log::{debug, info, warn};
+use mio::event::Event;
+use mio::net::{TcpListener, TcpStream};
+use mio::{Events, Interest, Poll, Registry, Token};
+use smallvec::SmallVec;
+
+use crate::rbac::RbacPolicy;
+use crate::session::{Session, Sessions};
+use crate::table_index;
+
+const LISTENER_TOKEN: Token = Token(0);
+
+/// Tokens of the sessions to close at the end of a loop pass. May hold one twice.
+type Closing = SmallVec<[usize; 8]>;
+
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    pub bind_addr: SocketAddr,
+    pub max_sessions: usize,
+    pub heartbeat_ms: u32,
+    pub rbac: RbacPolicy,
+}
+
+/// Runs a single-threaded `mio` gateway loop (accept + sessions + broadcast fan-out).
+pub struct GatewayServer {
+    pub(crate) cfg: GatewayConfig,
+    pub(crate) lvc: Arc<Lvc>,
+    pub(crate) registry: Arc<InstrumentRegistry>,
+    pub(crate) reader: BroadcastReader,
+    /// Reverse index: `InstrumentId -> list of session tokens`.
+    pub(crate) sub_index: Vec<SmallVec<[usize; 4]>>,
+    next_token: usize,
+}
+
+impl GatewayServer {
+    pub fn new(
+        cfg: GatewayConfig,
+        lvc: Arc<Lvc>,
+        registry: Arc<InstrumentRegistry>,
+        ring: &Arc<BroadcastRing>,
+    ) -> Self {
+        let cap = lvc.capacity();
+        Self {
+            cfg,
+            lvc,
+            registry,
+            reader: ring.reader(),
+            sub_index: vec![SmallVec::new(); cap],
+            next_token: 1,
+        }
+    }
+
+    /// Run the gateway until `shutdown` becomes true. Returns the bound address via `on_bound`.
+    ///
+    /// # Errors
+    ///
+    /// If the address cannot be bound, or if polling fails.
+    pub fn run(
+        mut self,
+        shutdown: Arc<AtomicBool>,
+        on_bound: Option<Sender<SocketAddr>>,
+    ) -> io::Result<()> {
+        let mut poll = Poll::new()?;
+        let mut events = Events::with_capacity(1024);
+        let mut listener = TcpListener::bind(self.cfg.bind_addr)?;
+        let local_addr = listener.local_addr()?;
+        info!("hw-gateway listening on {local_addr}");
+        if on_bound.is_some_and(|tx| tx.send(local_addr).is_err()) {
+            debug!("nobody waits for the bound address");
+        }
+
+        poll.registry()
+            .register(&mut listener, LISTENER_TOKEN, Interest::READABLE)?;
+
+        let mut sessions: Sessions = HashMap::with_hasher(RandomState::new());
+
+        // ORDERING: a plain stop flag; no other data is published through it.
+        while !shutdown.load(Ordering::Relaxed) {
+            poll.poll(&mut events, Some(Duration::from_millis(1)))?;
+
+            let mut closing = Closing::new();
+            for event in &events {
+                if event.token() == LISTENER_TOKEN {
+                    self.accept_clients(&listener, poll.registry(), &mut sessions);
+                } else {
+                    self.serve_client(event, &mut sessions, &mut closing);
+                }
+            }
+            self.drain_ring(&mut sessions);
+            self.flush_sessions(&mut sessions, &mut closing);
+            for tok in closing {
+                self.close_session(tok, poll.registry(), &mut sessions);
+            }
+        }
+        Ok(())
+    }
+
+    fn accept_clients(
+        &mut self,
+        listener: &TcpListener,
+        registry: &Registry,
+        sessions: &mut Sessions,
+    ) {
+        loop {
+            match listener.accept() {
+                Ok((_, peer)) if sessions.len() >= self.cfg.max_sessions => {
+                    warn!("max_sessions reached; rejecting {peer}");
+                }
+                Ok((stream, peer)) => self.add_session(stream, peer, registry, sessions),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    warn!("accept error: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn add_session(
+        &mut self,
+        mut stream: TcpStream,
+        peer: SocketAddr,
+        registry: &Registry,
+        sessions: &mut Sessions,
+    ) {
+        if let Err(e) = stream.set_nodelay(true) {
+            debug!("TCP_NODELAY not set for {peer}: {e}");
+        }
+        let tok = self.next_token;
+        self.next_token = tok.wrapping_add(1).max(1);
+        let interest = Interest::READABLE | Interest::WRITABLE;
+        match registry.register(&mut stream, Token(tok), interest) {
+            Ok(()) => {
+                debug!("client connected session={tok} peer={peer}");
+                sessions.insert(tok, Session::new(wire_session_id(tok), stream));
+            }
+            Err(e) => warn!("cannot poll the connection of {peer}: {e}"),
+        }
+    }
+
+    fn serve_client(&mut self, event: &Event, sessions: &mut Sessions, closing: &mut Closing) {
+        let tok = event.token().0;
+        let Some(sess) = sessions.get_mut(&tok) else {
+            return;
+        };
+        if event.is_readable() {
+            if !read_available(sess) {
+                closing.push(tok);
+            }
+            self.process_client_frames(tok, sess);
+        }
+        if event.is_writable() && sess.flush_socket().is_err() {
+            closing.push(tok);
+        }
+    }
+
+    /// Encode conflated state that is due and flush every socket.
+    fn flush_sessions(&self, sessions: &mut Sessions, closing: &mut Closing) {
+        let now = Instant::now();
+        for (&tok, sess) in sessions.iter_mut() {
+            sess.flush_dirty(&self.lvc, now);
+            if sess.flush_pending().is_err() {
+                closing.push(tok);
+            }
+        }
+    }
+
+    fn close_session(&mut self, tok: usize, registry: &Registry, sessions: &mut Sessions) {
+        let Some(mut sess) = sessions.remove(&tok) else {
+            return;
+        };
+        if let Err(e) = registry.deregister(&mut sess.stream) {
+            debug!("session={tok} was not polled: {e}");
+        }
+        for &inst in sess.subs.keys() {
+            if let Some(list) = self.sub_index.get_mut(table_index(inst)) {
+                list.retain(|t| *t != tok);
+            }
+        }
+        debug!("client disconnected session={tok}");
+    }
+}
+
+/// The low 32 bits of a token, which is what `LoginAck` has room for.
+fn wire_session_id(tok: usize) -> u32 {
+    const LOW_BITS: usize = 0xFFFF_FFFF;
+    u32::try_from(tok & LOW_BITS).unwrap_or(u32::MAX)
+}
+
+/// Read until the socket would block. Returns `false` if the connection is finished.
+fn read_available(sess: &mut Session) -> bool {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match sess.stream.read(&mut chunk) {
+            Ok(0) => return false,
+            // Always in range: a read returns at most the length of its buffer.
+            Ok(n) => sess
+                .in_buf
+                .extend_from_slice(chunk.get(..n).unwrap_or(&chunk)),
+            Err(e) => return e.kind() == io::ErrorKind::WouldBlock,
+        }
+    }
+}

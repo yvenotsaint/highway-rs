@@ -1,0 +1,229 @@
+//! One client connection: its subscriptions, its buffers and what is waiting to be sent.
+
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
+use ahash::RandomState;
+use hashbrown::{HashMap, HashSet};
+use hw_lvc::book::PriceLevel;
+use hw_lvc::Lvc;
+use hw_proto::{encode_book_snap, encode_kv_batch};
+use hw_types::{flags, InstrumentId, KeyId, MAX_SLOTS};
+use mio::net::TcpStream;
+
+use crate::rbac::SessionAcl;
+
+const INITIAL_OUT_BUF_CAP: usize = 64 * 1024;
+const HIGH_WATERMARK_BYTES: usize = 768 * 1024;
+const MAX_OUT_BUF_BYTES: usize = 1024 * 1024;
+
+/// Sessions by their poll token.
+pub(crate) type Sessions = HashMap<usize, Session, RandomState>;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SubEntry {
+    pub(crate) key_mask: u128,
+    pub(crate) class_mask: u8,
+    /// `0` means use server's `lvc.book_depth()`; `1..=50` clips snapshots and deltas.
+    pub(crate) book_depth: u8,
+}
+
+impl SubEntry {
+    #[inline]
+    pub(crate) fn wants(self, class: u8) -> bool {
+        (self.class_mask & class) != 0
+    }
+}
+
+pub(crate) struct Session {
+    pub(crate) id: u32,
+    pub(crate) stream: TcpStream,
+    pub(crate) in_buf: Vec<u8>,
+    pub(crate) out_buf: Vec<u8>,
+    out_head: usize,
+    pub(crate) throttle_ms: u32,
+    last_flush: Instant,
+    pub(crate) authenticated: bool,
+    pub(crate) acl: SessionAcl,
+    /// `inst -> SubEntry` for this session's subscriptions.
+    pub(crate) subs: HashMap<InstrumentId, SubEntry, RandomState>,
+    /// Dirty KV keys waiting for conflated flush (throttled or backpressured).
+    dirty: HashMap<InstrumentId, u128, RandomState>,
+    /// Dirty books waiting for conflated `BookSnap` flush.
+    pub(crate) dirty_books: HashSet<InstrumentId, RandomState>,
+    /// Pre-allocated scratch buffer for encoding KV pairs without heap allocs.
+    scratch_pairs: Vec<(KeyId, i64)>,
+}
+
+impl Session {
+    pub(crate) fn new(id: u32, stream: TcpStream) -> Self {
+        Self {
+            id,
+            stream,
+            in_buf: Vec::with_capacity(4096),
+            out_buf: Vec::with_capacity(INITIAL_OUT_BUF_CAP),
+            out_head: 0,
+            throttle_ms: 0,
+            last_flush: Instant::now(),
+            authenticated: false,
+            acl: SessionAcl::market_only("unauthenticated", false),
+            subs: HashMap::with_hasher(RandomState::new()),
+            dirty: HashMap::with_hasher(RandomState::new()),
+            dirty_books: HashSet::with_hasher(RandomState::new()),
+            scratch_pairs: Vec::with_capacity(MAX_SLOTS),
+        }
+    }
+
+    #[inline]
+    fn pending_bytes(&self) -> usize {
+        self.out_buf.len().saturating_sub(self.out_head)
+    }
+
+    #[inline]
+    pub(crate) fn has_room(&self) -> bool {
+        self.pending_bytes() < MAX_OUT_BUF_BYTES
+    }
+
+    #[inline]
+    pub(crate) fn is_conflating(&self) -> bool {
+        self.throttle_ms > 0 || self.pending_bytes() >= HIGH_WATERMARK_BYTES
+    }
+
+    /// Queue `mask` for the next conflated flush.
+    #[inline]
+    pub(crate) fn mark_dirty(&mut self, inst: InstrumentId, mask: u128) {
+        *self.dirty.entry(inst).or_insert(0) |= mask;
+    }
+
+    /// Send the stored values of `mask` now, or with the next conflated flush.
+    #[inline]
+    pub(crate) fn sync_keys(&mut self, lvc: &Lvc, inst: InstrumentId, mask: u128) {
+        if self.is_conflating() {
+            self.mark_dirty(inst, mask);
+        } else {
+            self.send_snapshot_from_lvc(lvc, inst, mask);
+        }
+    }
+
+    /// Write queued output until the socket would block.
+    pub(crate) fn flush_socket(&mut self) -> io::Result<()> {
+        while let Some(pending) = self.out_buf.get(self.out_head..).filter(|p| !p.is_empty()) {
+            match self.stream.write(pending) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "peer closed write half",
+                    ));
+                }
+                Ok(n) => self.out_head = self.out_head.saturating_add(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if self.pending_bytes() == 0 {
+            self.out_buf.clear();
+            self.out_head = 0;
+        }
+        if self.out_head > 32 * 1024 {
+            self.out_buf.drain(..self.out_head);
+            self.out_head = 0;
+        }
+        Ok(())
+    }
+
+    /// Flush the socket if anything is queued.
+    pub(crate) fn flush_pending(&mut self) -> io::Result<()> {
+        if self.pending_bytes() == 0 {
+            return Ok(());
+        }
+        self.flush_socket()
+    }
+
+    /// Encode everything marked dirty if the throttle interval has passed and there is room.
+    pub(crate) fn flush_dirty(&mut self, lvc: &Lvc, now: Instant) {
+        let nothing_dirty = self.dirty.is_empty() && self.dirty_books.is_empty();
+        let interval = Duration::from_millis(u64::from(self.throttle_ms));
+        if nothing_dirty
+            || self.pending_bytes() >= HIGH_WATERMARK_BYTES
+            || now.duration_since(self.last_flush) < interval
+        {
+            return;
+        }
+        let dirty_items: Vec<(InstrumentId, u128)> = self.dirty.drain().collect();
+        for (inst, mask) in dirty_items {
+            self.send_snapshot_from_lvc(lvc, inst, mask);
+        }
+        let dirty_books: Vec<InstrumentId> = self.dirty_books.drain().collect();
+        for inst in dirty_books {
+            let depth_cap = self.subs.get(&inst).map_or(0, |s| s.book_depth);
+            self.send_book_snapshot_from_lvc(lvc, inst, depth_cap);
+        }
+        self.last_flush = now;
+    }
+
+    pub(crate) fn send_snapshot_from_lvc(&mut self, lvc: &Lvc, inst: InstrumentId, mask: u128) {
+        let Some(rec) = lvc.read(inst) else {
+            return;
+        };
+        let mut bits = rec.populated_mask() & mask;
+        if bits == 0 || !self.has_room() {
+            return;
+        }
+        self.scratch_pairs.clear();
+        while bits != 0 {
+            let bit = bits.trailing_zeros();
+            bits &= bits.wrapping_sub(1);
+            // Always `Ok` and `Some`: a set bit is below 128, the number of slots.
+            if let Ok(key) = KeyId::try_from(bit) {
+                if let Some(&value) = rec.slots.get(usize::from(key)) {
+                    self.scratch_pairs.push((key, value));
+                }
+            }
+        }
+        encode_kv_batch(
+            &mut self.out_buf,
+            inst,
+            rec.seq,
+            flags::SNAPSHOT,
+            &self.scratch_pairs,
+        );
+    }
+
+    pub(crate) fn send_book_snapshot_from_lvc(
+        &mut self,
+        lvc: &Lvc,
+        inst: InstrumentId,
+        depth_cap: u8,
+    ) {
+        let Some(book) = lvc.read_book(inst) else {
+            return;
+        };
+        if !self.has_room() {
+            return;
+        }
+        let depth = if depth_cap == 0 {
+            lvc.book_depth()
+        } else {
+            usize::from(depth_cap).min(lvc.book_depth())
+        };
+        let bids = wire_levels(book.bid_slice(), depth);
+        let asks = wire_levels(book.ask_slice(), depth);
+        encode_book_snap(
+            &mut self.out_buf,
+            inst,
+            book.seq,
+            book.decimals,
+            &bids,
+            &asks,
+        );
+    }
+}
+
+/// The first `depth` levels as `(price, qty, num_orders)`.
+fn wire_levels(levels: &[PriceLevel], depth: usize) -> Vec<(i64, i64, u32)> {
+    levels
+        .iter()
+        .take(depth)
+        .map(|l| (l.price, l.qty, l.num_orders))
+        .collect()
+}
