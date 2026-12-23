@@ -13,7 +13,8 @@ use hw_types::keys::{
 };
 use hw_types::{
     book_action, flags, BookDeltaPayload, BusSlot, Hdr, InstrumentClass, InstrumentId, KeyId,
-    KvUpdatePayload, RecordKind, Seq, SourceId, SourceStatus, TradePayload, Ts, MAX_SLOTS,
+    KvUpdatePayload, RecordKind, Seq, SourceId, SourceStatus, TradePayload, Ts,
+    MAX_BOOK_OPS_PER_SLOT, MAX_SLOTS,
 };
 
 use crate::book::{OrderBook, PriceLevel, DEFAULT_BOOK_DEPTH, MAX_BOOK_DEPTH};
@@ -123,19 +124,19 @@ impl KvRecord {
     }
 }
 
-/// Whether `delta` adds levels and is not the last record of its update.
+/// Whether more records of the same update are to come.
 ///
-/// A side can then be empty only because its levels are still to come, as in a full book that
-/// takes several records. A record that only removes levels counts at once: some adapters
-/// send a clear or a delete alone and without the flag.
+/// A side can then be empty only because its levels are still to come. The flag alone does not
+/// tell: some adapters send a clear or a delete alone and without it. But a record that is
+/// full or adds levels, and is not marked as the last one, is a part of a longer update.
 #[inline]
 fn is_partial_update(hdr: &Hdr, delta: &BookDeltaPayload) -> bool {
+    let count = usize::from(delta.count);
     hdr.flags & flags::LAST_IN_TXN == 0
-        && delta
-            .ops
-            .iter()
-            .take(usize::from(delta.count))
-            .any(|op| matches!(op.action, book_action::NEW | book_action::CHANGE) && op.qty > 0)
+        && (count >= MAX_BOOK_OPS_PER_SLOT
+            || delta.ops.iter().take(count).any(|op| {
+                matches!(op.action, book_action::NEW | book_action::CHANGE) && op.qty > 0
+            }))
 }
 
 // `set_populated` and `populated_mask` cover exactly these slots.
@@ -544,6 +545,28 @@ mod tests {
         // The last record ends the wait, also if it is about the other side.
         apply_ops(&lvc, &[op(BID, new, 95, 1)]);
         assert_eq!(quote(&lvc), [Some(98), Some(1), Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn removals_that_fill_a_record_do_not_empty_a_side_on_the_way() {
+        let lvc = Lvc::new(4);
+        let new = book_action::NEW;
+        let bids = [100, 99, 98].map(|price| op(BID, new, price, 7));
+        apply_flagged(&lvc, 0, &bids);
+        apply_ops(&lvc, &[op(ASK, new, 101, 8)]);
+
+        // The market falls: all known bids go, and the new ones do not fit in the same record.
+        let deletes = [100, 99, 98].map(|price| op(BID, book_action::DELETE, price, 0));
+        let mask = apply_flagged(&lvc, 0, &deletes);
+        assert_eq!(quote(&lvc), [Some(100), Some(7), Some(101), Some(8)]);
+        assert_eq!(mask, HEADER_KEYS | OFFER_KEYS);
+        apply_ops(&lvc, &[op(BID, new, 95, 3)]);
+        assert_eq!(quote(&lvc), [Some(95), Some(3), Some(101), Some(8)]);
+
+        // Without new ones the last record empties the side.
+        let deletes = [97, 96, 95].map(|price| op(BID, book_action::DELETE, price, 0));
+        apply_ops(&lvc, &deletes);
+        assert_eq!(quote(&lvc), [Some(0), Some(0), Some(101), Some(8)]);
     }
 
     #[test]
