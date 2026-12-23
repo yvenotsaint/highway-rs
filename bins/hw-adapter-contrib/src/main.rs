@@ -128,11 +128,14 @@ fn serve<S: ContribStore>(
 ) -> io::Result<()> {
     // Some systems pass the listener's mode on to its connections.
     stream.set_nonblocking(false)?;
+    // `hw-core` calls an adapter stale after 3 seconds. Each of these steps may take most
+    // of that, so none starts late after a heartbeat.
+    publisher.heartbeat();
     let Some(request) = http::read_request(stream) else {
         return Ok(());
     };
+    publisher.heartbeat();
     let response = api::handle(&request, publisher);
-    // A slow client may take its full time twice, longer than `hw-core` waits for one.
     publisher.heartbeat();
     response.send(stream)
 }
