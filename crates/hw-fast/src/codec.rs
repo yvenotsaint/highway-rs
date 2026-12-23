@@ -344,10 +344,24 @@ impl FastDecoder {
 
     #[inline]
     pub fn reset(&mut self) {
-        self.prev_template = 0;
+        self.reset_with_template(None);
+    }
+
+    /// Like [`FastDecoder::reset`], but a message without a template id then uses
+    /// `template`. Some senders leave the id out when it is the same as in the datagram
+    /// before; pass what [`FastDecoder::last_template`] returned after that one.
+    #[inline]
+    pub fn reset_with_template(&mut self, template: Option<u32>) {
+        self.prev_template = template.unwrap_or(0);
         self.prev.ints.clear();
         self.prev.strings.clear();
         self.prev.decimals.clear();
+    }
+
+    /// Template id of the last message, `None` if there was none since the reset.
+    #[inline]
+    pub fn last_template(&self) -> Option<u32> {
+        (self.prev_template != 0).then_some(self.prev_template)
     }
 
     /// Decode one FAST message from `buf`, returning `(DecodedFastMsg, bytes_consumed)`.
@@ -731,5 +745,37 @@ mod tests {
         assert_eq!(msg.get_str("Symbol"), Some("SBER"));
         assert_eq!(msg.get_decimal("MDEntryPx"), Some((27725, -2)));
         assert_eq!(msg.get_scaled_px("MDEntryPx", 2), Some(27725));
+    }
+
+    #[test]
+    fn a_template_id_can_be_carried_into_the_next_datagram() {
+        let xml = r#"
+        <templates>
+          <template name="Beat" id="7"><uInt32 name="N" id="1"><copy/></uInt32></template>
+        </templates>"#;
+        let mut dec = FastDecoder::new(parse_templates_xml(xml).unwrap());
+        assert_eq!(dec.last_template(), None);
+        dec.decode_message(&[0xE0, 0x87, 0x85]).unwrap();
+        assert_eq!(dec.last_template(), Some(7));
+
+        // No template id. The value of N is not carried over: its copy has nothing to copy.
+        let short = [0x80];
+        dec.reset_with_template(Some(7));
+        let carried = dec.decode_message(&[0xA0, 0x86]).unwrap().0;
+        assert_eq!(carried.template_name, "Beat");
+        assert_eq!(carried.get_uint("N"), Some(6));
+        dec.reset_with_template(Some(7));
+        assert_ne!(
+            dec.decode_message(&short)
+                .ok()
+                .and_then(|(msg, _)| msg.get_uint("N")),
+            Some(6)
+        );
+
+        dec.reset();
+        assert!(matches!(
+            dec.decode_message(&short),
+            Err(FastError::UnknownTemplate(0))
+        ));
     }
 }
