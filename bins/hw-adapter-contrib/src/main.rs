@@ -9,18 +9,55 @@
 //!   - `GET  /v1/contrib`
 //!   - `GET  /health`
 
-use std::io::{Read, Write};
-use std::net::TcpListener;
+// CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
+// rather than in Cargo.toml because that table would bind the test targets too.
+#![deny(static_mut_refs, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::await_holding_lock,
+        clippy::cognitive_complexity,
+        clippy::else_if_without_else,
+        clippy::expect_used,
+        clippy::float_cmp,
+        clippy::host_endian_bytes,
+        clippy::indexing_slicing,
+        clippy::iter_over_hash_type,
+        clippy::large_futures,
+        clippy::large_stack_arrays,
+        clippy::let_underscore_future,
+        clippy::let_underscore_must_use,
+        clippy::mem_forget,
+        clippy::panic,
+        clippy::shadow_unrelated,
+        clippy::todo,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+        clippy::wildcard_enum_match_arm,
+        clippy::wildcard_imports,
+    )
+)]
+
+mod api;
+mod http;
+
+use std::io::{self, ErrorKind};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use hw_contrib::{ContribPublisher, ContribStore, FileContribStore, RedisContribStore};
 use hw_ring::ShmSpscProducer;
-use hw_types::keys::lookup_key;
-use hw_types::InstrumentClass;
-use serde::Deserialize;
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Parser, Debug)]
 #[command(name = "hw-adapter-contrib", about = "Highway CONTRIB adapter")]
@@ -36,19 +73,11 @@ struct Cli {
     file_store: PathBuf,
 }
 
-#[derive(Deserialize)]
-struct ContribRequest {
-    path: String,
-    #[serde(default = "default_author")]
-    updated_by: String,
-    values: std::collections::BTreeMap<String, i64>,
-}
-
-fn default_author() -> String {
-    "api".into()
-}
-
-fn run_server<S: ContribStore>(mut publisher: ContribPublisher<S>, shm_path: &Path, bind: &str) -> Result<()> {
+fn run_server<S: ContribStore>(
+    mut publisher: ContribPublisher<S>,
+    shm_path: &Path,
+    bind: &str,
+) -> Result<()> {
     let replayed = publisher.replay_all()?;
     eprintln!("[hw-adapter-contrib] replayed {replayed} latest contrib records into SHM");
 
@@ -56,112 +85,59 @@ fn run_server<S: ContribStore>(mut publisher: ContribPublisher<S>, shm_path: &Pa
     listener.set_nonblocking(true)?;
     eprintln!("[hw-adapter-contrib] listening on http://{bind}");
 
-    let mut last_hb = Instant::now();
+    let mut last_heartbeat = Instant::now();
     loop {
-        if last_hb.elapsed() >= Duration::from_millis(500) {
-            publisher.heartbeat();
-            if publisher.hub_restarted() {
-                let count = publisher.reattach(open_ring(shm_path)?)?;
-                eprintln!("[hw-adapter-contrib] hw-core restarted; sent {count} records again");
-            }
-            last_hb = Instant::now();
+        if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
+            keep_attached(&mut publisher, shm_path)?;
+            last_heartbeat = Instant::now();
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = [0u8; 16 * 1024];
-                if let Ok(n) = stream.read(&mut buf) {
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let (status, body) = handle_http(&req, &mut publisher);
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
+                if let Err(e) = serve(&mut stream, &mut publisher) {
+                    eprintln!("[hw-adapter-contrib] client error: {e}");
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5));
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
                 eprintln!("[hw-adapter-contrib] accept error: {e}");
-                std::thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(50));
             }
         }
     }
 }
 
-fn handle_http<S: ContribStore>(req: &str, publisher: &mut ContribPublisher<S>) -> (&'static str, String) {
-    let first_line = req.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-
-    match (method, path) {
-        ("GET", "/health") => ("200 OK", r#"{"status":"ok"}"#.into()),
-        ("GET", "/v1/contrib") => match publisher.store().list_all() {
-            Ok(list) => ("200 OK", serde_json::to_string(&list).unwrap_or_default()),
-            Err(e) => ("500 Internal Server Error", format!(r#"{{"error":"{e}"}}"#)),
-        },
-        ("GET", p) if p.starts_with("/v1/lvc?") => {
-            let qs = p.trim_start_matches("/v1/lvc?");
-            let mut path_param = String::new();
-            let mut key_param = String::from("VALUE");
-            for kv in qs.split('&') {
-                if let Some((k, v)) = kv.split_once('=') {
-                    if k == "path" {
-                        path_param = v.to_string();
-                    } else if k == "key" {
-                        key_param = v.to_string();
-                    }
-                }
-            }
-            let Some(kid) = lookup_key(&key_param) else {
-                return ("400 Bad Request", format!(r#"{{"error":"unknown key {key_param}"}}"#));
-            };
-            match publisher.store().get_latest(&path_param) {
-                Ok(Some(rec)) => {
-                    if let Some((_, raw)) = rec.pairs.iter().find(|(k, _)| *k == kid) {
-                        // Rate keys use fixed scale 4 (e.g. 137500 -> 13.7500%)
-                        let val = (*raw as f64) / 10_000.0;
-                        let body = serde_json::json!({
-                            "path": rec.path,
-                            "key": key_param,
-                            "value": val,
-                            "as_of_ns": rec.as_of_ns,
-                            "updated_by": rec.updated_by,
-                            "stale": false
-                        });
-                        ("200 OK", body.to_string())
-                    } else {
-                        ("404 Not Found", r#"{"error":"key not present"}"#.into())
-                    }
-                }
-                Ok(None) => ("404 Not Found", r#"{"error":"path not found"}"#.into()),
-                Err(e) => ("500 Internal Server Error", format!(r#"{{"error":"{e}"}}"#)),
-            }
-        }
-        ("POST", "/v1/contrib") => {
-            let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
-            let parsed: ContribRequest = match serde_json::from_str(body) {
-                Ok(v) => v,
-                Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
-            };
-            let mut pairs = Vec::with_capacity(parsed.values.len());
-            for (k, v) in parsed.values {
-                let Some(kid) = lookup_key(&k) else {
-                    return ("400 Bad Request", format!(r#"{{"error":"unknown key {k}"}}"#));
-                };
-                pairs.push((kid, v));
-            }
-            match publisher.contribute(&parsed.path, InstrumentClass::Curve, parsed.updated_by, pairs) {
-                Ok(rec) => ("200 OK", serde_json::to_string(&rec).unwrap_or_default()),
-                Err(e) => ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
-            }
-        }
-        _ => ("404 Not Found", r#"{"error":"not found"}"#.into()),
+/// Send a heartbeat, and every stored value again if `hw-core` has restarted.
+fn keep_attached<S: ContribStore>(
+    publisher: &mut ContribPublisher<S>,
+    shm_path: &Path,
+) -> Result<()> {
+    publisher.heartbeat();
+    if publisher.hub_restarted() {
+        let count = publisher.reattach(open_ring(shm_path)?)?;
+        eprintln!("[hw-adapter-contrib] hw-core restarted; sent {count} records again");
     }
+    Ok(())
+}
+
+/// Answer the one request of a connection.
+fn serve<S: ContribStore>(
+    stream: &mut TcpStream,
+    publisher: &mut ContribPublisher<S>,
+) -> io::Result<()> {
+    // Some systems pass the listener's mode on to its connections.
+    stream.set_nonblocking(false)?;
+    // `hw-core` calls an adapter stale after 3 seconds. Each of these steps may take most
+    // of that, so none starts late after a heartbeat.
+    publisher.heartbeat();
+    let Some(request) = http::read_request(stream) else {
+        return Ok(());
+    };
+    publisher.heartbeat();
+    let response = api::handle(&request, publisher);
+    publisher.heartbeat();
+    response.send(stream)
 }
 
 fn open_ring(path: &Path) -> Result<ShmSpscProducer> {
@@ -174,9 +150,17 @@ fn main() -> Result<()> {
 
     if let Some(ref url) = cli.redis_url {
         let store = RedisContribStore::connect(url)?;
-        run_server(ContribPublisher::new(store, ring), &cli.shm_path, &cli.http_bind)
+        run_server(
+            ContribPublisher::new(store, ring),
+            &cli.shm_path,
+            &cli.http_bind,
+        )
     } else {
         let store = FileContribStore::open(&cli.file_store)?;
-        run_server(ContribPublisher::new(store, ring), &cli.shm_path, &cli.http_bind)
+        run_server(
+            ContribPublisher::new(store, ring),
+            &cli.shm_path,
+            &cli.http_bind,
+        )
     }
 }
