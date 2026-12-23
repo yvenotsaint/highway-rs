@@ -19,8 +19,23 @@ namespace Highway.Excel
         [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
         private static extern int hw_lookup_key([MarshalAs(UnmanagedType.LPUTF8Str)] string name);
 
+        /// Owns the native handle. The runtime frees it only after every native call that uses it
+        /// has returned, whichever thread made the call.
+        private sealed class ClientHandle : SafeHandle
+        {
+            public ClientHandle() : base(IntPtr.Zero, ownsHandle: true) { }
+
+            public override bool IsInvalid => handle == IntPtr.Zero;
+
+            protected override bool ReleaseHandle()
+            {
+                hw_disconnect(handle);
+                return true;
+            }
+        }
+
         [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
-        private static extern IntPtr hw_connect(
+        private static extern ClientHandle hw_connect(
             [MarshalAs(UnmanagedType.LPUTF8Str)] string addr,
             [MarshalAs(UnmanagedType.LPUTF8Str)] string token,
             [MarshalAs(UnmanagedType.LPUTF8Str)] string clientName);
@@ -30,23 +45,23 @@ namespace Highway.Excel
 
         [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
         private static extern int hw_subscribe(
-            IntPtr handle,
+            ClientHandle handle,
             [MarshalAs(UnmanagedType.LPUTF8Str)] string pattern,
             ulong maskLo,
             ulong maskHi,
             uint throttleMs);
 
         [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int hw_poll_next(IntPtr handle, HwKvCallback cb, IntPtr userData);
+        private static extern int hw_poll_next(ClientHandle handle, HwKvCallback cb, IntPtr userData);
 
         [DllImport(NativeLib, CallingConvention = CallingConvention.Cdecl)]
         private static extern int hw_get_book_field(
-            IntPtr handle,
+            ClientHandle handle,
             [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
             [MarshalAs(UnmanagedType.LPUTF8Str)] string field,
             out long outVal);
 
-        private IntPtr _handle;
+        private readonly ClientHandle _handle;
         private readonly HwKvCallback _cbPin;
         private readonly ConcurrentDictionary<(uint InstId, ushort KeyId), long> _cache = new();
         private readonly ConcurrentDictionary<(string Path, string Key), long> _lastContributed = new();
@@ -70,7 +85,7 @@ namespace Highway.Excel
             }
             _cbPin = OnNativeKv;
             _handle = hw_connect(highwayAddr, _token, "hw-excel-rtd");
-            if (_handle == IntPtr.Zero)
+            if (_handle.IsInvalid)
                 throw new InvalidOperationException($"Failed to connect to Highway at {highwayAddr}");
             _running = true;
             _pumpThread = new Thread(PumpLoop) { IsBackground = true, Name = "hw-rtd-pump" };
@@ -86,13 +101,25 @@ namespace Highway.Excel
         {
             if (IsObPath(path))
             {
-                return hw_subscribe(_handle, path, 0UL, 0UL, throttleMs);
+                return SubscribeNative(path, 0UL, 0UL, throttleMs);
             }
             int kid = hw_lookup_key(keyName);
             if (kid < 0) return -1;
             ulong lo = kid < 64 ? (1UL << kid) : 0UL;
             ulong hi = kid >= 64 ? (1UL << (kid - 64)) : 0UL;
-            return hw_subscribe(_handle, path, lo, hi, throttleMs);
+            return SubscribeNative(path, lo, hi, throttleMs);
+        }
+
+        private int SubscribeNative(string path, ulong lo, ulong hi, uint throttleMs)
+        {
+            try
+            {
+                return hw_subscribe(_handle, path, lo, hi, throttleMs);
+            }
+            catch (ObjectDisposedException)
+            {
+                return -1;
+            }
         }
 
         private static bool IsObPath(string path)
@@ -110,12 +137,15 @@ namespace Highway.Excel
         /// from the native client's local OrderBook cache.
         public bool TryGetBookField(string path, string field, out long value)
         {
-            if (_handle == IntPtr.Zero)
+            try
+            {
+                return hw_get_book_field(_handle, path, field, out value) == 1;
+            }
+            catch (ObjectDisposedException)
             {
                 value = 0;
                 return false;
             }
-            return hw_get_book_field(_handle, path, field, out value) == 1;
         }
 
         /// Backing call for `=HW_CONTRIB(path, value)` or `=HW_CONTRIB(path, key, value)`.
@@ -171,9 +201,17 @@ namespace Highway.Excel
 
         private void PumpLoop()
         {
-            while (_running && _handle != IntPtr.Zero)
+            while (_running)
             {
-                int rc = hw_poll_next(_handle, _cbPin, IntPtr.Zero);
+                int rc;
+                try
+                {
+                    rc = hw_poll_next(_handle, _cbPin, IntPtr.Zero);
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
                 if (rc < 0) break;
                 if (rc == 2) OnBookUpdated?.Invoke();
             }
@@ -183,8 +221,8 @@ namespace Highway.Excel
         {
             _running = false;
             _pumpThread?.Join(TimeSpan.FromSeconds(1));
-            var h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
-            if (h != IntPtr.Zero) hw_disconnect(h);
+            // Calls still running keep the connection open until they return.
+            _handle.Dispose();
             _http.Dispose();
         }
     }
