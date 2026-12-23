@@ -6,7 +6,10 @@ use hw_types::{InstrumentClass, SourceId};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Endpoints {
+    /// Where the order books come from, and everything else without a `market_ws_base`.
     pub(crate) ws_base: &'static str,
+    /// Where trades and mark prices come from, if that is another address.
+    pub(crate) market_ws_base: Option<&'static str>,
     pub(crate) rest_base: &'static str,
     pub(crate) info_path: &'static str,
     pub(crate) depth_path: &'static str,
@@ -63,11 +66,11 @@ impl Product {
                 "https://testnet.binance.vision",
             ),
             (Self::Usdm, false) => (
-                "wss://fstream.binance.com/stream",
+                "wss://fstream.binance.com/public/stream",
                 "https://fapi.binance.com",
             ),
             (Self::Usdm, true) => (
-                "wss://fstream.binancefuture.com/stream",
+                "wss://fstream.binancefuture.com/public/stream",
                 "https://testnet.binancefuture.com",
             ),
             (Self::Coinm, false) => (
@@ -84,8 +87,14 @@ impl Product {
             Self::Usdm => ("/fapi/v1/exchangeInfo", "/fapi/v1/depth"),
             Self::Coinm => ("/dapi/v1/exchangeInfo", "/dapi/v1/depth"),
         };
+        let market_ws_base = match (self, net.is_sandbox()) {
+            (Self::Usdm, false) => Some("wss://fstream.binance.com/market/stream"),
+            (Self::Usdm, true) => Some("wss://fstream.binancefuture.com/market/stream"),
+            (Self::Spot | Self::Coinm, _) => None,
+        };
         Endpoints {
             ws_base,
+            market_ws_base,
             rest_base,
             info_path,
             depth_path,

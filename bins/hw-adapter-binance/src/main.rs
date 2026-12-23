@@ -46,35 +46,31 @@
 mod mapper;
 mod product;
 mod rest;
+mod session;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
     init_stderr_logger, run_managed_ws, CryptoShmPublisher, ManagedWsConfig, Network, PingStrategy,
-    WsEvent,
 };
 use hw_ring::ShmSpscProducer;
-use hw_types::SourceStatus;
-use log::{info, warn};
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use log::info;
+use tokio::sync::mpsc;
 
 use crate::mapper::BinanceMapper;
-use crate::product::Product;
+use crate::product::{Endpoints, Product};
 use crate::rest::Rest;
+use crate::session::{Ended, Session, Stream, Streams};
 
-/// Why a session with `hw-core` ended.
-#[derive(PartialEq, Eq)]
-enum Ended {
-    Finished,
-    HubRestarted,
-}
+const DEPTH: &str = "depth@100ms";
+const TRADES: &str = "aggTrade";
+const MARK_PRICE: &str = "markPrice@1s";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -111,30 +107,37 @@ async fn main() -> Result<()> {
 async fn run(cli: &Cli) -> Result<Ended> {
     let product = Product::parse(&cli.product)?;
     let net = Network::parse(&cli.network);
-    let symbols: Vec<String> = cli
-        .symbols
-        .split(',')
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if symbols.is_empty() {
+    let mut requested: Vec<String> = Vec::new();
+    for sym in cli.symbols.split(',') {
+        let sym = sym.trim().to_ascii_uppercase();
+        if !sym.is_empty() && !requested.contains(&sym) {
+            requested.push(sym);
+        }
+    }
+    if requested.is_empty() {
         bail!("--symbols must contain at least one symbol");
     }
 
-    let ring = ShmSpscProducer::open(&cli.shm_path)
-        .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
-    let pub_shm = CryptoShmPublisher::from_shm(ring, product.source_id());
-    let mut mapper = BinanceMapper::new(product, cli.book_depth, pub_shm);
-
     if let Some(path) = &cli.replay {
-        replay(path, &symbols, &mut mapper)?;
+        replay(path, &requested, &mut open_mapper(cli, product)?)?;
         return Ok(Ended::Finished);
     }
 
-    let endpoints = product.endpoints(net);
-    let ws_url = stream_url(endpoints.ws_base, product, &symbols);
-    let rest = Rest::new(endpoints)?;
-    rest.register_symbols(&symbols, &mut mapper).await;
+    let rest = Rest::new(product, product.endpoints(net))?;
+    let listed = tokio::select! {
+        // CANCEL-SAFE: nothing has been sent to `hw-core` yet.
+        _ = tokio::signal::ctrl_c() => return Ok(Ended::Finished),
+        listed = rest.listed_symbols(&requested) => listed,
+    };
+    if listed.is_empty() {
+        bail!("the exchange lists none of --symbols {}", cli.symbols);
+    }
+    // Only now, because an open ring needs heartbeats.
+    let mut mapper = open_mapper(cli, product)?;
+    for (sym, steps) in &listed {
+        steps.register(sym, &mut mapper);
+    }
+    let symbols: Vec<String> = listed.into_iter().map(|(sym, _)| sym).collect();
     info!(
         "[binance] product={:?} network={:?} registered {} symbols",
         product,
@@ -143,20 +146,20 @@ async fn run(cli: &Cli) -> Result<Ended> {
     );
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    // Nothing is sent, but the websocket ends once this sender is gone.
-    let (_out_tx, out_rx) = mpsc::unbounded_channel();
-    let ws_cfg = ManagedWsConfig::new(
-        format!("binance-{product:?}"),
-        ws_url,
-        PingStrategy::ControlPing,
-    );
-    tokio::spawn(run_managed_ws(ws_cfg, Arc::clone(&shutdown), ev_tx, out_rx));
-
-    let ended = publish(&symbols, &mut mapper, &rest, ev_rx).await;
-    // ORDERING: a plain stop flag for the websocket task; no other data goes with it.
+    let streams = open_streams(product, &product.endpoints(net), &symbols, &shutdown);
+    let ended = Session::new(mapper, rest, symbols, &streams)
+        .run(streams)
+        .await;
+    // ORDERING: a plain stop flag for the websocket tasks; no other data goes with it.
     shutdown.store(true, Ordering::Relaxed);
     Ok(ended)
+}
+
+fn open_mapper(cli: &Cli, product: Product) -> Result<BinanceMapper> {
+    let ring = ShmSpscProducer::open(&cli.shm_path)
+        .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
+    let pub_shm = CryptoShmPublisher::from_shm(ring, product.source_id());
+    Ok(BinanceMapper::new(product, cli.book_depth, pub_shm))
 }
 
 /// Publish the recorded messages of a file, one per line.
@@ -176,81 +179,58 @@ fn replay(path: &Path, symbols: &[String], mapper: &mut BinanceMapper) -> Result
 
 /// The address of one combined stream for all symbols.
 fn stream_url(ws_base: &str, product: Product, symbols: &[String]) -> String {
+    let names: &[&str] = match product {
+        Product::Spot => &[DEPTH, TRADES],
+        Product::Usdm | Product::Coinm => &[DEPTH, TRADES, MARK_PRICE],
+    };
+    combined_url(ws_base, symbols, names)
+}
+
+fn combined_url(ws_base: &str, symbols: &[String], names: &[&str]) -> String {
     let mut streams = Vec::new();
     for sym in symbols {
         let lower = sym.to_ascii_lowercase();
-        streams.push(format!("{lower}@depth@100ms"));
-        streams.push(format!("{lower}@aggTrade"));
-        if product != Product::Spot {
-            streams.push(format!("{lower}@markPrice@1s"));
-        }
+        streams.extend(names.iter().map(|name| format!("{lower}@{name}")));
     }
     format!("{ws_base}?streams={}", streams.join("/"))
 }
 
-/// Publish what the websocket delivers until `hw-core` restarts or the user stops it.
-async fn publish(
+/// Connect to the exchange, twice if it has another address for trades and mark prices.
+fn open_streams(
+    product: Product,
+    endpoints: &Endpoints,
     symbols: &[String],
-    mapper: &mut BinanceMapper,
-    rest: &Rest,
-    mut events: UnboundedReceiver<WsEvent>,
-) -> Ended {
-    let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
-    loop {
-        tokio::select! {
-            // CANCEL-SAFE: `ctrl_c`, `tick` and `recv` lose nothing when another branch wins.
-            _ = tokio::signal::ctrl_c() => return Ended::Finished,
-            _ = heartbeat.tick() => {
-                mapper.pub_shm.heartbeat();
-                if mapper.pub_shm.hub_restarted() {
-                    return Ended::HubRestarted;
-                }
-            }
-            event = events.recv() => match event {
-                Some(event) => on_event(event, symbols, mapper, rest).await,
-                None => return Ended::Finished,
-            },
+    shutdown: &Arc<AtomicBool>,
+) -> Streams {
+    let open = |name: String, url: String| {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let (outbound, outbound_rx) = mpsc::unbounded_channel();
+        let config = ManagedWsConfig::new(name, url, PingStrategy::ControlPing);
+        tokio::spawn(run_managed_ws(
+            config,
+            Arc::clone(shutdown),
+            events_tx,
+            outbound_rx,
+        ));
+        Stream {
+            events,
+            _outbound: outbound,
         }
-    }
-}
-
-async fn on_event(event: WsEvent, symbols: &[String], mapper: &mut BinanceMapper, rest: &Rest) {
-    match event {
-        WsEvent::Connected => {
-            mapper.reset_all_books();
-            mapper.pub_shm.emit_status(SourceStatus::ResyncBegin);
-            for sym in symbols {
-                load_snapshot(sym, mapper, rest).await;
-            }
-            mapper.pub_shm.emit_status(SourceStatus::ResyncEnd);
-            mapper.pub_shm.emit_status(SourceStatus::Online);
-        }
-        WsEvent::Text(text) => {
-            if let Some(sym) = mapper.on_ws_text(&text) {
-                if load_snapshot(&sym, mapper, rest).await {
-                    mapper.pub_shm.emit_status(SourceStatus::ResyncEnd);
-                }
-            }
-        }
-        WsEvent::Binary(_) => {}
-        WsEvent::Disconnected(_) => {
-            mapper.reset_all_books();
-            mapper.pub_shm.emit_status(SourceStatus::Stale);
-        }
-    }
-}
-
-/// Fetch the order book of `sym` and publish it. Returns whether that worked.
-async fn load_snapshot(sym: &str, mapper: &mut BinanceMapper, rest: &Rest) -> bool {
-    match rest.depth_snapshot(sym).await {
-        Ok(snapshot) => {
-            mapper.on_rest_snapshot(sym, snapshot.last_update_id, &snapshot.bids, &snapshot.asks);
-            true
-        }
-        Err(e) => {
-            warn!("[binance] snapshot {sym} failed: {e}");
-            false
-        }
+    };
+    let name = format!("binance-{product:?}");
+    let ws_base = endpoints.ws_base;
+    match endpoints.market_ws_base {
+        Some(market) => Streams {
+            books: open(name.clone(), combined_url(ws_base, symbols, &[DEPTH])),
+            market: Some(open(
+                format!("{name}-market"),
+                combined_url(market, symbols, &[TRADES, MARK_PRICE]),
+            )),
+        },
+        None => Streams {
+            books: open(name, stream_url(ws_base, product, symbols)),
+            market: None,
+        },
     }
 }
 

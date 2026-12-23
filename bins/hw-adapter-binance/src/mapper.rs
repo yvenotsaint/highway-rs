@@ -27,16 +27,33 @@ const MAX_BUFFERED: usize = 2048;
 #[derive(Debug, Clone)]
 struct DepthUpdate {
     first_id: u64,
+    /// `final_id` of the change before. Only futures have it.
+    prev_id: Option<u64>,
     final_id: u64,
     ts_ns: u64,
     bids: Vec<BookLevelRaw>,
     asks: Vec<BookLevelRaw>,
 }
 
+impl DepthUpdate {
+    /// Whether nothing is missing between a book at `last_id` and this newer change.
+    /// `after_snapshot` if no change has been applied since the snapshot, which can be
+    /// taken in the middle of this change.
+    fn follows(&self, last_id: u64, after_snapshot: bool) -> bool {
+        match self.prev_id {
+            Some(prev_id) if after_snapshot => prev_id <= last_id,
+            Some(prev_id) => prev_id == last_id,
+            None => self.first_id <= last_id.saturating_add(1),
+        }
+    }
+}
+
 struct SymState {
     local_id: u32,
     book: LocalOrderBook,
     buffer: VecDeque<DepthUpdate>,
+    /// No change has been applied since the snapshot.
+    after_snapshot: bool,
 }
 
 impl SymState {
@@ -46,6 +63,7 @@ impl SymState {
     }
 
     fn apply(&mut self, update: &DepthUpdate, pub_shm: &mut CryptoShmPublisher) {
+        self.after_snapshot = false;
         let ops = self
             .book
             .apply_deltas(update.final_id, &update.bids, &update.asks);
@@ -108,6 +126,7 @@ impl BinanceMapper {
                 local_id,
                 book: LocalOrderBook::new(px_decimals, qty_decimals, self.book_depth),
                 buffer: VecDeque::new(),
+                after_snapshot: false,
             },
         );
         local_id
@@ -119,39 +138,47 @@ impl BinanceMapper {
         }
     }
 
-    /// Apply a REST depth snapshot and drain any buffered WS deltas with strict continuity.
+    /// Publish a REST depth snapshot and the buffered changes after it. Returns `false` if
+    /// changes are missing between them, and then waits for a newer snapshot.
     pub(crate) fn on_rest_snapshot(
         &mut self,
         symbol: &str,
         last_update_id: u64,
         bids: &[BookLevelRaw],
         asks: &[BookLevelRaw],
-    ) {
+    ) -> bool {
         let sym_upper = symbol.to_ascii_uppercase();
         let Some(st) = self.by_sym.get_mut(&sym_upper) else {
-            return;
+            return true;
         };
-        let ts = now_ns();
-        let snap_ops = st.book.apply_snapshot(last_update_id, bids, asks);
-        self.pub_shm
-            .emit_book_ops(st.local_id, ts, low_word(last_update_id), &snap_ops);
-
-        let mut bridged = false;
-        while let Some(update) = st.buffer.pop_front() {
-            if update.final_id <= last_update_id {
-                continue;
-            }
-            if !bridged && update.first_id > last_update_id.saturating_add(1) {
+        st.buffer.retain(|update| update.final_id > last_update_id);
+        if let Some(update) = st.buffer.front() {
+            if !update.follows(last_update_id, true) {
                 warn!(
                     "[binance] {sym_upper} snapshot bridge gap (snap={last_update_id}, first_u={})",
                     update.first_id
                 );
-                st.book.reset();
-                return;
+                return false;
             }
-            bridged = true;
+        }
+        let snap_ops = st.book.apply_snapshot(last_update_id, bids, asks);
+        self.pub_shm
+            .emit_book_ops(st.local_id, now_ns(), low_word(last_update_id), &snap_ops);
+        st.after_snapshot = true;
+
+        while let Some(update) = st.buffer.pop_front() {
+            if update.final_id <= st.book.last_seq {
+                continue;
+            }
+            if !update.follows(st.book.last_seq, st.after_snapshot) {
+                warn!("[binance] {sym_upper} gap in the buffered changes");
+                st.book.reset();
+                st.buffer.push_front(update);
+                return false;
+            }
             st.apply(&update, &mut self.pub_shm);
         }
+        true
     }
 
     /// Handle one combined-stream or raw WS JSON frame. Returns `Some(symbol)` if a depth gap
@@ -179,12 +206,15 @@ impl BinanceMapper {
     fn handle_depth_update(&mut self, sym: &str, data: &Value) -> Option<String> {
         let update = DepthUpdate {
             first_id: integer(data, "U")?,
+            prev_id: match self.product {
+                Product::Usdm | Product::Coinm => integer(data, "pu"),
+                Product::Spot => None,
+            },
             final_id: integer(data, "u")?,
             ts_ns: ms_to_ns(integer(data, "E").unwrap_or(0)),
             bids: parse_levels(data.get("b")),
             asks: parse_levels(data.get("a")),
         };
-        let prev_id = integer(data, "pu");
 
         let st = self.by_sym.get_mut(sym)?;
         if !st.book.synced {
@@ -198,16 +228,13 @@ impl BinanceMapper {
         if update.final_id <= last_id {
             return None;
         }
-        let gap = match self.product {
-            Product::Usdm | Product::Coinm => prev_id.is_some_and(|prev| prev != last_id),
-            Product::Spot => update.first_id > last_id.saturating_add(1),
-        };
-        if gap {
+        if !update.follows(last_id, st.after_snapshot) {
             warn!(
-                "[binance] {sym} L2 sequence gap (last={last_id}, U={}, u={}, pu={prev_id:?}) -> resync",
-                update.first_id, update.final_id
+                "[binance] {sym} L2 sequence gap (last={last_id}, U={}, u={}, pu={:?}) -> resync",
+                update.first_id, update.final_id, update.prev_id
             );
             st.reset();
+            st.buffer.push_back(update);
             self.pub_shm.emit_status(SourceStatus::ResyncBegin);
             return Some(sym.to_string());
         }
@@ -407,5 +434,67 @@ mod tests {
         mapper.on_ws_text(mark);
         let slots = mapper.pub_shm.take_mem_slots();
         assert_eq!(slots[0].as_kv_update().unwrap().values[0], i64::MAX);
+    }
+
+    /// A change that sets the bid of `price`.
+    fn change(first: u64, last: u64, prev: u64, price: u64) -> String {
+        format!(
+            r#"{{"e":"depthUpdate","s":"BTCUSDT","U":{first},"u":{last},"pu":{prev},"b":[["{price}","1"]]}}"#
+        )
+    }
+
+    fn book(mapper: &BinanceMapper) -> (bool, u64) {
+        let book = &mapper.by_sym["BTCUSDT"].book;
+        (book.synced, book.last_seq)
+    }
+
+    #[test]
+    fn a_futures_snapshot_can_lie_within_the_next_change() {
+        for product in [Product::Usdm, Product::Coinm] {
+            let mut mapper = mapper(product);
+            assert!(mapper.on_rest_snapshot("BTCUSDT", 102, &[], &[]));
+            assert_eq!(mapper.on_ws_text(&change(90, 95, 89, 1)), None);
+            assert_eq!(mapper.on_ws_text(&change(100, 105, 98, 2)), None);
+            assert_eq!(book(&mapper), (true, 105));
+            // Later changes have to connect.
+            assert_eq!(mapper.on_ws_text(&change(110, 115, 105, 3)), None);
+            let missed = mapper.on_ws_text(&change(118, 120, 114, 4));
+            assert_eq!(missed.as_deref(), Some("BTCUSDT"));
+            assert_eq!(book(&mapper), (false, 0));
+        }
+    }
+
+    #[test]
+    fn a_futures_snapshot_can_end_at_the_previous_change() {
+        let mut mapper = mapper(Product::Usdm);
+        mapper.on_ws_text(&change(150, 160, 102, 1));
+        assert!(mapper.on_rest_snapshot("BTCUSDT", 102, &[], &[]));
+        assert_eq!(book(&mapper), (true, 160));
+    }
+
+    #[test]
+    fn the_change_after_a_gap_is_kept_for_the_next_snapshot() {
+        let mut mapper = mapper(Product::Usdm);
+        assert!(mapper.on_rest_snapshot("BTCUSDT", 10, &[], &[]));
+        assert!(mapper.on_ws_text(&change(20, 25, 15, 1)).is_some());
+        assert_eq!(mapper.on_ws_text(&change(26, 30, 25, 2)), None);
+        mapper.pub_shm.take_mem_slots();
+
+        // Too old: nothing is published, and a newer snapshot still finds the changes.
+        assert!(!mapper.on_rest_snapshot("BTCUSDT", 12, &[], &[]));
+        assert!(mapper.pub_shm.take_mem_slots().is_empty());
+        assert!(mapper.on_rest_snapshot("BTCUSDT", 16, &[], &[]));
+        assert_eq!(book(&mapper), (true, 30));
+    }
+
+    #[test]
+    fn a_gap_in_the_buffered_changes_needs_a_newer_snapshot() {
+        let mut mapper = mapper(Product::Usdm);
+        mapper.on_ws_text(&change(11, 15, 10, 1));
+        mapper.on_ws_text(&change(21, 25, 20, 2));
+        assert!(!mapper.on_rest_snapshot("BTCUSDT", 12, &[], &[]));
+        assert_eq!(book(&mapper), (false, 0));
+        assert!(mapper.on_rest_snapshot("BTCUSDT", 22, &[], &[]));
+        assert_eq!(book(&mapper), (true, 25));
     }
 }
