@@ -23,13 +23,6 @@
       "clippy::too_many_lines": 2,
       "clippy::wildcard_enum_match_arm": 2
     },
-    "hw-adapter-contrib": {
-      "clippy::as_conversions": 1,
-      "clippy::else_if_without_else": 1,
-      "clippy::indexing_slicing": 1,
-      "clippy::let_underscore_must_use": 3,
-      "clippy::too_many_lines": 1
-    },
     "hw-adapter-databento": {
       "clippy::arithmetic_side_effects": 3,
       "clippy::as_conversions": 4,
@@ -69,6 +62,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 151,
-  "updated_utc": "2026-12-23T14:38:07Z"
+  "total": 144,
+  "updated_utc": "2026-12-23T15:21:00Z"
 }
