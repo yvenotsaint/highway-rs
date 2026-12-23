@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.2.1
+
+Fixes for the Rust, C and Excel clients. Upgrade if you use any of them. `hw-core`, the gateways and the adapters have no changes besides the version number.
+
+### Fixes
+
+**Excel and .NET client**
+- **Closing the client could crash the program, and with it Excel.** `Dispose` freed the connection while another thread could still be using it. (#19)
+- **Excel could freeze while the server was quiet.** This is the lock problem described under the C library, which this client uses. (#18)
+
+**C library**
+- **A thread that polled in a loop could keep other threads waiting for a very long time.** Callers of a handle now take turns. While another thread polled a quiet server, `hw_get_book_field` took a median of 8.5 seconds and at worst 57 seconds. It now takes 45 ms, and 59 ms at worst (macOS, 20 calls; not measured on Linux or Windows). (#18)
+- `hw_get_book_field` could stop the program on some paths with non-ASCII characters, for example `a€.X`. (#17)
+- `hw_subscribe` returned a negative number, which means an error, if the server reported more than 2,147,483,647 instruments. It now returns 2,147,483,647. (#18)
+
+**Rust client** (all #17). The first and the last three also affect the C library.
+- `book_by_path` and `get_book_field` panicked on the paths described above.
+- `fetch_snapshot` panicked on a very long `timeout` such as `Duration::MAX`, and left the connection with a 200 ms read timeout. It now restores the caller's.
+- The bid/offer middle overflowed for prices near the `i64` limit.
+- `subscribe` never returned if the server kept sending other messages but no ack. It now fails with `ClientError::Timeout` after 5 seconds.
+- `connect` reported a rejected login if any other message arrived before the login answer. It now keeps that message and waits for the answer.
+- A read interrupted by a signal was returned as an error.
+
+### Behaviour changes
+
+Nothing in the public API, the C header or the wire format was removed or changed. These results differ:
+
+- `subscribe` can now time out if more than 5 seconds of unread messages are queued before its ack.
+- A server that sends other messages but never answers the login now causes a timeout after about 5 seconds, not an immediate `LoginRejected`.
+- `connect` fails if the socket options cannot be set.
+- `SnapshotRow::trade_session_date` returns `None` for a value above `u32::MAX`, not a wrong date.
+- Closing the Excel client while a `Subscribe` waits for the server closes the connection when that call returns, up to about 5 seconds later.
+
+### Upgrading
+
+Replace the native library and `HighwayClient.cs` together. Each also works with the 0.2.0 version of the other, but then only its own fixes apply. The release files contain no Windows library: build it with `cargo build --release -p hw-client-c`.
+
+Clients and servers can be upgraded in any order. The 0.2.0 and 0.2.1 C libraries both received values and complete order books from a 0.2.0 and a 0.2.1 `hw-core` (macOS, open mode). They also gave the same results for 6,000 random server streams.
+
+`hw_poll_next` takes about 7 to 11 ns longer than before, on a base of about 120 ns (Apple Silicon). Not measured on x86-64.
+
+**Not tested:** the Excel client in Excel, on Windows or on .NET 8. It was tested on macOS with .NET 10.
+
+The known problems listed under 0.2.0 remain.
+
+### Pull requests
+
+- #17 `hw-client`, #18 `hw-client-c`: brought to the coding standard, with tests against faulty servers
+- #19 Excel client closing
+
 ## 0.2.0
 
 A security and correctness release. Upgrade if you run `hw-core` where untrusted clients can connect, or decode FAST from a network feed.
