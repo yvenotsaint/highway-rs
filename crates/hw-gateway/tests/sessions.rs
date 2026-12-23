@@ -16,7 +16,7 @@ use hw_proto::{
     ProtoError, ServerMsg,
 };
 use hw_ring::BroadcastRing;
-use hw_types::keys::{KEY_BID, KEY_LAST, KEY_OFFER};
+use hw_types::keys::{KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH};
 use hw_types::{
     book_action, stream_class, BookLevelOp, BusSlot, InstrumentClass, InstrumentId, SourceId,
     SourceStatus,
@@ -178,6 +178,17 @@ impl Client {
         }
     }
 
+    /// Expect one batch with these values, in the order of their keys.
+    fn expect_values(&mut self, expected: &[i64]) {
+        match self.next() {
+            ServerMsg::KvBatch { pairs, .. } => {
+                let values: Vec<i64> = pairs.iter().map(|&(_, value)| value).collect();
+                assert_eq!(values, expected);
+            }
+            other => panic!("expected KvBatch, got {other:?}"),
+        }
+    }
+
     fn expect_path(&mut self) {
         assert!(matches!(self.next(), ServerMsg::PathInfo { path, .. } if path == PATH));
     }
@@ -308,6 +319,37 @@ fn a_throttled_session_gets_the_latest_value() {
         }
     }
     assert!(updates < 100, "{updates} updates were not conflated");
+    gateway.stop();
+}
+
+#[test]
+fn a_client_of_values_sees_a_side_become_empty() {
+    let gateway = Gateway::start();
+    let keys = [KEY_BID, KEY_OFFER, KEY_BIDDEPTH, KEY_OFFERDEPTH];
+    let mask = keys.iter().fold(0, |mask, key| mask | 1 << key);
+    let book = |ops: &[BookLevelOp]| {
+        BusSlot::book_delta(SourceId::System, gateway.inst, 1, 2, 0, 2, 1, ops)
+    };
+    let new = book_action::NEW;
+    gateway.publish(book(&[level(0, new, 0, 100), level(1, new, 0, 101)]));
+
+    for throttle_ms in [0, 20] {
+        gateway.publish(book(&[level(1, new, 0, 101)]));
+        let mut client = Client::connect(&gateway);
+        client.subscribe(mask, stream_class::CLASS_KV, throttle_ms, PATH);
+        client.expect_ack(1);
+        client.expect_path();
+        client.expect_values(&[100, 101, 1, 1]);
+        gateway.publish(book(&[level(1, book_action::DELETE, 0, 101)]));
+        client.expect_values(&[100, 0, 1, 0]);
+
+        // The same in the first values of a client that comes later.
+        let mut late = Client::connect(&gateway);
+        late.subscribe(mask, stream_class::CLASS_KV, throttle_ms, PATH);
+        late.expect_ack(1);
+        late.expect_path();
+        late.expect_values(&[100, 0, 1, 0]);
+    }
     gateway.stop();
 }
 
