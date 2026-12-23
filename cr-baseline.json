@@ -1,11 +1,6 @@
 {
   "all_targets": false,
   "crates": {
-    "hw-adapter-binance": {
-      "clippy::arithmetic_side_effects": 8,
-      "clippy::as_conversions": 4,
-      "clippy::too_many_lines": 1
-    },
     "hw-adapter-bitget": {
       "clippy::arithmetic_side_effects": 4,
       "clippy::as_conversions": 6,
@@ -56,6 +51,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 136,
-  "updated_utc": "2026-12-23T19:36:02Z"
+  "total": 123,
+  "updated_utc": "2026-12-23T20:31:50Z"
 }

@@ -1,0 +1,94 @@
+//! The markets of Binance and where to reach them.
+
+use anyhow::{bail, Result};
+use hw_crypto::Network;
+use hw_types::{InstrumentClass, SourceId};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Endpoints {
+    pub(crate) ws_base: &'static str,
+    pub(crate) rest_base: &'static str,
+    pub(crate) info_path: &'static str,
+    pub(crate) depth_path: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Product {
+    Spot,
+    Usdm,
+    Coinm,
+}
+
+impl Product {
+    pub(crate) fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "spot" => Ok(Self::Spot),
+            "usdm" | "um" | "linear" => Ok(Self::Usdm),
+            "coinm" | "cm" | "inverse" => Ok(Self::Coinm),
+            other => bail!("unknown Binance product `{other}` (use spot | usdm | coinm)"),
+        }
+    }
+
+    pub(crate) fn board(self) -> &'static str {
+        match self {
+            Self::Spot => "SPOT",
+            Self::Usdm => "USDM",
+            Self::Coinm => "COINM",
+        }
+    }
+
+    pub(crate) fn source_id(self) -> SourceId {
+        match self {
+            Self::Spot => SourceId::BinanceSpot,
+            Self::Usdm => SourceId::BinanceUsdm,
+            Self::Coinm => SourceId::BinanceCoinm,
+        }
+    }
+
+    pub(crate) fn class(self) -> InstrumentClass {
+        match self {
+            Self::Spot => InstrumentClass::Spot,
+            Self::Usdm | Self::Coinm => InstrumentClass::Perpetual,
+        }
+    }
+
+    pub(crate) fn endpoints(self, net: Network) -> Endpoints {
+        let (ws_base, rest_base) = match (self, net.is_sandbox()) {
+            (Self::Spot, false) => (
+                "wss://stream.binance.com:9443/stream",
+                "https://api.binance.com",
+            ),
+            (Self::Spot, true) => (
+                "wss://stream.testnet.binance.vision/stream",
+                "https://testnet.binance.vision",
+            ),
+            (Self::Usdm, false) => (
+                "wss://fstream.binance.com/stream",
+                "https://fapi.binance.com",
+            ),
+            (Self::Usdm, true) => (
+                "wss://fstream.binancefuture.com/stream",
+                "https://testnet.binancefuture.com",
+            ),
+            (Self::Coinm, false) => (
+                "wss://dstream.binance.com/stream",
+                "https://dapi.binance.com",
+            ),
+            (Self::Coinm, true) => (
+                "wss://dstream.binancefuture.com/stream",
+                "https://testnet.binancefuture.com",
+            ),
+        };
+        let (info_path, depth_path) = match self {
+            Self::Spot => ("/api/v3/exchangeInfo", "/api/v3/depth"),
+            Self::Usdm => ("/fapi/v1/exchangeInfo", "/fapi/v1/depth"),
+            Self::Coinm => ("/dapi/v1/exchangeInfo", "/dapi/v1/depth"),
+        };
+        Endpoints {
+            ws_base,
+            rest_base,
+            info_path,
+            depth_path,
+        }
+    }
+}
