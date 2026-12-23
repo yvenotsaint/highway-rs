@@ -1,0 +1,154 @@
+# Changelog
+
+## 0.2.0
+
+A security and correctness release. Upgrade if you run `hw-core` where untrusted clients can connect, or decode FAST from a network feed.
+
+Why 0.2.0: `hw_ring::SeqLock<T>` now needs `T: bytemuck::Pod` instead of `T: Copy`, which can break code that compiled against 0.1.0. Some behaviour changes on purpose too, above all the login requirement. Under semver, a breaking change in a 0.x library raises the middle number.
+
+### Security and crash fixes
+
+Release builds of this workspace abort on a panic, so each crash below stops the whole process.
+
+- **Malformed FAST packets could crash the decoder.** A byte vector length near 2^64 or a huge sequence count caused a panic or a very large allocation. Both now return an error. (#11)
+- **A malformed request could stop `hw-http-gateway`,** with or without a token. This program is new since 0.1.0, so only builds from `main` had the crash. (#15)
+- **A client that did not read its output could use unbounded gateway memory.** Its queue is now limited, and the client is disconnected if it goes over. (#14)
+- **The gateway served clients that were not logged in.** It never checked the result of a login, so a client that skipped it or was rejected could still subscribe. `PRIV.*` paths were already refused without a login; `PRIVATE.*` paths were not. (#13)
+- **A `Subscribe` pattern with certain non-ASCII characters could stop the gateway,** and with it `hw-core`, without a login. (#12)
+- **A damaged shared-memory ring header could cause access outside the mapping.** Opening such a file now fails. (#4)
+- **`SeqLock` and `BroadcastRing` had a data race** when a read overlapped a write, which is undefined behaviour in Rust. No wrong value is known to have come from it. (#7)
+- `is_private_path` no longer panics on some non-ASCII paths. (#8)
+
+### New
+
+- `hw-http-gateway`: last values and the catalog over HTTP/JSON, a contribution endpoint and a web explorer.
+- A Google Sheets client and a Windows explorer for Excel. Contributions from Excel.
+- `GET /v1/lvc` in `hw-adapter-contrib`.
+- `hw-types`: a `num` module with checked number conversions, and `as_u8()` or `as_u16()` on the wire enums.
+
+### Upgrade steps
+
+**Clients of the TCP gateway**
+1. Send `Login` before `Subscribe`, also in open mode, where any token is accepted. Otherwise the answer is a `SubAck` with 0 instruments and no data follows. The Rust, C, .NET and `hw-tap` clients already do this.
+2. Read your output. A client that lets more than 2 MB plus 76 bytes per instrument of capacity pile up is disconnected. While 1 MB is queued, its further requests wait.
+3. A rejected login now ends the session's subscriptions, and so does a second login for paths it has no rights to.
+
+**Rust code**
+1. Use `SeqLock<T>` only with a `T` that is `bytemuck::Pod` and whose size is a multiple of 8 bytes. Nothing else in the public API was removed or changed.
+2. Expect stricter results from `hw-fast`:
+
+| Input | 0.1.0 | 0.2.0 |
+|---|---|---|
+| Byte vector length near 2^64 | panic | `Truncated` |
+| Huge sequence count | panic or a very large allocation | `Truncated` |
+| Template id above `u32` | cut down, could match another template | `UnknownTemplate(u32::MAX)` |
+| Decimal exponent outside `i8` | wrapped, so 254 became -2 | `Truncated` |
+| Presence map longer than 64 bits | first bits lost | all bits read |
+| `get_decimal` on an unsigned value above `i64::MAX` | negative number | `None` |
+| Templates nested more than 16 deep | accepted | `Malformed` |
+
+3. `hw-proto` cuts a token, client name, pattern or path over 65,535 bytes at the last whole character. Before, the frame was malformed.
+
+**Users of `hw-http-gateway` built from `main`**
+1. Send the token exactly, as `Authorization: Bearer <token>`, as the bare header value, or as `?token=`. Before, any `Authorization` value containing the token was accepted.
+2. Send `Content-Length` with every `POST`. Without it, or with a chunked body, the answer is 411.
+3. Keep a request under 32 KiB (else 413) and send it within 10 seconds (else 408). A response must be read within 30 seconds, and at most 256 connections are served at once.
+
+### Running 0.1.0 and 0.2.0 together
+
+The wire format, shared-memory layout, snapshot files and C header are unchanged, so programs can be upgraded one at a time and in any order.
+
+| Combination | Result |
+|---|---|
+| 0.1.0 client with a 0.2.0 gateway | Works, if it logs in. Tested with `hw-tap` and the C library |
+| 0.2.0 client with a 0.1.0 gateway | Works. Tested with `hw-tap`, the C library and `hw-http-gateway` |
+| 0.1.0 adapter with a 0.2.0 `hw-core` on one ring, and the reverse | Works. Tested with `hw-adapter-sim` |
+| 0.1.0 snapshot with a 0.2.0 `hw-core`, and the reverse | Works. Both versions restore the same values and write identical files |
+
+Tested on macOS (Apple Silicon) with release builds in open mode. In each of the four pairings of `hw-core` and adapter, a 0.1.0 and a 0.2.0 `hw-tap` received the same content for all of the more than 43,000 updates they shared.
+
+**Not tested:** mixed versions on Linux, with access rules (`rbac`) on, with the exchange adapters, with order books read through the C library, or with the .NET, Excel, Google Sheets and TypeScript clients.
+
+### Speed on x86-64
+
+0.1.0 against `main` just before #15, which only changed `hw-http-gateway`. Median of 9 runs on GitHub Linux runners: AMD EPYC 7763 and Intel Xeon 6975P-C. Measuring 0.1.0 twice differed by under 1% in most rows. It reached 7.5% for "shm between two threads", 9.7% for "broadcast between two threads", 7.6% for "encode book snapshot" and 9.4% for "decode i64", all on Intel. A second AMD runner agreed with the first, except for "match 2000 paths" (-7.7% there). Gateway rows are CPU time per record. `hw-http-gateway` is not included.
+
+**Slower**
+
+| Operation | AMD, ns | Change | Intel, ns | Change |
+|---|---:|---:|---:|---:|
+| types: Px from and to f64 | 3.59 to 6.37 | +77.3% | 2.56 to 4.85 | +89.9% |
+| proto: decode book snapshot, 40 levels | 81.92 to 118.14 | +44.2% | 55.10 to 68.22 | +23.8% |
+| fast: decode presence map | 2.48 to 3.10 | +24.7% | 1.76 to 1.94 | +10.0% |
+| proto: decode book delta | 25.96 to 28.49 | +9.8% | 20.08 to 21.54 | +7.2% |
+| proto: decode subscribe | 24.91 to 26.55 | +6.6% | 19.31 to 19.93 | +3.2% |
+
+**Faster**
+
+| Operation | AMD, ns | Change | Intel, ns | Change |
+|---|---:|---:|---:|---:|
+| ring: seqlock write 128 B | 8.38 to 2.48 | -70.4% | 6.72 to 2.07 | -69.2% |
+| ring: broadcast between two threads | 122.09 to 38.43 | -68.5% | 166.51 to 52.57 | -68.4% |
+| ring: broadcast publish + read | 68.52 to 23.05 | -66.4% | 40.36 to 14.58 | -63.9% |
+| lvc: apply book delta | 606.07 to 280.37 | -53.7% | 237.00 to 183.21 | -22.7% |
+| lvc: read book | 178.60 to 120.01 | -32.8% | 127.49 to 74.12 | -41.9% |
+| lvc: apply kv | 146.96 to 83.06 | -43.5% | 66.97 to 54.24 | -19.0% |
+| ring: seqlock read 128 B | 4.26 to 2.48 | -41.8% | 2.58 to 2.06 | -19.9% |
+| lvc: apply trade | 135.26 to 72.51 | -46.4% | 57.52 to 50.52 | -12.2% |
+| gateway: kv conflated, 4 sessions | 155.85 to 104.63 | -32.9% | 106.35 to 83.49 | -21.5% |
+| gateway: kv, 4 sessions | 306.83 to 236.09 | -23.1% | 168.47 to 129.24 | -23.3% |
+| gateway: trade, 4 sessions | 250.78 to 196.91 | -21.5% | 137.46 to 105.26 | -23.4% |
+| fast: decode message, 10 entries | 7527.57 to 6014.07 | -20.1% | 5970.45 to 4595.74 | -23.0% |
+| gateway: book, 4 sessions | 320.98 to 263.68 | -17.9% | 180.21 to 137.97 | -23.4% |
+| ring: broadcast publish | 10.73 to 9.71 | -9.5% | 10.54 to 7.97 | -24.4% |
+| lvc: read record | 61.04 to 52.69 | -13.7% | 40.11 to 34.32 | -14.4% |
+
+**About the same, within noise, or different on the two machines**
+
+| Operation | AMD, ns | Change | Intel, ns | Change |
+|---|---:|---:|---:|---:|
+| lvc: match 2000 paths | 7603.61 to 8227.98 | +8.2% | 3364.05 to 3359.98 | -0.1% |
+| ring: shm between two threads | 53.69 to 53.14 | -1.0% | 44.90 to 48.78 | +8.6% |
+| ring: shm push + pop | 68.30 to 69.25 | +1.4% | 36.82 to 36.82 | +0.0% |
+| types: build a kv slot | 4.35 to 4.35 | +0.0% | 2.83 to 2.84 | +0.1% |
+| types: read a kv slot | 4.65 to 4.65 | +0.1% | 2.58 to 2.58 | -0.0% |
+| lvc: resolve a path | 44.33 to 45.08 | +1.7% | 39.27 to 39.57 | +0.8% |
+| proto: encode kv batch | 21.99 to 21.99 | +0.0% | 9.28 to 9.28 | +0.0% |
+| proto: decode kv batch | 26.42 to 26.16 | -1.0% | 19.07 to 18.97 | -0.5% |
+| proto: encode book delta | 28.78 to 28.48 | -1.1% | 13.38 to 13.13 | -1.9% |
+| proto: encode book snapshot, 40 levels | 215.40 to 216.94 | +0.7% | 77.82 to 79.62 | +2.3% |
+| proto: encode trade | 18.91 to 18.91 | +0.0% | 8.51 to 8.51 | +0.0% |
+| fast: decode u64 | 5.70 to 5.80 | +1.8% | 4.16 to 3.21 | -22.7% |
+| fast: decode i64 | 2.64 to 2.79 | +5.7% | 2.77 to 1.94 | -30.2% |
+
+On Apple Silicon, updating the last-value store is 40 to 70% slower than in 0.1.0 (for example 82 to 126 ns for a key-value update), because of the data race fix in #7. On x86-64 it is faster.
+
+### Known problems
+
+Not fixed in this release:
+
+- **FAST gap recovery can report success after losing data.** `RecoveryStateMachine` drops packets once its buffer is full and still goes `Online` after the snapshot.
+- **A damaged `lvc.snap` still replaces the registry.** `load_snapshot` returns an error, but by then the registry has been taken from `registry.snap`.
+- **`hw-http-gateway` is open by default.** It listens on all interfaces without a token and allows any web origin, so a web page someone opens could read and contribute values. Set `--api-token`, or bind it to a local address.
+- **`hw-adapter-contrib` can lose a request body** that arrives in a second packet.
+- `hw-core` saves no snapshot when a signal stops it, so values since the last timed snapshot are lost.
+- Starting snapshots are skipped without a notice while a client has 1 MB queued.
+- `Unsubscribe` is ignored, and `throttle_ms` applies to the whole session.
+- A signal that interrupts the gateway's poll ends the gateway.
+- `hw-http-gateway` keeps reporting `connected: true` if `hw-core` goes silent without closing the connection. Its explorer page sends no token, so it shows nothing when one is set.
+- `ShmSpscConsumer::create` resets a ring file that adapters may still have open, which can crash them. Nothing enforces one producer and one consumer per ring.
+- `hw-fast`: integers over 64 bits lose their high bits, `get_scaled_px` is wrong for scales above 10^12, `<increment>` is ignored on signed fields, unicode strings are decoded like ASCII, and hand-built templates have no nesting limit.
+
+### Pull requests
+
+- #2 Lint limits that can only go down
+- #3, #4, #5, #6, #7 `hw-ring`: unsafe code reviewed, tested with Miri and loom, data race removed
+- #8 `hw-types`, #9 `hw-proto`, #10 `hw-lvc`, #11 `hw-fast`, #12 `hw-gateway`, #15 `hw-http-gateway`: brought to the coding standard, with tests for malformed input
+- #13 Login required before data
+- #14 Limit on output queued for a client
+
+The items under "New" were committed directly.
+
+## 0.1.0
+
+First public release.
