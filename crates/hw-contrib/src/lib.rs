@@ -7,11 +7,45 @@
 //!   (`hw:contrib:{path}` + index set `hw:contrib:index`), offloading Postgres completely.
 //! - `FileContribStore`: atomic JSON file fallback for local dev/CI without Redis.
 
+// CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
+// rather than in Cargo.toml because that table would bind the test targets too.
+#![deny(static_mut_refs, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::await_holding_lock,
+        clippy::cognitive_complexity,
+        clippy::else_if_without_else,
+        clippy::expect_used,
+        clippy::float_cmp,
+        clippy::host_endian_bytes,
+        clippy::indexing_slicing,
+        clippy::iter_over_hash_type,
+        clippy::large_futures,
+        clippy::large_stack_arrays,
+        clippy::let_underscore_future,
+        clippy::let_underscore_must_use,
+        clippy::mem_forget,
+        clippy::panic,
+        clippy::shadow_unrelated,
+        clippy::todo,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+        clippy::wildcard_enum_match_arm,
+        clippy::wildcard_imports,
+    )
+)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
@@ -26,6 +60,10 @@ use thiserror::Error;
 
 const REDIS_INDEX_KEY: &str = "hw:contrib:index";
 const REDIS_PREFIX: &str = "hw:contrib:";
+
+/// How long a full ring may take to get room for one record. `hw-core` empties it within
+/// microseconds unless it hangs.
+const RING_FULL_LIMIT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Error)]
 pub enum ContribError {
@@ -79,8 +117,7 @@ impl ContribStore for RedisContribStore {
     fn put_latest(&self, rec: &ContribRecord) -> Result<(), ContribError> {
         let mut conn = self.conn()?;
         let key = format!("{REDIS_PREFIX}{}", rec.path);
-        let payload =
-            serde_json::to_string(rec).map_err(|e| ContribError::Store(e.to_string()))?;
+        let payload = serde_json::to_string(rec).map_err(|e| ContribError::Store(e.to_string()))?;
         redis::pipe()
             .atomic()
             .set(&key, payload)
@@ -147,13 +184,18 @@ impl FileContribStore {
         })
     }
 
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, ContribRecord>> {
+        // A panic elsewhere cannot leave a half-written entry, so the map stays usable.
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn flush(&self, map: &BTreeMap<String, ContribRecord>) -> Result<(), ContribError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| ContribError::Store(e.to_string()))?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        let raw = serde_json::to_string_pretty(map)
-            .map_err(|e| ContribError::Store(e.to_string()))?;
+        let raw =
+            serde_json::to_string_pretty(map).map_err(|e| ContribError::Store(e.to_string()))?;
         fs::write(&tmp, raw).map_err(|e| ContribError::Store(e.to_string()))?;
         fs::rename(&tmp, &self.path).map_err(|e| ContribError::Store(e.to_string()))?;
         Ok(())
@@ -162,27 +204,33 @@ impl FileContribStore {
 
 impl ContribStore for FileContribStore {
     fn put_latest(&self, rec: &ContribRecord) -> Result<(), ContribError> {
-        let mut g = self.entries.lock().expect("file store lock");
-        g.insert(rec.path.clone(), rec.clone());
-        self.flush(&g)
+        let mut entries = self.lock();
+        let previous = entries.insert(rec.path.clone(), rec.clone());
+        let flushed = self.flush(&entries);
+        if flushed.is_err() {
+            // The caller is told that nothing was stored.
+            match previous {
+                Some(previous) => entries.insert(rec.path.clone(), previous),
+                None => entries.remove(&rec.path),
+            };
+        }
+        flushed
     }
 
     fn get_latest(&self, path: &str) -> Result<Option<ContribRecord>, ContribError> {
-        let g = self.entries.lock().expect("file store lock");
-        Ok(g.get(&path.trim().to_ascii_uppercase()).cloned())
+        let key = path.trim().to_ascii_uppercase();
+        Ok(self.lock().get(&key).cloned())
     }
 
     fn list_all(&self) -> Result<Vec<ContribRecord>, ContribError> {
-        let g = self.entries.lock().expect("file store lock");
-        Ok(g.values().cloned().collect())
+        Ok(self.lock().values().cloned().collect())
     }
 }
 
 fn now_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// Bridges `ContribStore` (Redis / File) into `hw-core` over its SHM SPSC ring.
@@ -258,8 +306,8 @@ impl<S: ContribStore> ContribPublisher<S> {
             .unwrap_or(0);
         let rec = ContribRecord {
             path,
-            class: class as u8,
-            version: prev_ver + 1,
+            class: class.as_u8(),
+            version: prev_ver.saturating_add(1),
             as_of_ns: now_ns(),
             updated_by: updated_by.into(),
             pairs,
@@ -276,7 +324,7 @@ impl<S: ContribStore> ContribPublisher<S> {
             id
         } else {
             let id = self.next_local_id;
-            self.next_local_id += 1;
+            self.next_local_id = id.saturating_add(1);
             let reg_slot = BusSlot::path_reg(
                 SourceId::Contrib,
                 id,
@@ -285,21 +333,18 @@ impl<S: ContribStore> ContribPublisher<S> {
                 ts,
             )
             .ok_or_else(|| ContribError::Store("path too long".into()))?;
-            if !self.ring.push(reg_slot) {
-                return Err(ContribError::RingFull(rec.path.clone()));
-            }
+            self.push(reg_slot, &rec.path)?;
             self.path_to_local.insert(rec.path.clone(), id);
             id
         };
 
         let mut all_pairs = rec.pairs.clone();
-        all_pairs.push((KEY_CONTRIB_VERSION, rec.version as i64));
-        all_pairs.push((KEY_CONTRIB_ASOF, rec.as_of_ns as i64));
+        all_pairs.push((KEY_CONTRIB_VERSION, rec.version.cast_signed()));
+        all_pairs.push((KEY_CONTRIB_ASOF, rec.as_of_ns.cast_signed()));
 
-        let chunks: Vec<&[(KeyId, i64)]> = all_pairs.chunks(MAX_KV_PAIRS_PER_SLOT).collect();
-        let last_idx = chunks.len().saturating_sub(1);
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let f = if idx == last_idx {
+        let mut chunks = all_pairs.chunks(MAX_KV_PAIRS_PER_SLOT).peekable();
+        while let Some(chunk) = chunks.next() {
+            let f = if chunks.peek().is_none() {
                 base_flags | flags::LAST_IN_TXN
             } else {
                 base_flags
@@ -313,11 +358,24 @@ impl<S: ContribStore> ContribPublisher<S> {
                 f,
                 chunk,
             );
-            if !self.ring.push(slot) {
-                return Err(ContribError::RingFull(rec.path.clone()));
-            }
+            self.push(slot, &rec.path)?;
         }
         Ok(())
+    }
+
+    /// Send one record. If the ring is full, wait a moment for `hw-core` to make room.
+    fn push(&mut self, slot: BusSlot, path: &str) -> Result<(), ContribError> {
+        if self.ring.push(slot) {
+            return Ok(());
+        }
+        let started = Instant::now();
+        while started.elapsed() < RING_FULL_LIMIT {
+            std::thread::sleep(Duration::from_millis(1));
+            if self.ring.push(slot) {
+                return Ok(());
+            }
+        }
+        Err(ContribError::RingFull(path.to_owned()))
     }
 }
 
@@ -336,7 +394,8 @@ mod tests {
         let store_path = dir.join("contrib.json");
         let shm_path = dir.join("contrib.ring");
 
-        let mut consumer = ShmSpscConsumer::create(&shm_path, 32, SourceId::Contrib as u16).unwrap();
+        let mut consumer =
+            ShmSpscConsumer::create(&shm_path, 32, SourceId::Contrib as u16).unwrap();
         let store = FileContribStore::open(&store_path).unwrap();
         let prod = ShmSpscProducer::open(&shm_path).unwrap();
         let mut pub1 = ContribPublisher::new(store, prod);
@@ -395,7 +454,9 @@ mod tests {
         let mut publisher = ContribPublisher::new(store, ShmSpscProducer::open(&path).unwrap());
         let contribute = |publisher: &mut ContribPublisher<_>, name: &str, value| {
             let pairs = vec![(KEY_CONTRIB_VALUE, value)];
-            publisher.contribute(name, InstrumentClass::Curve, "t", pairs).unwrap();
+            publisher
+                .contribute(name, InstrumentClass::Curve, "t", pairs)
+                .unwrap();
         };
         contribute(&mut publisher, "ACME.CURVE.A", 1);
         assert!(!publisher.hub_restarted());
@@ -405,7 +466,12 @@ mod tests {
         // Sent before the restart is noticed, so only the store has it.
         contribute(&mut publisher, "ACME.CURVE.B", 2);
         assert!(publisher.hub_restarted());
-        assert_eq!(publisher.reattach(ShmSpscProducer::open(&path).unwrap()).unwrap(), 2);
+        assert_eq!(
+            publisher
+                .reattach(ShmSpscProducer::open(&path).unwrap())
+                .unwrap(),
+            2
+        );
         assert!(!publisher.hub_restarted());
 
         let mut paths = Vec::new();
@@ -421,6 +487,70 @@ mod tests {
         values.sort();
         assert_eq!(paths, ["ACME.CURVE.A", "ACME.CURVE.B"]);
         assert_eq!(values, [1, 2]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_written_is_not_kept() {
+        let dir = std::env::temp_dir().join(format!("hw-contrib-write-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("contrib.json");
+        let store = FileContribStore::open(&file).unwrap();
+        let record = |path: &str, version| ContribRecord {
+            path: path.to_owned(),
+            class: InstrumentClass::Curve.as_u8(),
+            version,
+            as_of_ns: 1,
+            updated_by: "t".to_owned(),
+            pairs: vec![(KEY_CONTRIB_VALUE, 1)],
+        };
+        store.put_latest(&record("ACME.CURVE.A", 1)).unwrap();
+
+        // A directory in place of the file makes every write fail.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(store.put_latest(&record("ACME.CURVE.A", 2)).is_err());
+        assert!(store.put_latest(&record("ACME.CURVE.B", 1)).is_err());
+        assert_eq!(store.list_all().unwrap(), [record("ACME.CURVE.A", 1)]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_ring_is_waited_for_but_not_forever() {
+        let dir = std::env::temp_dir().join(format!("hw-contrib-full-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ring = dir.join("ring");
+        let mut hub = ShmSpscConsumer::create(&ring, 4, SourceId::Contrib.as_u16()).unwrap();
+        let store = FileContribStore::open(dir.join("contrib.json")).unwrap();
+        let mut publisher = ContribPublisher::new(store, ShmSpscProducer::open(&ring).unwrap());
+        let mut contribute = |name: &str| {
+            let pairs = vec![(KEY_CONTRIB_VALUE, 5)];
+            publisher.contribute(name, InstrumentClass::Curve, "t", pairs)
+        };
+        contribute("ACME.CURVE.A").unwrap();
+        contribute("ACME.CURVE.B").unwrap();
+        // Nobody empties the ring. The value is stored, but the caller learns of the problem.
+        let refused = contribute("ACME.CURVE.C");
+        assert!(matches!(refused, Err(ContribError::RingFull(path)) if path == "ACME.CURVE.C"));
+
+        while hub.pop().is_some() {}
+        // More records than the ring holds, with a hub that is a little late.
+        let hub = std::thread::spawn(move || {
+            let mut kinds = Vec::new();
+            while kinds.len() < 6 {
+                std::thread::sleep(Duration::from_millis(2));
+                kinds.extend(hub.pop().map(|slot| slot.kind()));
+            }
+            kinds
+        });
+        assert_eq!(
+            publisher
+                .reattach(ShmSpscProducer::open(&ring).unwrap())
+                .unwrap(),
+            3
+        );
+        let one = [RecordKind::PathReg, RecordKind::KvUpdate];
+        assert_eq!(hub.join().unwrap(), [one, one, one].concat());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
