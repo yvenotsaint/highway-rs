@@ -12,11 +12,11 @@ use hw_types::keys::{
     KEY_QTY_DECIMALS, KEY_SEQ, KEY_SRC_STATUS, KEY_TIME, KEY_UPDATETIME,
 };
 use hw_types::{
-    BookDeltaPayload, BusSlot, Hdr, InstrumentClass, InstrumentId, KeyId, KvUpdatePayload,
-    RecordKind, Seq, SourceId, SourceStatus, TradePayload, Ts, MAX_SLOTS,
+    book_action, flags, BookDeltaPayload, BusSlot, Hdr, InstrumentClass, InstrumentId, KeyId,
+    KvUpdatePayload, RecordKind, Seq, SourceId, SourceStatus, TradePayload, Ts, MAX_SLOTS,
 };
 
-use crate::book::{OrderBook, DEFAULT_BOOK_DEPTH, MAX_BOOK_DEPTH};
+use crate::book::{OrderBook, PriceLevel, DEFAULT_BOOK_DEPTH, MAX_BOOK_DEPTH};
 use crate::table_index;
 
 /// Mask bit of a key constant.
@@ -104,6 +104,38 @@ impl KvRecord {
             self.set_slot(KEY_QTY_DECIMALS, i64::from(qty_decimals));
         }
     }
+
+    /// Store the best level of one book side. Returns the mask of the keys set.
+    ///
+    /// Clients only ever learn new values, never that a key is gone. So a side that has
+    /// become empty is a price and a size of 0; no level of a book has a size of 0. A side
+    /// that never had a price or size stays absent.
+    #[inline]
+    fn set_best_level(&mut self, price: KeyId, size: KeyId, best: Option<PriceLevel>) -> u128 {
+        let keys = key_bit(price) | key_bit(size);
+        if best.is_none() && self.populated_mask() & keys == 0 {
+            return 0;
+        }
+        let level = best.unwrap_or_default();
+        self.set_slot(price, level.price);
+        self.set_slot(size, level.qty);
+        keys
+    }
+}
+
+/// Whether `delta` adds levels and is not the last record of its update.
+///
+/// A side can then be empty only because its levels are still to come, as in a full book that
+/// takes several records. A record that only removes levels counts at once: some adapters
+/// send a clear or a delete alone and without the flag.
+#[inline]
+fn is_partial_update(hdr: &Hdr, delta: &BookDeltaPayload) -> bool {
+    hdr.flags & flags::LAST_IN_TXN == 0
+        && delta
+            .ops
+            .iter()
+            .take(usize::from(delta.count))
+            .any(|op| matches!(op.action, book_action::NEW | book_action::CHANGE) && op.qty > 0)
 }
 
 // `set_populated` and `populated_mask` cover exactly these slots.
@@ -305,18 +337,15 @@ impl Lvc {
         let Some(cell) = self.records.get(table_index(hdr.inst)) else {
             return 0;
         };
+        let more_follows = is_partial_update(hdr, delta);
         let mut mask = HEADER_KEYS;
         cell.write_with(|rec| {
             rec.set_decimals(delta.decimals, delta.qty_decimals);
-            if let Some(bid) = best_bid {
-                rec.set_slot(KEY_BID, bid.price);
-                rec.set_slot(KEY_BIDDEPTH, bid.qty);
-                mask |= key_bit(KEY_BID) | key_bit(KEY_BIDDEPTH);
+            if best_bid.is_some() || !more_follows {
+                mask |= rec.set_best_level(KEY_BID, KEY_BIDDEPTH, best_bid);
             }
-            if let Some(ask) = best_ask {
-                rec.set_slot(KEY_OFFER, ask.price);
-                rec.set_slot(KEY_OFFERDEPTH, ask.qty);
-                mask |= key_bit(KEY_OFFER) | key_bit(KEY_OFFERDEPTH);
+            if best_ask.is_some() || !more_follows {
+                mask |= rec.set_best_level(KEY_OFFER, KEY_OFFERDEPTH, best_ask);
             }
             rec.apply_header(hdr);
         });
@@ -402,7 +431,7 @@ impl Lvc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hw_types::{book_action, BookLevelOp};
+    use hw_types::BookLevelOp;
 
     fn delta(inst: InstrumentId, price: i64) -> BusSlot {
         let op = BookLevelOp {
@@ -431,6 +460,142 @@ mod tests {
             let best = lvc.read_book(inst).unwrap().best_bid().unwrap();
             assert_eq!(best.price, 100 * i64::from(inst));
         }
+    }
+
+    const BID: u8 = 0;
+    const ASK: u8 = 1;
+    const BID_KEYS: u128 = key_bit(KEY_BID) | key_bit(KEY_BIDDEPTH);
+    const OFFER_KEYS: u128 = key_bit(KEY_OFFER) | key_bit(KEY_OFFERDEPTH);
+
+    fn op(side: u8, action: u8, price: i64, qty: i64) -> BookLevelOp {
+        BookLevelOp {
+            price,
+            qty,
+            side,
+            action,
+            ..BookLevelOp::default()
+        }
+    }
+
+    fn apply_flagged(lvc: &Lvc, flags: u8, ops: &[BookLevelOp]) -> u128 {
+        let slot = BusSlot::book_delta_scaled(SourceId::OkxSpot, 1, 1, 2, flags, 2, 3, 1, ops);
+        lvc.apply(&slot)
+    }
+
+    /// Apply a whole update.
+    fn apply_ops(lvc: &Lvc, ops: &[BookLevelOp]) -> u128 {
+        apply_flagged(lvc, flags::LAST_IN_TXN, ops)
+    }
+
+    /// Price and size of the best bid, then of the best offer, as clients of values see them.
+    fn quote(lvc: &Lvc) -> [Option<i64>; 4] {
+        let rec = lvc.read(1).unwrap();
+        [KEY_BID, KEY_BIDDEPTH, KEY_OFFER, KEY_OFFERDEPTH].map(|key| rec.get_slot(key))
+    }
+
+    /// A store whose instrument 1 has one bid and one offer.
+    fn two_sided() -> Arc<Lvc> {
+        let lvc = Lvc::new(4);
+        let new = book_action::NEW;
+        apply_ops(&lvc, &[op(BID, new, 100, 7), op(ASK, new, 101, 8)]);
+        assert_eq!(quote(&lvc), [Some(100), Some(7), Some(101), Some(8)]);
+        lvc
+    }
+
+    #[test]
+    fn a_cleared_book_leaves_no_quote() {
+        let lvc = two_sided();
+        let mask = apply_ops(&lvc, &[op(BID, book_action::CLEAR_BOOK, 0, 0)]);
+        assert_eq!(quote(&lvc), [Some(0); 4]);
+        assert_eq!(mask, HEADER_KEYS | BID_KEYS | OFFER_KEYS);
+
+        apply_ops(&lvc, &[op(BID, book_action::NEW, 99, 5)]);
+        assert_eq!(quote(&lvc), [Some(99), Some(5), Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn a_side_without_levels_leaves_no_quote() {
+        for empty in [
+            op(ASK, book_action::DELETE, 101, 0),
+            op(ASK, book_action::CHANGE, 101, 0),
+            op(ASK, book_action::CLEAR_SIDE, 0, 0),
+        ] {
+            let lvc = two_sided();
+            let mask = apply_ops(&lvc, &[empty]);
+            assert_eq!(quote(&lvc), [Some(100), Some(7), Some(0), Some(0)]);
+            assert_eq!(mask, HEADER_KEYS | BID_KEYS | OFFER_KEYS);
+
+            apply_ops(&lvc, &[op(ASK, book_action::NEW, 102, 9)]);
+            assert_eq!(quote(&lvc), [Some(100), Some(7), Some(102), Some(9)]);
+        }
+    }
+
+    #[test]
+    fn a_full_book_in_several_records_does_not_empty_a_side_on_the_way() {
+        let lvc = two_sided();
+        let new = book_action::NEW;
+        let clear = op(BID, book_action::CLEAR_BOOK, 0, 0);
+        let mask = apply_flagged(&lvc, 0, &[clear, op(BID, new, 98, 1), op(BID, new, 97, 1)]);
+        assert_eq!(quote(&lvc), [Some(98), Some(1), Some(101), Some(8)]);
+        assert_eq!(mask, HEADER_KEYS | BID_KEYS);
+        apply_flagged(&lvc, 0, &[op(BID, new, 96, 1)]);
+        assert_eq!(quote(&lvc), [Some(98), Some(1), Some(101), Some(8)]);
+
+        // The last record ends the wait, also if it is about the other side.
+        apply_ops(&lvc, &[op(BID, new, 95, 1)]);
+        assert_eq!(quote(&lvc), [Some(98), Some(1), Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn removals_count_without_the_flag_of_the_last_record() {
+        for removal in [
+            op(ASK, book_action::DELETE, 101, 0),
+            op(ASK, book_action::CHANGE, 101, 0),
+            op(ASK, book_action::CLEAR_SIDE, 0, 0),
+        ] {
+            let lvc = two_sided();
+            apply_flagged(&lvc, 0, &[removal]);
+            assert_eq!(quote(&lvc), [Some(100), Some(7), Some(0), Some(0)]);
+        }
+        let lvc = two_sided();
+        apply_flagged(
+            &lvc,
+            flags::SNAPSHOT,
+            &[op(BID, book_action::CLEAR_BOOK, 0, 0)],
+        );
+        assert_eq!(quote(&lvc), [Some(0); 4]);
+    }
+
+    #[test]
+    fn a_side_that_never_had_a_level_stays_absent() {
+        let lvc = Lvc::new(4);
+        apply_ops(&lvc, &[op(BID, book_action::CLEAR_BOOK, 0, 0)]);
+        assert_eq!(quote(&lvc), [None; 4]);
+        let mask = apply_ops(&lvc, &[op(BID, book_action::NEW, 100, 7)]);
+        assert_eq!(quote(&lvc), [Some(100), Some(7), None, None]);
+        assert_eq!(mask, HEADER_KEYS | BID_KEYS);
+    }
+
+    #[test]
+    fn a_resent_book_replaces_restored_quotes() {
+        // After a restart the values are back from the snapshot, but the book is not.
+        let old = two_sided().read(1).unwrap();
+        let lvc = Lvc::new(4);
+        lvc.restore_record(1, old);
+        let clear = op(BID, book_action::CLEAR_BOOK, 0, 0);
+        apply_ops(&lvc, &[clear, op(BID, book_action::NEW, 98, 4)]);
+        assert_eq!(quote(&lvc), [Some(98), Some(4), Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn quotes_sent_as_values_do_not_need_a_book() {
+        let lvc = Lvc::new(4);
+        let class = InstrumentClass::Spot;
+        let kv = |pairs| BusSlot::kv_update(SourceId::OkxSpot, 1, class, 1, 2, 0, pairs);
+        lvc.apply(&kv(&[(KEY_BID, 100), (KEY_BIDDEPTH, 7), (KEY_OFFER, 101)]));
+        lvc.apply(&kv(&[(KEY_LAST, 100)]));
+        lvc.apply(&BusSlot::trade(SourceId::OkxSpot, 1, 1, 2, 100, 1, 1, 1, 2));
+        assert_eq!(quote(&lvc), [Some(100), Some(7), Some(101), None]);
     }
 
     #[test]
