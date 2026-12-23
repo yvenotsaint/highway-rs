@@ -64,14 +64,11 @@
       "clippy::arithmetic_side_effects": 19,
       "clippy::as_conversions": 12,
       "clippy::too_many_lines": 2
-    },
-    "hw-eod-marks": {
-      "clippy::arithmetic_side_effects": 2
     }
   },
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 153,
-  "updated_utc": "2026-12-23T12:52:41Z"
+  "total": 151,
+  "updated_utc": "2026-12-23T14:38:07Z"
 }
