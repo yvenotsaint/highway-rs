@@ -3,11 +3,11 @@
 
 use hw_fast::{parse_templates_xml, FastDecoder, FastValue};
 use hw_types::keys::{
-    KEY_ACCRUEDINT, KEY_CLOSEPRICE, KEY_DECIMALS, KEY_HIGH, KEY_LAST, KEY_LASTTRADEDATE,
+    KEY_ACCRUEDINT, KEY_BID, KEY_CLOSEPRICE, KEY_DECIMALS, KEY_HIGH, KEY_LAST, KEY_LASTTRADEDATE,
     KEY_LOTSIZE, KEY_MARKETPRICE, KEY_MINSTEP, KEY_OPENPOSITION, KEY_OPTIONTYPE, KEY_PREVPRICE,
     KEY_STRIKE, KEY_TRADINGSTATUS, KEY_VALTODAY, KEY_VOLTODAY,
 };
-use hw_types::{InstrumentClass, SourceId, SourceStatus};
+use hw_types::{flags, InstrumentClass, SourceId, SourceStatus};
 
 use crate::asts::{AstsBookMode, AstsFastMapper};
 use crate::channels::Channels;
@@ -306,6 +306,53 @@ fn asts_order_log_is_aggregated_by_price() {
         adapter.book(path),
         [vec![(27_700, 3, 1), (27_690, 3, 1)], vec![]]
     );
+}
+
+/// A fault in an earlier version: the old book was cleared in an update of its own, which had no
+/// end. Clients saw no best price until the levels came.
+#[test]
+fn a_snapshot_is_one_update() {
+    let mut adapter = Adapter::asts("one-update", AstsBookMode::Olr);
+    let path = "MOEX.TQBR.SBER";
+    adapter.send(DEFINITION, &asts_definition("SBER", D(1, -2), &["TQBR"]));
+    let bid = order(0, "0", "101", "SBER", D(27_725, -2), D(5, 0));
+    adapter.send(ORDER_LOG, &[("GroupMDEntries", Rows(vec![bid]))]);
+    assert_eq!(adapter.value(path, KEY_BID), Some(27_725));
+
+    let inst = adapter.paths[path].0;
+    let ids = ["1", "2", "3", "4", "5"];
+    adapter.channels = Channels::new(&[feed("TEST_A")]).unwrap();
+    for (seq, count) in [(2_000, 5), (2_001, 0)] {
+        let orders = (0i64..).zip(&ids[..count]).map(|(i, &id)| {
+            row(&[
+                ("MDEntryType", S("0")),
+                ("MDEntryID", S(id)),
+                ("MDEntryPx", D(27_700 - i, -2)),
+                ("MDEntrySize", D(3, 0)),
+            ])
+        });
+        let snapshot = [
+            ("RptSeq", I(14)),
+            ("TradingSessionID", S("TQBR")),
+            ("Symbol", S("SBER")),
+            ("GroupMDEntries", Rows(orders.collect())),
+        ];
+        let body = adapter.encode(seq, 261_223_101_500_123_456, ORDER_SNAPSHOT, &snapshot);
+        adapter.arrive_unread(0, seq, &body);
+        let mut ends = Vec::new();
+        while let Some(slot) = adapter.ring.pop() {
+            if slot.hdr.inst != inst {
+                continue;
+            }
+            adapter.lvc.apply(&slot);
+            ends.push(slot.hdr.flags & flags::LAST_IN_TXN != 0);
+            let best = adapter.value(path, KEY_BID).unwrap();
+            assert_eq!(best == 0, count == 0, "the best bid is {best}");
+        }
+        assert_eq!(ends.pop(), Some(true));
+        assert!(!ends.contains(&true));
+    }
+    assert_eq!(adapter.book(path), [vec![], vec![]]);
 }
 
 /// The sum of the sizes at one price can be too large for a record, but later changes still

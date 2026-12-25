@@ -205,11 +205,6 @@ impl HubRing {
         }
     }
 
-    /// Send the beginning of a snapshot. More records follow.
-    pub(crate) fn push_book_start(&mut self, target: Target, update: &BookUpdate<'_>) {
-        self.push(self.book_record(target, flags::SNAPSHOT, update, update.ops));
-    }
-
     /// Send a complete book, waiting for room, because the books of all instruments can come at
     /// once. The update starts with [`CLEAR`](crate::book::CLEAR).
     pub(crate) fn push_book(&mut self, target: Target, update: &BookUpdate<'_>) {

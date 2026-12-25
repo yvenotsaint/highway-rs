@@ -131,23 +131,6 @@ impl Published {
         }
     }
 
-    /// Empty the book, for the levels of a snapshot that follow in further records.
-    pub(crate) fn send_book_start(
-        &mut self,
-        ring: &mut HubRing,
-        depth: usize,
-        ts_venue: u64,
-        rpt_seq: u32,
-    ) {
-        let update = BookUpdate {
-            ts_venue,
-            rpt_seq,
-            ops: &[CLEAR],
-        };
-        self.remember_book(depth, &update);
-        ring.push_book_start(self.target, &update);
-    }
-
     /// Send the complete book, waiting for room in the ring. `update` starts with [`CLEAR`].
     /// An empty book that `hw-core` does not have is not sent.
     pub(crate) fn send_book(&mut self, ring: &mut HubRing, depth: usize, update: &BookUpdate<'_>) {

@@ -456,10 +456,10 @@ impl AstsFastMapper {
             ctx.feed == Feed::Books && (entries.is_empty() || entries.iter().any(is_book));
         // Only the first message of a snapshot replaces the book.
         let is_first = msg.get_uint("RouteFirst") != Some(0);
-        if kind == UpdateKind::Snapshot && has_book && is_first {
-            self.start_snapshot(&defaults, ts_venue);
-        }
         let mut batch = Batch::default();
+        if kind == UpdateKind::Snapshot && has_book && is_first {
+            self.start_snapshot(&defaults, &mut batch);
+        }
         for entry in entries {
             self.on_entry(entry, &defaults, &ctx, origin, &mut batch);
         }
@@ -477,7 +477,7 @@ impl AstsFastMapper {
     }
 
     /// A snapshot of a book begins, which does not come from a recovery.
-    fn start_snapshot(&mut self, defaults: &Defaults<'_>, ts_venue: u64) {
+    fn start_snapshot(&mut self, defaults: &Defaults<'_>, batch: &mut Batch) {
         let (Some(symbol), Some(board)) = (defaults.symbol, defaults.board) else {
             return;
         };
@@ -487,9 +487,7 @@ impl AstsFastMapper {
         }
         if let Some(inst) = self.defined.get_mut(&path) {
             inst.orders.clear();
-            let rpt_seq = defaults.rpt_seq;
-            inst.published
-                .send_book_start(&mut self.ring, self.book_depth, ts_venue, rpt_seq);
+            batch.add_book(path, defaults.rpt_seq, vec![CLEAR]);
         }
     }
 
