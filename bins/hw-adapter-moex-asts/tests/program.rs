@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hw_mtesrl_fake::wire::{char, date, fixed, int, price, table, time, Row, Table};
 use hw_mtesrl_fake::{Refresh, Scenario};
@@ -146,6 +146,16 @@ fn started(name: &str) -> Stage {
 
 fn is_loaded(hub: &Hub) -> bool {
     hub.marks.last() == Some(&ResyncEnd)
+}
+
+/// Wait until the program has made this call `times` times, without reading the ring.
+fn wait_calls(stage: &Stage, call: &str, times: usize) {
+    let started = Instant::now();
+    while stage.count(call) < times {
+        let waited = started.elapsed();
+        assert!(waited.as_secs() < 20, "too few {call}: {}", stage.log());
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn security_change(rows: &[Row]) -> Refresh {
@@ -348,9 +358,7 @@ fn a_table_that_does_not_open_is_tried_again() {
             .unwrap();
     });
     stage.hub.wait("the ring", |h| h.heartbeat() > 0);
-    while stage.count("connect") < 3 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_calls(&stage, "connect", 3);
     assert!(stage.log().contains("the trading system is busy"));
     first_load(&stage.exchange);
     stage.hub.wait("the load", is_loaded);
@@ -407,9 +415,7 @@ fn a_full_ring_delays_records_but_loses_none() {
         let rows: Vec<Row> = codes.iter().map(row).collect();
         exchange.open(&securities(), "        ", &rows).unwrap();
     });
-    while stage.count("refresh") < 3 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_calls(&stage, "refresh", 3);
     assert!(stage.log().contains("full"), "{}", stage.log());
     let hub = &mut stage.hub;
     hub.wait("the whole load", is_loaded);

@@ -20,13 +20,39 @@ pub(crate) const HEADER_SIZE: usize = 12;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
-/// The shared library of this crate. Cargo puts it next to the test programs.
+/// The `cdylib` of this crate, as Cargo has built it for the running test.
+///
+/// # Errors
+///
+/// `NotFound` when neither of Cargo's layouts of the build folder has it.
 pub fn library_path() -> io::Result<PathBuf> {
-    let mut folder = std::env::current_exe()?;
-    folder.pop();
+    find_library(&std::env::current_exe()?)
+}
+
+/// Older versions of Cargo keep the library beside the test. Newer ones give each package a
+/// folder of its own, `build/<package>/<hash>/<leaf>`, with the same `<leaf>` for both.
+fn find_library(test: &Path) -> io::Result<PathBuf> {
     let prefix = std::env::consts::DLL_PREFIX;
     let suffix = std::env::consts::DLL_SUFFIX;
-    Ok(folder.join(format!("{prefix}hw_mtesrl_fake{suffix}")))
+    let name = format!("{prefix}hw_mtesrl_fake{suffix}");
+    let missing = || io::Error::new(io::ErrorKind::NotFound, format!("{name} is not built"));
+    let folder = test.parent().ok_or_else(missing)?;
+    let beside = folder.join(&name);
+    if beside.is_file() {
+        return Ok(beside);
+    }
+    let leaf = folder.file_name().ok_or_else(missing)?;
+    let build = folder.ancestors().nth(3).ok_or_else(missing)?;
+    let mut newest = None;
+    let builds = fs::read_dir(build.join(env!("CARGO_PKG_NAME"))).map_err(|_| missing())?;
+    for hash in builds {
+        let library = hash?.path().join(leaf).join(&name);
+        // Other settings leave other builds behind; the last one belongs to this run.
+        if let Ok(modified) = library.metadata().and_then(|data| data.modified()) {
+            newest = newest.max(Some((modified, library)));
+        }
+    }
+    newest.map(|(_, library)| library).ok_or_else(missing)
 }
 
 /// Name of the file that answers the opening of `table` with `params`.
