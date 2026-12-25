@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- New program `hw-adapter-moex-fast`: instruments, books and trades from the FAST multicast of the Moscow Exchange (equities, currency, derivatives), with recovery from the snapshot channels. **It has never run on a live feed.** See `docs/05-adapters-and-ops.md`.
+
 ## 0.3.2
 
 Adds a packet sequencer to the FAST library and fixes two faults in contributed values. Upgrade if you use `hw-contrib` or `hw-adapter-contrib`, or if you read redundant FAST lines. `hw-core`, `hw-tap`, the gateways, the clients and the exchange adapters have no changes besides the version number.

@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- For the tests only: ASTS messages with no more fields than the tests and the adapter use.
+     They cannot decode the packets of the exchange, which have more fields. -->
+<templates xmlns="http://www.fixprotocol.org/ns/fast/td/1.1">
+  <template name="f" id="2106">
+    <string name="MessageType" id="35"><constant value="f"/></string>
+    <uInt32 name="MsgSeqNum" id="34"/>
+    <uInt64 name="SendingTime" id="52"/>
+    <string name="Symbol" id="55"/>
+    <string name="TradingSessionID" id="336" presence="optional"/>
+    <string name="TradingSessionSubID" id="625" presence="optional"/>
+    <int32 name="SecurityTradingStatus" id="326" presence="optional"/>
+  </template>
+  <template name="0" id="2108">
+    <string name="MessageType" id="35"><constant value="0"/></string>
+    <uInt32 name="MsgSeqNum" id="34"/>
+    <uInt64 name="SendingTime" id="52"/>
+  </template>
+  <template name="X-TLR-FOND" id="2821">
+    <string name="MessageType" id="35"><constant value="X"/></string>
+    <uInt32 name="MsgSeqNum" id="34"/>
+    <uInt64 name="SendingTime" id="52"/>
+    <sequence name="GroupMDEntries">
+      <length name="NoMDEntries" id="268"/>
+      <uInt32 name="MDUpdateAction" id="279" presence="optional"/>
+      <string name="MDEntryType" id="269"/>
+      <string name="MDEntryID" id="278" presence="optional"/>
+      <string name="Symbol" id="55" presence="optional"/>
+      <int32 name="RptSeq" id="83" presence="optional"/>
+      <string name="OrderSide" id="10504" presence="optional"/>
+      <decimal name="MDEntryPx" id="270" presence="optional"/>
+      <decimal name="MDEntrySize" id="271" presence="optional"/>
+      <string name="RefOrderID" id="1080" presence="optional"/>
+      <uInt32 name="MDEntryDate" id="272" presence="optional"/>
+      <uInt32 name="MDEntryTime" id="273" presence="optional"/>
+      <uInt32 name="OrigTime" id="9412" presence="optional"/>
+      <decimal name="TradeValue" id="6143" presence="optional"/>
+      <decimal name="Yield" id="236" presence="optional"/>
+      <string name="TradingSessionID" id="336" presence="optional"/>
+      <string name="TradingSessionSubID" id="625" presence="optional"/>
+    </sequence>
+  </template>
+  <template name="X-MSR-FOND" id="2823">
+    <string name="MessageType" id="35"><constant value="X"/></string>
+    <uInt32 name="MsgSeqNum" id="34"/>
+    <uInt64 name="SendingTime" id="52"/>
+    <sequence name="GroupMDEntries">
+      <length name="NoMDEntries" id="268"/>
+      <uInt32 name="MDUpdateAction" id="279" presence="optional"/>
+      <string name="MDEntryType" id="269" presence="optional"/>
+      <string name="MDEntryID" id="278" presence="optional"/>
+      <string name="Symbol" id="55" presence="optional"/>
+      <int32 name="RptSeq" id="83" presence="optional"/>
+      <decimal name="TradeValue" id="6143" presence="optional"/>
+      <decimal name="MDEntryPx" id="270" presence="optional"/>
+      <decimal name="MDEntrySize" id="271" presence="optional"/>
+      <uInt32 name="MDEntryDate" id="272" presence="optional"/>
+      <uInt32 name="MDEntryTime" id="273" presence="optional"/>
+      <string name="OpenCloseSettlFlag" id="286" presence="optional"/>
+      <decimal name="Yield" id="236" presence="optional"/>
+      <string name="TradingSessionID" id="336" presence="optional"/>
+      <string name="TradingSessionSubID" id="625" presence="optional"/>
+    </sequence>
+  </template>
+  <template name="W-OLS-FOND" id="2910">
+    <string name="MessageType" id="35"><constant value="W"/></string>
+    <uInt32 name="MsgSeqNum" id="34"/>
+    <uInt64 name="SendingTime" id="52"/>
+    <uInt32 name="LastMsgSeqNumProcessed" id="369" presence="optional"/>
+    <int32 name="RptSeq" id="83"/>
+    <uInt32 name="LastFragment" id="893" presence="optional"/>
+    <uInt32 name="RouteFirst" id="7944" presence="optional"/>
+    <string name="TradingSessionID" id="336" presence="optional"/>
+    <string name="Symbol" id="55"/>
+    <sequence name="GroupMDEntries">
+      <length name="NoMDEntries" id="268"/>
+      <string name="MDEntryType" id="269" presence="optional"><copy/></string>
+      <string name="MDEntryID" id="278" presence="optional"/>
+      <uInt32 name="MDEntryDate" id="272" presence="optional"><copy/></uInt32>
+      <uInt32 name="MDEntryTime" id="273" presence="optional"><copy/></uInt32>
+      <uInt32 name="OrigTime" id="9412" presence="optional"><copy/></uInt32>
+      <decimal name="MDEntryPx" id="270" presence="optional"><copy/></decimal>
+      <decimal name="MDEntrySize" id="271" presence="optional"><copy/></decimal>
+      <decimal name="Yield" id="236" presence="optional"><copy/></decimal>
+      <string name="OrderStatus" id="10505" presence="optional"><copy/></string>
+      <string name="TradingSessionSubID" id="625" presence="optional"><copy/></string>
+    </sequence>
+  </template>
+  <template name="d" id="2915">
+    <string name="MessageType" id="35"><constant value="d"/></string>
+    <uInt32 name="MsgSeqNum" id="34"><increment/></uInt32>
+    <uInt64 name="SendingTime" id="52"/>
+    <int32 name="TotNumReports" id="911" presence="optional"/>
+    <string name="Symbol" id="55" presence="optional"/>
+    <byteVector name="SecurityID" id="48" presence="optional"/>
+    <byteVector name="CFICode" id="461" presence="optional"/>
+    <byteVector name="SecurityType" id="167" presence="optional"/>
+    <uInt32 name="MaturityDate" id="541" presence="optional"/>
+    <byteVector name="SecurityDesc" id="107" presence="optional"/>
+    <sequence name="GroupInstrAttrib" presence="optional">
+      <length name="NoInstrAttrib" id="870"/>
+      <int32 name="InstrAttribType" id="871"/>
+      <byteVector name="InstrAttribValue" id="872" presence="optional"/>
+    </sequence>
+    <string name="Currency" id="15" presence="optional"/>
+    <sequence name="MarketSegmentGrp" presence="optional">
+      <length name="NoMarketSegments" id="1310"/>
+      <decimal name="RoundLot" id="561" presence="optional"/>
+      <sequence name="TradingSessionRulesGrp" presence="optional">
+        <length name="NoTradingSessionRules" id="1309"/>
+        <string name="TradingSessionID" id="336"/>
+        <string name="TradingSessionSubID" id="625" presence="optional"/>
+        <int32 name="SecurityTradingStatus" id="326" presence="optional"/>
+      </sequence>
+    </sequence>
+    <decimal name="MinPriceIncrement" id="969" presence="optional"/>
+    <decimal name="FaceValue" id="5508" presence="optional"/>
+  </template>
+  <template name="X-OLR-FOND" id="2920">
+    <string name="MessageType" id="35"><constant value="X"/></string>
+    <uInt32 name="MsgSeqNum" id="34"/>
+    <uInt64 name="SendingTime" id="52"/>
+    <sequence name="GroupMDEntries">
+      <length name="NoMDEntries" id="268"/>
+      <uInt32 name="MDUpdateAction" id="279" presence="optional"/>
+      <string name="MDEntryType" id="269" presence="optional"><copy/></string>
+      <string name="MDEntryID" id="278" presence="optional"/>
+      <string name="Symbol" id="55" presence="optional"><copy/></string>
+      <int32 name="RptSeq" id="83" presence="optional"/>
+      <decimal name="MDEntryPx" id="270" presence="optional"><copy/></decimal>
+      <decimal name="MDEntrySize" id="271" presence="optional"><copy/></decimal>
+      <uInt32 name="MDEntryDate" id="272" presence="optional"><copy/></uInt32>
+      <uInt32 name="MDEntryTime" id="273" presence="optional"><copy/></uInt32>
+      <uInt32 name="OrigTime" id="9412" presence="optional"><copy/></uInt32>
+      <decimal name="Yield" id="236" presence="optional"><copy/></decimal>
+      <string name="OrderStatus" id="10505" presence="optional"><copy/></string>
+      <string name="TradingSessionID" id="336" presence="optional"><copy/></string>
+      <string name="TradingSessionSubID" id="625" presence="optional"><copy/></string>
+    </sequence>
+  </template>
+</templates>

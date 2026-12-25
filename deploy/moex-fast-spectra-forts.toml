@@ -1,0 +1,99 @@
+# MOEX derivatives (SPECTRA FORTS) for hw-adapter-moex-fast
+#
+#   hw-adapter-moex-fast --market spectra-forts --config deploy/moex-fast-spectra-forts.toml
+#
+# An example that has never run on a live feed. hw-core must run first with a ring for this
+# adapter, see deploy/highway.moex-fast.toml.
+#
+# The groups and ports are those that MOEX publishes for its production system on its FTP
+# server, ftp.moex.com, below /pub/FAST/Spectra. MOEX can change them, so compare them with the
+# current file before use. A host gets the multicast only with a market data connection to the
+# exchange.
+#
+# iface   The local address of the network interface that receives the line. With 0.0.0.0 the
+#         system chooses one, which is often not the one that you want. Hosts with an
+#         interface for each line set another address for A and for B.
+# source  The comment behind each group is the address that MOEX sends from. The adapter joins
+#         the group from any source, so a network that needs source-specific joins (IGMPv3,
+#         PIM-SSM) must map the group to its source outside of the adapter.
+#
+# The lines A and B carry the same packets. A packet that one line loses comes from the other.
+
+# The same path as in the config of hw-core.
+shm_path = "/dev/shm/hw-in-moex-fast-forts.ring"
+# The templates belong to MOEX, so they are not in this repository. Get them with
+# scripts/get-moex-fast-templates.sh.
+template_xml = "/etc/highway/moex-fast/spectra-templates.xml"
+# As in FO-BOOK-20, and not more than the book_depth of hw-core.
+book_depth = 20
+
+# Futures definitions, in a loop.
+[[feeds]]
+name = "SPECTRA_FUT_INFO_RPL_A"
+replay = true
+group = "239.195.5.11" # source 91.203.253.232
+port = 36011
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_FUT_INFO_RPL_B"
+replay = true
+group = "239.195.133.11" # source 91.203.255.232
+port = 37011
+iface = "0.0.0.0"
+
+# Option definitions, in a loop.
+[[feeds]]
+name = "SPECTRA_OPT_INFO_RPL_A"
+replay = true
+group = "239.195.5.27" # source 91.203.253.232
+port = 36027
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_OPT_INFO_RPL_B"
+replay = true
+group = "239.195.133.27" # source 91.203.255.232
+port = 37027
+iface = "0.0.0.0"
+
+# Books with 20 levels per side.
+[[feeds]]
+name = "SPECTRA_FO_BOOK_20_INC_A"
+group = "239.195.5.71" # source 91.203.253.232
+port = 36071
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_FO_BOOK_20_INC_B"
+group = "239.195.133.71" # source 91.203.255.232
+port = 37071
+iface = "0.0.0.0"
+
+# Trades.
+[[feeds]]
+name = "SPECTRA_FO_TRADES_INC_A"
+group = "239.195.5.65" # source 91.203.253.232
+port = 36065
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_FO_TRADES_INC_B"
+group = "239.195.133.65" # source 91.203.255.232
+port = 37065
+iface = "0.0.0.0"
+
+# Snapshots of the books. Joined only while books have to be recovered.
+[[feeds]]
+name = "SPECTRA_FO_BOOK_20_SNAP_A"
+snapshot_of = "SPECTRA_FO_BOOK_20_INC"
+group = "239.195.5.72" # source 91.203.253.232
+port = 36072
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_FO_BOOK_20_SNAP_B"
+snapshot_of = "SPECTRA_FO_BOOK_20_INC"
+group = "239.195.133.72" # source 91.203.255.232
+port = 37072
+iface = "0.0.0.0"

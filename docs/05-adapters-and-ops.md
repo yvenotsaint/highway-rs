@@ -18,6 +18,37 @@ See `bins/hw-adapter-sim/src/main.rs` for a complete zero-`tokio` reference impl
 
 Some senders leave out the template id when it is the same as in the datagram before. Decode the datagrams of each channel in order and pass `last_template()` of one to `reset_with_template()` for the next.
 
+## MOEX FAST Feeds (`hw-adapter-moex-fast`)
+
+`hw-adapter-moex-fast` reads the UDP multicast of the Moscow Exchange. One process serves one market: `--market asts-fond` (equities and bonds), `asts-curr` (currency) or `spectra-forts` (derivatives).
+
+**It has never run on a live feed.** All tests use packets that the tests encode themselves, by the templates of MOEX and its user guides. Compare its books with another source before you rely on them.
+
+What you need is a market data connection to the exchange, a ring in `hw-core` and the templates. MOEX owns the templates, so they are not in this repository:
+
+```bash
+scripts/get-moex-fast-templates.sh /etc/highway/moex-fast
+cargo run --release -p hw-core -- --config deploy/highway.moex-fast.toml
+cargo run --release -p hw-adapter-moex-fast -- --market asts-fond --config deploy/moex-fast-asts-fond.toml
+```
+
+`deploy/moex-fast-asts-fond.toml`, `moex-fast-asts-curr.toml` and `moex-fast-spectra-forts.toml` are examples with the groups that MOEX publishes. Compare them with the current files of MOEX, and set `iface` to the address of the interface that receives each line. The adapter joins a group from any source. It cannot make source-specific joins, so these have to be set up in the network.
+
+- **Published:** instruments as `MOEX.<BOARD>.<SYMBOL>` (`MOEX.TQBR.SBER`, `MOEX.RFUD.SIH7`), their definitions and trading status, books, and each trade by itself. ASTS books are added up from the order log (`OLR`), SPECTRA books come from `FO-BOOK-N`. Statistics and index values are understood, but the example configs do not have their feeds.
+- **Lines A and B:** two feeds whose names differ only in `_A` and `_B` are one channel (or set `channel`). The other line has 5 ms to deliver a missing packet.
+- **Recovery:** with `snapshot_of = "<book channel>"` on the snapshot lines, books are published only once they are correct. After a late start or a loss the adapter joins the snapshot channel, and leaves it when all books are correct. `RESYNC_BEGIN` and `RESYNC_END` tell clients about it. Without snapshot lines, a book lacks everything from before the start.
+- **`replay = true`** is for the definition feeds, which send the same messages in a loop.
+- **`book_depth`:** for the ASTS order log the `book_depth` of `hw-core`, for `FO-BOOK-20` 20.
+
+Known limits:
+
+- An instrument is published once its definition with a price precision has arrived. If a later definition has another precision, the old one stays until a restart.
+- During a recovery `hw-core` shows the last published book.
+- ASTS recovery assumes that the images of the books come one after the other and that none is left out of a cycle. This was not checked on real packets.
+- If the last packets of an ASTS snapshot cycle are lost on both lines, the adapter cannot notice it, and can take a book that was in them for empty.
+- A SPECTRA change that is split over several messages is published in parts. The full order log of SPECTRA (`ORDERS-LOG`) is not supported.
+- The 5 ms and the number of changes kept during a recovery are estimates, there was no load test, and how long a full recovery takes is not known.
+
 ## Production Operations
 
 - **VM vs. Bare-Metal:** Set `idle_strategy = "spin_then_yield"` on VMs and `"busy_spin"` with isolated CPU cores and `/dev/shm` rings on bare metal.

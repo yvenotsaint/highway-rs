@@ -1,0 +1,688 @@
+//! ASTS markets (equities, bonds and currency) to `hw-core`:
+//! - `IDF` definitions, `ISF` status and `MSR` statistics become values of `MOEX.<BOARD>.<SYMBOL>`.
+//! - The `OLR`/`OLS` order log becomes a book, added up per price here. Aggregated books
+//!   (`OBR`/`OBS`) are still understood, but MOEX removed those feeds (User Guide, version 4.5).
+//! - `TLR` trades are sent one by one and never merged.
+//!
+//! Field names are those of the FAST templates (`FIX50SP2-2025-Oct.xml`), values those of the
+//! Market Data Multicast User Guide 5.1.1.
+//!
+//! The definition of an instrument has its price precision. What arrives before it is held back,
+//! because prices with a guessed precision would be cut off or change their scale later. An
+//! instrument whose definition has no precision is not published until one with it arrives.
+
+mod definition;
+mod event;
+mod held;
+mod order_log;
+
+use std::collections::BTreeMap;
+
+use ahash::RandomState;
+use hashbrown::{HashMap, HashSet};
+use hw_fast::DecodedFastMsg;
+use hw_ring::ShmSpscProducer;
+use hw_types::keys::{KEY_DECIMALS, KEY_LOTSIZE, KEY_MINSTEP, KEY_TRADINGSTATUS};
+use hw_types::{book_action, BookLevelOp, InstrumentClass, KeyId, SourceId, SourceStatus};
+
+use self::definition::{Definition, Listing};
+use self::event::{Context, Event, Feed, OrderEvent, Stat, Trade};
+use self::held::{Held, ImageOrder};
+use self::order_log::{Incomplete, OrderLog};
+use crate::book::{BookUpdate, Side, CLEAR};
+use crate::clock::now_ns;
+use crate::fields::{number, scaled, text, venue_time, whole};
+use crate::hub::{HubRing, RingFull};
+use crate::published::{Published, UpdateKind};
+use crate::recovery::{EmptyBook, Image, ImageHead, Origin, Queued, Recovery, Signal, Step};
+
+/// What the entries of a book message are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AstsBookMode {
+    /// Aggregated price levels (`OBR`/`OBS`), which MOEX does not send any more. Messages that
+    /// are recognised as order log are still handled as such.
+    Obr,
+    /// Single orders (`OLR`/`OLS`), added up per price level here.
+    Olr,
+}
+
+impl AstsBookMode {
+    /// Anything but `olr` is `obr`.
+    pub(crate) fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("olr") {
+            Self::Olr
+        } else {
+            Self::Obr
+        }
+    }
+}
+
+/// An instrument whose definition has arrived.
+struct Instrument {
+    published: Published,
+    /// The scale that the latest definition asks for.
+    defined_decimals: u8,
+    orders: OrderLog,
+}
+
+/// The fields of a market data message that hold for entries without their own.
+struct Defaults<'a> {
+    symbol: Option<&'a str>,
+    board: Option<&'a str>,
+    rpt_seq: u32,
+}
+
+/// What a market data message changes, to send one update for each instrument.
+#[derive(Default)]
+struct Batch {
+    /// With the last `RptSeq`.
+    books: BTreeMap<String, (u32, Vec<BookLevelOp>)>,
+    stats: BTreeMap<String, Vec<(KeyId, i64)>>,
+}
+
+impl Batch {
+    fn add_book(&mut self, path: String, rpt_seq: u32, ops: Vec<BookLevelOp>) {
+        if !ops.is_empty() {
+            let (last, all) = self.books.entry(path).or_default();
+            *last = rpt_seq;
+            all.extend(ops);
+        }
+    }
+}
+
+/// Turns the messages of the equities or the currency market into records for `hw-core`.
+pub(crate) struct AstsFastMapper {
+    book_mode: AstsBookMode,
+    ring: HubRing,
+    /// By path.
+    defined: HashMap<String, Instrument, RandomState>,
+    /// What arrived for instruments without a definition, by path.
+    undefined: HashMap<String, Held, RandomState>,
+    book_depth: usize,
+    /// If the order log has a snapshot channel. By path.
+    recovery: Option<Recovery<String, OrderEvent, ImageOrder>>,
+}
+
+impl AstsFastMapper {
+    pub(crate) fn new(source: SourceId, book_mode: AstsBookMode, ring: ShmSpscProducer) -> Self {
+        Self {
+            book_mode,
+            ring: HubRing::new(ring, source),
+            defined: HashMap::default(),
+            undefined: HashMap::default(),
+            book_depth: hw_lvc::DEFAULT_BOOK_DEPTH,
+            recovery: None,
+        }
+    }
+
+    /// Levels per side that the feed carries, 1 to 50. The order log has no limit: there it is
+    /// the depth of `hw-core`.
+    pub(crate) fn with_book_depth(mut self, depth: usize) -> Self {
+        self.book_depth = depth;
+        self
+    }
+
+    pub(crate) fn ring(&self) -> &HubRing {
+        &self.ring
+    }
+
+    pub(crate) fn ring_mut(&mut self) -> &mut HubRing {
+        &mut self.ring
+    }
+
+    /// Register every instrument again and send all current values and complete books.
+    pub(crate) fn resend(&mut self) -> Result<(), RingFull> {
+        let instruments = self.defined.values().map(|inst| &inst.published);
+        self.ring.resend_all(instruments)
+    }
+
+    /// The order log has a snapshot channel. Its books are not published before they are correct.
+    pub(crate) fn enable_recovery(&mut self) {
+        self.recovery = Some(Recovery::asts());
+        self.ring.push_status(SourceStatus::ResyncBegin);
+    }
+
+    pub(crate) fn recovers_books(&self) -> bool {
+        self.recovery.is_some()
+    }
+
+    /// Whether books wait for the snapshot channel.
+    pub(crate) fn needs_snapshot(&self) -> bool {
+        self.recovery.as_ref().is_some_and(|r| !r.synced())
+    }
+
+    pub(crate) fn on_signal(&mut self, signal: Signal) {
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        let empty_books = recovery.on_signal(signal);
+        if signal == Signal::NewSession {
+            self.clear_books();
+        }
+        for EmptyBook { key, queue } in empty_books {
+            let image = Image {
+                head: ImageHead::none(key),
+                items: Vec::new(),
+                queue,
+            };
+            self.install(image, now_ns());
+        }
+        self.announce();
+    }
+
+    /// Tell the clients when all books are correct, and when they are no longer.
+    fn announce(&mut self) {
+        if self.recovers_books() {
+            self.ring.announce(self.needs_snapshot());
+        }
+    }
+
+    /// The content of this book is wrong. Without a snapshot channel nothing can repair it.
+    fn distrust(&mut self, path: &String) {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.distrust(path);
+        }
+    }
+
+    /// Empty all books, because the exchange starts a new session.
+    pub(crate) fn clear_books(&mut self) {
+        for held in self.undefined.values_mut() {
+            held.orders.clear();
+        }
+        for inst in self.defined.values_mut() {
+            inst.orders.clear();
+            let update = BookUpdate {
+                ts_venue: now_ns(),
+                rpt_seq: 0,
+                ops: &[CLEAR],
+            };
+            inst.published
+                .send_book(&mut self.ring, self.book_depth, &update);
+        }
+    }
+
+    /// Replace a book by an image and the increments after it.
+    fn install(&mut self, image: Image<String, ImageOrder, OrderEvent>, ts_venue: u64) {
+        let Image { head, items, queue } = image;
+        let rpt_seq = queue.last().map_or(head.rpt_seq, |q| q.rpt_seq);
+        let path = head.key;
+        let replayed = if let Some(inst) = self.defined.get_mut(&path) {
+            let decimals = inst.published.decimals();
+            inst.orders.clear();
+            load(&mut inst.orders, items, decimals);
+            let replayed = replay(queue, |OrderEvent { id, change }| {
+                inst.orders.apply_silently(&id, &change.scaled(decimals))
+            });
+            if replayed.is_ok() {
+                // Only the result is sent.
+                let mut ops = vec![CLEAR];
+                ops.extend(inst.orders.best_levels(self.book_depth));
+                let update = BookUpdate {
+                    ts_venue,
+                    rpt_seq,
+                    ops: &ops,
+                };
+                inst.published
+                    .send_book(&mut self.ring, self.book_depth, &update);
+            }
+            replayed
+        } else if self.ring.refused(&path) {
+            Ok(())
+        } else {
+            let held = self.undefined.entry(path.clone()).or_default();
+            held.orders = items.into_iter().collect();
+            held.rpt_seq = rpt_seq;
+            replay(queue, |order| held.hold_order(order, rpt_seq))
+        };
+        if replayed.is_err() {
+            self.distrust(&path);
+        }
+    }
+
+    /// Handle a decoded message. Returns whether it was one about books.
+    pub(crate) fn on_message(&mut self, msg: &DecodedFastMsg, origin: Origin) -> bool {
+        let msg_type = msg.get_str("MessageType").unwrap_or_default();
+        let ts_venue = venue_time(msg);
+        if origin == Origin::Snapshot {
+            if msg_type == "W" {
+                self.on_image(msg, ts_venue);
+            }
+            return true;
+        }
+        match msg_type {
+            "d" => self.on_definition(msg, ts_venue),
+            "f" => self.on_status(msg, ts_venue),
+            "W" => return self.on_market_data(msg, ts_venue, UpdateKind::Snapshot, origin),
+            "X" => return self.on_market_data(msg, ts_venue, UpdateKind::Change, origin),
+            _ => {}
+        }
+        false
+    }
+
+    /// `ISF`: the trading status of an instrument.
+    fn on_status(&mut self, msg: &DecodedFastMsg, ts_venue: u64) {
+        let (Some(symbol), Some(board), Some(status)) = (
+            text(msg, "Symbol"),
+            text(msg, "TradingSessionID"),
+            msg.get_int("SecurityTradingStatus"),
+        ) else {
+            return;
+        };
+        let path = canonical_path(board, symbol);
+        if let Some(inst) = self.defined.get_mut(&path) {
+            let pairs = [(KEY_TRADINGSTATUS, status)];
+            inst.published.send_changed_values(
+                &mut self.ring,
+                ts_venue,
+                UpdateKind::Change,
+                &pairs,
+            );
+        } else if !self.ring.refused(&path) {
+            self.undefined.entry(path).or_default().hold_status(status);
+        } else {
+            // The instrument is not published at all.
+        }
+    }
+
+    /// `IDF`: a definition, which covers every board that the instrument is listed on.
+    fn on_definition(&mut self, msg: &DecodedFastMsg, ts_venue: u64) {
+        let Some(definition) = Definition::parse(msg, self.ring.source()) else {
+            return;
+        };
+        for listing in &definition.listings {
+            let path = canonical_path(listing.board, definition.symbol);
+            if self.define(&path, definition.decimals, definition.class) {
+                self.send_definition(&path, &definition, listing, ts_venue);
+                self.release_held(&path, ts_venue);
+            }
+        }
+    }
+
+    /// Register an instrument. If it is already registered, its scale stays as it is, because
+    /// its published prices and book levels have that scale. Returns `false` if the instrument
+    /// cannot be registered. Its data must then be ignored.
+    ///
+    /// Without `decimals`, a new instrument stays undefined and its data is held on.
+    fn define(&mut self, path: &str, decimals: Option<u8>, class: InstrumentClass) -> bool {
+        if let Some(inst) = self.defined.get_mut(path) {
+            let decimals = decimals.unwrap_or(inst.defined_decimals);
+            if inst.defined_decimals != decimals {
+                inst.defined_decimals = decimals;
+                let published = inst.published.decimals();
+                eprintln!(
+                    "[hw-adapter-moex-fast] {path} now has {decimals} decimals; its prices keep \
+                     {published} until the adapter restarts"
+                );
+            }
+            return true;
+        }
+        let Some(decimals) = decimals else {
+            self.report_no_precision(path);
+            return false;
+        };
+        let Some(published) = Published::register(&mut self.ring, path, class, decimals) else {
+            self.undefined.remove(path);
+            return false;
+        };
+        let instrument = Instrument {
+            published,
+            defined_decimals: decimals,
+            orders: OrderLog::default(),
+        };
+        self.defined.insert(path.to_string(), instrument);
+        true
+    }
+
+    /// Write one line for each instrument.
+    fn report_no_precision(&mut self, path: &str) {
+        if self.ring.refused(path) {
+            return;
+        }
+        let held = self.undefined.entry(path.to_string()).or_default();
+        if !std::mem::replace(&mut held.reported, true) {
+            eprintln!(
+                "[hw-adapter-moex-fast] the definition of {path} has no price precision; the \
+                 instrument is not published until one with it arrives"
+            );
+        }
+    }
+
+    fn send_definition(
+        &mut self,
+        path: &str,
+        definition: &Definition<'_>,
+        listing: &Listing<'_>,
+        ts_venue: u64,
+    ) {
+        let Some(inst) = self.defined.get_mut(path) else {
+            return;
+        };
+        let decimals = inst.published.decimals();
+        // The status in a definition can be older than the last one from the status feed.
+        let has_status = inst.published.has_value(KEY_TRADINGSTATUS)
+            || self.undefined.get(path).is_some_and(Held::has_status);
+        let step = definition.price_step.and_then(|v| scaled(v, decimals));
+        let status = listing.status.filter(|_| !has_status);
+        let mut pairs = vec![(KEY_DECIMALS, i64::from(decimals))];
+        pairs.extend(step.map(|v| (KEY_MINSTEP, v)));
+        pairs.extend(listing.lot_size.map(|v| (KEY_LOTSIZE, v)));
+        pairs.extend(status.map(|v| (KEY_TRADINGSTATUS, v)));
+        inst.published
+            .send_changed_values(&mut self.ring, ts_venue, UpdateKind::Snapshot, &pairs);
+    }
+
+    /// Publish what had arrived before the definition.
+    fn release_held(&mut self, path: &str, ts_venue: u64) {
+        let Some(inst) = self.defined.get_mut(path) else {
+            return;
+        };
+        let Some(held) = self.undefined.remove(path) else {
+            return;
+        };
+        let (ring, depth) = (&mut self.ring, self.book_depth);
+        let decimals = inst.published.decimals();
+        load(&mut inst.orders, held.orders, decimals);
+        let update = BookUpdate {
+            ts_venue,
+            rpt_seq: held.rpt_seq,
+            ops: &inst.orders.best_levels(depth),
+        };
+        inst.published
+            .send_book_changes(ring, depth, UpdateKind::Change, &update);
+        for trade in &held.trades {
+            send_trade(&mut inst.published, ring, trade);
+        }
+        let stats = held.stats.into_values();
+        let pairs: Vec<_> = stats.filter_map(|stat| stat.scaled(decimals)).collect();
+        inst.published
+            .send_changed_values(ring, ts_venue, UpdateKind::Change, &pairs);
+    }
+
+    /// A message of the snapshot channel.
+    fn on_image(&mut self, msg: &DecodedFastMsg, ts_venue: u64) {
+        let (Some(symbol), Some(board), Some(entries), Some(recovery)) = (
+            text(msg, "Symbol"),
+            text(msg, "TradingSessionID"),
+            msg.get_sequence("GroupMDEntries"),
+            &mut self.recovery,
+        ) else {
+            return;
+        };
+        let head = ImageHead {
+            key: canonical_path(board, symbol),
+            last_seq: number(msg, "LastMsgSeqNumProcessed").unwrap_or(0),
+            rpt_seq: number(msg, "RptSeq").unwrap_or(0),
+        };
+        let first = Some(number(msg, "RouteFirst") != Some(0));
+        let last = number(msg, "LastFragment") != Some(0);
+        let image = recovery.fragment(head, first, last, || {
+            entries.iter().filter_map(image_order).collect()
+        });
+        if let Some(image) = image {
+            self.install(image, ts_venue);
+            self.announce();
+        }
+    }
+
+    /// Books, trades and statistics. Returns whether it was a message about books.
+    fn on_market_data(
+        &mut self,
+        msg: &DecodedFastMsg,
+        ts_venue: u64,
+        kind: UpdateKind,
+        origin: Origin,
+    ) -> bool {
+        // All ASTS templates call it `GroupMDEntries`.
+        let Some(entries) = msg
+            .get_sequence("GroupMDEntries")
+            .or_else(|| msg.get_sequence("MDEntries"))
+        else {
+            return false;
+        };
+        let ctx = Context {
+            ts_venue,
+            kind,
+            feed: Feed::of_template(&msg.template_name),
+            book_mode: self.book_mode_of(&msg.template_name),
+        };
+        let defaults = Defaults {
+            symbol: text(msg, "Symbol"),
+            board: text(msg, "TradingSessionID"),
+            rpt_seq: number(msg, "RptSeq").unwrap_or(0),
+        };
+        let is_book =
+            |e: &DecodedFastMsg| matches!(e.get_str("MDEntryType"), Some("0" | "1" | "J"));
+        let has_book =
+            ctx.feed == Feed::Books && (entries.is_empty() || entries.iter().any(is_book));
+        // Only the first message of a snapshot replaces the book.
+        let is_first = msg.get_uint("RouteFirst") != Some(0);
+        if kind == UpdateKind::Snapshot && has_book && is_first {
+            self.start_snapshot(&defaults, ts_venue);
+        }
+        let mut batch = Batch::default();
+        for entry in entries {
+            self.on_entry(entry, &defaults, &ctx, origin, &mut batch);
+        }
+        self.send_batch(batch, &ctx);
+        self.announce();
+        has_book
+    }
+
+    fn book_mode_of(&self, template: &str) -> AstsBookMode {
+        if template.starts_with("X-OLR") || template.starts_with("W-OLS") {
+            AstsBookMode::Olr
+        } else {
+            self.book_mode
+        }
+    }
+
+    /// A snapshot of a book begins, which does not come from a recovery.
+    fn start_snapshot(&mut self, defaults: &Defaults<'_>, ts_venue: u64) {
+        let (Some(symbol), Some(board)) = (defaults.symbol, defaults.board) else {
+            return;
+        };
+        let path = canonical_path(board, symbol);
+        if let Some(held) = self.undefined.get_mut(&path) {
+            held.orders.clear();
+        }
+        if let Some(inst) = self.defined.get_mut(&path) {
+            inst.orders.clear();
+            let rpt_seq = defaults.rpt_seq;
+            inst.published
+                .send_book_start(&mut self.ring, self.book_depth, ts_venue, rpt_seq);
+        }
+    }
+
+    fn on_entry(
+        &mut self,
+        entry: &DecodedFastMsg,
+        defaults: &Defaults<'_>,
+        ctx: &Context,
+        origin: Origin,
+        batch: &mut Batch,
+    ) {
+        let symbol = text(entry, "Symbol").or(defaults.symbol);
+        let board = text(entry, "TradingSessionID").or(defaults.board);
+        let rpt_seq = whole(entry, "RptSeq")
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(defaults.rpt_seq);
+        // In the other feeds `J` means that there are no trades or no statistics.
+        let is_empty_book = ctx.kind == UpdateKind::Change
+            && ctx.feed == Feed::Books
+            && entry.get_str("MDEntryType") == Some("J");
+        if is_empty_book {
+            self.on_empty_book(symbol, board, origin, rpt_seq, batch);
+            return;
+        }
+        // A symbol is an instrument only together with its board.
+        let (Some(symbol), Some(board)) = (symbol, board) else {
+            return;
+        };
+        let Some(event) = Event::parse(entry, ctx) else {
+            return;
+        };
+        let path = canonical_path(board, symbol);
+        let event = match (event, origin, &mut self.recovery) {
+            (Event::Order(order), Origin::Increments(seq), Some(recovery)) => {
+                match recovery.increment(&path, seq, rpt_seq, order) {
+                    Step::Apply(order) => Event::Order(order),
+                    Step::Nothing => return,
+                }
+            }
+            (event, ..) => event,
+        };
+        if self.on_event(&path, event, rpt_seq, batch) == Err(Incomplete) {
+            self.distrust(&path);
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        path: &str,
+        event: Event,
+        rpt_seq: u32,
+        batch: &mut Batch,
+    ) -> Result<(), Incomplete> {
+        let Some(inst) = self.defined.get_mut(path) else {
+            if self.ring.refused(path) {
+                return Ok(());
+            }
+            let held = self.undefined.entry(path.to_string()).or_default();
+            return held.hold(event, rpt_seq);
+        };
+        let decimals = inst.published.decimals();
+        match event {
+            Event::Order(OrderEvent { id, change }) => {
+                let change = change.scaled(decimals);
+                let ops = inst.orders.apply(&id, &change, self.book_depth)?;
+                batch.add_book(path.to_string(), rpt_seq, ops);
+            }
+            Event::Level(level) => {
+                batch.add_book(path.to_string(), rpt_seq, vec![level.op(decimals)]);
+            }
+            Event::Trade(trade) => send_trade(&mut inst.published, &mut self.ring, &trade),
+            Event::Stats(stats) => {
+                let pairs = stats
+                    .into_iter()
+                    .filter_map(|stat: Stat| stat.scaled(decimals));
+                let all = batch.stats.entry(path.to_string()).or_default();
+                all.extend(pairs);
+            }
+        }
+        Ok(())
+    }
+
+    /// `J`: a book is empty now, or all books of a board or of the market.
+    fn on_empty_book(
+        &mut self,
+        symbol: Option<&str>,
+        board: Option<&str>,
+        origin: Origin,
+        rpt_seq: u32,
+        batch: &mut Batch,
+    ) {
+        let is_meant = |path: &str| match (symbol, board) {
+            (Some(symbol), Some(board)) => path == canonical_path(board, symbol),
+            (Some(symbol), None) => path.ends_with(&format!(".{}", upper(symbol))),
+            (None, Some(board)) => path.starts_with(&canonical_path(board, "")),
+            (None, None) => true,
+        };
+        if let (Origin::Increments(seq), Some(recovery)) = (origin, &mut self.recovery) {
+            if let (Some(symbol), Some(board)) = (symbol, board) {
+                if !recovery.emptied(&canonical_path(board, symbol), seq, rpt_seq) {
+                    return;
+                }
+            } else {
+                let all = symbol.is_none() && board.is_none();
+                recovery.emptied_where(all, |path| is_meant(path));
+            }
+        }
+        for (_, held) in self.undefined.iter_mut().filter(|(path, _)| is_meant(path)) {
+            held.orders.clear();
+        }
+        for (path, inst) in self.defined.iter_mut().filter(|(path, _)| is_meant(path)) {
+            inst.orders.clear();
+            // The first orders of a book can be in this same message.
+            if inst.published.has_book() || batch.books.contains_key(path) {
+                batch.add_book(path.clone(), rpt_seq, vec![CLEAR]);
+            }
+        }
+    }
+
+    fn send_batch(&mut self, batch: Batch, ctx: &Context) {
+        let (ring, depth) = (&mut self.ring, self.book_depth);
+        for (path, (rpt_seq, ops)) in batch.books {
+            if let Some(inst) = self.defined.get_mut(&path) {
+                let update = BookUpdate {
+                    ts_venue: ctx.ts_venue,
+                    rpt_seq,
+                    ops: &ops,
+                };
+                inst.published
+                    .send_book_changes(ring, depth, ctx.kind, &update);
+            }
+        }
+        for (path, pairs) in batch.stats {
+            if let Some(inst) = self.defined.get_mut(&path) {
+                inst.published
+                    .send_changed_values(ring, ctx.ts_venue, ctx.kind, &pairs);
+            }
+        }
+    }
+}
+
+fn upper(name: &str) -> String {
+    name.trim().to_ascii_uppercase()
+}
+
+fn canonical_path(board: &str, symbol: &str) -> String {
+    format!("MOEX.{}.{}", upper(board), upper(symbol))
+}
+
+fn send_trade(published: &mut Published, ring: &mut HubRing, trade: &Trade) {
+    if let Some(trade) = trade.scaled(published.decimals()) {
+        published.send_trade(ring, trade);
+    }
+}
+
+/// An order in an image.
+fn image_order(e: &DecodedFastMsg) -> Option<ImageOrder> {
+    let side = Side::of_entry(e.get_str("MDEntryType")?)?;
+    let OrderEvent { id, change } = OrderEvent::parse(e, side)?;
+    if change.action != book_action::NEW {
+        return None;
+    }
+    Some((id, change.result(None).ok()??))
+}
+
+/// Add orders whose price and size are known.
+fn load(log: &mut OrderLog, orders: impl IntoIterator<Item = ImageOrder>, decimals: u8) {
+    for (id, order) in orders {
+        // A price that does not fit in the scale is left out, as in every other record.
+        if let Some(order) = order.scaled(decimals) {
+            log.insert(&id, order);
+        }
+    }
+}
+
+/// Apply the increments after an image. An order whose price is missing does no harm if a later
+/// increment has the price or deletes the order.
+fn replay(
+    queue: Vec<Queued<OrderEvent>>,
+    mut apply: impl FnMut(OrderEvent) -> Result<(), Incomplete>,
+) -> Result<(), Incomplete> {
+    let mut incomplete: HashSet<String, RandomState> = HashSet::default();
+    for Queued { entry, .. } in queue {
+        let id = entry.id.clone();
+        if apply(entry).is_ok() {
+            incomplete.remove(&id);
+        } else {
+            incomplete.insert(id);
+        }
+    }
+    if incomplete.is_empty() {
+        Ok(())
+    } else {
+        Err(Incomplete)
+    }
+}
