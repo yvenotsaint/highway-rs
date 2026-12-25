@@ -160,6 +160,12 @@ impl SpectraFastMapper {
         self.recovery.is_some()
     }
 
+    /// `J` and a snapshot without entries can also mean that there are no trades. A recovered
+    /// book is emptied only by its own channels.
+    fn can_empty_books(&self, origin: Origin) -> bool {
+        origin != Origin::Direct || !self.recovers_books()
+    }
+
     /// Whether books wait for the snapshot channel.
     pub(crate) fn needs_snapshot(&self) -> bool {
         self.recovery.as_ref().is_some_and(|r| !r.synced())
@@ -375,9 +381,12 @@ impl SpectraFastMapper {
             ts_venue,
         };
         // Statistics and trades have snapshots too, which say nothing about the book.
-        let is_book =
-            |e: &DecodedFastMsg| matches!(e.get_str("MDEntryType"), Some("0" | "1" | "J"));
-        let has_book = entries.is_empty() || entries.iter().any(is_book);
+        let has = |types: &[&str]| {
+            let mut entry_types = entries.iter().filter_map(|e| e.get_str("MDEntryType"));
+            entry_types.any(|entry_type| types.contains(&entry_type))
+        };
+        let is_empty_book = entries.is_empty() || has(&["J"]);
+        let has_book = has(&["0", "1"]) || (is_empty_book && self.can_empty_books(origin));
         let replaced = defaults
             .security_id
             .filter(|_| kind == UpdateKind::Snapshot && has_book);
@@ -436,7 +445,7 @@ impl SpectraFastMapper {
         let id = id.filter(|&id| id > 0);
         let rpt_seq = number(entry, "RptSeq").unwrap_or(defaults.rpt_seq);
         if entry_type == "J" {
-            if origin != Origin::Direct || !self.recovers_books() {
+            if self.can_empty_books(origin) {
                 let emptied = self.on_empty_book(id, origin, rpt_seq);
                 batch
                     .books

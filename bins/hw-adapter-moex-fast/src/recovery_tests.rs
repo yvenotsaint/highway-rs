@@ -1052,6 +1052,30 @@ fn spectra_empty_book_entry() {
     assert_eq!(a.book(SI)[0], [(9_000, 1, 1)]);
 }
 
+/// A fault in an earlier version: a trades snapshot without trades emptied a recovered book.
+#[test]
+fn no_trades_say_nothing_about_a_recovered_spectra_book() {
+    let mut a = spectra_synced("forts-no-trades");
+    let before = a.book(SI);
+    assert_eq!(before[0].len(), 3);
+    let none = row(&[
+        ("MDEntryType", S("J")),
+        ("MDEntryTime", U(100_000_000_000_000)),
+    ]);
+    for (seq, entries) in [(1, vec![none]), (2, vec![])] {
+        let snapshot = [
+            ("RptSeq", U(0)),
+            ("TotNumReports", U(1)),
+            ("LastMsgSeqNumProcessed", U(0)),
+            ("SecurityID", U(1)),
+            ("MDEntries", Rows(entries)),
+        ];
+        a.at(TRADES, 10, seq, 32, &snapshot);
+        assert_eq!(a.book(SI), before);
+    }
+    assert_eq!(a.take_statuses(), []);
+}
+
 #[test]
 fn spectra_sequence_reset_starts_a_new_session() {
     let mut a = spectra_synced("reset");
