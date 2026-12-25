@@ -567,7 +567,13 @@ fn slow_hub_catches_up(read_per_step: usize) {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = std::sync::Arc::clone(&stop);
     let reader = std::thread::spawn(move || {
-        while hub.read(1) > 0 || !stopped.load(std::sync::atomic::Ordering::Acquire) {
+        loop {
+            // Asked before reading: what was sent before the stop is then read in any case.
+            let is_last = stopped.load(std::sync::atomic::Ordering::Acquire);
+            while hub.read(1) > 0 {}
+            if is_last {
+                break;
+            }
             std::thread::yield_now();
         }
         hub
