@@ -11,6 +11,8 @@ members = [
     "crates/hw-client-c",
     "crates/hw-fast",
     "crates/hw-crypto",
+    "crates/hw-mtesrl",
+    "crates/hw-mtesrl-fake",
     "bins/hw-core",
     "bins/hw-tap",
     "bins/hw-http-gateway",
@@ -48,6 +50,7 @@ hw-contrib = { version = "0.3.2", path = "crates/hw-contrib" }
 hw-client  = { version = "0.3.2", path = "crates/hw-client" }
 hw-fast    = { version = "0.3.2", path = "crates/hw-fast" }
 hw-crypto  = { version = "0.3.2", path = "crates/hw-crypto" }
+hw-mtesrl  = { version = "0.3.2", path = "crates/hw-mtesrl" }
 
 ahash              = "0.8"
 anyhow             = "1.0"

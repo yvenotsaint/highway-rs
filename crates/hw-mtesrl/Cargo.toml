@@ -1,0 +1,19 @@
+[package]
+name = "hw-mtesrl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Safe run-time binding to the MOEX ASTS Bridge client library for highway-rs (read only, library not included)"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+libloading = { workspace = true }
+thiserror  = { workspace = true }
+
+[dev-dependencies]
+hw-mtesrl-fake = { path = "../hw-mtesrl-fake" }
