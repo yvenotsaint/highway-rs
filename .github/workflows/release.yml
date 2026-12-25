@@ -51,7 +51,7 @@ jobs:
           cp crates/hw-client-c/include/highway.h "${PKG}/include/"
           cp deploy/highway.example.toml "${PKG}/deploy/"
           cp deploy/highway.baremetal.toml "${PKG}/deploy/"
-          cp LICENSE-MIT LICENSE-APACHE README.md "${PKG}/"
+          cp LICENSE-MIT LICENSE-APACHE NOTICE DISCLAIMER.md README.md "${PKG}/"
           tar -czf "${PKG}.tar.gz" "${PKG}"
           shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
 
