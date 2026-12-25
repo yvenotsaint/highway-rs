@@ -1,0 +1,30 @@
+# hw-adapter-moex-plaza2-priv: money and positions of the MOEX derivatives market, read only.
+# Placeholders only: replace every path, address and name.
+
+# As in the config of hw-core. Give every login its own ring and source id.
+ring = "/dev/shm/hw-in-moex-plaza2-priv.ring"
+source_id = 200
+
+# PRIV.<entity>.<client code>.CASH_<currency> and PRIV.<entity>.<client code>.POS_<contract>
+entity = "DEMO"
+currency = "RUB"
+
+[cgate]
+# From the exchange. It is not part of this repository.
+library = "/opt/cgate/libcgate.so"
+environment = "ini=/opt/cgate/client.ini"
+# The router program that comes with the library. No other program may use this app_name.
+connection = "p2tcp://127.0.0.1:4001;app_name=example_private"
+
+# Positions name their contract only by a number; this stream has the codes.
+[streams.contracts]
+name = "FORTS_REFDATA_REPL"
+scheme_file = "/opt/cgate/scheme/refdata.ini"
+
+[streams.money]
+name = "FORTS_PART_REPL"
+scheme_file = "/opt/cgate/scheme/part.ini"
+
+[streams.positions]
+name = "FORTS_POS_REPL"
+scheme_file = "/opt/cgate/scheme/pos.ini"

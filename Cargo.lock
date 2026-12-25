@@ -835,6 +835,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-adapter-moex-plaza2"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hw-cgate",
+ "hw-lvc",
+ "hw-plaza2",
+ "hw-ring",
+ "hw-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hw-adapter-moex-plaza2-priv"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hw-cgate",
+ "hw-lvc",
+ "hw-plaza2",
+ "hw-ring",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hw-adapter-okx"
 version = "0.3.2"
 dependencies = [
@@ -861,6 +892,14 @@ dependencies = [
  "hw-ring",
  "hw-types",
  "log",
+]
+
+[[package]]
+name = "hw-cgate"
+version = "0.3.2"
+dependencies = [
+ "libloading",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1015,6 +1054,22 @@ dependencies = [
 [[package]]
 name = "hw-mtesrl-fake"
 version = "0.3.2"
+
+[[package]]
+name = "hw-plaza2"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "hw-cgate",
+ "hw-ring",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+]
 
 [[package]]
 name = "hw-proto"

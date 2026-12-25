@@ -13,6 +13,8 @@ members = [
     "crates/hw-crypto",
     "crates/hw-mtesrl",
     "crates/hw-mtesrl-fake",
+    "crates/hw-cgate",
+    "crates/hw-plaza2",
     "bins/hw-core",
     "bins/hw-tap",
     "bins/hw-http-gateway",
@@ -29,6 +31,8 @@ members = [
     "bins/hw-adapter-moex-fast",
     "bins/hw-adapter-moex-asts",
     "bins/hw-adapter-moex-asts-priv",
+    "bins/hw-adapter-moex-plaza2",
+    "bins/hw-adapter-moex-plaza2-priv",
 ]
 
 [workspace.package]
@@ -54,6 +58,8 @@ hw-fast    = { version = "0.3.2", path = "crates/hw-fast" }
 hw-crypto  = { version = "0.3.2", path = "crates/hw-crypto" }
 hw-adapter-moex-asts = { version = "0.3.2", path = "bins/hw-adapter-moex-asts" }
 hw-mtesrl  = { version = "0.3.2", path = "crates/hw-mtesrl" }
+hw-cgate   = { version = "0.3.2", path = "crates/hw-cgate" }
+hw-plaza2  = { version = "0.3.2", path = "crates/hw-plaza2" }
 
 ahash              = "0.8"
 anyhow             = "1.0"
