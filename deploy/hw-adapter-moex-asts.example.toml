@@ -1,0 +1,30 @@
+# hw-adapter-moex-asts: example. All values below are invented.
+
+[session]
+# The exchange's client library. It is not part of highway-rs; the exchange provides it.
+library = "/opt/example/libmtesrl.so"
+user = "EXAMPLE_USER"
+# The password never goes into this file. Use password_env or password_file.
+password_env = "HW_ASTS_PASSWORD"
+refresh_ms = 1000
+reconnect_min_ms = 1000
+reconnect_max_ms = 60000
+
+# Connection parameters under the names of the exchange's guide.
+[session.params]
+HOST = "192.0.2.10:12345"
+SERVER = "EXAMPLE_SERVER"
+INTERFACE = "EXAMPLE_INTERFACE"
+
+[market]
+# "securities" or "fx". One login serves one market.
+asset_class = "securities"
+# Leave a list out for "no limit".
+boards = ["EXMP"]
+# markets = ["EXMK"]
+# Levels per side.
+depth = 20
+
+[[market.books]]
+board = "EXMP"
+code = "DEMO"

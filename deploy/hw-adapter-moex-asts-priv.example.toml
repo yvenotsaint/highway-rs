@@ -1,0 +1,38 @@
+# hw-adapter-moex-asts-priv: example. All values below are invented.
+
+[session]
+# The exchange's client library. It is not part of highway-rs; the exchange provides it.
+library = "/opt/example/libmtesrl.so"
+# Use a login that has no right to trade.
+user = "EXAMPLE_USER"
+# The password never goes into this file. Use password_env or password_file.
+password_file = "/etc/example/asts-password"
+
+# Connection parameters under the names of the exchange's guide.
+[session.params]
+HOST = "192.0.2.10:12345"
+SERVER = "EXAMPLE_SERVER"
+INTERFACE = "EXAMPLE_INTERFACE"
+
+[private]
+# The second part of every path: PRIV.<entity>.<account>...
+entity = "DESK1"
+
+# Tables and columns differ between the markets. If a name is wrong, the log lists the
+# columns that the server has.
+[[private.tables]]
+name = "POSITIONS"
+kind = "cash"
+account = "BANKACCID"
+item = "CURRCODE"
+settle = { column = "TAG" }
+values = { open = "OPENBAL", current = "CURRENTPOS", oblig_buy = "DEBIT", oblig_sell = "CREDIT" }
+
+[[private.tables]]
+name = "ACCOUNT_BALANCE"
+kind = "position"
+account = "ACCOUNT"
+item = "SECCODE"
+settle = { label = "T0" }
+params = { ACCOUNT = "EXAMPLE-ACC1" }
+values = { open = "OPENBAL", current = "CURRENTPOS", planned = "PLANNED" }

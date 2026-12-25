@@ -11,6 +11,8 @@ members = [
     "crates/hw-client-c",
     "crates/hw-fast",
     "crates/hw-crypto",
+    "crates/hw-mtesrl",
+    "crates/hw-mtesrl-fake",
     "crates/hw-cgate",
     "crates/hw-plaza2",
     "bins/hw-core",
@@ -27,6 +29,8 @@ members = [
     "bins/hw-adapter-bitget",
     "bins/hw-adapter-deribit",
     "bins/hw-adapter-moex-fast",
+    "bins/hw-adapter-moex-asts",
+    "bins/hw-adapter-moex-asts-priv",
     "bins/hw-adapter-moex-plaza2",
     "bins/hw-adapter-moex-plaza2-priv",
 ]
@@ -52,6 +56,8 @@ hw-contrib = { version = "0.3.2", path = "crates/hw-contrib" }
 hw-client  = { version = "0.3.2", path = "crates/hw-client" }
 hw-fast    = { version = "0.3.2", path = "crates/hw-fast" }
 hw-crypto  = { version = "0.3.2", path = "crates/hw-crypto" }
+hw-adapter-moex-asts = { version = "0.3.2", path = "bins/hw-adapter-moex-asts" }
+hw-mtesrl  = { version = "0.3.2", path = "crates/hw-mtesrl" }
 hw-cgate   = { version = "0.3.2", path = "crates/hw-cgate" }
 hw-plaza2  = { version = "0.3.2", path = "crates/hw-plaza2" }
 

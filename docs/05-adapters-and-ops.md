@@ -49,6 +49,33 @@ Known limits:
 - A SPECTRA change that is split over several messages is published in parts. The full order log of SPECTRA (`ORDERS-LOG`) is not supported.
 - The 5 ms and the number of changes kept during a recovery are estimates, there was no load test, and how long a full recovery takes is not known.
 
+## Running the MOEX ASTS Bridge Adapters
+
+> **Not run against MOEX.** Both programs were only tested with a stand-in for the exchange's library. Try them with a test login of the exchange first.
+
+`hw-adapter-moex-asts` publishes instruments, statistics, trading status and order books as `MOEX.<BOARD>.<CODE>`. `hw-adapter-moex-asts-priv` publishes cash and positions as `PRIV.<ENTITY>.<ACCOUNT>.CASH_<CURRENCY>_<SETTLE>` and `PRIV.<ENTITY>.<ACCOUNT>.POS_<CODE>_<SETTLE>`. Neither can send orders.
+
+1. Get the client library (`libmtesrl.so`) and a login from the exchange. The library is not part of this repository. It is loaded when the program starts, so you can build without it.
+2. Copy `deploy/hw-adapter-moex-asts.example.toml` or `deploy/hw-adapter-moex-asts-priv.example.toml` and fill in your values. The password comes from an environment variable or a file.
+3. Declare an `[[adapters]]` ring for each program in the configuration of `hw-core`, and start the program with `--config`, `--shm-path` and the same `--source-id`.
+
+What to know when you run them:
+
+- **One session per login.** A second program with the same login can end the session of the first. Give each program a login of its own.
+- **Lost connection.** All instruments become stale. The program connects again after 1 s, then 2 s, up to 60 s, and loads everything again.
+- **Refused login, or a missing table or column.** The program does not try again, because repeated wrong logins can lock the account. It stays up, logs the reason and waits for you to restart it.
+- **Unreadable value.** Only that instrument becomes stale, until the exchange sends it as a whole again.
+- **Status columns.** `STATUS`, `TRADINGSTATUS` and `TRADINGSESSION` are the ASCII code of the exchange's letter, for example 84 for `T`.
+- **Deleted holdings.** Cash or a position that the exchange no longer lists becomes 0 and carries the `DELETED` flag.
+
+`--replay <file>` publishes rows from a JSONL file instead of connecting, for tests:
+
+```json
+{"table":"SECURITIES","rows":[{"SECBOARD":"EXMP","SECCODE":"DEMO","DECIMALS":2,"LAST":"10.50"}]}
+```
+
+`hw-mtesrl` is the safe Rust wrapper around the library, if you want to read other tables.
+
 ## MOEX Derivatives over Plaza2 (CGate)
 
 **These two programs have not been run against MOEX, not even against a test stand.** All tests use a small stand-in library with the same C interface (`crates/hw-cgate/tests/fake`; building it needs a C compiler named `cc`). Check every published value against another source before you rely on it.
