@@ -11,7 +11,7 @@ use std::hash::Hash;
 use ahash::RandomState;
 use hashbrown::{HashMap, HashSet};
 
-use crate::clock::now_ns;
+use crate::clock::monotonic_ns;
 use crate::errors::ErrorLog;
 
 /// Increments kept for one waiting book. The oldest are given up first, and the book then
@@ -560,7 +560,7 @@ impl<K: Hash + Eq + Clone + Display, E, I> Recovery<K, E, I> {
 
 fn report_dropped(log: &mut ErrorLog, key: &impl Display, packet: u32) {
     log.write(
-        now_ns(),
+        monotonic_ns(),
         format_args!(
             "{key}: more than {MAX_QUEUED} increments wait for an image; \
              packet {packet} is given up"

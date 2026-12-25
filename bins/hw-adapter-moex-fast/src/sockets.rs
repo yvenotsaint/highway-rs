@@ -9,7 +9,7 @@ use mio::{Events, Interest, Poll, Token};
 
 use crate::channel::Role;
 use crate::channels::{Channels, FeedEndpoint};
-use crate::clock::now_ns;
+use crate::clock::monotonic_ns;
 use crate::errors::ErrorLog;
 use crate::mapper::Mapper;
 
@@ -82,7 +82,7 @@ impl Sockets {
             if needed {
                 match join(&self.poll, idx, feed) {
                     Ok(joined) => *line = joined,
-                    Err(e) => self.errors.write(now_ns(), format_args!("{e:#}")),
+                    Err(e) => self.errors.write(monotonic_ns(), format_args!("{e:#}")),
                 }
             } else {
                 // Closing the socket leaves the group.
@@ -111,7 +111,7 @@ impl Sockets {
             if !self.has_more() {
                 break;
             }
-            let now = now_ns();
+            let now = monotonic_ns();
             for (idx, line) in self.lines.iter_mut().enumerate() {
                 line.read_turn(now, &mut self.errors, |pkt| {
                     channels.receive(idx, pkt, now, decoder, mapper);

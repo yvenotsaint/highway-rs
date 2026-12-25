@@ -84,7 +84,7 @@ use hw_fast::{parse_templates_xml, FastDecoder};
 use hw_ring::ShmSpscProducer;
 
 use crate::channels::Channels;
-use crate::clock::now_ns;
+use crate::clock::monotonic_ns;
 use crate::config::{Cli, FastAdapterConfig};
 use crate::hub_link::HubLink;
 use crate::mapper::Mapper;
@@ -132,7 +132,7 @@ fn run(
     let mut last_heartbeat = Instant::now();
     loop {
         // Before the sockets are read, so that a missing packet in one of them is not given up.
-        let now = now_ns();
+        let now = monotonic_ns();
         sockets.wait(Duration::from_millis(
             match (sockets.has_more(), channels.is_waiting()) {
                 (true, _) => 0,
