@@ -1,5 +1,6 @@
 //! The multicast sockets of all configured lines.
 
+use std::io;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -55,7 +56,7 @@ impl Sockets {
 
     /// Wait until a line has packets, but not longer than `timeout`.
     pub(crate) fn wait(&mut self, timeout: Duration) -> Result<()> {
-        self.poll.poll(&mut self.events, Some(timeout))?;
+        unless_interrupted(self.poll.poll(&mut self.events, Some(timeout)))?;
         for event in &self.events {
             if let Some(line) = self.lines.get_mut(event.token().0) {
                 line.readable = true;
@@ -146,6 +147,15 @@ impl Line {
     }
 }
 
+/// A signal can end the wait early, for example when a stopped process goes on. There are no
+/// events then, and the next wait comes soon.
+fn unless_interrupted(waited: io::Result<()>) -> io::Result<()> {
+    match waited {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
+        waited => waited,
+    }
+}
+
 fn join(poll: &Poll, idx: usize, feed: &FeedEndpoint) -> Result<Line> {
     let FeedEndpoint {
         name, group, port, ..
@@ -158,4 +168,18 @@ fn join(poll: &Poll, idx: usize, feed: &FeedEndpoint) -> Result<Line> {
         receiver: Some(receiver),
         readable: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fault in an earlier version: the adapter ended.
+    #[test]
+    fn a_signal_does_not_end_the_adapter() {
+        let error = |kind| Err(io::Error::from(kind));
+        assert!(unless_interrupted(Ok(())).is_ok());
+        assert!(unless_interrupted(error(io::ErrorKind::Interrupted)).is_ok());
+        assert!(unless_interrupted(error(io::ErrorKind::InvalidInput)).is_err());
+    }
 }
