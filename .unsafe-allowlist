@@ -1,5 +1,6 @@
 # Modules allowed to contain `unsafe` (CR-061). Every struct in them documents the
 # invariant its `unsafe` code relies on (CR-063). All other crates forbid `unsafe`.
+crates/hw-cgate/src/ffi.rs
 crates/hw-client-c/src/lib.rs
 crates/hw-ring/src/payload.rs
 crates/hw-ring/src/shm_spsc.rs
