@@ -22,7 +22,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 ## Key Architectural Principles
 
 - **128-Byte Cache-Line-Aligned `BusSlot` (`hw-types`):** Fixed-size `bytemuck::Pod` records with dense integer `InstrumentId` (`u32`), `KeyId` (`u16` in `0..128`), and fixed-point `i64` values — zero heap allocations on the hot path.
-- **Zero-Async Hot Path (`scripts/check-hw-boundaries.sh`):** Core crates (`hw-types`, `hw-ring`, `hw-lvc`, `hw-proto`, `hw-gateway`, `hw-client`, `hw-fast`) have zero dependencies on `tokio`, `reqwest`, `redis`, or `serde_json`. `#![forbid(unsafe_code)]` is enforced everywhere except `hw-ring`, `hw-client-c` FFI and `hw-cgate` FFI.
+- **Zero-Async Hot Path (`scripts/check-hw-boundaries.sh`):** Core crates (`hw-types`, `hw-ring`, `hw-lvc`, `hw-proto`, `hw-gateway`, `hw-client`, `hw-fast`) have zero dependencies on `tokio`, `reqwest`, `redis`, or `serde_json`. `#![forbid(unsafe_code)]` is enforced everywhere except `hw-ring`, `hw-client-c` FFI, `hw-cgate` FFI and `hw-mtesrl` FFI.
 - **Per-Key `u128` Bitmask Filtering & Dirty-Bitset Conflation (`hw-gateway`):** Each client subscribes with a `u128` key mask and `throttle_ms` (e.g., `0 ms` for algos, `250 ms` for Excel RTD). Slow or throttled clients automatically conflate state updates via dirty bitsets without blocking fast consumers or bloating memory.
 - **Differentiated Stream Semantics & Native L2 Books (`hw-lvc`):** State (`KvUpdate`, `BookDelta`) is safely conflatable with automatic L1 BBO sync and depth-clipped virtual routes (`OB10.*`, `OB20.*`). Trades (`CLASS_TRADE`) are reliable events — never conflated, with explicit `SlowConsumer` + `Gap` notifications on overflow.
 - **Atomic Snapshot + Live Stream & Staleness Propagation:** Subscribing returns `SubAck { snapshot_seq }` plus an atomic LVC snapshot followed by sequenced deltas. Adapter heartbeat timeouts (>3 s) and warm-start `xxh3` snapshot restores automatically mark live feeds `STALE` until adapters reconnect.
@@ -46,6 +46,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-crypto` | Shared crypto exchange WS/REST book synchronization & fixed-point decimal engine |
 | `hw-cgate` | Safe, read-only wrapper around the MOEX CGate library, which is loaded at run time and not included |
 | `hw-plaza2` | What the two MOEX Plaza2 adapters share: tables, transactions, reconnect, ring output, file replay |
+| `hw-mtesrl` | Safe, read-only wrapper around the MOEX ASTS Bridge library, which is loaded at run time and not included |
 
 ### Standalone Binaries & Adapters
 
@@ -66,6 +67,8 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-adapter-moex-fast` | MOEX FAST multicast adapter: equities, currency, derivatives (never run on a live feed) |
 | `hw-adapter-moex-plaza2` | MOEX futures and options over Plaza2 (CGate): instruments, statistics, books. Not yet run against MOEX |
 | `hw-adapter-moex-plaza2-priv` | MOEX money and positions over Plaza2 (CGate), read only. Not yet run against MOEX |
+| `hw-adapter-moex-asts` | MOEX equities, bonds and currency over the ASTS Bridge: instruments, statistics, books. Not yet run against MOEX |
+| `hw-adapter-moex-asts-priv` | MOEX cash and positions over the ASTS Bridge, read only. Not yet run against MOEX |
 
 ### Client Bindings
 

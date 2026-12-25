@@ -58,6 +58,7 @@ Known limits:
 1. Get the client library (`libmtesrl.so`) and a login from the exchange. The library is not part of this repository. It is loaded when the program starts, so you can build without it.
 2. Copy `deploy/hw-adapter-moex-asts.example.toml` or `deploy/hw-adapter-moex-asts-priv.example.toml` and fill in your values. The password comes from an environment variable or a file.
 3. Declare an `[[adapters]]` ring for each program in the configuration of `hw-core`, and start the program with `--config`, `--shm-path` and the same `--source-id`.
+4. Do not run `hw-adapter-moex-asts` and `hw-adapter-moex-fast` with `--market asts-fond` or `asts-curr` into the same `hw-core`. Both publish the same boards under the same paths and would overwrite each other.
 
 What to know when you run them:
 
