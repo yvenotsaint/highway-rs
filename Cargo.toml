@@ -24,6 +24,7 @@ members = [
     "bins/hw-adapter-okx",
     "bins/hw-adapter-bitget",
     "bins/hw-adapter-deribit",
+    "bins/hw-adapter-moex-fast",
 ]
 
 [workspace.package]

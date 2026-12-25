@@ -1,0 +1,99 @@
+# MOEX equities and bonds (ASTS FOND) for hw-adapter-moex-fast
+#
+#   hw-adapter-moex-fast --market asts-fond --config deploy/moex-fast-asts-fond.toml
+#
+# An example that has never run on a live feed. hw-core must run first with a ring for this
+# adapter, see deploy/highway.moex-fast.toml.
+#
+# The groups and ports are those that MOEX publishes for its production system on its FTP
+# server, ftp.moex.com, below /pub/FAST/ASTS. MOEX can change them, so compare them with the
+# current file before use. A host gets the multicast only with a market data connection to the
+# exchange.
+#
+# iface   The local address of the network interface that receives the line. With 0.0.0.0 the
+#         system chooses one, which is often not the one that you want. Hosts with an
+#         interface for each line set another address for A and for B.
+# source  The comment behind each group is the address that MOEX sends from. The adapter joins
+#         the group from any source, so a network that needs source-specific joins (IGMPv3,
+#         PIM-SSM) must map the group to its source outside of the adapter.
+#
+# The lines A and B carry the same packets. A packet that one line loses comes from the other.
+
+# The same path as in the config of hw-core.
+shm_path = "/dev/shm/hw-in-moex-fast-fond.ring"
+# The templates belong to MOEX, so they are not in this repository. Get them with
+# scripts/get-moex-fast-templates.sh.
+template_xml = "/etc/highway/moex-fast/FIX50SP2-2025-Oct.xml"
+# The books come from the order log (OLR). MOEX does not send aggregated ASTS books any more.
+book_mode = "olr"
+# The order log has all levels, so this is the book_depth of hw-core.
+book_depth = 20
+
+# Instrument definitions, in a loop.
+[[feeds]]
+name = "ASTS_FOND_IDF_A"
+replay = true
+group = "239.195.1.49" # source 91.203.253.227
+port = 16049
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "ASTS_FOND_IDF_B"
+replay = true
+group = "239.195.1.177" # source 91.203.255.227
+port = 17049
+iface = "0.0.0.0"
+
+# Trading statuses.
+[[feeds]]
+name = "ASTS_FOND_ISF_A"
+group = "239.195.1.50" # source 91.203.253.227
+port = 16050
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "ASTS_FOND_ISF_B"
+group = "239.195.1.178" # source 91.203.255.227
+port = 17050
+iface = "0.0.0.0"
+
+# Order log.
+[[feeds]]
+name = "ASTS_FOND_OLR_A"
+group = "239.195.1.41" # source 91.203.253.227
+port = 16041
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "ASTS_FOND_OLR_B"
+group = "239.195.1.169" # source 91.203.255.227
+port = 17041
+iface = "0.0.0.0"
+
+# Trades.
+[[feeds]]
+name = "ASTS_FOND_TLR_A"
+group = "239.195.1.45" # source 91.203.253.227
+port = 16045
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "ASTS_FOND_TLR_B"
+group = "239.195.1.173" # source 91.203.255.227
+port = 17045
+iface = "0.0.0.0"
+
+# Snapshots of the order log. Joined only while books have to be recovered.
+[[feeds]]
+name = "ASTS_FOND_OLS_A"
+snapshot_of = "ASTS_FOND_OLR"
+group = "239.195.1.42" # source 91.203.253.227
+port = 16042
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "ASTS_FOND_OLS_B"
+snapshot_of = "ASTS_FOND_OLR"
+group = "239.195.1.170" # source 91.203.255.227
+port = 17042
+iface = "0.0.0.0"

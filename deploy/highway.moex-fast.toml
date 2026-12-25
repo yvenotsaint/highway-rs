@@ -1,0 +1,43 @@
+# hw-core with one ring for each config of hw-adapter-moex-fast: moex-fast-asts-fond.toml,
+# moex-fast-asts-curr.toml and moex-fast-spectra-forts.toml. Leave out what you do not run.
+
+[node]
+name = "highway-moex-fast"
+instrument_capacity = 65536
+broadcast_capacity = 65536
+book_depth = 20
+max_books = 16384
+snapshot_dir = "/var/lib/highway/snapshots"
+snapshot_interval_s = 60
+
+[runtime]
+profile = "vm"
+idle_strategy = "spin_then_yield"
+
+[gateway]
+tcp = "127.0.0.1:7400"
+max_sessions = 256
+heartbeat_ms = 1000
+
+[[adapters]]
+name = "moex-fast-fond"
+source_id = 10
+shm_path = "/dev/shm/hw-in-moex-fast-fond.ring"
+capacity = 65536
+
+[[adapters]]
+name = "moex-fast-curr"
+source_id = 11
+shm_path = "/dev/shm/hw-in-moex-fast-curr.ring"
+capacity = 65536
+
+# Futures and options share this ring and its source.
+[[adapters]]
+name = "moex-fast-forts"
+source_id = 12
+shm_path = "/dev/shm/hw-in-moex-fast-forts.ring"
+capacity = 65536
+
+[rbac]
+mode = "open"
+allow_anonymous_market_data = true

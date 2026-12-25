@@ -1,0 +1,114 @@
+//! The mapper of the configured market.
+
+use hw_fast::DecodedFastMsg;
+use hw_types::SourceStatus;
+
+use crate::asts::AstsFastMapper;
+use crate::channel::Role;
+use crate::hub::{HubRing, RingFull};
+use crate::recovery::{Origin, Signal};
+use crate::spectra::SpectraFastMapper;
+
+/// SPECTRA templates that nearly all packets of a channel have.
+const INCREMENTS: u32 = 31;
+const SNAPSHOTS: u32 = 32;
+const DEFINITIONS: u32 = 47;
+
+pub(crate) enum Mapper {
+    Asts(AstsFastMapper),
+    Spectra(SpectraFastMapper),
+}
+
+impl Mapper {
+    pub(crate) fn ring(&self) -> &HubRing {
+        match self {
+            Self::Asts(m) => m.ring(),
+            Self::Spectra(m) => m.ring(),
+        }
+    }
+
+    pub(crate) fn ring_mut(&mut self) -> &mut HubRing {
+        match self {
+            Self::Asts(m) => m.ring_mut(),
+            Self::Spectra(m) => m.ring_mut(),
+        }
+    }
+
+    /// Returns whether it was a message about books.
+    pub(crate) fn on_message(&mut self, msg: &DecodedFastMsg, origin: Origin) -> bool {
+        match self {
+            Self::Asts(m) => m.on_message(msg, origin),
+            Self::Spectra(m) => m.on_message(msg, origin),
+        }
+    }
+
+    pub(crate) fn on_signal(&mut self, signal: Signal) {
+        match self {
+            Self::Asts(m) => m.on_signal(signal),
+            Self::Spectra(m) => m.on_signal(signal),
+        }
+    }
+
+    /// Packets are lost on a channel that no snapshot channel completes.
+    pub(crate) fn on_other_gap(&mut self) {
+        let status = if self.recovers_books() {
+            SourceStatus::Gap
+        } else {
+            SourceStatus::ResyncBegin
+        };
+        self.ring_mut().push_status(status);
+    }
+
+    pub(crate) fn enable_recovery(&mut self) {
+        match self {
+            Self::Asts(m) => m.enable_recovery(),
+            Self::Spectra(m) => m.enable_recovery(),
+        }
+    }
+
+    pub(crate) fn recovers_books(&self) -> bool {
+        match self {
+            Self::Asts(m) => m.recovers_books(),
+            Self::Spectra(m) => m.recovers_books(),
+        }
+    }
+
+    /// Whether books wait for the snapshot channel.
+    pub(crate) fn needs_snapshot(&self) -> bool {
+        match self {
+            Self::Asts(m) => m.needs_snapshot(),
+            Self::Spectra(m) => m.needs_snapshot(),
+        }
+    }
+
+    pub(crate) fn clear_books(&mut self) {
+        match self {
+            Self::Asts(m) => m.clear_books(),
+            Self::Spectra(m) => m.clear_books(),
+        }
+    }
+
+    /// Send everything again to a `hw-core` that does not have it.
+    pub(crate) fn resend(&mut self) -> Result<(), RingFull> {
+        match self {
+            Self::Asts(m) => m.resend(),
+            Self::Spectra(m) => m.resend(),
+        }
+    }
+
+    /// SPECTRA announces every new numbering with a message. ASTS just starts again at 1.
+    pub(crate) fn resets_by_message(&self) -> bool {
+        matches!(self, Self::Spectra(_))
+    }
+
+    /// The template that nearly all packets of a channel have, if the exchange can leave out
+    /// the template id.
+    pub(crate) fn usual_template(&self, role: Role) -> Option<u32> {
+        match (self, role) {
+            (Self::Asts(_), _) => None,
+            (Self::Spectra(_), Role::Book | Role::Other) => Some(INCREMENTS),
+            (Self::Spectra(_), Role::Snapshot) => Some(SNAPSHOTS),
+            (Self::Spectra(_), Role::Replay) => Some(DEFINITIONS),
+        }
+    }
+}

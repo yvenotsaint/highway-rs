@@ -61,6 +61,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-adapter-bitget` | Bitget Spot / Futures public adapter |
 | `hw-adapter-deribit` | Deribit Derivatives / Options public adapter |
 | `hw-adapter-databento` | Databento (`definition`, `mbp-1`, `trades`, `statistics`) adapter |
+| `hw-adapter-moex-fast` | MOEX FAST multicast adapter: equities, currency, derivatives (never run on a live feed) |
 
 ### Client Bindings
 
