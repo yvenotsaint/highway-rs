@@ -27,6 +27,7 @@ members = [
     "bins/hw-adapter-bitget",
     "bins/hw-adapter-deribit",
     "bins/hw-adapter-moex-fast",
+    "bins/hw-adapter-moex-asts",
 ]
 
 [workspace.package]
@@ -50,6 +51,7 @@ hw-contrib = { version = "0.3.2", path = "crates/hw-contrib" }
 hw-client  = { version = "0.3.2", path = "crates/hw-client" }
 hw-fast    = { version = "0.3.2", path = "crates/hw-fast" }
 hw-crypto  = { version = "0.3.2", path = "crates/hw-crypto" }
+hw-adapter-moex-asts = { version = "0.3.2", path = "bins/hw-adapter-moex-asts" }
 hw-mtesrl  = { version = "0.3.2", path = "crates/hw-mtesrl" }
 
 ahash              = "0.8"

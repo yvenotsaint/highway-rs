@@ -1,0 +1,591 @@
+#![forbid(unsafe_code)]
+
+//! Sends values and books to `hw-core`, and only what changed.
+//!
+//! The publisher keeps the latest state of every instrument. A mapper changes that state, and
+//! [`Publisher::service`] sends what `hw-core` does not have yet. So a full ring delays values
+//! but never loses the latest one, and after a restart of `hw-core` everything is sent again
+//! without a new session at the exchange.
+//!
+//! All records carry the id of the ring as their source. `hw-core` uses that id to mark the
+//! instruments of a silent adapter as stale.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ahash::RandomState;
+use hashbrown::HashMap;
+use hw_ring::ShmSpscProducer;
+use hw_types::keys::KeyId;
+use hw_types::{
+    book_action, flags, BookLevelOp, BusSlot, InstrumentClass, InstrumentPath, SourceId,
+    SourceStatus, MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT, MAX_SLOTS,
+};
+use log::{info, warn};
+
+/// `hw-core` marks an adapter as stale after 3 s without a heartbeat. After a longer pause
+/// than this one everything is sent again, because only new records take that mark away.
+const HEARTBEAT_GAP: Duration = Duration::from_secs(2);
+/// How long one call may wait for room in the ring.
+const FULL_RING_LIMIT: Duration = Duration::from_millis(100);
+const FULL_RING_POLL: Duration = Duration::from_micros(200);
+/// `StatusPayload::scope`.
+const WHOLE_SOURCE: u8 = 0;
+const ONE_INSTRUMENT: u8 = 1;
+
+/// One price level, in units of the instrument's decimals and in lots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Level {
+    pub price: i64,
+    pub quantity: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Book {
+    /// Best first.
+    bids: Vec<Level>,
+    asks: Vec<Level>,
+}
+
+/// What becomes of instruments that a full load no longer has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Absent {
+    StayStale,
+    /// They are gone: their values become 0 and carry the `DELETED` flag.
+    AreDeleted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Live,
+    Stale,
+    Deleted,
+}
+
+struct Instrument {
+    /// Position in `Publisher::instruments`, plus 1: ids start at 1.
+    id: u32,
+    path: InstrumentPath,
+    class: InstrumentClass,
+    price_decimals: u8,
+    values: Box<[i64; MAX_SLOTS]>,
+    /// Keys that have a value now.
+    known: u128,
+    /// Keys that `hw-core` was ever sent. It cannot forget a key, so one that has lost its
+    /// value is sent as 0.
+    ever: u128,
+    unsent: u128,
+    /// `None` for an instrument that never had a book.
+    book: Option<Book>,
+    book_unsent: bool,
+    registered: bool,
+    state: State,
+    stale_unsent: bool,
+    /// Whether the current full load has brought it, in whatever condition.
+    loaded: bool,
+    queued: bool,
+}
+
+fn key_bit(key: KeyId) -> u128 {
+    1u128.checked_shl(u32::from(key)).unwrap_or(0)
+}
+
+impl Instrument {
+    fn value(&self, key: KeyId) -> Option<i64> {
+        let value = self.values.get(usize::from(key))?;
+        (self.known & key_bit(key) != 0).then_some(*value)
+    }
+
+    fn set(&mut self, key: KeyId, value: Option<i64>) {
+        if self.value(key) == value {
+            return;
+        }
+        let bit = key_bit(key);
+        match (value, self.values.get_mut(usize::from(key))) {
+            (Some(value), Some(slot)) => {
+                *slot = value;
+                self.known |= bit;
+                self.unsent |= bit;
+            }
+            _ => {
+                self.known &= !bit;
+                self.unsent |= bit & self.ever;
+            }
+        }
+    }
+
+    /// `hw-core` may lack anything, so send all of it again.
+    fn resend(&mut self) {
+        self.unsent |= self.known | self.ever;
+        self.book_unsent |= self.book.is_some();
+        self.stale_unsent |= self.state == State::Stale;
+    }
+
+    fn set_state(&mut self, state: State) {
+        if self.state != state {
+            self.state = state;
+            self.resend();
+        }
+    }
+
+    /// The connection is gone. What was deleted stays so.
+    fn suspend(&mut self) {
+        if self.state == State::Live {
+            self.set_state(State::Stale);
+        }
+    }
+
+    fn forget_values(&mut self) {
+        self.known = 0;
+        self.unsent |= self.ever;
+        if let Some(book) = &mut self.book {
+            *book = Book::default();
+            self.book_unsent = true;
+        }
+    }
+
+    /// Send what `hw-core` lacks. Returns whether all of it found room.
+    fn send(&mut self, link: &mut Link) -> bool {
+        self.register(link)
+            && match self.state {
+                State::Stale => self.send_stale(link),
+                State::Live | State::Deleted => {
+                    self.send_values(link) && (!self.book_unsent || self.send_book(link))
+                }
+            }
+    }
+
+    fn register(&mut self, link: &mut Link) -> bool {
+        if !self.registered {
+            let source = SourceId::Unknown;
+            let path = self.path.as_str();
+            let slot = BusSlot::path_reg(source, self.id, path, self.class, now_ns());
+            // The path was checked, so there always is a slot.
+            self.registered = slot.is_some_and(|slot| link.push(slot));
+        }
+        self.registered
+    }
+
+    fn send_stale(&mut self, link: &mut Link) -> bool {
+        if self.stale_unsent {
+            self.stale_unsent = !link.push_status(SourceStatus::Stale, self.id, ONE_INSTRUMENT);
+        }
+        !self.stale_unsent
+    }
+
+    fn send_values(&mut self, link: &mut Link) -> bool {
+        let pairs: Vec<(KeyId, i64)> = (0..)
+            .zip(self.values.iter())
+            .filter(|(key, _)| self.unsent & key_bit(*key) != 0)
+            .map(|(key, value)| {
+                (
+                    key,
+                    if self.known & key_bit(key) == 0 {
+                        0
+                    } else {
+                        *value
+                    },
+                )
+            })
+            .collect();
+        let deleted = if self.state == State::Deleted {
+            flags::DELETED
+        } else {
+            0
+        };
+        let now = now_ns();
+        let mut chunks = pairs.chunks(MAX_KV_PAIRS_PER_SLOT).peekable();
+        while let Some(chunk) = chunks.next() {
+            let flags = deleted | last_flag(chunks.peek().is_none());
+            let source = SourceId::Unknown;
+            let slot = BusSlot::kv_update(source, self.id, self.class, now, now, flags, chunk);
+            if !link.push(slot) {
+                return false;
+            }
+            let sent = chunk.iter().fold(0, |bits, (key, _)| bits | key_bit(*key));
+            self.unsent &= !sent;
+            self.ever |= sent;
+        }
+        true
+    }
+
+    /// Send the whole book: a clear, then the levels, best first on both sides. If the ring
+    /// fills up in between, all of it is sent again.
+    fn send_book(&mut self, link: &mut Link) -> bool {
+        let Some(book) = &self.book else {
+            return true;
+        };
+        let now = now_ns();
+        let ops = book.operations();
+        let mut chunks = ops.chunks(MAX_BOOK_OPS_PER_SLOT).peekable();
+        while let Some(chunk) = chunks.next() {
+            let slot = BusSlot::book_delta(
+                SourceId::Unknown,
+                self.id,
+                now,
+                now,
+                last_flag(chunks.peek().is_none()),
+                self.price_decimals,
+                0,
+                chunk,
+            );
+            if !link.push(slot) {
+                return false;
+            }
+        }
+        self.book_unsent = false;
+        true
+    }
+}
+
+impl Book {
+    fn operations(&self) -> Vec<BookLevelOp> {
+        let clear = BookLevelOp {
+            action: book_action::CLEAR_BOOK,
+            ..BookLevelOp::default()
+        };
+        let mut ops = vec![clear];
+        let depth = self.bids.len().max(self.asks.len());
+        for index in 0..depth {
+            for (side, levels) in [(0, &self.bids), (1, &self.asks)] {
+                ops.extend(levels.get(index).map(|level| BookLevelOp {
+                    price: level.price,
+                    qty: level.quantity,
+                    side,
+                    action: book_action::NEW,
+                    level: u8::try_from(index).unwrap_or(u8::MAX),
+                    ..BookLevelOp::default()
+                }));
+            }
+        }
+        ops
+    }
+}
+
+fn last_flag(is_last: bool) -> u8 {
+    if is_last {
+        flags::LAST_IN_TXN
+    } else {
+        0
+    }
+}
+
+/// The ring, once it is open.
+struct Link {
+    ring: ShmSpscProducer,
+    source_id: u16,
+    epoch: u64,
+    last_heartbeat: Instant,
+    /// Until when the current call may wait for room.
+    wait_until: Instant,
+}
+
+impl Link {
+    fn push(&mut self, mut slot: BusSlot) -> bool {
+        slot.hdr.source = self.source_id;
+        while !self.ring.push(slot) {
+            if Instant::now() >= self.wait_until {
+                return false;
+            }
+            std::thread::sleep(FULL_RING_POLL);
+        }
+        true
+    }
+
+    fn push_status(&mut self, status: SourceStatus, id: u32, scope: u8) -> bool {
+        let source = SourceId::Unknown;
+        self.push(BusSlot::status(
+            source,
+            id,
+            status,
+            scope,
+            self.epoch,
+            now_ns(),
+        ))
+    }
+}
+
+/// The state of the feed as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Feed {
+    Down,
+    Loading,
+    Up,
+}
+
+pub struct Publisher {
+    path: PathBuf,
+    source_id: u16,
+    link: Option<Link>,
+    instruments: Vec<Instrument>,
+    by_path: HashMap<String, usize, RandomState>,
+    /// Positions of the instruments that have something to send.
+    queue: VecDeque<usize>,
+    feed: Feed,
+    /// Marks to send before and after the queue.
+    before: Option<SourceStatus>,
+    after: Option<SourceStatus>,
+    /// Whether the last flush found the ring full, to log it only once.
+    full: bool,
+}
+
+/// An instrument of a [`Publisher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InstrumentRef(usize);
+
+impl Publisher {
+    /// `source_id` must be the one that the configuration of `hw-core` gives this ring.
+    #[must_use]
+    pub fn new(path: PathBuf, source_id: u16) -> Self {
+        Self {
+            path,
+            source_id,
+            link: None,
+            instruments: Vec::new(),
+            by_path: HashMap::with_hasher(RandomState::new()),
+            queue: VecDeque::new(),
+            feed: Feed::Down,
+            before: None,
+            after: None,
+            full: false,
+        }
+    }
+
+    /// The instrument with this path, new or known. `None` if the path is not valid.
+    pub fn instrument(&mut self, path: &str, class: InstrumentClass) -> Option<InstrumentRef> {
+        if let Some(index) = self.by_path.get(path) {
+            return Some(InstrumentRef(*index));
+        }
+        let parsed = InstrumentPath::parse(path).ok()?;
+        let index = self.instruments.len();
+        self.by_path.insert(path.to_string(), index);
+        self.instruments.push(Instrument {
+            id: u32::try_from(index).ok()?.checked_add(1)?,
+            path: parsed,
+            class,
+            price_decimals: 0,
+            values: Box::new([0; MAX_SLOTS]),
+            known: 0,
+            ever: 0,
+            unsent: 0,
+            book: None,
+            book_unsent: false,
+            registered: false,
+            state: State::Stale,
+            stale_unsent: false,
+            loaded: false,
+            queued: false,
+        });
+        Some(InstrumentRef(index))
+    }
+
+    fn change(
+        &mut self,
+        InstrumentRef(index): InstrumentRef,
+        change: impl FnOnce(&mut Instrument),
+    ) {
+        if let Some(instrument) = self.instruments.get_mut(index) {
+            change(instrument);
+            if !instrument.queued {
+                instrument.queued = true;
+                self.queue.push_back(index);
+            }
+        }
+    }
+
+    fn change_all(&mut self, change: impl Fn(&mut Instrument)) {
+        for index in 0..self.instruments.len() {
+            self.change(InstrumentRef(index), &change);
+        }
+    }
+
+    /// Set values that belong together. `None` for a key that has no value any more. The
+    /// instrument is up to date afterwards.
+    pub fn set(&mut self, instrument: InstrumentRef, pairs: &[(KeyId, Option<i64>)]) {
+        self.change(instrument, |instrument| {
+            instrument.loaded = true;
+            instrument.set_state(State::Live);
+            for (key, value) in pairs {
+                instrument.set(*key, *value);
+            }
+        });
+    }
+
+    #[must_use]
+    pub fn value(&self, InstrumentRef(index): InstrumentRef, key: KeyId) -> Option<i64> {
+        self.instruments.get(index)?.value(key)
+    }
+
+    /// Replace a whole book. The levels may come in any order.
+    pub fn set_book(
+        &mut self,
+        instrument: InstrumentRef,
+        decimals: u8,
+        mut bids: Vec<Level>,
+        mut asks: Vec<Level>,
+    ) {
+        bids.sort_unstable_by_key(|level| std::cmp::Reverse(level.price));
+        asks.sort_unstable_by_key(|level| level.price);
+        let book = Some(Book { bids, asks });
+        self.change(instrument, |instrument| {
+            instrument.price_decimals = decimals;
+            if instrument.book != book {
+                instrument.book = book;
+                instrument.book_unsent = true;
+            }
+        });
+    }
+
+    /// The values of the instrument can no longer be trusted.
+    pub fn set_stale(&mut self, instrument: InstrumentRef) {
+        self.change(instrument, |instrument| {
+            instrument.loaded = true;
+            instrument.set_state(State::Stale);
+        });
+    }
+
+    /// The instrument is gone.
+    pub fn delete(&mut self, instrument: InstrumentRef) {
+        self.change(instrument, |instrument| {
+            instrument.forget_values();
+            instrument.set_state(State::Deleted);
+        });
+    }
+
+    /// A full load begins. Whatever it does not bring is no longer true.
+    pub fn begin_load(&mut self) {
+        self.feed = Feed::Loading;
+        self.before = Some(SourceStatus::ResyncBegin);
+        self.after = None;
+        self.change_all(|instrument| {
+            instrument.loaded = false;
+            instrument.suspend();
+            instrument.forget_values();
+        });
+    }
+
+    pub fn end_load(&mut self, absent: Absent) {
+        self.feed = Feed::Up;
+        self.after = Some(SourceStatus::ResyncEnd);
+        if absent == Absent::AreDeleted {
+            self.change_all(|instrument| {
+                if !instrument.loaded {
+                    instrument.set_state(State::Deleted);
+                }
+            });
+        }
+    }
+
+    /// The connection is gone: everything is stale until the next load.
+    pub fn lost(&mut self) {
+        if self.feed != Feed::Down {
+            self.feed = Feed::Down;
+            self.before = None;
+            self.after = Some(SourceStatus::Stale);
+            self.change_all(Instrument::suspend);
+        }
+    }
+
+    /// Send the heartbeat and everything that `hw-core` does not have yet, and attach to a
+    /// new ring if `hw-core` has restarted. Call it at least once per second. Returns whether
+    /// `hw-core` now has everything.
+    pub fn service(&mut self) -> bool {
+        if self
+            .link
+            .as_ref()
+            .is_none_or(|link| link.ring.ring_replaced())
+        {
+            self.attach();
+        }
+        let Some(mut link) = self.link.take() else {
+            return false;
+        };
+        let now = Instant::now();
+        link.ring.heartbeat(now_ns());
+        if now.saturating_duration_since(link.last_heartbeat) > HEARTBEAT_GAP {
+            self.change_all(Instrument::resend);
+        }
+        link.last_heartbeat = now;
+        link.wait_until = now.checked_add(FULL_RING_LIMIT).unwrap_or(now);
+        let done = self.flush(&mut link);
+        self.link = Some(link);
+        done
+    }
+
+    /// Whether the ring of `hw-core` is open.
+    #[must_use]
+    pub fn is_attached(&self) -> bool {
+        self.link.is_some()
+    }
+
+    fn attach(&mut self) {
+        let Ok(ring) = ShmSpscProducer::open(&self.path) else {
+            return;
+        };
+        let now = Instant::now();
+        let epoch = ring.register_adapter(now_ns());
+        let is_first = self.link.is_none();
+        self.link = Some(Link {
+            ring,
+            source_id: self.source_id,
+            epoch,
+            last_heartbeat: now,
+            wait_until: now,
+        });
+        if is_first {
+            info!("[ring] attached to {}", self.path.display());
+        } else {
+            info!("[ring] hw-core restarted; sending everything again");
+        }
+        self.change_all(|instrument| {
+            instrument.registered = false;
+            instrument.resend();
+        });
+        (self.before, self.after) = match self.feed {
+            Feed::Down => (None, Some(SourceStatus::Stale)),
+            Feed::Loading => (Some(SourceStatus::ResyncBegin), None),
+            Feed::Up => (
+                Some(SourceStatus::ResyncBegin),
+                Some(SourceStatus::ResyncEnd),
+            ),
+        };
+    }
+
+    fn flush(&mut self, link: &mut Link) -> bool {
+        if !send_mark(&mut self.before, link) {
+            return false;
+        }
+        while let Some(index) = self.queue.front() {
+            if let Some(instrument) = self.instruments.get_mut(*index) {
+                if !instrument.send(link) {
+                    if !self.full {
+                        warn!("[ring] full; {} instruments wait", self.queue.len());
+                        self.full = true;
+                    }
+                    return false;
+                }
+                instrument.queued = false;
+            }
+            self.queue.pop_front();
+        }
+        self.full = false;
+        send_mark(&mut self.after, link)
+    }
+}
+
+/// Send a waiting mark. Returns whether none waits any more.
+fn send_mark(mark: &mut Option<SourceStatus>, link: &mut Link) -> bool {
+    if let Some(status) = *mark {
+        if !link.push_status(status, 0, WHOLE_SOURCE) {
+            return false;
+        }
+        *mark = None;
+    }
+    true
+}
+
+fn now_ns() -> u64 {
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH);
+    since_epoch.map_or(0, |time| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX))
+}

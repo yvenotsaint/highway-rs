@@ -1,0 +1,31 @@
+[package]
+name = "hw-adapter-moex-asts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Isolated MOEX ASTS Bridge public market-data adapter for highway-rs"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+ahash      = { workspace = true }
+anyhow     = { workspace = true }
+clap       = { workspace = true }
+hashbrown  = { workspace = true }
+hw-mtesrl  = { workspace = true }
+hw-ring    = { workspace = true }
+hw-types   = { workspace = true }
+log        = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+thiserror  = { workspace = true }
+tokio      = { workspace = true }
+toml       = { workspace = true }
+
+[dev-dependencies]
+hw-lvc         = { workspace = true }
+hw-mtesrl-fake = { path = "../../crates/hw-mtesrl-fake" }
