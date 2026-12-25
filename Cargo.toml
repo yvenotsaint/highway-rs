@@ -28,6 +28,7 @@ members = [
     "bins/hw-adapter-deribit",
     "bins/hw-adapter-moex-fast",
     "bins/hw-adapter-moex-asts",
+    "bins/hw-adapter-moex-asts-priv",
 ]
 
 [workspace.package]

@@ -799,6 +799,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-adapter-moex-asts-priv"
+version = "0.3.2"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "clap",
+ "hashbrown 0.15.5",
+ "hw-adapter-moex-asts",
+ "hw-lvc",
+ "hw-mtesrl",
+ "hw-mtesrl-fake",
+ "hw-ring",
+ "hw-types",
+ "log",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "hw-adapter-moex-fast"
 version = "0.3.2"
 dependencies = [
