@@ -25,9 +25,9 @@ pub(crate) struct Cli {
     /// Path to the TOML config (multicast lines, interface, path of the template XML).
     #[arg(long)]
     pub(crate) config: PathBuf,
-    /// Override the ASTS book mode: `obr` (aggregated) or `olr` (order log).
-    #[arg(long, default_value = "obr")]
-    pub(crate) book_mode: String,
+    /// Override the ASTS book mode of the config: `obr` (aggregated) or `olr` (order log).
+    #[arg(long)]
+    pub(crate) book_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,16 +68,16 @@ impl FastAdapterConfig {
 }
 
 impl Cli {
+    fn book_mode(&self, config: &FastAdapterConfig) -> AstsBookMode {
+        AstsBookMode::parse(self.book_mode.as_deref().unwrap_or(&config.book_mode))
+    }
+
     pub(crate) fn mapper(
         &self,
         config: &FastAdapterConfig,
         ring: ShmSpscProducer,
     ) -> Result<Mapper> {
-        let mode = AstsBookMode::parse(if self.book_mode == "obr" {
-            &config.book_mode
-        } else {
-            &self.book_mode
-        });
+        let mode = self.book_mode(config);
         let depth = config.book_depth;
         let source = match self.market.trim().to_ascii_lowercase().as_str() {
             "asts-fond" => SourceId::FastAstsFond,
@@ -92,5 +92,27 @@ impl Cli {
         };
         let mapper = AstsFastMapper::new(source, mode, ring).with_book_depth(depth);
         Ok(Mapper::Asts(mapper))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fault in an earlier version: `--book-mode obr` did not override `olr`.
+    #[test]
+    fn the_command_line_overrides_the_book_mode() {
+        let mode = |option: &[&str], in_config: &str| {
+            let args = ["adapter", "--market", "asts-fond", "--config", "x.toml"];
+            let cli = Cli::try_parse_from(args.iter().chain(option)).unwrap();
+            let config = format!("shm_path = 'x'\ntemplate_xml = 'x'\n{in_config}");
+            cli.book_mode(&toml::from_str(&config).unwrap())
+        };
+        let (olr, obr) = ("book_mode = 'olr'", "book_mode = 'obr'");
+        assert_eq!(mode(&["--book-mode", "obr"], olr), AstsBookMode::Obr);
+        assert_eq!(mode(&["--book-mode", "olr"], obr), AstsBookMode::Olr);
+        assert_eq!(mode(&[], olr), AstsBookMode::Olr);
+        assert_eq!(mode(&[], obr), AstsBookMode::Obr);
+        assert_eq!(mode(&[], ""), AstsBookMode::Obr);
     }
 }
