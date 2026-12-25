@@ -123,3 +123,5 @@ cargo bench -p hw-lvc --bench lvc_bench
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+The licence covers only the code in this repository, not the software or market data of any exchange. The project is independent of all exchanges, comes without warranty and is not financial advice. Read the [disclaimer](DISCLAIMER.md) before you connect to an exchange.

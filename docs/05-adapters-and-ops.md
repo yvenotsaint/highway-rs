@@ -49,6 +49,10 @@ Known limits:
 - A SPECTRA change that is split over several messages is published in parts. The full order log of SPECTRA (`ORDERS-LOG`) is not supported.
 - The 5 ms and the number of changes kept during a recovery are estimates, there was no load test, and how long a full recovery takes is not known.
 
+## Terms of the Exchanges
+
+You need your own agreements with an exchange, and its terms decide what you may do with its software and its data. For example, the Moscow Exchange treats automatic processing for algorithmic trading or risk management as non-display use, which needs an agreement of its own; see [its page on market data](https://www.moex.com/s3503) for the rules in force. See also `DISCLAIMER.md` in the repository.
+
 ## Production Operations
 
 - **VM vs. Bare-Metal:** Set `idle_strategy = "spin_then_yield"` on VMs and `"busy_spin"` with isolated CPU cores and `/dev/shm` rings on bare metal.
