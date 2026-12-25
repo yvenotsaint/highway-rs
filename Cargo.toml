@@ -11,6 +11,8 @@ members = [
     "crates/hw-client-c",
     "crates/hw-fast",
     "crates/hw-crypto",
+    "crates/hw-cgate",
+    "crates/hw-plaza2",
     "bins/hw-core",
     "bins/hw-tap",
     "bins/hw-http-gateway",
@@ -25,6 +27,8 @@ members = [
     "bins/hw-adapter-bitget",
     "bins/hw-adapter-deribit",
     "bins/hw-adapter-moex-fast",
+    "bins/hw-adapter-moex-plaza2",
+    "bins/hw-adapter-moex-plaza2-priv",
 ]
 
 [workspace.package]
@@ -48,6 +52,8 @@ hw-contrib = { version = "0.3.2", path = "crates/hw-contrib" }
 hw-client  = { version = "0.3.2", path = "crates/hw-client" }
 hw-fast    = { version = "0.3.2", path = "crates/hw-fast" }
 hw-crypto  = { version = "0.3.2", path = "crates/hw-crypto" }
+hw-cgate   = { version = "0.3.2", path = "crates/hw-cgate" }
+hw-plaza2  = { version = "0.3.2", path = "crates/hw-plaza2" }
 
 ahash              = "0.8"
 anyhow             = "1.0"

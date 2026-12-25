@@ -795,6 +795,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-adapter-moex-plaza2"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hw-cgate",
+ "hw-lvc",
+ "hw-plaza2",
+ "hw-ring",
+ "hw-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hw-adapter-moex-plaza2-priv"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hw-cgate",
+ "hw-lvc",
+ "hw-plaza2",
+ "hw-ring",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hw-adapter-okx"
 version = "0.3.2"
 dependencies = [
@@ -821,6 +852,14 @@ dependencies = [
  "hw-ring",
  "hw-types",
  "log",
+]
+
+[[package]]
+name = "hw-cgate"
+version = "0.3.2"
+dependencies = [
+ "libloading",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -961,6 +1000,22 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "xxhash-rust",
+]
+
+[[package]]
+name = "hw-plaza2"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "hw-cgate",
+ "hw-ring",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -1246,6 +1301,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
 
 [[package]]
 name = "litemap"

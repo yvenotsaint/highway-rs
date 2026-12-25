@@ -1,0 +1,16 @@
+[package]
+name = "hw-cgate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Safe, read-only wrapper around the MOEX CGate (Plaza2) library, loaded at run time"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+libloading = { workspace = true }
+thiserror  = { workspace = true }
