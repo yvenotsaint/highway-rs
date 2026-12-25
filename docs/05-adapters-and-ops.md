@@ -49,6 +49,37 @@ Known limits:
 - A SPECTRA change that is split over several messages is published in parts. The full order log of SPECTRA (`ORDERS-LOG`) is not supported.
 - The 5 ms and the number of changes kept during a recovery are estimates, there was no load test, and how long a full recovery takes is not known.
 
+## MOEX Derivatives over Plaza2 (CGate)
+
+**These two programs have not been run against MOEX, not even against a test stand.** All tests use a small stand-in library with the same C interface (`crates/hw-cgate/tests/fake`; building it needs a C compiler named `cc`). Check every published value against another source before you rely on it.
+
+| Program | Publishes | Example config |
+|---|---|---|
+| `hw-adapter-moex-plaza2` | `MOEX.RFUD.<CODE>` (futures) and `MOEX.ROPT.<CODE>` (options): contract data, session state, statistics, aggregated books | `deploy/moex-plaza2.example.toml` |
+| `hw-adapter-moex-plaza2-priv` | `PRIV.<ENTITY>.<CLIENT>.CASH_<CCY>` and `PRIV.<ENTITY>.<CLIENT>.POS_<CODE>`: money and positions | `deploy/moex-plaza2-priv.example.toml` |
+
+Neither can send orders. `hw-cgate` declares no function that sends a message.
+
+**What you need from the exchange.** The CGate library, its router program and the scheme files. They are not in this repository, and the exchange's licence applies to them. See "Terms of the Exchanges" below. The library is loaded from the path in the config, so everything builds without it. If the library needs a key, set the environment variable `HW_CGATE_KEY`; do not write it into the config.
+
+**Setting up.**
+
+1. Add an `[[adapters]]` entry with the same ring path and `source_id` to the config of `hw-core`, one for each program.
+2. Set `max_books` of `hw-core` to at least the number of futures and options. After a restart of the adapter every one of them gets a book record.
+3. Give each program its own `app_name`. A login may allow only one session, so do not try these programs with a login that a running program uses.
+4. Do not run `hw-adapter-moex-plaza2` and `hw-adapter-moex-fast --market spectra-forts` into the same `hw-core`. Both publish futures and options under the same paths and would overwrite each other.
+5. Start with `--config <file>`. `--replay <file>` plays a file of JSON lines instead of connecting; `bins/hw-adapter-moex-plaza2/tests/example.jsonl` is an example.
+
+**What to expect.**
+
+- Nothing is published until all streams of the config are online. Then everything is sent once, and after that only what changes, and only when the exchange has committed the transaction.
+- If the connection or one stream is lost, all instruments are marked `STALE` until everything is online again. The waits between tries grow from `retry_min_ms` to `retry_max_ms`.
+- After a lost connection a stream goes on from where it was, if that is safe. After a new life number, a wrong order of messages or a restart of the adapter it is loaded again.
+- Tables are read by the names in the scheme that the library reports, so moved and added fields do no harm. If a needed field is missing or has another type, that stream stops with an error in the log. The others go on, but all instruments stay marked `STALE`. The field names are those of the schemes 9.6 and 9.9. The exchange may already use a newer one.
+- A value that the exchange no longer sends becomes 0, because `hw-core` cannot forget a value. A closed position is 0. Money whose row is gone is marked `STALE`.
+
+**Units.** Prices have as many places as `DECIMALS` says. `STEPPRICE`, `INITIALMARGIN`, `VALTODAY` and all `CASH_*` values have 2, `SWAPRATE` has 4, `POS_AVG_PRICE` has 5. `HIGHLIMIT` and `LOWLIMIT` are passed on as the exchange sends them; whether these are prices or distances from the settlement price has not been confirmed.
+
 ## Terms of the Exchanges
 
 You need your own agreements with an exchange, and its terms decide what you may do with its software and its data. For example, the Moscow Exchange treats automatic processing for algorithmic trading or risk management as non-display use, which needs an agreement of its own; see [its page on market data](https://www.moex.com/s3503) for the rules in force. See also `DISCLAIMER.md` in the repository.

@@ -1,0 +1,36 @@
+# hw-adapter-moex-plaza2: public data of the MOEX derivatives market.
+# Placeholders only: replace every path, address and name.
+
+# As in the config of hw-core.
+ring = "/dev/shm/hw-in-moex-plaza2.ring"
+source_id = 4
+
+[cgate]
+# From the exchange. It is not part of this repository.
+library = "/opt/cgate/libcgate.so"
+environment = "ini=/opt/cgate/client.ini"
+# The router program that comes with the library. No other program may use this app_name.
+connection = "p2tcp://127.0.0.1:4001;app_name=example_public"
+# Waits after a lost connection: they start at retry_min_ms and double up to retry_max_ms.
+# retry_min_ms = 1000
+# retry_max_ms = 60000
+
+[streams.contracts]
+name = "FORTS_REFDATA_REPL"
+scheme_file = "/opt/cgate/scheme/refdata.ini"
+# scheme_section = "CustReplScheme"
+
+# The streams below can be left out.
+
+[streams.session_state]
+name = "FORTS_SESSIONSTATE_REPL"
+scheme_file = "/opt/cgate/scheme/sessionstate.ini"
+
+[streams.common]
+name = "FORTS_COMMON_REPL"
+scheme_file = "/opt/cgate/scheme/common.ini"
+
+# 50 levels. FORTS_AGGR20_REPL and FORTS_AGGR5_REPL have the same tables with fewer.
+[streams.book]
+name = "FORTS_AGGR50_REPL"
+scheme_file = "/opt/cgate/scheme/orders_aggr.ini"
