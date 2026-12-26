@@ -115,6 +115,25 @@ impl LocalOrderBook {
     }
 
     #[inline]
+    /// The prices of the `n`-th best bid and ask. `None` for a side with fewer levels.
+    #[must_use]
+    pub fn nth_prices(&self, n: usize) -> (Option<i64>, Option<i64>) {
+        let skipped = n.saturating_sub(1);
+        (
+            self.bids.keys().rev().nth(skipped).copied(),
+            self.asks.keys().nth(skipped).copied(),
+        )
+    }
+
+    /// The lowest bid and the highest ask.
+    #[must_use]
+    pub fn worst_prices(&self) -> (Option<i64>, Option<i64>) {
+        (
+            self.bids.keys().next().copied(),
+            self.asks.keys().next_back().copied(),
+        )
+    }
+
     pub fn is_crossed(&self) -> bool {
         match (self.best_bid(), self.best_ask()) {
             (Some((b, _)), Some((a, _))) => b >= a,

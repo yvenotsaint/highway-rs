@@ -188,11 +188,12 @@ impl OkxMapper {
             "mark-price" => &[("markPx", KEY_MARK_PRICE, book.px_decimals)],
             "open-interest" => &[("oi", KEY_OPENPOSITION, book.qty_decimals)],
             "funding-rate" => &[("fundingRate", KEY_FUNDING_RATE, RATE_SCALE)],
+            // In dollars, as other exchanges send them. Without `BS` they are in the coin.
             "opt-summary" => &[
-                ("delta", KEY_DELTA, RATE_SCALE),
-                ("gamma", KEY_GAMMA, RATE_SCALE),
-                ("vega", KEY_VEGA, RATE_SCALE),
-                ("theta", KEY_THETA, RATE_SCALE),
+                ("deltaBS", KEY_DELTA, RATE_SCALE),
+                ("gammaBS", KEY_GAMMA, RATE_SCALE),
+                ("vegaBS", KEY_VEGA, RATE_SCALE),
+                ("thetaBS", KEY_THETA, RATE_SCALE),
                 ("markVol", KEY_MARK_IV, RATE_SCALE),
                 ("bidVol", KEY_BID_IV, RATE_SCALE),
                 ("askVol", KEY_ASK_IV, RATE_SCALE),
@@ -205,7 +206,8 @@ impl OkxMapper {
             .filter_map(|&(name, key, scale)| Some((key, decimal(item, name, scale)?)))
             .collect();
         if channel == "funding-rate" {
-            pairs.extend(time_value(item, "nextFundingTime").map(|at| (KEY_NEXT_FUNDING_TS, at)));
+            // `nextFundingTime` is the one after that.
+            pairs.extend(time_value(item, "fundingTime").map(|at| (KEY_NEXT_FUNDING_TS, at)));
         }
         // The time of the message, not that of the next funding.
         self.pub_shm
@@ -236,6 +238,7 @@ mod tests {
                 px_decimals,
                 qty_decimals,
                 refs,
+                is_dated: false,
             },
         )
     }
@@ -262,8 +265,8 @@ mod tests {
         let bad = r#"{"arg":{"channel":"books","instId":"BTC-USDT-SWAP"},"action":"update","data":[{"bids":[["3366.1","5","0","1"]],"asks":[],"ts":"1700000001100","checksum":12345,"seqId":101,"prevSeqId":100}]}"#;
         assert_eq!(mapper.on_ws_text(bad).as_deref(), Some("BTC-USDT-SWAP"));
 
-        // Funding rate uses frame `ts` (not future `nextFundingTime`).
-        let fund = r#"{"arg":{"channel":"funding-rate","instId":"BTC-USDT-SWAP"},"data":[{"instId":"BTC-USDT-SWAP","fundingRate":"0.0001","nextFundingTime":"1700028800000","ts":"1700000002000"}]}"#;
+        // Funding rate uses frame `ts` (not future `fundingTime`).
+        let fund = r#"{"arg":{"channel":"funding-rate","instId":"BTC-USDT-SWAP"},"data":[{"instId":"BTC-USDT-SWAP","fundingRate":"0.0001","fundingTime":"1700028800000","nextFundingTime":"1700057600000","ts":"1700000002000"}]}"#;
         mapper.on_ws_text(fund);
         let slots = mapper.pub_shm.take_mem_slots();
         let fund_slot = slots
@@ -317,5 +320,43 @@ mod tests {
             marks(&mapper.pub_shm.take_mem_slots()),
             [ResyncBegin, ResyncEnd, Online]
         );
+    }
+
+    /// Faults in an earlier version: the greeks were in the coin, and the funding time was that
+    /// of the period after the next one.
+    #[test]
+    fn greeks_are_in_dollars_and_the_next_funding_is_the_nearest() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::OkxDeriv);
+        let mut mapper = OkxMapper::new(InstType::Option, 20, shm);
+        let listed = Listed::new("0.0001", "1").unwrap();
+        mapper.register("BTC-USD-270326-50000-C", &listed);
+        mapper.pub_shm.take_mem_slots();
+        for (channel, fields) in [
+            (
+                "opt-summary",
+                r#""theta":"-0.0003","thetaBS":"-15.5","delta":"0.4","deltaBS":"0.5""#,
+            ),
+            (
+                "funding-rate",
+                r#""fundingRate":"0.1","fundingTime":"1000","nextFundingTime":"2000""#,
+            ),
+        ] {
+            mapper.on_ws_text(&format!(
+                r#"{{"arg":{{"channel":"{channel}"}},"data":[{{"instId":"BTC-USD-270326-50000-C",{fields},"ts":"1"}}]}}"#
+            ));
+        }
+        let mut values = Vec::new();
+        for slot in mapper.pub_shm.take_mem_slots() {
+            let kv = slot.as_kv_update().unwrap();
+            let pairs = kv.key_ids.into_iter().zip(kv.values);
+            values.extend(pairs.take(usize::from(kv.count)));
+        }
+        for expected in [
+            (KEY_THETA, -1_550_000_000),
+            (KEY_DELTA, 50_000_000),
+            (KEY_NEXT_FUNDING_TS, 1_000_000_000),
+        ] {
+            assert!(values.contains(&expected), "{expected:?} in {values:?}");
+        }
     }
 }

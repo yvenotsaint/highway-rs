@@ -8,7 +8,21 @@
   - `hw-core` marks all instruments of an adapter that stops, also those with another source id than its ring, such as Deribit spot.
   - Subscribers of `SRC_STATUS` get every change of it. Before, it came only with a snapshot.
 - **Changed:** a `Status` frame about one instrument goes only to the sessions that subscribe to it. The flag `STALE` of a `KvBatch` is set for stale values, so the HTTP gateway reports them as stale.
-- **Changed in the library:** `CryptoShmPublisher::from_shm` starts with stale instruments. Call `connected()`, `connection_lost()` or `offline()`. `heartbeat()` needs `&mut self`.
+- **Changed in the library:** `CryptoShmPublisher::from_shm` starts with stale instruments. Call `connected()`, `connection_lost()` or `offline()`. `heartbeat()` needs `&mut self`. `Listed` has the new field `is_dated`.
+- More fixes in the crypto adapters:
+  - Binance order books lost levels when the price moved away from the 100 levels loaded at the start. Now 1000 are loaded, and the book is loaded again before levels are missing.
+  - Binance: long lists of symbols never connected. Now the adapter opens one connection for every 25 symbols, and two for `usdm`. If one is lost, only its symbols are stale. Loading the books takes a minute for about 90 of them.
+  - Bybit: one symbol that the exchange no longer knows took up to 15 others with it.
+  - Bitget `demo`, the default, sent live prices. It now uses the demo market. Bybit `demo` could not connect. It now gets the live market data, because Bybit has none for the demo.
+  - OKX futures of the X-Perp kind have a funding rate.
+  - Hyperliquid: a side of the best quote that is gone becomes 0.
+  - Bitget with more than 333 symbols and Hyperliquid with more than 250 coins end with an error. Before, the rest was left out, by Hyperliquid without a word.
+- **Changed values:**
+  - `NEXT_FUNDING_TS` of OKX is the next funding. It was the one after that.
+  - `DELTA`, `GAMMA`, `VEGA` and `THETA` of OKX options are in dollars, as from Deribit and Bybit. They were in the coin.
+  - Futures with an end date on Binance, Bybit and Bitget have the class `Future`, not `Perpetual`.
+  - **Changed paths:** other letters than A to Z in a symbol become `U` and their Unicode number, for example `U5E01`. They were left out, so different instruments could share one path.
+  - Restart `hw-core` without its old snapshot after this upgrade, because it keeps the old values, classes and paths.
 - New program `hw-adapter-moex-fast`: instruments, books and trades from the FAST multicast of the Moscow Exchange (equities, currency, derivatives), with recovery from the snapshot channels. **It has never run on a live feed.** See `docs/05-adapters-and-ops.md`.
 - New `DISCLAIMER.md` and `NOTICE`: what the project does not cover, in particular the software and market data of exchanges. `LICENSE-APACHE` now has the full text of the licence. The licences are still MIT or Apache-2.0.
 - New adapters for the MOEX ASTS Bridge: `hw-adapter-moex-asts` (instruments, statistics, trading status, order books) and `hw-adapter-moex-asts-priv` (cash and positions, read only), with the library wrapper `hw-mtesrl`. They need the exchange's client library and were not run against MOEX.

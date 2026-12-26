@@ -81,6 +81,8 @@ fn listed_row(row: &Value) -> Option<(String, Listed)> {
         .chain(text("/priceFilter/tickSize"))
         .max_by_key(|step| decimals_from_step(step))?;
     let mut listed = Listed::new(finest, lot)?;
+    // `LinearFutures`, not `LinearPerpetual`
+    listed.is_dated = text("/contractType").is_some_and(|kind| kind.ends_with("Futures"));
     if let Some(kind) = text("/optionsType") {
         let code = if kind.eq_ignore_ascii_case("Call") {
             1
@@ -174,5 +176,16 @@ mod tests {
             listed_row(&row).unwrap().1,
             Listed::new("0.000000001", "1").unwrap()
         );
+    }
+
+    #[test]
+    fn dated_futures_are_not_perpetual() {
+        for (kind, expected) in [("LinearFutures", true), ("LinearPerpetual", false)] {
+            let row = serde_json::json!({
+                "symbol": "X", "contractType": kind,
+                "priceFilter": {"tickSize": "0.1"}, "lotSizeFilter": {"qtyStep": "1"}
+            });
+            assert_eq!(listed_row(&row).unwrap().1.is_dated, expected);
+        }
     }
 }

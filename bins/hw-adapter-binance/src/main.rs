@@ -3,6 +3,7 @@
 //! `hw-adapter-binance` — isolated Binance public market-data adapter for Highway.
 //!
 //! Supports `spot`, `usdm`, and `coinm` across `mainnet` and `testnet`:
+//! - One connection for every 25 symbols, two for `usdm`
 //! - REST `exchangeInfo` SecDef bootstrap (`BINANCE.<BOARD>.<SYM>`)
 //! - L2 OrderBook sync: REST `/depth` snapshot + WS `@depth@100ms` delta buffering with
 //!   strict `U`/`u`/`pu` continuity checking and automatic resync on gap
@@ -58,15 +59,17 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
     init_stderr_logger, run_managed_ws, CryptoShmPublisher, ManagedWsConfig, Network, PingStrategy,
+    WsEvent,
 };
 use hw_ring::ShmSpscProducer;
 use log::info;
-use tokio::sync::mpsc;
+use serde_json::json;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::mapper::BinanceMapper;
 use crate::product::{Endpoints, Product};
 use crate::rest::Rest;
-use crate::session::{Ended, Session, Stream, Streams};
+use crate::session::{Ended, Link, Session, GROUP};
 
 const DEPTH: &str = "depth@100ms";
 const TRADES: &str = "aggTrade";
@@ -146,9 +149,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
     );
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let streams = open_streams(product, &product.endpoints(net), &symbols, &shutdown);
-    let ended = Session::new(mapper, rest, symbols, &streams)
-        .run(streams)
+    let events = open_streams(product, &product.endpoints(net), &symbols, &shutdown);
+    let ended = Session::new(mapper, rest, product, &symbols)
+        .run(events)
         .await;
     // ORDERING: a plain stop flag for the websocket tasks; no other data goes with it.
     shutdown.store(true, Ordering::Relaxed);
@@ -165,7 +168,7 @@ fn open_mapper(cli: &Cli, product: Product) -> Result<BinanceMapper> {
 /// Publish the recorded messages of a file, one per line.
 fn replay(path: &Path, symbols: &[String], mapper: &mut BinanceMapper) -> Result<()> {
     for sym in symbols {
-        mapper.register_symbol(sym, 2, 3, Some(1), Some(1));
+        mapper.register_symbol(sym, 2, 3, Some(1), Some(1), false);
     }
     let file = File::open(path)?;
     mapper.pub_shm.offline();
@@ -178,33 +181,30 @@ fn replay(path: &Path, symbols: &[String], mapper: &mut BinanceMapper) -> Result
     Ok(())
 }
 
-/// The address of one combined stream for all symbols.
-fn stream_url(ws_base: &str, product: Product, symbols: &[String]) -> String {
-    let names: &[&str] = match product {
-        Product::Spot => &[DEPTH, TRADES],
-        Product::Usdm | Product::Coinm => &[DEPTH, TRADES, MARK_PRICE],
-    };
-    combined_url(ws_base, symbols, names)
-}
-
-fn combined_url(ws_base: &str, symbols: &[String], names: &[&str]) -> String {
-    let mut streams = Vec::new();
-    for sym in symbols {
+/// The request for these streams of all symbols. In the address there is only room for a few
+/// hundred.
+fn subscribe(symbols: &[String], names: &[&str]) -> String {
+    let of = |sym: &String| {
         let lower = sym.to_ascii_lowercase();
-        streams.extend(names.iter().map(|name| format!("{lower}@{name}")));
-    }
-    format!("{ws_base}?streams={}", streams.join("/"))
+        names.iter().map(move |name| format!("{lower}@{name}"))
+    };
+    let streams: Vec<String> = symbols.iter().flat_map(of).collect();
+    json!({"method": "SUBSCRIBE", "params": streams, "id": 1}).to_string()
 }
 
-/// Connect to the exchange, twice if it has another address for trades and mark prices.
+/// Connect to the exchange for each group of symbols, twice if it has another address for trades
+/// and mark prices.
 fn open_streams(
     product: Product,
     endpoints: &Endpoints,
     symbols: &[String],
     shutdown: &Arc<AtomicBool>,
-) -> Streams {
-    let open = |name: String, url: String| {
-        let (events_tx, events) = mpsc::unbounded_channel();
+) -> UnboundedReceiver<(Link, WsEvent)> {
+    let (events, received) = mpsc::unbounded_channel();
+    let open = |link: Link, url: &str, subscribe: String| {
+        let kind = if link.is_market { "-market" } else { "" };
+        let name = format!("binance-{product:?}{kind}-{}", link.group);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let (outbound, outbound_rx) = mpsc::unbounded_channel();
         let config = ManagedWsConfig::new(name, url, PingStrategy::ControlPing);
         tokio::spawn(run_managed_ws(
@@ -213,42 +213,46 @@ fn open_streams(
             events_tx,
             outbound_rx,
         ));
-        Stream {
-            events,
-            _outbound: outbound,
-        }
+        let events = events.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events_rx.recv().await {
+                let is_new = matches!(event, WsEvent::Connected);
+                // Each fails only once the websocket task or the session has ended.
+                if (is_new && outbound.send(subscribe.clone()).is_err())
+                    || events.send((link, event)).is_err()
+                {
+                    return;
+                }
+            }
+        });
     };
-    let name = format!("binance-{product:?}");
-    let ws_base = endpoints.ws_base;
-    match endpoints.market_ws_base {
-        Some(market) => Streams {
-            books: open(name.clone(), combined_url(ws_base, symbols, &[DEPTH])),
-            market: Some(open(
-                format!("{name}-market"),
-                combined_url(market, symbols, &[TRADES, MARK_PRICE]),
-            )),
-        },
-        None => Streams {
-            books: open(name, stream_url(ws_base, product, symbols)),
-            market: None,
-        },
+    for (group, members) in symbols.chunks(GROUP).enumerate() {
+        let link = |is_market| Link { group, is_market };
+        let books: &[&str] = match product {
+            Product::Usdm => &[DEPTH],
+            Product::Spot => &[DEPTH, TRADES],
+            Product::Coinm => &[DEPTH, TRADES, MARK_PRICE],
+        };
+        open(link(false), endpoints.ws_base, subscribe(members, books));
+        if let Some(market) = endpoints.market_ws_base {
+            let streams = subscribe(members, &[TRADES, MARK_PRICE]);
+            open(link(true), market, streams);
+        }
     }
+    received
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A fault in an earlier version: the streams were in the address, which got too long.
     #[test]
-    fn only_futures_have_a_mark_price_stream() {
+    fn the_streams_of_all_symbols_are_in_one_request() {
         let symbols = ["BTCUSDT".to_owned(), "ETHUSDT".to_owned()];
         assert_eq!(
-            stream_url("wss://x/stream", Product::Spot, &symbols),
-            "wss://x/stream?streams=btcusdt@depth@100ms/btcusdt@aggTrade/ethusdt@depth@100ms/ethusdt@aggTrade"
-        );
-        assert_eq!(
-            stream_url("wss://x/stream", Product::Usdm, &symbols[..1]),
-            "wss://x/stream?streams=btcusdt@depth@100ms/btcusdt@aggTrade/btcusdt@markPrice@1s"
+            subscribe(&symbols, &[DEPTH, TRADES]),
+            r#"{"id":1,"method":"SUBSCRIBE","params":["btcusdt@depth@100ms","btcusdt@aggTrade","ethusdt@depth@100ms","ethusdt@aggTrade"]}"#
         );
     }
 }

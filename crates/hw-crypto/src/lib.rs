@@ -98,17 +98,33 @@ pub fn now_ns() -> u64 {
 
 /// Normalize an exchange symbol for Highway's `EXCHANGE.BOARD.SYMBOL` grammar:
 /// upper-cases ASCII, replaces `/`, `:` and `.` with `_`, keeps `[A-Z0-9_-]`, truncates to 32 bytes.
+///
+/// Any other letter becomes `U` and its Unicode number, so that names which differ only in such
+/// letters stay different. If that is too long, the end is a hash of the name.
 pub fn sanitize_symbol(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .filter_map(|c| match c {
-            '/' | ':' | '.' => Some('_'),
-            c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => Some(c.to_ascii_uppercase()),
-            _ => None,
-        })
-        .take(32)
-        .collect()
+    let raw = raw.trim();
+    let mut name = String::new();
+    for c in raw.chars() {
+        match c {
+            '/' | ':' | '.' => name.push('_'),
+            c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => {
+                name.push(c.to_ascii_uppercase());
+            }
+            c if c.is_ascii() => {}
+            c => name.extend(format!("U{:04X}", u32::from(c)).chars()),
+        }
+    }
+    if name.len() > MAX_SYMBOL && !raw.is_ascii() {
+        let hash = format!("_{:016X}", xxh3_64(raw.as_bytes()));
+        name.truncate(MAX_SYMBOL.saturating_sub(hash.len()));
+        name.push_str(&hash);
+    }
+    name.truncate(MAX_SYMBOL);
+    name
 }
+
+/// Letters in the symbol of a path.
+const MAX_SYMBOL: usize = 32;
 
 /// Parse a numeric trade ID or hash an arbitrary string trade ID into a deterministic non-zero `u64`.
 #[inline]
@@ -175,6 +191,16 @@ mod tests {
             "BTC-26DEC26-100000-C"
         );
         assert_eq!(sanitize_symbol("btc-usdt-swap"), "BTC-USDT-SWAP");
+    }
+
+    /// A fault in an earlier version: both were `USDT`, and shared one instrument.
+    #[test]
+    fn names_in_other_scripts_stay_different() {
+        assert_eq!(sanitize_symbol("\u{5e01}\u{5b89}USDT"), "U5E01U5B89USDT");
+        assert_eq!(sanitize_symbol("\u{725b}\u{6765}USDT"), "U725BU6765USDT");
+        let long = |last| sanitize_symbol(&format!("{}{last}", "\u{5e01}".repeat(9)));
+        assert_eq!(long('A').len(), 32);
+        assert_ne!(long('A'), long('B'));
     }
 
     #[test]

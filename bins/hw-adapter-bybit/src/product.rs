@@ -88,8 +88,9 @@ impl Category {
                 format!("wss://stream-testnet.bybit.com/v5/public/{cat}"),
                 "https://api-testnet.bybit.com",
             ),
+            // The demo has only private streams of its own. Its prices are the live ones.
             Network::Demo => (
-                format!("wss://stream-demo.bybit.com/v5/public/{cat}"),
+                format!("wss://stream.bybit.com/v5/public/{cat}"),
                 "https://api-demo.bybit.com",
             ),
         }

@@ -63,6 +63,11 @@ use serde_json::{json, Value};
 use crate::mapper::BitgetMapper;
 use crate::product::Category;
 
+const TOPICS: [&str; 3] = ["books50", "publicTrade", "ticker"];
+
+/// The exchange allows 1000 topics on one connection.
+const MAX_SYMBOLS: usize = 1000 / TOPICS.len();
+
 const BITGET_REST: &str = "https://api.bitget.com";
 
 /// A recording does not have the list of instruments.
@@ -70,6 +75,7 @@ const REPLAYED: Listed = Listed {
     px_decimals: 2,
     qty_decimals: 4,
     refs: Vec::new(),
+    is_dated: false,
 };
 
 #[derive(Parser, Debug)]
@@ -139,6 +145,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
         mapper.register(name, entry);
     }
     let names: Vec<String> = found.into_iter().map(|(name, _)| name).collect();
+    if names.len() > MAX_SYMBOLS {
+        bail!("at most {MAX_SYMBOLS} symbols; start more adapters for the rest");
+    }
     info!(
         "[bitget] category={category:?} network={net:?} registered {} symbols",
         names.len()
@@ -162,7 +171,12 @@ fn open_mapper(cli: &Cli, category: Category) -> Result<BitgetMapper> {
 fn ws_config(category: Category, net: Network) -> ManagedWsConfig {
     let mut ws = ManagedWsConfig::new(
         format!("bitget-{category:?}"),
-        "wss://ws.bitget.com/v3/ws/public",
+        // With the header alone, the live address sends live prices.
+        if net.is_sandbox() {
+            "wss://wspap.bitget.com/v3/ws/public"
+        } else {
+            "wss://ws.bitget.com/v3/ws/public"
+        },
         PingStrategy::TextFrame("ping".into()),
     );
     ws.ping_interval = Duration::from_secs(25);
@@ -194,7 +208,7 @@ impl Feed for BitgetFeed {
     }
 
     fn subscriptions(&mut self) -> Vec<String> {
-        let of = |symbol| ["books50", "publicTrade", "ticker"].map(|topic| self.arg(topic, symbol));
+        let of = |symbol| TOPICS.map(|topic| self.arg(topic, symbol));
         let args: Vec<Value> = self.symbols.iter().flat_map(|symbol| of(symbol)).collect();
         let chunks = args.chunks(20);
         chunks.map(|chunk| request("subscribe", chunk)).collect()

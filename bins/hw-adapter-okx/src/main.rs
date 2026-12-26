@@ -7,7 +7,7 @@
 //! - Full `books` snapshot + update state machine with `prevSeqId`/`seqId` continuity AND
 //!   IEEE CRC32 `checksum` verification (automatic unsubscribe/resubscribe on mismatch)
 //! - Full demo/simulated trading (`wss://wspap.okx.com/ws/v5/public` + `x-simulated-trading: 1`)
-//! - `funding-rate` uses frame `ts` (not future `nextFundingTime`)
+//! - `funding-rate` uses frame `ts` (not future `fundingTime`)
 //! - `opt-summary` emits full Options Greeks & IV (`DELTA`, `GAMMA`, `VEGA`, `THETA`, `MARK_IV`, `BID_IV`, `ASK_IV`)
 
 // CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
@@ -72,6 +72,7 @@ const REPLAYED: Listed = Listed {
     px_decimals: 1,
     qty_decimals: 4,
     refs: Vec::new(),
+    is_dated: false,
 };
 
 #[derive(Parser, Debug)]
@@ -177,7 +178,8 @@ fn subscription_args(inst_type: InstType, symbols: &[String]) -> Vec<Value> {
             args.push(json!({"channel": "mark-price", "instId": sym}));
             args.push(json!({"channel": "open-interest", "instId": sym}));
         }
-        if inst_type == InstType::Swap {
+        // Some futures have a funding rate too, the X-Perps. For the others nothing comes.
+        if matches!(inst_type, InstType::Swap | InstType::Futures) {
             args.push(json!({"channel": "funding-rate", "instId": sym}));
         }
     }

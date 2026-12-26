@@ -31,6 +31,8 @@ pub struct Listed {
     pub qty_decimals: u8,
     /// Values that do not change, such as the steps, at the scale of their key.
     pub refs: Vec<(KeyId, i64)>,
+    /// A future that ends on a date, on a market where most do not.
+    pub is_dated: bool,
 }
 
 impl Listed {
@@ -54,6 +56,7 @@ impl Listed {
             px_decimals,
             qty_decimals,
             refs,
+            is_dated: false,
         })
     }
 }

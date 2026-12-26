@@ -63,6 +63,8 @@ pub struct InstMeta {
     registered: bool,
     /// Bit `k` is set while `hw-core` still needs `last[k]`, because the ring was full.
     unsent: u128,
+    /// Whether all its connections to the exchange work.
+    connected: bool,
     /// The values are from before an outage. All records say so.
     stale: bool,
     /// The book is from before an outage, so the instrument stays stale until it comes.
@@ -96,6 +98,13 @@ impl InstMeta {
         };
         let slot = BusSlot::status(self.source, self.local_id, status, 1, epoch, now_ns());
         self.mark_unsent = self.registered && !sink.push(slot);
+    }
+
+    /// Returns whether it was live before.
+    fn lose_connection(&mut self, books_lost: bool) -> bool {
+        self.connected = false;
+        self.needs_book |= books_lost;
+        !std::mem::replace(&mut self.stale, true)
     }
 
     /// New data has come over a working connection. Returns whether that made it live again.
@@ -254,6 +263,31 @@ impl CryptoShmPublisher {
     /// the book, if that was lost, or else anything.
     pub fn connected(&mut self) {
         self.connected = true;
+        self.mark_all(|meta| {
+            meta.connected = true;
+            meta.mark_unsent
+        });
+    }
+
+    /// Like [`CryptoShmPublisher::connected`], if these instruments have connections of their
+    /// own.
+    pub fn connected_for(&mut self, local_ids: &[u32]) {
+        for local_id in local_ids {
+            if let Some(meta) = self.by_local_id.get_mut(local_id) {
+                meta.connected = true;
+            }
+        }
+    }
+
+    /// Like [`CryptoShmPublisher::connection_lost`], for these instruments only. Says nothing
+    /// about the source as a whole.
+    pub fn connection_lost_for(&mut self, local_ids: &[u32], books_lost: bool) {
+        self.mark_all(|meta| {
+            if !local_ids.contains(&meta.local_id) {
+                return meta.mark_unsent;
+            }
+            meta.lose_connection(books_lost) || meta.mark_unsent
+        });
     }
 
     /// A connection to the exchange is lost: mark every instrument stale. `books_lost` says
@@ -261,16 +295,14 @@ impl CryptoShmPublisher {
     pub fn connection_lost(&mut self, books_lost: bool) {
         self.connected = false;
         self.emit_status(SourceStatus::Stale);
-        self.mark_all(|meta| {
-            meta.needs_book |= books_lost;
-            !std::mem::replace(&mut meta.stale, true)
-        });
+        self.mark_all(|meta| meta.lose_connection(books_lost));
     }
 
     /// The data comes from a file, so it does not wait for a connection.
     pub fn offline(&mut self) {
         self.connected = true;
         self.mark_all(|meta| {
+            meta.connected = true;
             meta.needs_book = false;
             std::mem::replace(&mut meta.stale, false)
         });
@@ -366,6 +398,7 @@ impl CryptoShmPublisher {
             last: [None; MAX_SLOTS],
             registered: false,
             unsent: 0,
+            connected: self.connected,
             stale: !self.connected,
             needs_book: !self.connected,
             mark_unsent: false,
@@ -394,7 +427,7 @@ impl CryptoShmPublisher {
         let Some(meta) = self.by_local_id.get_mut(&local_id) else {
             return 0;
         };
-        let refreshed = self.connected && meta.refresh();
+        let refreshed = meta.connected && meta.refresh();
         let changed = meta.send_changed(&mut self.sink, ts_venue, pairs);
         if refreshed && changed == 0 {
             // No record says that the values are good again.
@@ -415,8 +448,8 @@ impl CryptoShmPublisher {
         let Some(meta) = self.by_local_id.get_mut(&local_id) else {
             return;
         };
-        meta.needs_book &= !self.connected;
-        let refreshed = self.connected && meta.refresh();
+        meta.needs_book &= !meta.connected;
+        let refreshed = meta.connected && meta.refresh();
         if ops.is_empty() {
             if refreshed {
                 meta.send_mark(&mut self.sink, self.epoch);
@@ -458,7 +491,7 @@ impl CryptoShmPublisher {
         let Some(meta) = self.by_local_id.get_mut(&local_id) else {
             return;
         };
-        if self.connected {
+        if meta.connected {
             meta.refresh();
         }
         if !meta.prepare(&mut self.sink) {

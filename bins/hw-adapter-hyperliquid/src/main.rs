@@ -71,6 +71,11 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::mapper::HyperliquidMapper;
 
+const CHANNELS: [&str; 4] = ["l2Book", "trades", "bbo", "activeAssetCtx"];
+
+/// The exchange allows 1000 subscriptions for all connections of an IP address.
+const MAX_COINS: usize = 1000 / CHANNELS.len();
+
 /// Why a session with `hw-core` ended.
 #[derive(PartialEq, Eq)]
 enum Ended {
@@ -147,6 +152,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
     };
     if listed.is_empty() {
         bail!("the exchange lists none of --coins {}", cli.coins);
+    }
+    if listed.len() > MAX_COINS {
+        bail!("Hyperliquid allows subscriptions for at most {MAX_COINS} coins from one address");
     }
     // Only now, because an open ring needs heartbeats.
     let mut mapper = open_mapper(cli)?;
@@ -245,7 +253,7 @@ fn on_event(
 
 fn subscribe(coins: &[String], outbound: &UnboundedSender<String>) {
     for coin in coins {
-        for sub_type in ["l2Book", "trades", "bbo", "activeAssetCtx"] {
+        for sub_type in CHANNELS {
             let request = json!({
                 "method": "subscribe",
                 "subscription": { "type": sub_type, "coin": coin }
