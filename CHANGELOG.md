@@ -16,6 +16,10 @@ All from `hw-adapter-binance`, `hw-adapter-bybit`, `hw-adapter-okx`, `hw-adapter
 
 All six crypto adapters have `--select`, for example `--select 'BTC*' --max-instruments 300`. They publish instruments that are listed while they run, and end the subscriptions of those that are delisted. Without `--select` nothing changes. See "Selecting by pattern" in `docs/05-adapters-and-ops.md`.
 
+### Behaviour changes
+
+- `hw-core`: a subscription also covers instruments that are registered after it. Before, `BYBIT.OPT.*` meant the instruments that existed at that moment, and a name that did not exist yet stayed without data until the client subscribed again. The client gets a `PathInfo` for each new instrument, which can now arrive at any time. The wire format did not change. See "Instruments that come later" in `docs/04-protocol-and-rbac.md`.
+
 ### Fixes
 
 - `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50.

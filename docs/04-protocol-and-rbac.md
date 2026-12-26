@@ -15,6 +15,8 @@ Every TCP frame starts with a 6-byte little-endian header:
 
 **Status of an instrument.** The value `SRC_STATUS` (key 34) says whether the values of an instrument are live: 0 is `ONLINE`, 1 is `STALE`. Subscribe to this key to hear of every change. A `KvBatch` with the flag `STALE` (4) carries values that are stale. A `Status` frame with an instrument goes only to the sessions that subscribe to it. One with instrument 0 is about a whole source and goes to every session.
 
+**Instruments that come later.** A `Subscribe` also covers instruments that are registered after it, for a pattern such as `BYBIT.OPT.*` as well as for a full name that does not exist yet. The session then gets a `PathInfo` for the new instrument, its stored values if there are any, and from then on its data. There is no second `SubAck`, whose count is that of the moment of the `Subscribe`. So a `PathInfo` can arrive at any time. A session can have 4,096 different subscriptions of this kind; any further ones cover only what exists when they arrive, and the log of `hw-core` says so.
+
 **Ending a subscription.** `Unsubscribe` names the `req_id` of a `Subscribe` and ends what that request asked for. There is no answer, and frames that were already queued still arrive. What other requests of the session ask for goes on. A client that asks for the same instrument more than 8 times can end only the last 7 requests one by one.
 
 A session must log in before it can subscribe. Until a `Login` is accepted, every `Subscribe` gets a `SubAck` with a resolved count of 0 and the session receives no data or `Status` frames. A client may send `Subscribe` right behind `Login` without waiting for the `LoginAck`. A later `Login` on the same connection replaces the access rights: subscriptions the new login does not cover end, and a rejected one ends them all.
@@ -31,5 +33,5 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 ## Zero-Per-Tick Path RBAC (`hw-gateway::rbac`)
 
 - Market-data paths (`EXCHANGE.BOARD.SYMBOL`) remain open with zero per-tick authorization overhead.
-- Private paths (`PRIV.<ENTITY>.<ACCOUNT>.<ITEM>`) are checked once at `SUBSCRIBE` against SHA-256-hashed bearer tokens and role `allow` / `deny` glob rules (explicit denies win).
+- Private paths (`PRIV.<ENTITY>.<ACCOUNT>.<ITEM>`) are checked once at `SUBSCRIBE` against SHA-256-hashed bearer tokens and role `allow` / `deny` glob rules (explicit denies win), and for an instrument that comes later once when it is registered.
 - Unauthorized paths are silently excluded from `SubAck`, `PathInfo`, and the reverse subscription index — ensuring zero existence leakage and zero hot-path overhead.

@@ -46,6 +46,8 @@ pub struct GatewayServer {
     pub(crate) reader: BroadcastReader,
     /// Reverse index: `InstrumentId -> list of session tokens`.
     pub(crate) sub_index: Vec<SmallVec<[usize; 4]>>,
+    /// How many instruments the patterns of the sessions were compared with.
+    pub(crate) known: usize,
     next_token: usize,
     /// Queued output above which a session is closed.
     close_limit: usize,
@@ -59,12 +61,14 @@ impl GatewayServer {
         ring: &Arc<BroadcastRing>,
     ) -> Self {
         let cap = lvc.capacity();
+        let known = registry.len();
         Self {
             cfg,
             lvc,
             registry,
             reader: ring.reader(),
             sub_index: vec![SmallVec::new(); cap],
+            known,
             next_token: 1,
             close_limit: close_limit(cap),
         }
