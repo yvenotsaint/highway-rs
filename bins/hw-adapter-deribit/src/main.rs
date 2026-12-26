@@ -9,6 +9,7 @@
 //! - Single multiplexed WS with JSON-RPC `public/set_heartbeat` (30s) + `test_request` -> `public/test`
 //! - Full `mainnet` (`www.deribit.com`) and `testnet` (`test.deribit.com`) support
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -21,16 +22,16 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hashbrown::HashMap;
 use hw_crypto::{
-    build_rest_client, decimals_from_step, init_stderr_logger, normalize_trade_id,
-    parse_fixed_decimal, parse_json_decimal, run_managed_ws, sanitize_symbol, BookLevelRaw,
-    CryptoShmPublisher, LocalOrderBook, ManagedWsConfig, Network, PingStrategy, WsEvent,
+    build_rest_client, get_json, init_stderr_logger, listed, normalize_trade_id,
+    parse_json_decimal, parse_names, run_managed_ws, sanitize_symbol, BookLevelRaw,
+    CryptoShmPublisher, Listed, Listing, LocalOrderBook, ManagedWsConfig, Network, PingStrategy,
+    WsEvent,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::keys::{
     KEY_ASK_IV, KEY_BID, KEY_BIDDEPTH, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA,
-    KEY_INDEX_PRICE, KEY_LAST, KEY_LOTSIZE, KEY_MARK_IV, KEY_MARK_PRICE, KEY_MINSTEP, KEY_OFFER,
-    KEY_OFFERDEPTH, KEY_OPENPOSITION, KEY_OPTIONTYPE, KEY_STRIKE, KEY_THETA, KEY_UNDERLYING_PX,
-    KEY_VEGA,
+    KEY_INDEX_PRICE, KEY_LAST, KEY_MARK_IV, KEY_MARK_PRICE, KEY_OFFER, KEY_OFFERDEPTH,
+    KEY_OPENPOSITION, KEY_OPTIONTYPE, KEY_STRIKE, KEY_THETA, KEY_UNDERLYING_PX, KEY_VEGA,
 };
 use hw_types::{InstrumentClass, KeyId, SourceId, SourceStatus};
 use log::{info, warn};
@@ -38,6 +39,10 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 const RATE_SCALE: u8 = 8;
+
+/// Turns the percentages of the exchange into fractions of [`RATE_SCALE`], as other venues
+/// send their volatility.
+const PERCENT_SCALE: u8 = RATE_SCALE - 2;
 
 /// Why a session with `hw-core` ended.
 #[derive(PartialEq, Eq)]
@@ -47,7 +52,10 @@ enum Ended {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "hw-adapter-deribit", about = "Isolated Deribit v2 Highway market-data adapter")]
+#[command(
+    name = "hw-adapter-deribit",
+    about = "Isolated Deribit v2 Highway market-data adapter"
+)]
 struct Cli {
     #[arg(long, default_value = "/dev/shm/hw-in-deribit.ring")]
     shm_path: PathBuf,
@@ -150,6 +158,7 @@ impl DeribitMapper {
         for st in self.by_inst.values_mut() {
             st.book.reset();
         }
+        self.pub_shm.forget_resyncs();
     }
 
     pub fn on_ws_text(&mut self, raw: &str) -> DeribitAction {
@@ -200,7 +209,10 @@ impl DeribitMapper {
         let Some(st) = self.by_inst.get_mut(&key) else {
             return DeribitAction::None;
         };
-        let msg_type = data.get("type").and_then(Value::as_str).unwrap_or("snapshot");
+        let msg_type = data
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("snapshot");
         let change_id = data.get("change_id").and_then(Value::as_u64).unwrap_or(0);
         let prev_change_id = data.get("prev_change_id").and_then(Value::as_u64);
         let ts_ns = data.get("timestamp").and_then(Value::as_u64).unwrap_or(0) * 1_000_000;
@@ -211,6 +223,7 @@ impl DeribitMapper {
             let ops = st.book.apply_snapshot(change_id, &bids, &asks);
             self.pub_shm
                 .emit_book_ops(st.local_id, ts_ns, change_id as u32, &ops);
+            self.pub_shm.book_loaded(st.local_id);
             DeribitAction::None
         } else if msg_type == "change" && st.book.synced {
             if let Some(prev) = prev_change_id {
@@ -220,7 +233,7 @@ impl DeribitMapper {
                         st.book.last_seq, prev, change_id
                     );
                     st.book.reset();
-                    self.pub_shm.emit_status(SourceStatus::ResyncBegin);
+                    self.pub_shm.begin_resync(st.local_id);
                     return DeribitAction::ResyncBook(key);
                 }
             }
@@ -296,11 +309,14 @@ impl DeribitMapper {
             ("underlying_price", KEY_UNDERLYING_PX, px_dec),
             ("open_interest", KEY_OPENPOSITION, qty_dec),
             ("funding_8h", KEY_FUNDING_RATE, RATE_SCALE),
-            ("mark_iv", KEY_MARK_IV, RATE_SCALE),
-            ("bid_iv", KEY_BID_IV, RATE_SCALE),
-            ("ask_iv", KEY_ASK_IV, RATE_SCALE),
+            ("mark_iv", KEY_MARK_IV, PERCENT_SCALE),
+            ("bid_iv", KEY_BID_IV, PERCENT_SCALE),
+            ("ask_iv", KEY_ASK_IV, PERCENT_SCALE),
         ] {
-            if let Some(v) = data.get(field).and_then(|val| parse_json_decimal(val, scale)) {
+            if let Some(v) = data
+                .get(field)
+                .and_then(|val| parse_json_decimal(val, scale))
+            {
                 pairs.push((key, v));
             }
         }
@@ -361,59 +377,66 @@ fn json_num_to_string(v: &Value) -> Option<String> {
     }
 }
 
-async fn fetch_secdef(
+/// The parts of the exchange's list that have `instruments`. All of it takes 10 s.
+async fn listing(
     client: &reqwest::Client,
     rest_base: &str,
     instruments: &[String],
-    mapper: &mut DeribitMapper,
-) {
-    let mut meta: HashMap<String, Value, RandomState> = HashMap::with_hasher(RandomState::new());
-    for ccy in ["BTC", "ETH", "USDC", "USDT", "SOL"] {
-        let url = format!("{rest_base}/public/get_instruments?currency={ccy}&expired=false");
-        if let Ok(resp) = client.get(&url).send().await {
-            if let Ok(json) = resp.json::<Value>().await {
-                if let Some(arr) = json.get("result").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(name) = item.get("instrument_name").and_then(Value::as_str) {
-                            meta.insert(name.to_ascii_uppercase(), item.clone());
-                        }
-                    }
-                }
-            }
+) -> Result<Listing> {
+    let parts: BTreeSet<(&str, Option<&str>)> = instruments.iter().map(|i| list_part(i)).collect();
+    let mut listing = Listing::new();
+    for (currency, kind) in parts {
+        let mut request = client
+            .get(format!("{rest_base}/public/get_instruments"))
+            .query(&[("currency", currency), ("expired", "false")]);
+        if let Some(kind) = kind {
+            request = request.query(&[("kind", kind)]);
+        }
+        let Some(answer) = get_json(request).await? else {
+            continue;
+        };
+        let rows = answer.get("result").and_then(Value::as_array);
+        listing.extend(
+            rows.context("no result in the answer")?
+                .iter()
+                .filter_map(listed_row),
+        );
+    }
+    Ok(listing)
+}
+
+/// Currency and kind to ask for. Perpetuals and spot are few, options and dated futures are
+/// asked for by the currency that they are paid in.
+fn list_part(name: &str) -> (&str, Option<&str>) {
+    match classify_deribit_inst(name).0 {
+        "PERP" => ("any", Some("future")),
+        "SPOT" => ("any", Some("spot")),
+        _ => {
+            let pair = name.split_once('-').map_or(name, |(pair, _)| pair);
+            (pair.split_once('_').map_or(pair, |(_, quote)| quote), None)
         }
     }
+}
 
-    for inst in instruments {
-        let mut refs: Vec<(KeyId, i64)> = Vec::new();
-        let (px_dec, qty_dec) = if let Some(item) = meta.get(inst) {
-            let tick = item
-                .get("tick_size")
-                .and_then(json_num_to_string)
-                .unwrap_or_else(|| "0.5".into());
-            let step = item
-                .get("min_trade_amount")
-                .and_then(json_num_to_string)
-                .unwrap_or_else(|| "0.1".into());
-            let pd = decimals_from_step(&tick).max(4);
-            let qd = decimals_from_step(&step).max(2);
-            if let Some(ms) = parse_fixed_decimal(&tick, pd) {
-                refs.push((KEY_MINSTEP, ms));
-            }
-            if let Some(ls) = parse_fixed_decimal(&step, qd) {
-                refs.push((KEY_LOTSIZE, ls));
-            }
-            if let Some(ot) = item.get("option_type").and_then(Value::as_str) {
-                refs.push((KEY_OPTIONTYPE, if ot.eq_ignore_ascii_case("call") { 1 } else { 2 }));
-            }
-            if let Some(stk) = item.get("strike").and_then(|v| parse_json_decimal(v, pd)) {
-                refs.push((KEY_STRIKE, stk));
-            }
-            (pd, qd)
+fn listed_row(row: &Value) -> Option<(String, Listed)> {
+    let number = |field| row.get(field).and_then(json_num_to_string);
+    // Mark prices are finer than the step.
+    let (tick, lot) = (number("tick_size")?, number("min_trade_amount")?);
+    let mut listed = Listed::with_min_decimals(&tick, &lot, 4, 2)?;
+    if let Some(kind) = row.get("option_type").and_then(Value::as_str) {
+        let code = if kind.eq_ignore_ascii_case("call") {
+            1
         } else {
-            (4, 2)
+            2
         };
-        mapper.register_instrument(inst, px_dec, qty_dec, &refs);
+        listed.refs.push((KEY_OPTIONTYPE, code));
     }
+    let strike = row.get("strike");
+    if let Some(strike) = strike.and_then(|v| parse_json_decimal(v, listed.px_decimals)) {
+        listed.refs.push((KEY_STRIKE, strike));
+    }
+    let name = row.get("instrument_name")?.as_str()?;
+    Some((name.to_ascii_uppercase(), listed))
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -426,25 +449,23 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run(cli: &Cli) -> Result<Ended> {
-    let net = Network::parse(&cli.network);
-    let instruments: Vec<String> = cli
-        .instruments
-        .split(',')
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if instruments.is_empty() {
-        bail!("--instruments must contain at least one Deribit instrument");
-    }
-
+fn open_mapper(cli: &Cli) -> Result<DeribitMapper> {
     let ring = ShmSpscProducer::open(&cli.shm_path)
         .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
     let pub_shm = CryptoShmPublisher::from_shm(ring, SourceId::DeribitDeriv);
-    let mut mapper = DeribitMapper::new(cli.book_depth, pub_shm);
+    Ok(DeribitMapper::new(cli.book_depth, pub_shm))
+}
+
+async fn run(cli: &Cli) -> Result<Ended> {
+    let net = Network::parse(&cli.network);
+    let requested = parse_names(&cli.instruments);
+    if requested.is_empty() {
+        bail!("--instruments must contain at least one Deribit instrument");
+    }
 
     if let Some(replay_path) = &cli.replay {
-        for inst in &instruments {
+        let mut mapper = open_mapper(cli)?;
+        for inst in &requested {
             mapper.register_instrument(inst, 4, 2, &[]);
         }
         let file = File::open(replay_path)?;
@@ -459,7 +480,24 @@ async fn run(cli: &Cli) -> Result<Ended> {
 
     let (ws_url, rest_base) = endpoints(net);
     let client = build_rest_client(10)?;
-    fetch_secdef(&client, rest_base, &instruments, &mut mapper).await;
+    let found = tokio::select! {
+        // CANCEL-SAFE: nothing has been sent to `hw-core` yet.
+        _ = tokio::signal::ctrl_c() => return Ok(Ended::Finished),
+        found = listed("deribit", &requested, || listing(&client, rest_base, &requested)) => found,
+    };
+    if found.is_empty() {
+        bail!(
+            "the exchange lists none of --instruments {}",
+            cli.instruments
+        );
+    }
+    // Only now, because an open ring needs heartbeats.
+    let mut mapper = open_mapper(cli)?;
+    let mut instruments = Vec::with_capacity(found.len());
+    for (name, entry) in found {
+        mapper.register_instrument(&name, entry.px_decimals, entry.qty_decimals, &entry.refs);
+        instruments.push(name);
+    }
     info!(
         "[deribit] network={:?} registered {} instruments",
         net,
@@ -552,10 +590,8 @@ mod tests {
 
     #[test]
     fn deribit_option_greeks_iv_incremental_book_and_gap() {
-        let mut mapper = DeribitMapper::new(
-            20,
-            CryptoShmPublisher::in_memory(SourceId::DeribitDeriv),
-        );
+        let mut mapper =
+            DeribitMapper::new(20, CryptoShmPublisher::in_memory(SourceId::DeribitDeriv));
         let id = mapper.register_instrument("BTC-26DEC26-100000-C", 4, 2, &[]);
         assert_eq!(
             mapper.pub_shm.meta(id).unwrap().path,
@@ -565,17 +601,26 @@ mod tests {
         // Snapshot book
         let snap = r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"book.BTC-26DEC26-100000-C.100ms","data":{"type":"snapshot","timestamp":1700000001000,"instrument_name":"BTC-26DEC26-100000-C","change_id":500,"bids":[["new",0.0550,10.0]],"asks":[["new",0.0575,8.0]]}}}"#;
         assert!(matches!(mapper.on_ws_text(snap), DeribitAction::None));
-        assert_eq!(mapper.by_inst["BTC-26DEC26-100000-C"].book.best_bid(), Some((550, 1000)));
+        assert_eq!(
+            mapper.by_inst["BTC-26DEC26-100000-C"].book.best_bid(),
+            Some((550, 1000))
+        );
 
         // Delta delete bid & update ask
         let chg = r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"book.BTC-26DEC26-100000-C.100ms","data":{"type":"change","timestamp":1700000001100,"instrument_name":"BTC-26DEC26-100000-C","prev_change_id":500,"change_id":501,"bids":[["delete",0.0550,0]],"asks":[["change",0.0575,12.5]]}}}"#;
         assert!(matches!(mapper.on_ws_text(chg), DeribitAction::None));
         assert_eq!(mapper.by_inst["BTC-26DEC26-100000-C"].book.best_bid(), None);
-        assert_eq!(mapper.by_inst["BTC-26DEC26-100000-C"].book.best_ask(), Some((575, 1250)));
+        assert_eq!(
+            mapper.by_inst["BTC-26DEC26-100000-C"].book.best_ask(),
+            Some((575, 1250))
+        );
 
         // Gap triggers ResyncBook
         let gap = r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"book.BTC-26DEC26-100000-C.100ms","data":{"type":"change","timestamp":1700000001200,"instrument_name":"BTC-26DEC26-100000-C","prev_change_id":999,"change_id":1000,"bids":[],"asks":[]}}}"#;
-        assert!(matches!(mapper.on_ws_text(gap), DeribitAction::ResyncBook(_)));
+        assert!(matches!(
+            mapper.on_ws_text(gap),
+            DeribitAction::ResyncBook(_)
+        ));
 
         // Option ticker with full Greeks & IV
         let tk = r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"ticker.BTC-26DEC26-100000-C.100ms","data":{"timestamp":1700000002000,"instrument_name":"BTC-26DEC26-100000-C","mark_price":0.0560,"index_price":95000.0,"underlying_price":95500.0,"mark_iv":58.25,"bid_iv":57.8,"ask_iv":58.7,"greeks":{"delta":0.4215,"gamma":0.00002,"vega":145.5,"theta":-82.1}}}}"#;
@@ -584,13 +629,80 @@ mod tests {
         let slots = mapper.pub_shm.take_mem_slots();
         assert!(slots.iter().any(|s| {
             s.as_kv_update().is_some_and(|kv| {
-                (0..kv.count as usize).any(|i| kv.key_ids[i] == KEY_DELTA && kv.values[i] == 42_150_000)
+                (0..kv.count as usize)
+                    .any(|i| kv.key_ids[i] == KEY_DELTA && kv.values[i] == 42_150_000)
             })
         }));
         assert!(slots.iter().any(|s| {
             s.as_kv_update().is_some_and(|kv| {
-                (0..kv.count as usize).any(|i| kv.key_ids[i] == KEY_MARK_IV && kv.values[i] == 5_825_000_000)
+                (0..kv.count as usize)
+                    .any(|i| kv.key_ids[i] == KEY_MARK_IV && kv.values[i] == 58_250_000)
             })
         }));
+    }
+
+    fn marks(slots: &[hw_types::BusSlot]) -> Vec<SourceStatus> {
+        let status =
+            |slot: &hw_types::BusSlot| slot.as_status().map(|s| SourceStatus::from_u8(s.status));
+        slots.iter().filter_map(status).collect()
+    }
+
+    #[test]
+    fn asks_only_for_the_part_with_the_instrument() {
+        for (name, part) in [
+            ("BTC-PERPETUAL", ("any", Some("future"))),
+            ("AVAX_USDC-PERPETUAL", ("any", Some("future"))),
+            ("ETH_BTC", ("any", Some("spot"))),
+            ("BTC-29JAN27-90000-C", ("BTC", None)),
+            ("AVAX_USDC-27DEC26-5-P", ("USDC", None)),
+            ("ETH-26MAR27", ("ETH", None)),
+        ] {
+            assert_eq!(list_part(name), part, "{name}");
+        }
+    }
+
+    #[test]
+    fn reads_the_listed_steps() {
+        let row = json!({"instrument_name": "BTC-29JAN27-90000-C", "tick_size": 0.0001, "min_trade_amount": 0.1, "option_type": "call", "strike": 90000.0});
+        let (name, option) = listed_row(&row).unwrap();
+        assert_eq!(
+            (name.as_str(), option.px_decimals, option.qty_decimals),
+            ("BTC-29JAN27-90000-C", 4, 2)
+        );
+        assert!(option.refs.contains(&(KEY_OPTIONTYPE, 1)));
+        assert!(option.refs.contains(&(KEY_STRIKE, 900_000_000)));
+        let row = json!({"instrument_name": "1000MOG_USDC-PERPETUAL", "tick_size": 1e-8, "min_trade_amount": 1.0});
+        assert_eq!(listed_row(&row).unwrap().1.px_decimals, 8);
+    }
+
+    #[test]
+    fn a_resync_ends_with_the_next_snapshot() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::DeribitDeriv);
+        let mut mapper = DeribitMapper::new(20, shm);
+        mapper.register_instrument("X", 1, 0, &[]);
+        let frame = |kind, id: u64, prev: u64| {
+            json!({"method": "subscription", "params": {"channel": "book.X.100ms", "data": {
+                "type": kind, "timestamp": 1, "instrument_name": "X", "change_id": id,
+                "prev_change_id": prev, "bids": [["new", 1.0, 7.0]], "asks": []
+            }}})
+            .to_string()
+        };
+        assert!(matches!(
+            mapper.on_ws_text(&frame("snapshot", 10, 0)),
+            DeribitAction::None
+        ));
+        assert!(matches!(
+            mapper.on_ws_text(&frame("change", 13, 12)),
+            DeribitAction::ResyncBook(_)
+        ));
+        assert!(matches!(
+            mapper.on_ws_text(&frame("snapshot", 20, 0)),
+            DeribitAction::None
+        ));
+        use SourceStatus::{Online, ResyncBegin, ResyncEnd};
+        assert_eq!(
+            marks(&mapper.pub_shm.take_mem_slots()),
+            [ResyncBegin, ResyncEnd, Online]
+        );
     }
 }

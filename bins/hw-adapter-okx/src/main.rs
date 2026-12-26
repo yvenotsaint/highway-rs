@@ -10,6 +10,7 @@
 //! - `funding-rate` uses frame `ts` (not future `nextFundingTime`)
 //! - `opt-summary` emits full Options Greeks & IV (`DELTA`, `GAMMA`, `VEGA`, `THETA`, `MARK_IV`, `BID_IV`, `ASK_IV`)
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -22,15 +23,16 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hashbrown::HashMap;
 use hw_crypto::{
-    build_rest_client, decimals_from_step, init_stderr_logger, normalize_trade_id,
-    parse_fixed_decimal, run_managed_ws, sanitize_symbol, BookLevelRaw, CryptoShmPublisher,
-    LocalOrderBook, ManagedWsConfig, Network, PingStrategy, WsEvent,
+    build_rest_client, get_json, init_stderr_logger, listed, normalize_trade_id,
+    parse_fixed_decimal, parse_names, run_managed_ws, sanitize_symbol, BookLevelRaw,
+    CryptoShmPublisher, Listed, Listing, LocalOrderBook, ManagedWsConfig, Network, PingStrategy,
+    WsEvent,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::keys::{
-    KEY_ASK_IV, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA, KEY_INDEX_PRICE, KEY_LOTSIZE,
-    KEY_MARK_IV, KEY_MARK_PRICE, KEY_MINSTEP, KEY_NEXT_FUNDING_TS, KEY_OPENPOSITION,
-    KEY_OPTIONTYPE, KEY_STRIKE, KEY_THETA, KEY_UNDERLYING_PX, KEY_VEGA,
+    KEY_ASK_IV, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA, KEY_INDEX_PRICE, KEY_MARK_IV,
+    KEY_MARK_PRICE, KEY_NEXT_FUNDING_TS, KEY_OPENPOSITION, KEY_OPTIONTYPE, KEY_STRIKE, KEY_THETA,
+    KEY_UNDERLYING_PX, KEY_VEGA,
 };
 use hw_types::{InstrumentClass, KeyId, SourceId, SourceStatus};
 use log::{info, warn};
@@ -38,6 +40,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 const RATE_SCALE: u8 = 8;
+
+const OKX_REST: &str = "https://www.okx.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InstType {
@@ -101,7 +105,10 @@ enum Ended {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "hw-adapter-okx", about = "Isolated OKX v5 Highway market-data adapter")]
+#[command(
+    name = "hw-adapter-okx",
+    about = "Isolated OKX v5 Highway market-data adapter"
+)]
 struct Cli {
     #[arg(long, default_value = "/dev/shm/hw-in-okx.ring")]
     shm_path: PathBuf,
@@ -182,6 +189,7 @@ impl OkxMapper {
         for st in self.by_sym.values_mut() {
             st.book.reset();
         }
+        self.pub_shm.forget_resyncs();
     }
 
     /// Process one WS text frame. Returns `Some(inst_id)` if a CRC32 or sequence mismatch
@@ -190,22 +198,21 @@ impl OkxMapper {
         if raw == "pong" {
             return None;
         }
-        let Ok(v) = serde_json::from_str::<Value>(raw) else {
-            return None;
-        };
-        if let Some(ev) = v.get("event").and_then(Value::as_str) {
+        let v: Value = serde_json::from_str(raw).ok()?;
+        let text = |path| v.pointer(path).and_then(Value::as_str);
+        if let Some(ev) = text("/event") {
             if ev == "error" {
                 warn!(
                     "[okx] ws error code={} msg={}",
-                    v.get("code").and_then(Value::as_str).unwrap_or(""),
-                    v.get("msg").and_then(Value::as_str).unwrap_or("")
+                    text("/code").unwrap_or(""),
+                    text("/msg").unwrap_or("")
                 );
             }
             return None;
         }
-        let channel = v.pointer("/arg/channel").and_then(Value::as_str)?;
-        let arg_inst = v.pointer("/arg/instId").and_then(Value::as_str).unwrap_or("");
-        let action = v.get("action").and_then(Value::as_str).unwrap_or("");
+        let channel = text("/arg/channel")?;
+        let arg_inst = text("/arg/instId").unwrap_or("");
+        let action = text("/action").unwrap_or("");
         let data = v.get("data").and_then(Value::as_array)?;
 
         match channel {
@@ -244,12 +251,7 @@ impl OkxMapper {
         let key = inst_id.to_ascii_uppercase();
         let st = self.by_sym.get_mut(&key)?;
         for item in data {
-            let ts_ns = item
-                .get("ts")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0)
-                * 1_000_000;
+            let ts_ns = millis_to_nanos(item.get("ts"));
             let seq_id = item.get("seqId").and_then(Value::as_u64).unwrap_or(0);
             let prev_seq_id = item.get("prevSeqId").and_then(Value::as_i64);
             // OKX demo/simulated trading sends `checksum: 0` when CRC32 is omitted.
@@ -261,17 +263,9 @@ impl OkxMapper {
             let bids = parse_okx_levels(item.get("bids"));
             let asks = parse_okx_levels(item.get("asks"));
 
-            if action == "snapshot" || action.is_empty() {
-                let ops = st.book.apply_snapshot(seq_id, &bids, &asks);
-                if let Some(cs) = checksum {
-                    if !st.book.verify_okx_bitget_crc32(cs) {
-                        warn!("[okx] {key} snapshot CRC32 mismatch (expected={cs}) -> resync");
-                        st.book.reset();
-                        self.pub_shm.emit_status(SourceStatus::ResyncBegin);
-                        return Some(key);
-                    }
-                }
-                self.pub_shm.emit_book_ops(st.local_id, ts_ns, seq_id as u32, &ops);
+            let snapshot = action == "snapshot" || action.is_empty();
+            let ops = if snapshot {
+                st.book.apply_snapshot(seq_id, &bids, &asks)
             } else if action == "update" && st.book.synced {
                 // Heartbeat / no-change frame: prevSeqId == seqId.
                 if prev_seq_id == Some(seq_id as i64) {
@@ -280,26 +274,30 @@ impl OkxMapper {
                 if let Some(prev) = prev_seq_id {
                     if prev >= 0 && (prev as u64) != st.book.last_seq {
                         warn!(
-                            "[okx] {key} seq gap (last={}, prevSeqId={}, seqId={}) -> resync",
-                            st.book.last_seq, prev, seq_id
+                            "[okx] {key} seq gap (last={}, prevSeqId={prev}, seqId={seq_id}) -> resync",
+                            st.book.last_seq
                         );
                         st.book.reset();
-                        self.pub_shm.emit_status(SourceStatus::ResyncBegin);
+                        self.pub_shm.begin_resync(st.local_id);
                         return Some(key);
                     }
                 }
-                let ops = st.book.apply_deltas(seq_id, &bids, &asks);
-                if let Some(cs) = checksum {
-                    if !st.book.verify_okx_bitget_crc32(cs) {
-                        warn!("[okx] {key} delta CRC32 mismatch (expected={cs}) -> resync");
-                        st.book.reset();
-                        self.pub_shm.emit_status(SourceStatus::ResyncBegin);
-                        return Some(key);
-                    }
-                }
-                if !ops.is_empty() {
-                    self.pub_shm.emit_book_ops(st.local_id, ts_ns, seq_id as u32, &ops);
-                }
+                st.book.apply_deltas(seq_id, &bids, &asks)
+            } else {
+                continue;
+            };
+            if checksum.is_some_and(|cs| !st.book.verify_okx_bitget_crc32(cs)) {
+                warn!("[okx] {key} {action} CRC32 mismatch (expected={checksum:?}) -> resync");
+                st.book.reset();
+                self.pub_shm.begin_resync(st.local_id);
+                return Some(key);
+            }
+            if snapshot || !ops.is_empty() {
+                self.pub_shm
+                    .emit_book_ops(st.local_id, ts_ns, seq_id as u32, &ops);
+            }
+            if snapshot {
+                self.pub_shm.book_loaded(st.local_id);
             }
         }
         None
@@ -343,7 +341,8 @@ impl OkxMapper {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0)
                 * 1_000_000;
-            self.pub_shm.emit_trade(st.local_id, ts_ns, px, qty, tid, side);
+            self.pub_shm
+                .emit_trade(st.local_id, ts_ns, px, qty, tid, side);
         }
     }
 
@@ -367,7 +366,8 @@ impl OkxMapper {
                 .and_then(Value::as_str)
                 .and_then(|s| parse_fixed_decimal(s, px_dec))
             {
-                self.pub_shm.emit_kv_diffed(local_id, ts_ns, &[(KEY_MARK_PRICE, mp)]);
+                self.pub_shm
+                    .emit_kv_diffed(local_id, ts_ns, &[(KEY_MARK_PRICE, mp)]);
             }
         }
     }
@@ -522,58 +522,76 @@ fn parse_okx_levels(val: Option<&Value>) -> Vec<BookLevelRaw> {
         .collect()
 }
 
-async fn fetch_secdef(
+/// The instruments of `inst_type`, for options only those of the families in `symbols`.
+async fn listing(
     client: &reqwest::Client,
+    rest_base: &str,
     net: Network,
     inst_type: InstType,
     symbols: &[String],
-    mapper: &mut OkxMapper,
-) {
-    let url = format!(
-        "https://www.okx.com/api/v5/public/instruments?instType={}",
-        inst_type.api_name()
-    );
-    let mut req = client.get(&url);
-    if net.is_sandbox() {
-        req = req.header("x-simulated-trading", "1");
-    }
-    let mut meta: HashMap<String, Value, RandomState> = HashMap::with_hasher(RandomState::new());
-    if let Ok(resp) = req.send().await {
-        if let Ok(json) = resp.json::<Value>().await {
-            if let Some(arr) = json.get("data").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(id) = item.get("instId").and_then(Value::as_str) {
-                        meta.insert(id.to_ascii_uppercase(), item.clone());
-                    }
-                }
-            }
+) -> Result<Listing> {
+    // The exchange lists options only one family at a time.
+    let families = match inst_type {
+        InstType::Option => families(symbols).into_iter().map(Some).collect(),
+        InstType::Spot | InstType::Swap | InstType::Futures => vec![None],
+    };
+    let mut listing = Listing::new();
+    for family in families {
+        let mut request = client
+            .get(format!("{rest_base}/api/v5/public/instruments"))
+            .query(&[("instType", inst_type.api_name())]);
+        if let Some(family) = family {
+            request = request.query(&[("instFamily", family)]);
         }
-    }
-    for sym in symbols {
-        let mut refs: Vec<(KeyId, i64)> = Vec::new();
-        let (px_dec, qty_dec) = if let Some(item) = meta.get(sym) {
-            let tick = item.get("tickSz").and_then(Value::as_str).unwrap_or("0.1");
-            let lot = item.get("lotSz").and_then(Value::as_str).unwrap_or("0.01");
-            let pd = decimals_from_step(tick);
-            let qd = decimals_from_step(lot);
-            if let Some(ms) = parse_fixed_decimal(tick, pd) {
-                refs.push((KEY_MINSTEP, ms));
-            }
-            if let Some(ls) = parse_fixed_decimal(lot, qd) {
-                refs.push((KEY_LOTSIZE, ls));
-            }
-            if let Some(ot) = item.get("optType").and_then(Value::as_str) {
-                refs.push((KEY_OPTIONTYPE, if ot == "C" { 1 } else { 2 }));
-            }
-            if let Some(stk) = item.get("stk").and_then(Value::as_str).and_then(|s| parse_fixed_decimal(s, pd)) {
-                refs.push((KEY_STRIKE, stk));
-            }
-            (pd, qd)
-        } else {
-            (2, 4)
+        if net.is_sandbox() {
+            request = request.header("x-simulated-trading", "1");
+        }
+        let Some(answer) = get_json(request).await? else {
+            continue;
         };
-        mapper.register_symbol(sym, px_dec, qty_dec, &refs);
+        if answer.get("code").and_then(Value::as_str) != Some("0") {
+            bail!("{}", answer.get("msg").unwrap_or(&Value::Null));
+        }
+        let rows = answer.get("data").and_then(Value::as_array);
+        listing.extend(
+            rows.context("no data in the answer")?
+                .iter()
+                .filter_map(listed_row),
+        );
     }
+    Ok(listing)
+}
+
+fn listed_row(row: &Value) -> Option<(String, Listed)> {
+    let text = |field| row.get(field).and_then(Value::as_str);
+    let mut listed = Listed::new(text("tickSz")?, text("lotSz")?)?;
+    // Both are empty unless it is an option.
+    match text("optType") {
+        Some("C") => listed.refs.push((KEY_OPTIONTYPE, 1)),
+        Some("P") => listed.refs.push((KEY_OPTIONTYPE, 2)),
+        _ => {}
+    }
+    if let Some(strike) = text("stk").and_then(|s| parse_fixed_decimal(s, listed.px_decimals)) {
+        listed.refs.push((KEY_STRIKE, strike));
+    }
+    Some((text("instId")?.to_ascii_uppercase(), listed))
+}
+
+/// The exchange sends its times as text. Zero if there is none.
+fn millis_to_nanos(time: Option<&Value>) -> u64 {
+    let millis = time.and_then(Value::as_str).and_then(|s| s.parse().ok());
+    millis.unwrap_or(0_u64).saturating_mul(1_000_000)
+}
+
+/// `BTC-USD` of `BTC-USD-261225-50000-C`.
+fn families(symbols: &[String]) -> BTreeSet<String> {
+    symbols
+        .iter()
+        .filter_map(|symbol| {
+            let mut parts = symbol.split('-');
+            Some(format!("{}-{}", parts.next()?, parts.next()?))
+        })
+        .collect()
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -588,7 +606,6 @@ async fn main() -> Result<()> {
 
 fn subscription_args(inst_type: InstType, symbols: &[String]) -> Vec<Value> {
     let mut args = Vec::new();
-    let mut families = std::collections::BTreeSet::new();
     for sym in symbols {
         args.push(json!({"channel": "books", "instId": sym}));
         args.push(json!({"channel": "trades", "instId": sym}));
@@ -599,13 +616,8 @@ fn subscription_args(inst_type: InstType, symbols: &[String]) -> Vec<Value> {
         if inst_type == InstType::Swap {
             args.push(json!({"channel": "funding-rate", "instId": sym}));
         }
-        let parts: Vec<&str> = sym.split('-').collect();
-        if parts.len() >= 2 {
-            let fam = format!("{}-{}", parts[0], parts[1]);
-            families.insert(fam);
-        }
     }
-    for fam in &families {
+    for fam in &families(symbols) {
         args.push(json!({"channel": "index-tickers", "instId": fam}));
         if inst_type == InstType::Option {
             args.push(json!({"channel": "opt-summary", "instFamily": fam}));
@@ -614,26 +626,24 @@ fn subscription_args(inst_type: InstType, symbols: &[String]) -> Vec<Value> {
     args
 }
 
-async fn run(cli: &Cli) -> Result<Ended> {
-    let inst_type = InstType::parse(&cli.inst_type)?;
-    let net = Network::parse(&cli.network);
-    let symbols: Vec<String> = cli
-        .symbols
-        .split(',')
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if symbols.is_empty() {
-        bail!("--symbols must contain at least one instId");
-    }
-
+fn open_mapper(cli: &Cli, inst_type: InstType) -> Result<OkxMapper> {
     let ring = ShmSpscProducer::open(&cli.shm_path)
         .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
     let pub_shm = CryptoShmPublisher::from_shm(ring, inst_type.source_id());
-    let mut mapper = OkxMapper::new(inst_type, cli.book_depth, pub_shm);
+    Ok(OkxMapper::new(inst_type, cli.book_depth, pub_shm))
+}
+
+async fn run(cli: &Cli) -> Result<Ended> {
+    let inst_type = InstType::parse(&cli.inst_type)?;
+    let net = Network::parse(&cli.network);
+    let requested = parse_names(&cli.symbols);
+    if requested.is_empty() {
+        bail!("--symbols must contain at least one instId");
+    }
 
     if let Some(replay_path) = &cli.replay {
-        for s in &symbols {
+        let mut mapper = open_mapper(cli, inst_type)?;
+        for s in &requested {
             mapper.register_symbol(s, 1, 4, &[]);
         }
         let file = File::open(replay_path)?;
@@ -647,7 +657,21 @@ async fn run(cli: &Cli) -> Result<Ended> {
     }
 
     let client = build_rest_client(10)?;
-    fetch_secdef(&client, net, inst_type, &symbols, &mut mapper).await;
+    let found = tokio::select! {
+        // CANCEL-SAFE: nothing has been sent to `hw-core` yet.
+        _ = tokio::signal::ctrl_c() => return Ok(Ended::Finished),
+        found = listed("okx", &requested, || listing(&client, OKX_REST, net, inst_type, &requested)) => found,
+    };
+    if found.is_empty() {
+        bail!("the exchange lists none of --symbols {}", cli.symbols);
+    }
+    // Only now, because an open ring needs heartbeats.
+    let mut mapper = open_mapper(cli, inst_type)?;
+    let mut symbols = Vec::with_capacity(found.len());
+    for (name, entry) in found {
+        mapper.register_symbol(&name, entry.px_decimals, entry.qty_decimals, &entry.refs);
+        symbols.push(name);
+    }
     info!(
         "[okx] inst_type={:?} network={:?} registered {} symbols",
         inst_type,
@@ -720,6 +744,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
 mod tests {
     use super::*;
     use hw_crypto::okx_bitget_book_checksum;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn okx_crc32_book_resync_funding_ts_and_opt_greeks() {
@@ -750,10 +777,110 @@ mod tests {
         let fund_slot = slots
             .iter()
             .find(|s| {
-                s.as_kv_update()
-                    .is_some_and(|kv| (0..kv.count as usize).any(|i| kv.key_ids[i] == KEY_FUNDING_RATE))
+                s.as_kv_update().is_some_and(|kv| {
+                    (0..kv.count as usize).any(|i| kv.key_ids[i] == KEY_FUNDING_RATE)
+                })
             })
             .unwrap();
         assert_eq!(fund_slot.hdr.ts_venue, 1_700_000_002_000_000_000);
+    }
+
+    fn marks(slots: &[hw_types::BusSlot]) -> Vec<SourceStatus> {
+        let status =
+            |slot: &hw_types::BusSlot| slot.as_status().map(|s| SourceStatus::from_u8(s.status));
+        slots.iter().filter_map(status).collect()
+    }
+
+    /// An exchange that gives `answers`, one per request, and the first lines it was sent.
+    async fn exchange(answers: Vec<(u16, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            for (status, body) in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                let line = request.lines().next().unwrap().to_owned();
+                log.lock().unwrap().push(line);
+                let length = body.len();
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (base, asked)
+    }
+
+    #[tokio::test]
+    async fn options_are_listed_by_family() {
+        let option = r#"{"code":"0","data":[{"instId":"BTC-USD-261225-50000-C","tickSz":"0.0001","lotSz":"1","optType":"C","stk":"50000"}]}"#;
+        let refused = r#"{"code":"51000","msg":"Parameter instFamily error"}"#;
+        let (base, asked) = exchange(vec![(200, option), (400, refused)]).await;
+        let client = build_rest_client(5).unwrap();
+        let wanted = parse_names("BTC-USD-261225-50000-C,XYZ-USD-261225-1-P,BTC-USD-261225-1-P");
+        let listing = listing(&client, &base, Network::Mainnet, InstType::Option, &wanted)
+            .await
+            .unwrap();
+        assert_eq!(listing.len(), 1);
+        let option = &listing["BTC-USD-261225-50000-C"];
+        assert_eq!((option.px_decimals, option.qty_decimals), (4, 0));
+        assert!(option.refs.contains(&(KEY_OPTIONTYPE, 1)));
+        assert!(option.refs.contains(&(KEY_STRIKE, 500_000_000)));
+        let path = "GET /api/v5/public/instruments?instType=OPTION&instFamily";
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                format!("{path}=BTC-USD HTTP/1.1"),
+                format!("{path}=XYZ-USD HTTP/1.1")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_is_no_list() {
+        let busy = r#"{"code":"50011","msg":"Too Many Requests","data":[]}"#;
+        let (base, _) = exchange(vec![(200, busy)]).await;
+        let client = build_rest_client(5).unwrap();
+        let answer = listing(&client, &base, Network::Mainnet, InstType::Swap, &[]).await;
+        assert!(answer.unwrap_err().to_string().contains("Too Many"));
+    }
+
+    #[test]
+    fn a_swap_is_no_put_option() {
+        let row = json!({"instId": "BTC-USDT-SWAP", "tickSz": "0.1", "lotSz": "0.01", "optType": "", "stk": ""});
+        let (name, swap) = listed_row(&row).unwrap();
+        assert_eq!(name, "BTC-USDT-SWAP");
+        assert_eq!(Some(swap), Listed::new("0.1", "0.01"));
+    }
+
+    #[test]
+    fn a_resync_ends_with_the_next_snapshot() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::OkxDeriv);
+        let mut mapper = OkxMapper::new(InstType::Swap, 20, shm);
+        mapper.register_symbol("X", 1, 0, &[]);
+        let frame = |action, seq: i64, prev: i64| {
+            json!({"arg": {"channel": "books", "instId": "X"}, "action": action, "data": [
+                {"bids": [["1.0", "7", "0", "1"]], "asks": [], "ts": "1", "seqId": seq, "prevSeqId": prev}
+            ]})
+            .to_string()
+        };
+        assert_eq!(mapper.on_ws_text(&frame("snapshot", 10, -1)), None);
+        assert_eq!(
+            mapper.on_ws_text(&frame("update", 13, 12)).as_deref(),
+            Some("X")
+        );
+        assert_eq!(mapper.on_ws_text(&frame("update", 14, 13)), None);
+        assert_eq!(mapper.on_ws_text(&frame("snapshot", 20, -1)), None);
+        use SourceStatus::{Online, ResyncBegin, ResyncEnd};
+        assert_eq!(
+            marks(&mapper.pub_shm.take_mem_slots()),
+            [ResyncBegin, ResyncEnd, Online]
+        );
     }
 }
