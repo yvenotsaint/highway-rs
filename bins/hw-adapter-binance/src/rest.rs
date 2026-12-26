@@ -6,7 +6,12 @@ use std::time::Duration;
 use ahash::RandomState;
 use anyhow::{Context, Result};
 use hashbrown::HashMap;
-use hw_crypto::{build_rest_client, decimals_from_step, parse_fixed_decimal, BookLevelRaw};
+use hw_crypto::fields::expiry;
+use hw_crypto::{
+    build_rest_client, decimals_from_step, parse_fixed_decimal, BookLevelRaw, Statuses,
+    TradingStatus, Watched,
+};
+use hw_types::KeyId;
 use log::warn;
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -65,6 +70,8 @@ pub(crate) struct Steps {
     lot: Option<String>,
     /// It ends on a date, unlike a perpetual.
     is_dated: bool,
+    expiry: Option<(KeyId, i64)>,
+    status: TradingStatus,
 }
 
 impl Rest {
@@ -105,6 +112,12 @@ impl Rest {
                 }
             })
             .collect()
+    }
+
+    /// The status of `symbols` and of others in the same list.
+    pub(crate) async fn statuses(&self, symbols: &[String]) -> Result<Statuses> {
+        let listing = self.listing(symbols).await?.into_iter();
+        Ok(listing.map(|(name, steps)| (name, steps.status)).collect())
     }
 
     async fn listing(&self, symbols: &[String]) -> Result<Listing> {
@@ -177,10 +190,19 @@ impl Steps {
         })
     }
 
-    pub(crate) fn register(&self, sym: &str, mapper: &mut BinanceMapper) {
+    pub(crate) fn register(&self, sym: &str, mapper: &mut BinanceMapper) -> Watched {
         let (px_decimals, tick) = scaled_step(self.tick.as_deref(), 2);
         let (qty_decimals, lot) = scaled_step(self.lot.as_deref(), 3);
-        mapper.register_symbol(sym, px_decimals, qty_decimals, tick, lot, self.is_dated);
+        let local_id =
+            mapper.register_symbol(sym, px_decimals, qty_decimals, tick, lot, self.is_dated);
+        let mut values = vec![self.status.pair()];
+        values.extend(self.expiry);
+        mapper.pub_shm.emit_listed(local_id, &values);
+        Watched {
+            name: sym.to_owned(),
+            local_id,
+            status: self.status,
+        }
     }
 }
 
@@ -212,20 +234,45 @@ fn listed_steps(info: &Value) -> Listing {
         .flatten()
         .filter_map(|item| {
             let symbol = item.get("symbol")?.as_str()?.to_ascii_uppercase();
+            let is_dated = is_dated(item);
+            // Futures in dollars and spot say `status`, futures in coins `contractStatus`.
+            let status = item.get("status").or_else(|| item.get("contractStatus"));
+            let status = status.and_then(Value::as_str).unwrap_or_default();
             let steps = Steps {
                 tick: filter_value(item, "PRICE_FILTER", "tickSize"),
                 lot: filter_value(item, "LOT_SIZE", "stepSize"),
-                is_dated: is_dated(item),
+                is_dated,
+                // A perpetual has a date far in the future, or that of its delisting.
+                expiry: is_dated.then(|| expiry(item, "deliveryDate")).flatten(),
+                status: trading_status(status),
             };
             Some((symbol, steps))
         })
         .collect()
 }
 
-/// Spot has no contract type. Others are `PERPETUAL`, `TRADIFI_PERPETUAL`, `NEXT_QUARTER`.
+pub(crate) fn trading_status(name: &str) -> TradingStatus {
+    match name {
+        "TRADING" => TradingStatus::Trading,
+        "PENDING_TRADING" => TradingStatus::PreOpen,
+        "HALT"
+        | "BREAK"
+        | "END_OF_DAY"
+        | "CANCEL_ONLY"
+        | "TRADING_HALT"
+        | "TRADING_CANCEL_ONLY" => TradingStatus::Halted,
+        "PRE_DELIVERING" | "DELIVERING" | "DELIVERED" | "PRE_SETTLE" | "SETTLING" | "CLOSE" => {
+            TradingStatus::Closed
+        }
+        _ => TradingStatus::Unknown,
+    }
+}
+
+/// Spot has no contract type. Others are `PERPETUAL`, `TRADIFI_PERPETUAL`, `NEXT_QUARTER`, and
+/// `PERPETUAL_DELIVERING` for a perpetual that is delisted.
 fn is_dated(item: &Value) -> bool {
     let kind = item.get("contractType").and_then(Value::as_str);
-    kind.is_some_and(|kind| !kind.is_empty() && !kind.ends_with("PERPETUAL"))
+    kind.is_some_and(|kind| !kind.is_empty() && !kind.contains("PERPETUAL"))
 }
 
 fn filter_value(item: &Value, filter_type: &str, name: &str) -> Option<String> {
@@ -262,6 +309,25 @@ pub(crate) mod tests {
         let steps = &listed["NOFILTERS"];
         assert_eq!(scaled_step(steps.tick.as_deref(), 2), (2, None));
         assert!(listed_steps(&json!([])).is_empty());
+    }
+
+    #[test]
+    fn dated_futures_expire_and_all_have_a_status() {
+        use hw_types::keys::KEY_LASTTRADEDATE;
+        let info = json!({"symbols": [
+            {"symbol": "A", "contractType": "NEXT_QUARTER", "deliveryDate": 1_806_048_000_000_u64, "contractStatus": "TRADING"},
+            {"symbol": "B", "contractType": "PERPETUAL_DELIVERING", "deliveryDate": 1_806_048_000_000_u64, "status": "SETTLING"},
+            {"symbol": "C", "status": "BREAK"}, {"symbol": "D", "status": "PENDING_TRADING"}, {"symbol": "E"}
+        ]});
+        let listed = listed_steps(&info);
+        let read = |name| (listed[name].expiry, listed[name].status);
+        let date = Some((KEY_LASTTRADEDATE, 20_270_326));
+        assert_eq!(read("A"), (date, TradingStatus::Trading));
+        assert_eq!(read("B"), (None, TradingStatus::Closed));
+        assert!(listed["A"].is_dated && !listed["B"].is_dated);
+        assert_eq!(read("C"), (None, TradingStatus::Halted));
+        assert_eq!(read("D"), (None, TradingStatus::PreOpen));
+        assert_eq!(read("E"), (None, TradingStatus::Unknown));
     }
 
     /// An exchange that gives `answers`, one per request, and the first lines it was sent.

@@ -5,21 +5,25 @@
 use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_crypto::fields::{
-    aggressor, checksum, decimal, levels, low_word, text, time_ns, time_value,
+    aggressor, checksum, decimal, levels, low_word, statistic, text, time_ns, time_value,
 };
-use hw_crypto::{normalize_trade_id, sanitize_symbol, CryptoShmPublisher, Listed, LocalOrderBook};
+use hw_crypto::{
+    normalize_trade_id, now_ns, sanitize_symbol, CryptoShmPublisher, Listed, LocalOrderBook,
+};
 use hw_types::keys::{
-    KEY_ASK_IV, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA, KEY_INDEX_PRICE, KEY_MARK_IV,
-    KEY_MARK_PRICE, KEY_NEXT_FUNDING_TS, KEY_OPENPOSITION, KEY_THETA, KEY_UNDERLYING_PX, KEY_VEGA,
+    KEY_ASK_IV, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA, KEY_HIGH24H, KEY_INDEX_PRICE,
+    KEY_LOW24H, KEY_MARK_IV, KEY_MARK_PRICE, KEY_NEXT_FUNDING_TS, KEY_OPEN24H, KEY_OPENPOSITION,
+    KEY_THETA, KEY_UNDERLYING_PX, KEY_VAL24H, KEY_VEGA, KEY_VOL24H,
 };
 use hw_types::KeyId;
 use log::warn;
 use serde_json::Value;
 
-use crate::listing::index_of;
+use crate::listing::{index_of, trading_status};
 use crate::product::InstType;
 
 const RATE_SCALE: u8 = 8;
+const AMOUNT_SCALE: u8 = 2;
 
 struct Instrument {
     local_id: u32,
@@ -100,6 +104,8 @@ impl OkxMapper {
             let _handled = match channel {
                 "trades" => self.handle_trade(item),
                 "index-tickers" => self.handle_index_price(item),
+                "tickers" => self.handle_statistics(item),
+                "instruments" => self.handle_state(item),
                 _ => self.handle_values(channel, item),
             };
         }
@@ -181,6 +187,39 @@ impl OkxMapper {
         Some(())
     }
 
+    /// The statistics of the last 24 hours. The prices of this message come from other channels.
+    fn handle_statistics(&mut self, item: &Value) -> Option<()> {
+        let Instrument { local_id, book } = self.instrument(item)?;
+        let (local_id, px, qty) = (*local_id, book.px_decimals, book.qty_decimals);
+        let fields = [
+            ("open24h", KEY_OPEN24H, px),
+            ("high24h", KEY_HIGH24H, px),
+            ("low24h", KEY_LOW24H, px),
+            // In contracts, as the sizes of trades, or for spot in the coin.
+            ("vol24h", KEY_VOL24H, qty),
+        ];
+        // For contracts it is in the coin too.
+        let is_spot = self.inst_type == InstType::Spot;
+        let amount = is_spot.then_some(("volCcy24h", KEY_VAL24H, AMOUNT_SCALE));
+        let pairs: Vec<(KeyId, i64)> = fields
+            .into_iter()
+            .chain(amount)
+            .filter_map(|(name, key, scale)| Some((key, statistic(item, name, scale)?)))
+            .collect();
+        self.pub_shm
+            .emit_kv_diffed(local_id, time_ns(item, "ts"), &pairs);
+        Some(())
+    }
+
+    /// The exchange sends an instrument again when something about it has changed.
+    fn handle_state(&mut self, item: &Value) -> Option<()> {
+        let local_id = self.instrument(item)?.local_id;
+        let status = trading_status(text(item, "state")?);
+        self.pub_shm
+            .emit_kv_diffed(local_id, now_ns(), &[status.pair()]);
+        Some(())
+    }
+
     fn handle_values(&mut self, channel: &str, item: &Value) -> Option<()> {
         let Instrument { local_id, book } = self.instrument(item)?;
         let local_id = *local_id;
@@ -239,6 +278,7 @@ mod tests {
                 qty_decimals,
                 refs,
                 is_dated: false,
+                status: hw_crypto::TradingStatus::Unknown,
             },
         )
     }
@@ -295,6 +335,36 @@ mod tests {
         let mut sent: Vec<u32> = slots.iter().map(|slot| slot.hdr.inst).collect();
         sent.sort_unstable();
         assert_eq!(sent, on_it);
+    }
+
+    /// Shortened messages of the exchange.
+    #[test]
+    fn statistics_and_changes_of_the_state() {
+        let ticker = r#"{"arg":{"channel":"tickers","instId":"X"},"data":[{"instId":"X","last":"7","open24h":"49","high24h":"50.5","low24h":"48","volCcy24h":"123.456","vol24h":"2.5","ts":"1"}]}"#;
+        let state = r#"{"arg":{"channel":"instruments","instType":"SPOT"},"data":[{"instId":"OTHER","state":"suspend"},{"instId":"X","state":"suspend"}]}"#;
+        let expected = [
+            (KEY_OPEN24H, 490),
+            (KEY_HIGH24H, 505),
+            (KEY_LOW24H, 480),
+            (KEY_VOL24H, 25),
+            (KEY_VAL24H, 12_346),
+        ];
+        for (inst_type, count) in [(InstType::Spot, 5), (InstType::Swap, 4)] {
+            let shm = CryptoShmPublisher::in_memory(inst_type.source_id());
+            let mut mapper = OkxMapper::new(inst_type, 20, shm);
+            register(&mut mapper, "X", 1, 1);
+            let mut sent = |raw: &str| {
+                mapper.pub_shm.take_mem_slots();
+                assert_eq!(mapper.on_ws_text(raw), None);
+                let slots = mapper.pub_shm.take_mem_slots();
+                assert_eq!(slots.len(), 1);
+                let kv = slots[0].as_kv_update().unwrap();
+                let pairs = kv.key_ids.into_iter().zip(kv.values);
+                pairs.take(usize::from(kv.count)).collect::<Vec<_>>()
+            };
+            assert_eq!(sent(ticker), expected[..count]);
+            assert_eq!(sent(state), [(hw_types::keys::KEY_TRADINGSTATUS, 2)]);
+        }
     }
 
     #[test]

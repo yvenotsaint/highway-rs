@@ -49,13 +49,14 @@ mod mapper;
 mod product;
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    build_rest_client, init_stderr_logger, listed, parse_names, replay, run_feed, unless_stopped,
-    CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy,
+    build_rest_client, init_stderr_logger, listed, parse_names, replay, run_feed, statuses,
+    unless_stopped, watch_statuses, CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig,
+    Network, PingStrategy, TradingStatus, Watched, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 
@@ -73,6 +74,7 @@ const REPLAYED: Listed = Listed {
     qty_decimals: 4,
     refs: Vec::new(),
     is_dated: false,
+    status: TradingStatus::Unknown,
 };
 
 #[derive(Parser, Debug)]
@@ -122,18 +124,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
         bail!("--symbols must contain at least one instId");
     }
     if let Some(path) = &cli.replay {
-        let mut mapper = open_mapper(cli, inst_type)?;
-        for name in &requested {
-            mapper.register(name, &REPLAYED);
-        }
-        replay(
-            &mut OkxFeed {
-                mapper,
-                args: Vec::new(),
-            },
-            path,
-        )?;
-        return Ok(Ended::Finished);
+        return replay_file(cli, inst_type, &requested, path);
     }
 
     let client = build_rest_client(10)?;
@@ -146,9 +137,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
     }
     // Only now, because an open ring needs heartbeats.
     let mut mapper = open_mapper(cli, inst_type)?;
-    for (name, entry) in &found {
-        mapper.register(name, entry);
-    }
+    let register =
+        |(name, entry): &(String, Listed)| entry.watched(name, mapper.register(name, entry));
+    let watched: Vec<Watched> = found.iter().map(register).collect();
     let names: Vec<String> = found.into_iter().map(|(name, _)| name).collect();
     info!(
         "[okx] inst_type={inst_type:?} network={net:?} registered {} symbols",
@@ -159,7 +150,25 @@ async fn run(cli: &Cli) -> Result<Ended> {
     let ping = PingStrategy::TextFrame("ping".into());
     let ws = ManagedWsConfig::new(format!("okx-{inst_type:?}"), ws_url(net), ping);
     let args = subscription_args(inst_type, &names);
-    Ok(run_feed(&mut OkxFeed { mapper, args }, ws).await)
+    let ask_again = move || {
+        let (client, names) = (client.clone(), names.clone());
+        async move {
+            let listing = listing::fetch(&client, OKX_REST, net, inst_type, &names).await?;
+            Ok(statuses(listing))
+        }
+    };
+    let statuses = watch_statuses("okx", STATUS_INTERVAL, watched, ask_again);
+    Ok(run_feed(&mut OkxFeed { mapper, args }, ws, statuses).await)
+}
+
+fn replay_file(cli: &Cli, inst_type: InstType, names: &[String], path: &Path) -> Result<Ended> {
+    let mut mapper = open_mapper(cli, inst_type)?;
+    for name in names {
+        mapper.register(name, &REPLAYED);
+    }
+    let args = Vec::new();
+    replay(&mut OkxFeed { mapper, args }, path)?;
+    Ok(Ended::Finished)
 }
 
 fn open_mapper(cli: &Cli, inst_type: InstType) -> Result<OkxMapper> {
@@ -174,6 +183,7 @@ fn subscription_args(inst_type: InstType, symbols: &[String]) -> Vec<Value> {
     for sym in symbols {
         args.push(json!({"channel": "books", "instId": sym}));
         args.push(json!({"channel": "trades", "instId": sym}));
+        args.push(json!({"channel": "tickers", "instId": sym}));
         if inst_type != InstType::Spot {
             args.push(json!({"channel": "mark-price", "instId": sym}));
             args.push(json!({"channel": "open-interest", "instId": sym}));
@@ -192,6 +202,8 @@ fn subscription_args(inst_type: InstType, symbols: &[String]) -> Vec<Value> {
             args.push(json!({"channel": "opt-summary", "instFamily": family}));
         }
     }
+    // Changes of the state. The exchange sends them for the whole market.
+    args.push(json!({"channel": "instruments", "instType": inst_type.api_name()}));
     args
 }
 
@@ -236,8 +248,8 @@ mod tests {
     fn asks_for_every_channel_and_for_a_book_with_a_gap() {
         let symbols = parse_names("BTC-USDT-SWAP,ETH-USDT-SWAP");
         let mut feed = feed(InstType::Swap, &symbols);
-        // Five channels each and two indices.
-        assert_eq!(feed.args.len(), 12);
+        // Six channels each, two indices and the states.
+        assert_eq!(feed.args.len(), 15);
         assert_eq!(feed.subscriptions().len(), 1);
         assert!(feed.subscriptions()[0]
             .starts_with(r#"{"args":[{"channel":"books","instId":"BTC-USDT-SWAP"},"#));
@@ -257,10 +269,13 @@ mod tests {
     #[test]
     fn options_have_a_summary_of_their_family() {
         let feed = feed(InstType::Option, &parse_names("BTC-USD-261225-50000-C"));
-        assert_eq!(feed.args.len(), 6);
+        assert_eq!(feed.args.len(), 8);
         assert_eq!(
-            feed.args[5],
-            json!({"channel": "opt-summary", "instFamily": "BTC-USD"})
+            feed.args[6..],
+            [
+                json!({"channel": "opt-summary", "instFamily": "BTC-USD"}),
+                json!({"channel": "instruments", "instType": "OPTION"})
+            ]
         );
     }
 

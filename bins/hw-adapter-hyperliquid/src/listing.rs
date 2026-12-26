@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use hw_crypto::{Statuses, TradingStatus};
 use log::warn;
 use serde_json::{json, Value};
 
@@ -39,6 +40,7 @@ impl<'a> Market<'a> {
 pub(crate) struct Decimals {
     pub(crate) px: u8,
     pub(crate) qty: u8,
+    pub(crate) status: TradingStatus,
 }
 
 impl Decimals {
@@ -46,6 +48,7 @@ impl Decimals {
         Self {
             px: total.saturating_sub(qty).max(1),
             qty,
+            status: TradingStatus::Trading,
         }
     }
 }
@@ -78,6 +81,17 @@ pub(crate) async fn fetch(
             }
         })
         .collect()
+}
+
+/// The status of `coins` and of others in the same lists.
+pub(crate) async fn fetch_statuses(
+    client: &reqwest::Client,
+    rest_base: &str,
+    coins: &[String],
+) -> Result<Statuses> {
+    let listing = fetch_once(client, rest_base, coins).await?;
+    let of = |(name, coin): (String, Decimals)| (name, coin.status);
+    Ok(listing.into_iter().map(of).collect())
 }
 
 async fn fetch_once(
@@ -126,7 +140,12 @@ fn perps(meta: &Value) -> Result<Listing> {
         .iter()
         .filter_map(|coin| {
             let name = coin.get("name")?.as_str()?.to_owned();
-            Some((name, Decimals::new(PERP_DECIMALS, qty_decimals(coin)?)))
+            let mut decimals = Decimals::new(PERP_DECIMALS, qty_decimals(coin)?);
+            // The only state that the exchange has.
+            if coin.get("isDelisted").and_then(Value::as_bool) == Some(true) {
+                decimals.status = TradingStatus::Closed;
+            }
+            Some((name, decimals))
         })
         .collect())
 }
@@ -164,6 +183,24 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
+    /// What the list has for a coin that is traded.
+    fn traded(px: u8, qty: u8) -> Decimals {
+        let status = TradingStatus::Trading;
+        Decimals { px, qty, status }
+    }
+
+    #[tokio::test]
+    async fn a_delisted_coin_is_closed() {
+        let coins = json!({"universe": [{"name": "BTC", "szDecimals": 5},
+            {"name": "OLD", "szDecimals": 1, "isDelisted": true}]});
+        let address = exchange(vec![(200, coins)]);
+        let client = reqwest::Client::new();
+        let statuses = fetch_statuses(&client, &address, &["OLD".into()]).await;
+        let statuses = statuses.unwrap();
+        assert_eq!(statuses["BTC"], TradingStatus::Trading);
+        assert_eq!(statuses["OLD"], TradingStatus::Closed);
+    }
+
     #[test]
     fn a_coin_name_tells_its_market() {
         for (coin, market) in [
@@ -182,8 +219,8 @@ mod tests {
             {"name": "BTC", "szDecimals": 5}, {"name": "kPEPE", "szDecimals": 0}, {"name": "X"}
         ]});
         let listing = perps(&meta).unwrap();
-        assert_eq!(listing["BTC"], Decimals { px: 1, qty: 5 });
-        assert_eq!(listing["kPEPE"], Decimals { px: 6, qty: 0 });
+        assert_eq!(listing["BTC"], traded(1, 5));
+        assert_eq!(listing["kPEPE"], traded(6, 0));
         assert_eq!(listing.len(), 2);
 
         let meta = json!({
@@ -193,8 +230,8 @@ mod tests {
                 {"index": 1, "szDecimals": 0}]
         });
         let listing = spot(&meta).unwrap();
-        assert_eq!(listing["PURR/USDC"], Decimals { px: 8, qty: 0 });
-        assert_eq!(listing["@5"], Decimals { px: 6, qty: 2 });
+        assert_eq!(listing["PURR/USDC"], traded(8, 0));
+        assert_eq!(listing["@5"], traded(6, 2));
         assert_eq!(listing.len(), 2);
 
         let builders = builder_names(&json!([null, {"name": "xyz"}])).unwrap();
@@ -245,8 +282,8 @@ mod tests {
         assert_eq!(
             listed,
             [
-                ("BTC".to_owned(), Decimals { px: 1, qty: 5 }),
-                ("xyz:TSLA".to_owned(), Decimals { px: 3, qty: 3 }),
+                ("BTC".to_owned(), traded(1, 5)),
+                ("xyz:TSLA".to_owned(), traded(3, 3)),
             ]
         );
     }

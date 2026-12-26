@@ -3,7 +3,8 @@
 //! What the exchange lists: decimal places, steps and the details of options.
 
 use anyhow::{bail, Context, Result};
-use hw_crypto::{get_json, Listed, Listing, Network};
+use hw_crypto::fields::expiry;
+use hw_crypto::{get_json, Listed, Listing, Network, TradingStatus};
 use serde_json::Value;
 
 use crate::product::Category;
@@ -46,7 +47,23 @@ fn listed_row(row: &Value) -> Option<(String, Listed)> {
     let mut listed = Listed::with_min_decimals(&tick, &lot, px, qty)?;
     listed.is_dated = text("type").is_some_and(|kind| kind != "perpetual")
         && text("deliveryTime").is_some_and(|time| !time.is_empty());
+    if listed.is_dated {
+        listed.refs.extend(expiry(row, "deliveryTime"));
+    }
+    if let Some(status) = text("status") {
+        listed = listed.with_status(trading_status(status));
+    }
     Some((text("symbol")?.to_ascii_uppercase(), listed))
+}
+
+pub(crate) fn trading_status(name: &str) -> TradingStatus {
+    match name {
+        "online" => TradingStatus::Trading,
+        "listed" => TradingStatus::PreOpen,
+        // `offline` is also the name for maintenance. What is delisted leaves the list.
+        "limit_open" | "limit_close" | "restrictedAPI" | "offline" => TradingStatus::Halted,
+        _ => TradingStatus::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -54,6 +71,28 @@ mod tests {
     use super::*;
     use hw_types::keys::{KEY_LOTSIZE, KEY_MINSTEP};
     use serde_json::json;
+
+    #[test]
+    fn dated_futures_expire_and_all_have_a_status() {
+        use hw_types::keys::{KEY_LASTTRADEDATE, KEY_TRADINGSTATUS};
+        let read = |kind: &str, time: &str, status: &str| {
+            let row = json!({"symbol": "X", "pricePrecision": "1", "quantityPrecision": "0",
+                "type": kind, "deliveryTime": time, "status": status});
+            listed_row(&row).unwrap().1.refs.split_off(2)
+        };
+        assert_eq!(
+            read("delivery", "1806048000000", "online"),
+            [(KEY_LASTTRADEDATE, 20_270_326), (KEY_TRADINGSTATUS, 17)]
+        );
+        for (status, code) in [
+            ("listed", 21),
+            ("limit_open", 2),
+            ("offline", 2),
+            ("new", 20),
+        ] {
+            assert_eq!(read("perpetual", "", status), [(KEY_TRADINGSTATUS, code)]);
+        }
+    }
 
     #[test]
     fn futures_have_steps_and_spot_only_decimals() {

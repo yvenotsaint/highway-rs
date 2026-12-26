@@ -5,7 +5,8 @@
 use std::collections::BTreeSet;
 
 use anyhow::{bail, Context, Result};
-use hw_crypto::{get_json, parse_fixed_decimal, Listed, Listing, Network};
+use hw_crypto::fields::expiry;
+use hw_crypto::{get_json, parse_fixed_decimal, Listed, Listing, Network, TradingStatus};
 use hw_types::keys::{KEY_OPTIONTYPE, KEY_STRIKE};
 use serde_json::Value;
 
@@ -63,7 +64,24 @@ fn listed_row(row: &Value) -> Option<(String, Listed)> {
     if let Some(strike) = text("stk").and_then(|s| parse_fixed_decimal(s, listed.px_decimals)) {
         listed.refs.push((KEY_STRIKE, strike));
     }
+    // For spot and swaps it would be the time of their delisting.
+    if matches!(text("instType"), Some("FUTURES" | "OPTION")) {
+        listed.refs.extend(expiry(row, "expTime"));
+    }
+    if let Some(state) = text("state") {
+        listed = listed.with_status(trading_status(state));
+    }
     Some((text("instId")?.to_ascii_uppercase(), listed))
+}
+
+pub(crate) fn trading_status(state: &str) -> TradingStatus {
+    match state {
+        "live" => TradingStatus::Trading,
+        "preopen" => TradingStatus::PreOpen,
+        "suspend" | "rebase" | "post_only" => TradingStatus::Halted,
+        "expired" | "settling" => TradingStatus::Closed,
+        _ => TradingStatus::Unknown,
+    }
 }
 
 /// The index of an instrument: `BTC-USD` of `BTC-USD-SWAP` and of `BTC-USD_UM-270129`, whose
@@ -167,6 +185,27 @@ mod tests {
             ("BTC", "BTC"),
         ] {
             assert_eq!(index_of(name), index, "{name}");
+        }
+    }
+
+    #[test]
+    fn futures_expire_and_have_a_status() {
+        use hw_types::keys::{KEY_LASTTRADEDATE, KEY_TRADINGSTATUS};
+        let read = |kind: &str, state: &str| {
+            let row = json!({"instId": "X", "instType": kind, "tickSz": "0.1", "lotSz": "1",
+                "expTime": "1806048000000", "state": state});
+            listed_row(&row).unwrap().1.refs.split_off(2)
+        };
+        let expiry = (KEY_LASTTRADEDATE, 20_270_326);
+        assert_eq!(read("FUTURES", "live"), [expiry, (KEY_TRADINGSTATUS, 17)]);
+        assert_eq!(read("OPTION", "preopen"), [expiry, (KEY_TRADINGSTATUS, 21)]);
+        for (state, code) in [
+            ("suspend", 2),
+            ("post_only", 2),
+            ("expired", 18),
+            ("new", 20),
+        ] {
+            assert_eq!(read("SPOT", state), [(KEY_TRADINGSTATUS, code)], "{state}");
         }
     }
 

@@ -60,8 +60,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    build_rest_client, init_stderr_logger, run_managed_ws, CryptoShmPublisher, ManagedWsConfig,
-    Network, PingStrategy, WsEvent, REPLAY_PATIENCE,
+    build_rest_client, init_stderr_logger, run_managed_ws, watch_statuses, CryptoShmPublisher,
+    ListedStatuses, ManagedWsConfig, Network, PingStrategy, Watched, WsEvent, REPLAY_PATIENCE,
+    STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::{SourceId, SourceStatus};
@@ -159,12 +160,36 @@ async fn run(cli: &Cli) -> Result<Ended> {
     // Only now, because an open ring needs heartbeats.
     let mut mapper = open_mapper(cli)?;
     let mut coins = Vec::with_capacity(listed.len());
+    let mut watched = Vec::with_capacity(listed.len());
     for (coin, decimals) in listed {
-        mapper.register_coin(&coin, decimals.px, decimals.qty);
-        coins.push(coin);
+        let local_id = mapper.register_coin(&coin, decimals.px, decimals.qty);
+        let status = decimals.status;
+        mapper.pub_shm.emit_listed(local_id, &[status.pair()]);
+        coins.push(coin.clone());
+        watched.push(Watched {
+            name: coin,
+            local_id,
+            status,
+        });
     }
     info!("[hl] network={:?} registered {} coins", net, coins.len());
 
+    let names = coins.clone();
+    let ask_again = move || {
+        let (client, names) = (client.clone(), names.clone());
+        async move { listing::fetch_statuses(&client, rest_base, &names).await }
+    };
+    let statuses = watch_statuses("hl", STATUS_INTERVAL, watched, ask_again);
+    Ok(stream(ws_url, &coins, &mut mapper, statuses).await)
+}
+
+/// Connect to the exchange and publish what it sends.
+async fn stream(
+    ws_url: &str,
+    coins: &[String],
+    mapper: &mut HyperliquidMapper,
+    statuses: UnboundedReceiver<ListedStatuses>,
+) -> Ended {
     let shutdown = Arc::new(AtomicBool::new(false));
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (out_tx, out_rx) = mpsc::unbounded_channel();
@@ -176,10 +201,10 @@ async fn run(cli: &Cli) -> Result<Ended> {
     ws_cfg.ping_interval = Duration::from_secs(25);
     tokio::spawn(run_managed_ws(ws_cfg, Arc::clone(&shutdown), ev_tx, out_rx));
 
-    let ended = publish(&coins, &mut mapper, ev_rx, &out_tx).await;
+    let ended = publish(coins, mapper, ev_rx, statuses, &out_tx).await;
     // ORDERING: a plain stop flag for the websocket task; no other data goes with it.
     shutdown.store(true, Ordering::Relaxed);
-    Ok(ended)
+    ended
 }
 
 fn open_mapper(cli: &Cli) -> Result<HyperliquidMapper> {
@@ -211,6 +236,7 @@ async fn publish(
     coins: &[String],
     mapper: &mut HyperliquidMapper,
     mut events: UnboundedReceiver<WsEvent>,
+    mut statuses: UnboundedReceiver<ListedStatuses>,
     outbound: &UnboundedSender<String>,
 ) -> Ended {
     let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
@@ -224,6 +250,7 @@ async fn publish(
                     return Ended::StartOver;
                 }
             }
+            Some(answer) = statuses.recv() => mapper.pub_shm.emit_statuses(&answer),
             event = events.recv() => match event {
                 Some(event) => on_event(event, coins, mapper, outbound),
                 None => return Ended::Finished,

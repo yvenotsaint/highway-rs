@@ -46,14 +46,15 @@ mod listing;
 mod mapper;
 mod product;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    build_rest_client, init_stderr_logger, listed, parse_names, replay, run_feed, unless_stopped,
-    CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy,
+    build_rest_client, init_stderr_logger, listed, parse_names, replay, run_feed, statuses,
+    unless_stopped, watch_statuses, CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig,
+    Network, PingStrategy, TradingStatus, Watched, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 
@@ -65,8 +66,8 @@ use crate::product::Category;
 
 const TOPICS: [&str; 3] = ["books50", "publicTrade", "ticker"];
 
-/// The exchange allows 1000 topics on one connection.
-const MAX_SYMBOLS: usize = 1000 / TOPICS.len();
+/// The exchange allows 1000 topics on one connection. One is for the status of all symbols.
+const MAX_SYMBOLS: usize = (1000 - 1) / TOPICS.len();
 
 const BITGET_REST: &str = "https://api.bitget.com";
 
@@ -76,6 +77,7 @@ const REPLAYED: Listed = Listed {
     qty_decimals: 4,
     refs: Vec::new(),
     is_dated: false,
+    status: TradingStatus::Unknown,
 };
 
 #[derive(Parser, Debug)]
@@ -116,19 +118,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
         bail!("--symbols must contain at least one symbol");
     }
     if let Some(path) = &cli.replay {
-        let mut mapper = open_mapper(cli, category)?;
-        for name in &requested {
-            mapper.register(name, &REPLAYED);
-        }
-        replay(
-            &mut BitgetFeed {
-                mapper,
-                category,
-                symbols: Vec::new(),
-            },
-            path,
-        )?;
-        return Ok(Ended::Finished);
+        return replay_file(cli, category, &requested, path);
     }
 
     let client = build_rest_client(10)?;
@@ -141,9 +131,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
     }
     // Only now, because an open ring needs heartbeats.
     let mut mapper = open_mapper(cli, category)?;
-    for (name, entry) in &found {
-        mapper.register(name, entry);
-    }
+    let register =
+        |(name, entry): &(String, Listed)| entry.watched(name, mapper.register(name, entry));
+    let watched: Vec<Watched> = found.iter().map(register).collect();
     let names: Vec<String> = found.into_iter().map(|(name, _)| name).collect();
     if names.len() > MAX_SYMBOLS {
         bail!("at most {MAX_SYMBOLS} symbols; start more adapters for the rest");
@@ -158,7 +148,29 @@ async fn run(cli: &Cli) -> Result<Ended> {
         category,
         symbols: names,
     };
-    Ok(run_feed(&mut feed, ws_config(category, net)).await)
+    let ask_again = move || {
+        let client = client.clone();
+        async move {
+            let listing = listing::fetch(&client, BITGET_REST, net, category).await?;
+            Ok(statuses(listing))
+        }
+    };
+    let statuses = watch_statuses("bitget", STATUS_INTERVAL, watched, ask_again);
+    Ok(run_feed(&mut feed, ws_config(category, net), statuses).await)
+}
+
+fn replay_file(cli: &Cli, category: Category, names: &[String], path: &Path) -> Result<Ended> {
+    let mut mapper = open_mapper(cli, category)?;
+    for name in names {
+        mapper.register(name, &REPLAYED);
+    }
+    let mut feed = BitgetFeed {
+        mapper,
+        category,
+        symbols: Vec::new(),
+    };
+    replay(&mut feed, path)?;
+    Ok(Ended::Finished)
 }
 
 fn open_mapper(cli: &Cli, category: Category) -> Result<BitgetMapper> {
@@ -209,7 +221,8 @@ impl Feed for BitgetFeed {
 
     fn subscriptions(&mut self) -> Vec<String> {
         let of = |symbol| TOPICS.map(|topic| self.arg(topic, symbol));
-        let args: Vec<Value> = self.symbols.iter().flat_map(|symbol| of(symbol)).collect();
+        let mut args: Vec<Value> = self.symbols.iter().flat_map(|symbol| of(symbol)).collect();
+        args.push(json!({"instType": self.category.ws_inst_type(), "topic": "instruments"}));
         let chunks = args.chunks(20);
         chunks.map(|chunk| request("subscribe", chunk)).collect()
     }

@@ -2,9 +2,43 @@
 
 ## Unreleased
 
+The crypto adapters publish expiry dates, the trading status and 24-hour statistics. See "Crypto Exchange Adapters" in `docs/05-adapters-and-ops.md` for the exact meaning and for what each exchange lacks.
+
+### New values
+
+All from `hw-adapter-binance`, `hw-adapter-bybit`, `hw-adapter-okx`, `hw-adapter-bitget`, `hw-adapter-deribit` and `hw-adapter-hyperliquid`, without a login:
+
+- `LASTTRADEDATE`: the expiry day of dated futures and options, as `YYYYMMDD` in UTC.
+- `TRADINGSTATUS`: 17 trading, 2 halted or restricted, 21 not yet trading, 18 over or no longer listed, 20 unknown. All six exchanges use these numbers in the same way. Changes come from the websocket where the exchange sends them, and from the list of instruments every 60 seconds.
+- `OPEN24H`, `HIGH24H`, `LOW24H`, `VOL24H`, `VAL24H`: statistics of the last 24 hours. These are new keys (116 to 120), because `OPEN`, `HIGH`, `LOW`, `VOLTODAY` and `VALTODAY` belong to a trading day and start over with it.
+
 ### Behaviour changes
 
 - `hw-core`: a subscription also covers instruments that are registered after it. Before, `BYBIT.OPT.*` meant the instruments that existed at that moment, and a name that did not exist yet stayed without data until the client subscribed again. The client gets a `PathInfo` for each new instrument, which can now arrive at any time. The wire format did not change. See "Instruments that come later" in `docs/04-protocol-and-rbac.md`.
+
+### Fixes
+
+- `hw-adapter-binance`: a perpetual that is being delisted (`PERPETUAL_DELIVERING`) is no longer published as a dated future.
+
+### Upgrading
+
+Upgrade `hw-core`, `hw-tap` and the clients together with the adapters. Older ones do not know the names of the new keys.
+
+### Library changes
+
+- `hw-crypto`: `run_feed` has a third parameter, the receiver of the listed statuses, and `Listed` has the field `status`. New are the module `status`, `CryptoShmPublisher::emit_listed` and `emit_statuses`.
+- `hw-types`: the five new keys. 7 of the 128 places for keys are left.
+
+### Tested
+
+On public feeds of the main networks, with 26 instruments: spot, perpetuals, dated futures and options where the exchange has them. Expiry dates, statistics and the starting status agree with the exchanges.
+
+**Not seen live:** a change of the status while the adapter runs. It is tested with made-up messages only. The documentation of Bitget does not show the symbol in these messages. If it is missing, the change comes with the next list, up to 60 seconds later.
+
+### Known problems
+
+- The crypto adapters still do not notice instruments that are listed while they run.
+- Bybit contracts in the state `PreLaunch` cannot be configured, because they are not in the list that the adapter asks for.
 
 ## 0.4.0
 

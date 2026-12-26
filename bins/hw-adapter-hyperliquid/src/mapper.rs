@@ -7,7 +7,7 @@ use hw_crypto::{
 };
 use hw_types::keys::{
     KEY_BID, KEY_BIDDEPTH, KEY_FUNDING_RATE, KEY_INDEX_PRICE, KEY_MARK_PRICE, KEY_OFFER,
-    KEY_OFFERDEPTH, KEY_OPENPOSITION,
+    KEY_OFFERDEPTH, KEY_OPEN24H, KEY_OPENPOSITION, KEY_VAL24H, KEY_VOL24H,
 };
 use hw_types::{InstrumentClass, KeyId, SourceId};
 use log::warn;
@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::listing::Market;
 
 const RATE_SCALE: u8 = 8;
+const AMOUNT_SCALE: u8 = 2;
 const NS_PER_MS: u64 = 1_000_000;
 
 fn coin_board_and_class(coin: &str) -> (&'static str, SourceId, InstrumentClass) {
@@ -161,6 +162,10 @@ impl HyperliquidMapper {
             ("oraclePx", KEY_INDEX_PRICE, px_decimals),
             ("funding", KEY_FUNDING_RATE, RATE_SCALE),
             ("openInterest", KEY_OPENPOSITION, qty_decimals),
+            // Of the last 24 hours, not of the day. The exchange sends no high and low.
+            ("prevDayPx", KEY_OPEN24H, px_decimals),
+            ("dayBaseVlm", KEY_VOL24H, qty_decimals),
+            ("dayNtlVlm", KEY_VAL24H, AMOUNT_SCALE),
         ]
         .into_iter()
         .filter_map(|(name, key, scale)| Some((key, decimal(ctx, name, scale)?)))
@@ -253,6 +258,27 @@ mod tests {
                     .any(|i| kv.key_ids[i] == KEY_INDEX_PRICE && kv.values[i] == 949_998)
             })
         }));
+    }
+
+    /// Shortened messages of the exchange.
+    #[test]
+    fn perpetuals_and_spot_have_statistics() {
+        for (channel, coin) in [
+            ("activeAssetCtx", "BTC"),
+            ("activeSpotAssetCtx", "PURR/USDC"),
+        ] {
+            let shm = CryptoShmPublisher::in_memory(SourceId::HyperliquidPerp);
+            let mut mapper = HyperliquidMapper::new(20, shm);
+            mapper.register_coin(coin, 1, 1);
+            mapper.pub_shm.take_mem_slots();
+            mapper.on_ws_text(&format!(
+                r#"{{"channel":"{channel}","data":{{"coin":"{coin}","ctx":{{"prevDayPx":"49.0","dayNtlVlm":"123.456","dayBaseVlm":"2.5"}}}}}}"#
+            ));
+            let kv = mapper.pub_shm.take_mem_slots()[0].as_kv_update().unwrap();
+            let sent: Vec<_> = kv.key_ids.into_iter().zip(kv.values).collect();
+            let expected = [(KEY_OPEN24H, 490), (KEY_VOL24H, 25), (KEY_VAL24H, 12_346)];
+            assert_eq!(sent[..usize::from(kv.count)], expected);
+        }
     }
 
     #[test]

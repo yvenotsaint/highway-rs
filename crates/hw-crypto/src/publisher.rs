@@ -15,7 +15,7 @@ use hw_types::{
 };
 use log::warn;
 
-use crate::now_ns;
+use crate::{now_ns, ListedStatuses};
 
 /// Records that may wait for a hub that is slow for a moment. They take 8 MB.
 const MAX_BACKLOG: usize = 65_536;
@@ -126,6 +126,8 @@ pub struct InstMeta {
     needs_book: bool,
     /// `hw-core` still has to be told `stale`, because the ring was full.
     mark_unsent: bool,
+    /// An outage may have hidden a change of the trading status, so the next list decides.
+    status_unsure: bool,
 }
 
 /// The bit of `key` in [`InstMeta::unsent`].
@@ -159,6 +161,7 @@ impl InstMeta {
     fn lose_connection(&mut self, books_lost: bool) -> bool {
         self.connected = false;
         self.needs_book |= books_lost;
+        self.status_unsure = true;
         !std::mem::replace(&mut self.stale, true)
     }
 
@@ -472,6 +475,7 @@ impl CryptoShmPublisher {
             stale: !self.connected,
             needs_book: !self.connected,
             mark_unsent: false,
+            status_unsure: false,
         };
 
         // These do not come over the websocket, so they do not end an outage.
@@ -505,6 +509,28 @@ impl CryptoShmPublisher {
             self.marks_unsent |= meta.mark_unsent;
         }
         changed
+    }
+
+    /// Send the values that differ, like [`CryptoShmPublisher::emit_kv_diffed`]. They come from
+    /// the list of the exchange and not over its websocket, so they do not end an outage.
+    pub fn emit_listed(&mut self, local_id: u32, pairs: &[(KeyId, i64)]) {
+        if let Some(meta) = self.by_local_id.get_mut(&local_id) {
+            meta.send_changed(&mut self.sink, now_ns(), pairs);
+        }
+    }
+
+    /// Publish an answer of [`crate::watch_statuses`]: what is new in it, and after an outage
+    /// everything.
+    pub fn emit_statuses(&mut self, answer: &ListedStatuses) {
+        for listed in answer {
+            let Some(meta) = self.by_local_id.get_mut(&listed.local_id) else {
+                continue;
+            };
+            if listed.is_new || meta.status_unsure {
+                meta.status_unsure &= !meta.connected;
+                meta.send_changed(&mut self.sink, now_ns(), &[listed.status.pair()]);
+            }
+        }
     }
 
     /// Emit a slice of `BookLevelOp`s chunked into 3-op `BookDelta` slots with `qty_decimals`.
@@ -626,6 +652,67 @@ mod tests {
 
     fn register(publisher: &mut CryptoShmPublisher, path: &str) -> u32 {
         publisher.register_instrument(path, SOURCE, InstrumentClass::Spot, 2, 3, &[])
+    }
+
+    /// The values of all records with values.
+    fn status_sent(publisher: &mut CryptoShmPublisher) -> Vec<i64> {
+        let slots = publisher.take_mem_slots();
+        let updates = slots.iter().filter_map(BusSlot::as_kv_update);
+        updates.map(|kv| kv.values[0]).collect()
+    }
+
+    #[test]
+    fn an_old_answer_counts_only_after_an_outage() {
+        use crate::ListedStatus;
+        use crate::TradingStatus::{Halted, Trading};
+        let mut publisher = CryptoShmPublisher::in_memory(SOURCE);
+        let id = register(&mut publisher, "OKX.SPOT.A");
+        publisher.connected();
+        let unchanged = vec![ListedStatus {
+            local_id: id,
+            status: Trading,
+            is_new: false,
+        }];
+        // The websocket said that it is halted, and the list does not know it yet.
+        publisher.emit_kv_diffed(id, 0, &[Halted.pair()]);
+        publisher.take_mem_slots();
+        publisher.emit_statuses(&unchanged);
+        assert!(publisher.take_mem_slots().is_empty());
+
+        // Trading goes on during an outage. Only answers after it are sure to show that.
+        publisher.connection_lost(true);
+        publisher.emit_statuses(&unchanged);
+        assert_eq!(status_sent(&mut publisher), [Trading.code()]);
+        publisher.emit_kv_diffed(id, 0, &[Halted.pair()]);
+        publisher.connected();
+        publisher.take_mem_slots();
+        publisher.emit_statuses(&unchanged);
+        assert_eq!(status_sent(&mut publisher), [Trading.code()]);
+        publisher.emit_kv_diffed(id, 0, &[Halted.pair()]);
+        publisher.take_mem_slots();
+        publisher.emit_statuses(&unchanged);
+        assert!(publisher.take_mem_slots().is_empty());
+    }
+
+    #[test]
+    fn a_listed_status_does_not_end_an_outage() {
+        use crate::ListedStatus;
+        use crate::TradingStatus::{Closed, Trading};
+        let mut publisher = CryptoShmPublisher::in_memory(SOURCE);
+        let id = register(&mut publisher, "OKX.SPOT.A");
+        publisher.connection_lost(false);
+        publisher.connected();
+        publisher.take_mem_slots();
+        let new = |(local_id, status)| ListedStatus {
+            local_id,
+            status,
+            is_new: true,
+        };
+        let answer = [(id, Trading), (id, Trading), (id, Closed), (99, Closed)];
+        publisher.emit_statuses(&answer.map(new).to_vec());
+        let slots = publisher.take_mem_slots();
+        let is_stale = |slot: &BusSlot| slot.hdr.flags & flags::STALE != 0;
+        assert_eq!(slots.iter().map(is_stale).collect::<Vec<_>>(), [true; 2]);
     }
 
     const DECIMALS: [(KeyId, i64); 2] = [(KEY_DECIMALS, 2), (KEY_QTY_DECIMALS, 3)];
