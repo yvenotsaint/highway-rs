@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Behaviour changes
+
+- `hw-core`: a subscription also covers instruments that are registered after it. Before, `BYBIT.OPT.*` meant the instruments that existed at that moment, and a name that did not exist yet stayed without data until the client subscribed again. The client gets a `PathInfo` for each new instrument, which can now arrive at any time. The wire format did not change. See "Instruments that come later" in `docs/04-protocol-and-rbac.md`.
+
 ## 0.4.0
 
 Fixes wrong prices, missing data and undetected gaps in the exchange adapters, marks values as stale when an exchange connection is lost, and adds adapters for the Moscow Exchange (MOEX). Upgrade if you run an exchange adapter, `hw-core` or `hw-adapter-contrib`. **`hw-adapter-okx` must be upgraded before OKX closes port 8443**, which earlier versions use.

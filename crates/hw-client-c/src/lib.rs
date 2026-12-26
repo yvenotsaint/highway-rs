@@ -172,7 +172,8 @@ pub unsafe extern "C" fn hw_disconnect(handle: *mut HwClientHandle) {
 
 /// Subscribe to `pattern` (`EXCHANGE.BOARD.SYMBOL`, `MOEX.TQBR.*`, or `*`) with a
 /// 128-bit key mask (`mask_lo`, `mask_hi`; pass `0, 0` for all keys) and `throttle_ms`.
-/// Returns resolved instrument count (>= 0) or `-1` on error.
+/// Returns resolved instrument count (>= 0) or `-1` on error. Instruments that are registered
+/// later and match `pattern` are covered too, and not counted.
 ///
 /// # Safety
 ///

@@ -10,6 +10,7 @@ use hw_lvc::Lvc;
 use hw_proto::{encode_book_snap, encode_kv_batch};
 use hw_types::path::MAX_PATH_LEN;
 use hw_types::{flags, stream_class, InstrumentId, KeyId, SourceStatus, MAX_SLOTS};
+use log::warn;
 use mio::net::TcpStream;
 use smallvec::SmallVec;
 
@@ -23,6 +24,10 @@ const MAX_OUT_BUF_BYTES: usize = 1024 * 1024;
 /// and again must not make the list grow.
 const MAX_REQUESTS_PER_INSTRUMENT: usize = 8;
 
+/// Patterns that a session has remembered for instruments that come later. Beyond it, a pattern
+/// only covers what is registered when it arrives.
+const MAX_PATTERNS: usize = 4096;
+
 /// Size of the largest `PathInfo` frame: header, instrument id, length field and path.
 const MAX_PATH_INFO_BYTES: usize = 6 + 4 + 2 + MAX_PATH_LEN;
 
@@ -30,7 +35,8 @@ const MAX_PATH_INFO_BYTES: usize = 6 + 4 + 2 + MAX_PATH_LEN;
 ///
 /// Requests alone never get a session here: they wait while `MAX_OUT_BUF_BYTES` are
 /// queued, so they add at most one `Subscribe` to that, which names each instrument once.
-/// The rest is room for the loss notices that follow while it catches up.
+/// An instrument that is registered later adds its path once. The rest is room for the loss
+/// notices that follow while it catches up.
 pub(crate) fn close_limit(instruments: usize) -> usize {
     instruments
         .saturating_mul(MAX_PATH_INFO_BYTES)
@@ -40,7 +46,7 @@ pub(crate) fn close_limit(instruments: usize) -> usize {
 /// Sessions by their poll token.
 pub(crate) type Sessions = HashMap<usize, Session, RandomState>;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SubEntry {
     pub(crate) key_mask: u128,
     pub(crate) class_mask: u8,
@@ -72,6 +78,17 @@ impl SubEntry {
     }
 }
 
+/// A pattern that a session has subscribed to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Pattern {
+    pub(crate) req_id: u32,
+    /// In upper case, without the prefix for order books.
+    pub(crate) text: String,
+    pub(crate) wanted: SubEntry,
+    /// How many instruments were registered when it was resolved.
+    pub(crate) known: usize,
+}
+
 pub(crate) struct Session {
     pub(crate) id: u32,
     pub(crate) stream: TcpStream,
@@ -84,6 +101,7 @@ pub(crate) struct Session {
     last_flush: Instant,
     pub(crate) authenticated: bool,
     pub(crate) acl: SessionAcl,
+    pub(crate) patterns: Vec<Pattern>,
     requests: HashMap<InstrumentId, Requests, RandomState>,
     /// `inst -> SubEntry` for this session's subscriptions: its `requests` together.
     pub(crate) subs: HashMap<InstrumentId, SubEntry, RandomState>,
@@ -112,6 +130,7 @@ impl Session {
             last_flush: Instant::now(),
             authenticated: false,
             acl: SessionAcl::market_only("unauthenticated", false),
+            patterns: Vec::new(),
             requests: HashMap::with_hasher(RandomState::new()),
             subs: HashMap::with_hasher(RandomState::new()),
             dirty: HashMap::with_hasher(RandomState::new()),
@@ -133,6 +152,40 @@ impl Session {
     #[inline]
     pub(crate) fn is_conflating(&self) -> bool {
         self.throttle_ms > 0 || self.pending_bytes() >= HIGH_WATERMARK_BYTES
+    }
+
+    /// Keep `pattern` for instruments that are registered later.
+    pub(crate) fn remember_pattern(&mut self, pattern: Pattern) {
+        let is_same = |p: &&mut Pattern| {
+            (p.req_id, &p.text, p.wanted) == (pattern.req_id, &pattern.text, pattern.wanted)
+        };
+        if let Some(earlier) = self.patterns.iter_mut().find(is_same) {
+            earlier.known = pattern.known;
+        } else if self.patterns.len() < MAX_PATTERNS {
+            self.patterns.push(pattern);
+        } else {
+            warn!(
+                "session={} has {MAX_PATTERNS} patterns; new instruments of {} will not be sent",
+                self.id, pattern.text
+            );
+        }
+    }
+
+    /// Subscribe to `inst`, the instrument number `number`, for every pattern that `matches` and
+    /// was resolved before it was registered. Returns the whole subscription, if there is one.
+    pub(crate) fn add_new(
+        &mut self,
+        inst: InstrumentId,
+        number: usize,
+        matches: impl Fn(&Pattern) -> bool,
+    ) -> Option<SubEntry> {
+        let hits = self
+            .patterns
+            .iter()
+            .filter(|p| p.known < number && matches(p));
+        let hits: Vec<_> = hits.map(|p| (p.req_id, p.wanted)).collect();
+        let add = |_, (req_id, wanted)| Some(self.add_sub(inst, req_id, wanted));
+        hits.into_iter().fold(None, add)
     }
 
     /// Add what request `req_id` asks for. Returns the whole subscription of `inst`.
@@ -162,6 +215,7 @@ impl Session {
     /// End what request `req_id` asked for. Returns the instruments that no other request of
     /// this session wants.
     pub(crate) fn end_request(&mut self, req_id: u32) -> Vec<InstrumentId> {
+        self.patterns.retain(|pattern| pattern.req_id != req_id);
         let mut ended = Vec::new();
         for (&inst, requests) in &mut self.requests {
             let before = requests.len();
