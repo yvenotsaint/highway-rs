@@ -60,8 +60,8 @@ use hw_types::keys::{all_keys_mask, lookup_key};
 const POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Thread-safe opaque client handle returned by `hw_connect`.
-// INVARIANT: every handle comes from `Box::into_raw` in `hw_connect`, and only `hw_disconnect`
-// frees it. Until then only shared references to it exist.
+// Only `hw_disconnect` frees a handle. Until then only shared references to it exist.
+// INVARIANT: every handle comes from `Box::into_raw` in `hw_connect`.
 pub struct HwClientHandle {
     /// Held while waiting for `inner`, so that callers take turns. Without it, a thread that
     /// polls in a loop takes `inner` again before a waiting thread wakes up.
