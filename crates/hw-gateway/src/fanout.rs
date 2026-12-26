@@ -52,7 +52,9 @@ impl GatewayServer {
 
     /// Tell every logged-in session about the gap and resend the stored state it subscribed to.
     #[cold]
-    fn resync(&self, sessions: &mut Sessions) {
+    fn resync(&mut self, sessions: &mut Sessions) {
+        // The gap may have hidden a registration.
+        self.add_new_instruments(sessions);
         for sess in sessions.values_mut().filter(|s| s.authenticated) {
             let system = SourceId::System.as_u16();
             encode_status(&mut sess.out_buf, system, 0, SourceStatus::Gap);
@@ -70,13 +72,14 @@ impl GatewayServer {
     }
 
     #[inline(always)]
-    fn fan_out(&self, slot: &BusSlot, sessions: &mut Sessions) {
+    fn fan_out(&mut self, slot: &BusSlot, sessions: &mut Sessions) {
         match slot.kind() {
             RecordKind::KvUpdate => self.fan_out_kv(slot, sessions),
             RecordKind::BookDelta => self.fan_out_book(slot, sessions),
             RecordKind::Trade => self.fan_out_trade(slot, sessions),
             RecordKind::Status => self.fan_out_status(slot, sessions),
-            RecordKind::Empty | RecordKind::PathReg => {}
+            RecordKind::PathReg => self.add_new_instruments(sessions),
+            RecordKind::Empty => {}
         }
     }
 

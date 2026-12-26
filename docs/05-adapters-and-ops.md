@@ -163,7 +163,7 @@ hw-adapter-okx --network mainnet --inst-type OPTION --select 'BTC-USD-*' --max-i
 - **A new listing** is found with the next list, up to about a minute later. It is found sooner if the exchange announces it over the websocket. It is `STALE` until its order book is there.
 - **A delisted instrument** gets the status 18, is marked `STALE`, and its subscriptions end once it was missing from the list twice in a row.
 - Choose `instrument_capacity` and `max_books` of `hw-core` with room to spare. `hw-core` never gives the number of an instrument to another one, so every new listing takes one for good, also over restarts, as long as `registry.snap` is kept. Bitcoin options alone are several hundred instruments, with new ones every day.
-- Clients see a new instrument only if `hw-core` adds it to their pattern subscriptions, or if they subscribe again.
+- Clients get a new instrument by themselves if a pattern they subscribed to covers it.
 
 **24-hour statistics** are `OPEN24H`, `HIGH24H`, `LOW24H`, `VOL24H` and `VAL24H`. They cover the last 24 hours at every moment. `OPEN`, `HIGH`, `LOW`, `VOLTODAY` and `VALTODAY` belong to a trading day and start over with it, so they are not used here.
 

@@ -803,3 +803,141 @@ fn starting_values_that_find_no_room_follow_later() {
     sender.join().expect("sent");
     gateway.stop();
 }
+
+/// Register an instrument as `hw-core` does when an adapter names it.
+fn register(gateway: &Gateway, path: &str) -> InstrumentId {
+    let (source, class) = (SourceId::System, InstrumentClass::Unknown);
+    let registered = gateway.registry.get_or_register(path, source, class);
+    let inst = registered.expect("valid path");
+    let slot = BusSlot::path_reg(source, inst, path, class, 1).expect("short path");
+    gateway.ring.publish(slot);
+    inst
+}
+
+fn publish_last(gateway: &Gateway, inst: InstrumentId, last: i64) {
+    let mut slot = kv(gateway, &[(KEY_LAST, last)]);
+    slot.hdr.inst = inst;
+    gateway.publish(slot);
+}
+
+impl Client {
+    fn expect_path_of(&mut self, inst: InstrumentId, path: &str) {
+        let expected = ServerMsg::PathInfo {
+            inst,
+            path: path.to_owned(),
+        };
+        assert_eq!(self.next(), expected);
+    }
+}
+
+#[test]
+fn a_pattern_covers_instruments_that_are_registered_later() {
+    let gateway = Gateway::start();
+    let mut client = Client::connect(&gateway);
+    // Two requests want the first one, which is announced once.
+    for pattern in ["moex.ropt.*", "MOEX.ROPT.NEW1"] {
+        client.subscribe(1 << KEY_LAST, stream_class::CLASS_KV, 0, pattern);
+        client.expect_ack(0);
+    }
+    let first = register(&gateway, "MOEX.ROPT.NEW1");
+    client.expect_path_of(first, "MOEX.ROPT.NEW1");
+    publish_last(&gateway, first, 5);
+    client.expect_values(&[5]);
+
+    let other = register(&gateway, "MOEX.RFUD.NEW2");
+    publish_last(&gateway, other, 6);
+    // An adapter that starts again names its instruments again.
+    register(&gateway, "MOEX.ROPT.NEW1");
+    let third = register(&gateway, "MOEX.ROPT.NEW3");
+    client.expect_path_of(third, "MOEX.ROPT.NEW3");
+    publish_last(&gateway, third, 7);
+    client.expect_values(&[7]);
+
+    let mut buf = Vec::new();
+    encode_unsubscribe(&mut buf, 7);
+    client.send(&buf);
+    client.ping(1);
+    register(&gateway, "MOEX.ROPT.NEW4");
+    publish_last(&gateway, first, 8);
+    std::thread::sleep(Duration::from_millis(50));
+    client.ping(2);
+    gateway.stop();
+}
+
+#[test]
+fn an_order_book_pattern_covers_later_instruments_too() {
+    let gateway = Gateway::start();
+    let mut client = Client::connect(&gateway);
+    client.subscribe(u128::MAX, stream_class::CLASS_ALL, 0, "OB1.MOEX.ROPT.*");
+    client.expect_ack(0);
+    let inst = register(&gateway, "MOEX.ROPT.NEW");
+    client.expect_path_of(inst, "MOEX.ROPT.NEW");
+    let ops = [
+        level(0, book_action::NEW, 0, 10),
+        level(0, book_action::NEW, 1, 9),
+    ];
+    let slot = BusSlot::book_delta(SourceId::System, inst, 1, 2, 0, 1, 0, &ops);
+    gateway.publish(slot);
+    match client.next() {
+        ServerMsg::BookDelta { ops, .. } => assert_eq!(ops.len(), 1),
+        other => panic!("expected BookDelta, got {other:?}"),
+    }
+    gateway.stop();
+}
+
+#[test]
+fn later_instruments_need_the_same_rights() {
+    let (gateway, _) = restricted_gateway();
+    let mut clients = ["desk", "guest", "desk"].map(|token| {
+        let mut client = Client::connect_only(&gateway);
+        client.login(token, true);
+        client.subscribe(1 << KEY_LAST, stream_class::CLASS_KV, 0, "PRIV.DESK.N*");
+        client.expect_ack(0);
+        client
+    });
+    clients[2].login("wrong", false);
+    let inst = register(&gateway, "PRIV.DESK.NEW");
+    publish_last(&gateway, inst, 5);
+    let [desk, others @ ..] = &mut clients;
+    desk.expect_path_of(inst, "PRIV.DESK.NEW");
+    desk.expect_values(&[5]);
+    for client in others {
+        client.ping(1);
+    }
+    gateway.stop();
+}
+
+#[test]
+fn a_registration_lost_in_an_overrun_is_noticed() {
+    let gateway = Gateway::with_limits(16, 8);
+    let mut client = Client::connect(&gateway);
+    client.subscribe(1 << KEY_LAST, stream_class::CLASS_KV, 0, "MOEX.ROPT.*");
+    client.expect_ack(0);
+    // Without its record in the ring, as if that was overwritten.
+    let inst = gateway
+        .registry
+        .get_or_register("MOEX.ROPT.NEW", SourceId::System, InstrumentClass::Unknown)
+        .expect("valid path");
+    // Far more records than the ring holds, faster than the worker looks.
+    for last in 1..=20_000 {
+        publish_last(&gateway, inst, last);
+    }
+    let mut has_path = false;
+    loop {
+        match client.next() {
+            ServerMsg::PathInfo { inst: got, .. } => {
+                assert!(got == inst && !has_path);
+                has_path = true;
+            }
+            ServerMsg::KvBatch { pairs, .. } => {
+                assert!(has_path);
+                if pairs == [(KEY_LAST, 20_000)] {
+                    break;
+                }
+            }
+            ServerMsg::Status { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    gateway.stop();
+}
