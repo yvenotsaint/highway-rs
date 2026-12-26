@@ -46,14 +46,15 @@
 mod listing;
 mod mapper;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    build_rest_client, init_stderr_logger, listed, parse_names, replay, run_feed, unless_stopped,
-    CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy,
+    build_rest_client, init_stderr_logger, listed, parse_names, replay, run_feed, statuses,
+    unless_stopped, watch_statuses, CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig,
+    Network, PingStrategy, TradingStatus, Watched, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::SourceId;
@@ -62,12 +63,16 @@ use serde_json::{json, Value};
 
 use crate::mapper::{Action, DeribitMapper};
 
+/// The changes of the state of all instruments, which are few.
+const STATES: &str = "instrument.state.any.any";
+
 /// A recording does not have the list of instruments.
 const REPLAYED: Listed = Listed {
     px_decimals: 4,
     qty_decimals: 2,
     refs: Vec::new(),
     is_dated: false,
+    status: TradingStatus::Unknown,
 };
 
 #[derive(Parser, Debug)]
@@ -120,19 +125,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
         bail!("--instruments must contain at least one Deribit instrument");
     }
     if let Some(path) = &cli.replay {
-        let mut mapper = open_mapper(cli)?;
-        for name in &requested {
-            mapper.register(name, &REPLAYED);
-        }
-        replay(
-            &mut DeribitFeed {
-                mapper,
-                instruments: Vec::new(),
-                last_id: 0,
-            },
-            path,
-        )?;
-        return Ok(Ended::Finished);
+        return replay_file(cli, &requested, path);
     }
 
     let (ws_url, rest_base) = endpoints(net);
@@ -149,9 +142,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
     }
     // Only now, because an open ring needs heartbeats.
     let mut mapper = open_mapper(cli)?;
-    for (name, entry) in &found {
-        mapper.register(name, entry);
-    }
+    let register =
+        |(name, entry): &(String, Listed)| entry.watched(name, mapper.register(name, entry));
+    let watched: Vec<Watched> = found.iter().map(register).collect();
     let names: Vec<String> = found.into_iter().map(|(name, _)| name).collect();
     info!(
         "[deribit] network={net:?} registered {} instruments",
@@ -160,10 +153,29 @@ async fn run(cli: &Cli) -> Result<Ended> {
 
     let mut feed = DeribitFeed {
         mapper,
-        instruments: names,
+        instruments: names.clone(),
         last_id: 0,
     };
-    Ok(run_feed(&mut feed, ws_config(ws_url)).await)
+    let ask_again = move || {
+        let (client, names) = (client.clone(), names.clone());
+        async move { Ok(statuses(listing::fetch(&client, rest_base, &names).await?)) }
+    };
+    let statuses = watch_statuses("deribit", STATUS_INTERVAL, watched, ask_again);
+    Ok(run_feed(&mut feed, ws_config(ws_url), statuses).await)
+}
+
+fn replay_file(cli: &Cli, names: &[String], path: &Path) -> Result<Ended> {
+    let mut mapper = open_mapper(cli)?;
+    for name in names {
+        mapper.register(name, &REPLAYED);
+    }
+    let mut feed = DeribitFeed {
+        mapper,
+        instruments: Vec::new(),
+        last_id: 0,
+    };
+    replay(&mut feed, path)?;
+    Ok(Ended::Finished)
 }
 
 /// The heartbeats that the adapter asks for every 30 s show that the connection is alive.
@@ -204,11 +216,12 @@ impl Feed for DeribitFeed {
     }
 
     fn subscriptions(&mut self) -> Vec<String> {
-        let channels: Vec<String> = self
+        let mut channels: Vec<String> = self
             .instruments
             .iter()
             .flat_map(|name| ["book", "trades", "ticker"].map(|kind| channel(kind, name)))
             .collect();
+        channels.push(STATES.to_owned());
         let mut requests = vec![self.request("public/set_heartbeat", &json!({"interval": 30}))];
         for chunk in channels.chunks(50) {
             requests.push(self.request("public/subscribe", &json!({"channels": chunk})));
@@ -260,7 +273,7 @@ mod tests {
             ("public/set_heartbeat", json!({"interval": 30})),
             (
                 "public/subscribe",
-                json!({"channels": ["book.X.100ms", "trades.X.100ms", "ticker.X.100ms"]}),
+                json!({"channels": ["book.X.100ms", "trades.X.100ms", "ticker.X.100ms", STATES]}),
             ),
             ("public/test", json!({})),
             ("public/unsubscribe", json!({"channels": ["book.X.100ms"]})),

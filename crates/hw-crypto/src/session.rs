@@ -14,7 +14,7 @@ use std::time::Duration;
 use hw_types::SourceStatus;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::{run_managed_ws, CryptoShmPublisher, ManagedWsConfig, WsEvent};
+use crate::{run_managed_ws, CryptoShmPublisher, ListedStatuses, ManagedWsConfig, WsEvent};
 
 const HEARTBEAT: Duration = Duration::from_millis(500);
 
@@ -52,8 +52,13 @@ pub async fn unless_stopped<T>(work: impl Future<Output = T>) -> Option<T> {
     }
 }
 
-/// Publish what the websocket delivers until `hw-core` restarts or the user stops it.
-pub async fn run_feed(feed: &mut impl Feed, cfg: ManagedWsConfig) -> Ended {
+/// Publish what the websocket delivers, and the `statuses` of [`crate::watch_statuses`], until
+/// `hw-core` restarts or the user stops it.
+pub async fn run_feed(
+    feed: &mut impl Feed,
+    cfg: ManagedWsConfig,
+    statuses: UnboundedReceiver<ListedStatuses>,
+) -> Ended {
     let shutdown = Arc::new(AtomicBool::new(false));
     let (event_tx, events) = mpsc::unbounded_channel();
     let (outbound, outbound_rx) = mpsc::unbounded_channel();
@@ -63,7 +68,7 @@ pub async fn run_feed(feed: &mut impl Feed, cfg: ManagedWsConfig) -> Ended {
         event_tx,
         outbound_rx,
     ));
-    let ended = publish(feed, events, &outbound).await;
+    let ended = publish(feed, events, statuses, &outbound).await;
     // ORDERING: a plain stop flag for the websocket task; no other data goes with it.
     shutdown.store(true, Ordering::Relaxed);
     ended
@@ -72,6 +77,7 @@ pub async fn run_feed(feed: &mut impl Feed, cfg: ManagedWsConfig) -> Ended {
 async fn publish(
     feed: &mut impl Feed,
     mut events: UnboundedReceiver<WsEvent>,
+    mut statuses: UnboundedReceiver<ListedStatuses>,
     outbound: &UnboundedSender<String>,
 ) -> Ended {
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
@@ -85,6 +91,7 @@ async fn publish(
                     return Ended::StartOver;
                 }
             }
+            Some(answer) = statuses.recv() => feed.publisher().emit_statuses(&answer),
             event = events.recv() => match event {
                 Some(event) => on_event(feed, event, outbound),
                 None => return Ended::Finished,
@@ -213,7 +220,7 @@ mod tests {
         let cfg = ManagedWsConfig::new("test", url, PingStrategy::Disabled);
         let got = tokio::select! {
             got = exchange => got,
-            _ = run_feed(&mut feed, cfg) => panic!("nobody stopped it"),
+            _ = run_feed(&mut feed, cfg, mpsc::unbounded_channel().1) => panic!("nobody stopped it"),
             () = tokio::time::sleep(Duration::from_secs(10)) => panic!("too slow"),
         };
         assert_eq!(got, ["a", "b", "re: hi"]);

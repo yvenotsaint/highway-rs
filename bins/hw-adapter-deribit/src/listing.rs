@@ -5,7 +5,8 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use hw_crypto::{get_json, parse_json_decimal, Listed, Listing};
+use hw_crypto::fields::expiry;
+use hw_crypto::{get_json, parse_json_decimal, Listed, Listing, TradingStatus};
 use hw_types::keys::{KEY_OPTIONTYPE, KEY_STRIKE};
 use serde_json::Value;
 
@@ -70,7 +71,24 @@ fn listed_row(row: &Value) -> Option<(String, Listed)> {
         listed.refs.push((KEY_STRIKE, strike));
     }
     let name = row.get("instrument_name")?.as_str()?;
+    // The others have a date far in the future.
+    if matches!(classify(name).0, "FUT" | "OPT") {
+        listed.refs.extend(expiry(row, "expiration_timestamp"));
+    }
+    if let Some(state) = row.get("state").and_then(Value::as_str) {
+        listed = listed.with_status(trading_status(state));
+    }
     Some((name.to_ascii_uppercase(), listed))
+}
+
+pub(crate) fn trading_status(state: &str) -> TradingStatus {
+    match state {
+        "open" => TradingStatus::Trading,
+        // Also for the minutes of the daily settlement.
+        "settlement" | "locked" | "halted" => TradingStatus::Halted,
+        "delivered" | "inactive" | "archivized" => TradingStatus::Closed,
+        _ => TradingStatus::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -89,6 +107,25 @@ mod tests {
             ("ETH-26MAR27", ("ETH", None)),
         ] {
             assert_eq!(list_part(name), part, "{name}");
+        }
+    }
+
+    #[test]
+    fn dated_instruments_expire_and_all_have_a_status() {
+        use hw_types::keys::{KEY_LASTTRADEDATE, KEY_TRADINGSTATUS};
+        let read = |name: &str, at: u64, state: &str| {
+            let row = json!({"instrument_name": name, "tick_size": 0.5, "min_trade_amount": 1.0,
+                "expiration_timestamp": at, "state": state});
+            listed_row(&row).unwrap().1.refs.split_off(2)
+        };
+        let expiry = (KEY_LASTTRADEDATE, 20_270_326);
+        for name in ["BTC-26MAR27", "BTC-26MAR27-90000-C"] {
+            let refs = read(name, 1_806_048_000_000, "open");
+            assert_eq!(refs, [expiry, (KEY_TRADINGSTATUS, 17)]);
+        }
+        for (state, code) in [("settlement", 2), ("archivized", 18), ("new", 20)] {
+            let refs = read("BTC-PERPETUAL", 32_503_708_800_000, state);
+            assert_eq!(refs, [(KEY_TRADINGSTATUS, code)]);
         }
     }
 

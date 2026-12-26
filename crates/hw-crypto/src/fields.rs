@@ -2,11 +2,14 @@
 
 //! Fields of the JSON messages of exchanges, which send most numbers as text.
 
+use hw_types::keys::KEY_LASTTRADEDATE;
+use hw_types::KeyId;
 use serde_json::Value;
 
-use crate::{parse_fixed_decimal, BookLevelRaw};
+use crate::{parse_fixed_decimal, parse_json_decimal, BookLevelRaw};
 
 const NS_PER_MS: u64 = 1_000_000;
+const MS_PER_DAY: u64 = 86_400_000;
 
 /// A field that is text.
 #[must_use]
@@ -39,6 +42,45 @@ pub fn time_ns(object: &Value, name: &str) -> u64 {
 pub fn time_value(object: &Value, name: &str) -> Option<i64> {
     let ns = unsigned(object, name)?.checked_mul(NS_PER_MS)?;
     i64::try_from(ns).ok()
+}
+
+/// A statistic at `scale`, sent as a number or as text. Exchanges leave it empty when there was
+/// no trade. `hw-core` cannot forget a value, so it becomes 0.
+#[must_use]
+pub fn statistic(object: &Value, name: &str, scale: u8) -> Option<i64> {
+    let value = object.get(name)?;
+    if value.is_null() || value.as_str() == Some("") {
+        return Some(0);
+    }
+    parse_json_decimal(value, scale)
+}
+
+/// The value of `LASTTRADEDATE` from the milliseconds at which an instrument expires: the date
+/// in UTC. `None` if there are none, which exchanges also write as 0.
+#[must_use]
+pub fn expiry(object: &Value, name: &str) -> Option<(KeyId, i64)> {
+    let ms = unsigned(object, name).filter(|ms| *ms > 0)?;
+    Some((KEY_LASTTRADEDATE, utc_date(ms)?))
+}
+
+/// `YYYYMMDD` in UTC of a time in milliseconds.
+fn utc_date(ms: u64) -> Option<i64> {
+    let mut days = ms / MS_PER_DAY;
+    for year in 1970_u16..=9999 {
+        let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let february = if is_leap { 29 } else { 28 };
+        let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (month, length) in (1_i64..).zip(lengths) {
+            if let Some(rest) = days.checked_sub(length) {
+                days = rest;
+                continue;
+            }
+            let day = i64::try_from(days).ok()?.checked_add(1)?;
+            let year = i64::from(year).checked_mul(10_000)?;
+            return year.checked_add(month.checked_mul(100)?)?.checked_add(day);
+        }
+    }
+    None
 }
 
 /// Who started a trade: 1 for the buyer, 2 for the seller, 0 if it is not known.
@@ -103,6 +145,32 @@ mod tests {
         assert_eq!(time_ns(&object, "big"), u64::MAX);
         assert_eq!(time_value(&object, "b"), Some(12_000_000));
         assert_eq!(time_value(&object, "big"), None);
+    }
+
+    #[test]
+    fn a_statistic_without_trades_is_zero() {
+        let object = json!({"a": "1.5", "b": 2, "c": "", "d": null, "e": "x"});
+        let read = |name| statistic(&object, name, 1);
+        assert_eq!(["a", "b", "c", "d"].map(read), [15, 20, 0, 0].map(Some));
+        assert_eq!(["e", "none"].map(read), [None, None]);
+    }
+
+    #[test]
+    fn an_expiry_is_a_date_in_utc() {
+        for (ms, date) in [
+            (1_806_048_000_000_u64, 20_270_326),
+            (951_782_400_000, 20_000_229),
+            (951_868_799_999, 20_000_229),
+            (951_868_800_000, 20_000_301),
+            (1_798_761_599_999, 20_261_231),
+            (4_107_542_400_000, 21_000_301),
+        ] {
+            let object = json!({"at": ms.to_string()});
+            assert_eq!(expiry(&object, "at"), Some((KEY_LASTTRADEDATE, date)));
+        }
+        for none in [json!("0"), json!(""), json!(null), json!(u64::MAX)] {
+            assert_eq!(expiry(&json!({"at": none}), "at"), None);
+        }
     }
 
     #[test]

@@ -46,13 +46,14 @@ mod listing;
 mod mapper;
 mod product;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    build_rest_client, init_stderr_logger, listed, parse_names, replay, run_feed, unless_stopped,
-    CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy,
+    build_rest_client, init_stderr_logger, listed, parse_names, replay, run_feed, statuses,
+    unless_stopped, watch_statuses, CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig,
+    Network, PingStrategy, TradingStatus, Watched, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 
@@ -68,6 +69,7 @@ const REPLAYED: Listed = Listed {
     qty_decimals: 3,
     refs: Vec::new(),
     is_dated: false,
+    status: TradingStatus::Unknown,
 };
 
 #[derive(Parser, Debug)]
@@ -108,19 +110,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
         bail!("--symbols must contain at least one symbol");
     }
     if let Some(path) = &cli.replay {
-        let mut mapper = open_mapper(cli, category)?;
-        for name in &requested {
-            mapper.register(name, &REPLAYED);
-        }
-        replay(
-            &mut BybitFeed {
-                mapper,
-                topics: Vec::new(),
-                batch: 1,
-            },
-            path,
-        )?;
-        return Ok(Ended::Finished);
+        return replay_file(cli, category, &requested, path);
     }
 
     let (ws_url, rest_base) = category.endpoints(net);
@@ -134,9 +124,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
     }
     // Only now, because an open ring needs heartbeats.
     let mut mapper = open_mapper(cli, category)?;
-    for (name, entry) in &found {
-        mapper.register(name, entry);
-    }
+    let register =
+        |(name, entry): &(String, Listed)| entry.watched(name, mapper.register(name, entry));
+    let watched: Vec<Watched> = found.iter().map(register).collect();
     let names: Vec<String> = found.into_iter().map(|(name, _)| name).collect();
     info!(
         "[bybit] category={category:?} network={net:?} registered {} symbols",
@@ -150,7 +140,29 @@ async fn run(cli: &Cli) -> Result<Ended> {
         topics: topics(category, &names),
         batch: category.subscribe_batch_limit(),
     };
-    Ok(run_feed(&mut feed, ws).await)
+    let ask_again = move || {
+        let (client, names) = (client.clone(), names.clone());
+        async move {
+            let listing = listing::fetch(&client, rest_base, category, &names).await?;
+            Ok(statuses(listing))
+        }
+    };
+    let statuses = watch_statuses("bybit", STATUS_INTERVAL, watched, ask_again);
+    Ok(run_feed(&mut feed, ws, statuses).await)
+}
+
+fn replay_file(cli: &Cli, category: Category, names: &[String], path: &Path) -> Result<Ended> {
+    let mut mapper = open_mapper(cli, category)?;
+    for name in names {
+        mapper.register(name, &REPLAYED);
+    }
+    let mut feed = BybitFeed {
+        mapper,
+        topics: Vec::new(),
+        batch: 1,
+    };
+    replay(&mut feed, path)?;
+    Ok(Ended::Finished)
 }
 
 fn open_mapper(cli: &Cli, category: Category) -> Result<BybitMapper> {

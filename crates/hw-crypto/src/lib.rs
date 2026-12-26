@@ -48,6 +48,7 @@ pub mod fields;
 pub mod listing;
 pub mod publisher;
 pub mod session;
+pub mod status;
 pub mod ws;
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -58,9 +59,12 @@ use xxhash_rust::xxh3::xxh3_64;
 pub use book::{BookLevelRaw, LocalOrderBook};
 pub use crc32::{crc32_ieee, okx_bitget_book_checksum};
 pub use decimal::{decimals_from_step, parse_fixed_decimal, parse_json_decimal};
-pub use listing::{get_json, listed, parse_names, Listed, Listing};
+pub use listing::{get_json, listed, parse_names, statuses, Listed, Listing};
 pub use publisher::{CryptoShmPublisher, InstMeta};
 pub use session::{replay, run_feed, unless_stopped, Ended, Feed, REPLAY_PATIENCE};
+pub use status::{
+    watch_statuses, ListedStatus, ListedStatuses, Statuses, TradingStatus, Watched, STATUS_INTERVAL,
+};
 pub use ws::{run_managed_ws, ManagedWsConfig, PingStrategy, WsEvent};
 
 /// Target exchange network profile.

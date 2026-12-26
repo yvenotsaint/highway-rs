@@ -5,22 +5,26 @@
 use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_crypto::fields::{
-    aggressor, checksum, decimal, levels, low_word, text, time_ns, time_value, unsigned,
+    aggressor, checksum, decimal, levels, low_word, statistic, text, time_ns, time_value, unsigned,
 };
 use hw_crypto::{
-    normalize_trade_id, sanitize_symbol, BookLevelRaw, CryptoShmPublisher, Listed, LocalOrderBook,
+    normalize_trade_id, now_ns, sanitize_symbol, BookLevelRaw, CryptoShmPublisher, Listed,
+    LocalOrderBook, TradingStatus,
 };
 use hw_types::keys::{
-    KEY_BID, KEY_BIDDEPTH, KEY_FUNDING_RATE, KEY_INDEX_PRICE, KEY_LAST, KEY_MARK_PRICE,
-    KEY_NEXT_FUNDING_TS, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPENPOSITION,
+    KEY_BID, KEY_BIDDEPTH, KEY_FUNDING_RATE, KEY_HIGH24H, KEY_INDEX_PRICE, KEY_LAST, KEY_LOW24H,
+    KEY_MARK_PRICE, KEY_NEXT_FUNDING_TS, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPEN24H, KEY_OPENPOSITION,
+    KEY_VAL24H, KEY_VOL24H,
 };
 use hw_types::{InstrumentClass, KeyId};
 use log::warn;
 use serde_json::Value;
 
+use crate::listing::trading_status;
 use crate::product::Category;
 
 const RATE_SCALE: u8 = 8;
+const AMOUNT_SCALE: u8 = 2;
 
 struct Instrument {
     local_id: u32,
@@ -92,8 +96,14 @@ impl BitgetMapper {
         }
         let arg = message.get("arg")?;
         let topic = first(arg, &["topic", "channel"])?;
-        let key = first(arg, &["symbol", "instId"])?.to_ascii_uppercase();
         let data = message.get("data")?.as_array()?;
+        if topic == "instruments" {
+            for item in data {
+                self.handle_status(arg, item);
+            }
+            return None;
+        }
+        let key = first(arg, &["symbol", "instId"])?.to_ascii_uppercase();
         match topic {
             "books50" | "books15" | "books5" | "books1" | "books" => {
                 let action = text(&message, "action").unwrap_or("snapshot");
@@ -166,6 +176,16 @@ impl BitgetMapper {
         Some(())
     }
 
+    /// The exchange subscribes to all instruments of a market at once, so `item` names its own.
+    fn handle_status(&mut self, arg: &Value, item: &Value) -> Option<()> {
+        let key = text(item, "symbol").or_else(|| text(arg, "symbol"))?;
+        let local_id = self.by_sym.get(&key.to_ascii_uppercase())?.local_id;
+        let status = trading_status(text(item, "status")?);
+        self.pub_shm
+            .emit_kv_diffed(local_id, now_ns(), &[status.pair()]);
+        Some(())
+    }
+
     fn handle_ticker(&mut self, key: &str, item: &Value) -> Option<()> {
         let Instrument { local_id, book } = self.by_sym.get(key)?;
         let (px, qty) = (book.px_decimals, book.qty_decimals);
@@ -185,10 +205,33 @@ impl BitgetMapper {
             .filter_map(|(names, key_id, scale)| Some((key_id, first_decimal(item, names, scale)?)))
             .collect();
         pairs.extend(time_value(item, "nextFundingTime").map(|at| (KEY_NEXT_FUNDING_TS, at)));
+        pairs.extend(statistics(self.category, item, px, qty));
+        // Ten minutes before the delivery the exchange takes no more orders.
+        if let Some("delivery_before" | "delivery_period") = text(item, "deliveryStatus") {
+            pairs.push(TradingStatus::Closed.pair());
+        }
         self.pub_shm
             .emit_kv_diffed(*local_id, time_ns(item, "ts"), &pairs);
         Some(())
     }
+}
+
+/// The statistics of the last 24 hours.
+fn statistics(category: Category, item: &Value, px: u8, qty: u8) -> Vec<(KeyId, i64)> {
+    let volume = match category {
+        Category::Spot | Category::UsdtFutures | Category::UsdcFutures => "volume24h",
+        // The size of these contracts is in dollars, and `volume24h` in the coin.
+        Category::CoinFutures => "turnover24h",
+    };
+    let fields = [
+        ("openPrice24h", KEY_OPEN24H, px),
+        ("highPrice24h", KEY_HIGH24H, px),
+        ("lowPrice24h", KEY_LOW24H, px),
+        (volume, KEY_VOL24H, qty),
+        ("turnover24h", KEY_VAL24H, AMOUNT_SCALE),
+    ];
+    let read = |(name, key, scale)| Some((key, statistic(item, name, scale)?));
+    fields.into_iter().filter_map(read).collect()
 }
 
 fn book_side(item: &Value, short: &str, long: &str) -> Vec<BookLevelRaw> {
@@ -234,6 +277,7 @@ mod tests {
                 qty_decimals,
                 refs,
                 is_dated: false,
+                status: hw_crypto::TradingStatus::Unknown,
             },
         )
     }
@@ -269,6 +313,39 @@ mod tests {
                     .any(|i| kv.key_ids[i] == KEY_MARK_PRICE && kv.values[i] == 950_002)
             })
         }));
+    }
+
+    /// Shortened messages of the exchange.
+    #[test]
+    fn statistics_and_changes_of_the_status() {
+        for (category, volume) in [(Category::UsdtFutures, 25), (Category::CoinFutures, 1_235)] {
+            let shm = CryptoShmPublisher::in_memory(SourceId::BitgetFut);
+            let mut mapper = BitgetMapper::new(category, 20, shm);
+            register(&mut mapper, "X", 1, 1);
+            let mut sent = |topic: &str, item: Value| {
+                mapper.pub_shm.take_mem_slots();
+                let frame = json!({"arg": {"topic": topic, "symbol": "X"}, "data": [item]});
+                assert_eq!(mapper.on_ws_text(&frame.to_string()), None);
+                let slots = mapper.pub_shm.take_mem_slots();
+                let kv = slots[0].as_kv_update().unwrap();
+                let pairs = kv.key_ids.into_iter().zip(kv.values);
+                pairs.take(usize::from(kv.count)).collect::<Vec<_>>()
+            };
+            let ticker = json!({"openPrice24h": "49", "highPrice24h": "50.5", "lowPrice24h": "48",
+                "volume24h": "2.5", "turnover24h": "123.456", "deliveryStatus": "delivery_normal"});
+            let expected = [
+                (KEY_OPEN24H, 490),
+                (KEY_HIGH24H, 505),
+                (KEY_LOW24H, 480),
+                (KEY_VOL24H, volume),
+                (KEY_VAL24H, 12_346),
+            ];
+            assert_eq!(sent("ticker", ticker), expected);
+            let change = json!({"symbol": "X", "status": "limit_open"});
+            assert_eq!(sent("instruments", change), [TradingStatus::Halted.pair()]);
+            let ends = json!({"deliveryStatus": "delivery_before"});
+            assert_eq!(sent("ticker", ends), [TradingStatus::Closed.pair()]);
+        }
     }
 
     #[test]
