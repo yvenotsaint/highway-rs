@@ -1,46 +1,11 @@
 {
   "all_targets": false,
   "crates": {
-    "hw-adapter-bitget": {
-      "clippy::arithmetic_side_effects": 4,
-      "clippy::as_conversions": 6,
-      "clippy::else_if_without_else": 1,
-      "clippy::let_underscore_must_use": 3,
-      "clippy::too_many_lines": 2,
-      "clippy::wildcard_enum_match_arm": 2
-    },
-    "hw-adapter-bybit": {
-      "clippy::arithmetic_side_effects": 4,
-      "clippy::as_conversions": 3,
-      "clippy::else_if_without_else": 2,
-      "clippy::let_underscore_must_use": 1,
-      "clippy::shadow_unrelated": 1,
-      "clippy::too_many_lines": 2,
-      "clippy::wildcard_enum_match_arm": 2
-    },
     "hw-adapter-databento": {
       "clippy::arithmetic_side_effects": 3,
       "clippy::as_conversions": 4,
       "clippy::indexing_slicing": 2,
       "clippy::too_many_lines": 1
-    },
-    "hw-adapter-deribit": {
-      "clippy::arithmetic_side_effects": 8,
-      "clippy::as_conversions": 2,
-      "clippy::else_if_without_else": 1,
-      "clippy::indexing_slicing": 6,
-      "clippy::let_underscore_must_use": 5,
-      "clippy::too_many_lines": 1,
-      "clippy::wildcard_enum_match_arm": 1
-    },
-    "hw-adapter-okx": {
-      "clippy::arithmetic_side_effects": 8,
-      "clippy::as_conversions": 6,
-      "clippy::else_if_without_else": 1,
-      "clippy::indexing_slicing": 2,
-      "clippy::let_underscore_must_use": 3,
-      "clippy::too_many_lines": 2,
-      "clippy::wildcard_enum_match_arm": 1
     },
     "hw-adapter-sim": {
       "clippy::arithmetic_side_effects": 19,
@@ -51,6 +16,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 123,
-  "updated_utc": "2026-12-23T20:31:50Z"
+  "total": 43,
+  "updated_utc": "2026-12-26T12:52:33Z"
 }

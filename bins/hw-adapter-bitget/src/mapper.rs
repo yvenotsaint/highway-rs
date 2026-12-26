@@ -1,0 +1,279 @@
+#![forbid(unsafe_code)]
+
+//! From the messages of the exchange to records for `hw-core`.
+
+use ahash::RandomState;
+use hashbrown::HashMap;
+use hw_crypto::fields::{
+    aggressor, checksum, decimal, levels, low_word, text, time_ns, time_value, unsigned,
+};
+use hw_crypto::{normalize_trade_id, sanitize_symbol, CryptoShmPublisher, Listed, LocalOrderBook};
+use hw_types::keys::{
+    KEY_BID, KEY_BIDDEPTH, KEY_FUNDING_RATE, KEY_INDEX_PRICE, KEY_LAST, KEY_MARK_PRICE,
+    KEY_NEXT_FUNDING_TS, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPENPOSITION,
+};
+use hw_types::KeyId;
+use log::warn;
+use serde_json::Value;
+
+use crate::product::Category;
+
+const RATE_SCALE: u8 = 8;
+
+struct Instrument {
+    local_id: u32,
+    book: LocalOrderBook,
+}
+
+/// Turns the messages of the exchange into records for `hw-core`.
+pub(crate) struct BitgetMapper {
+    category: Category,
+    book_depth: usize,
+    pub(crate) pub_shm: CryptoShmPublisher,
+    by_sym: HashMap<String, Instrument, RandomState>,
+}
+
+impl BitgetMapper {
+    pub(crate) fn new(category: Category, book_depth: usize, pub_shm: CryptoShmPublisher) -> Self {
+        Self {
+            category,
+            book_depth,
+            pub_shm,
+            by_sym: HashMap::with_hasher(RandomState::new()),
+        }
+    }
+
+    /// Returns the number under which it is published.
+    pub(crate) fn register(&mut self, name: &str, listed: &Listed) -> u32 {
+        let key = name.trim().to_ascii_uppercase();
+        if let Some(known) = self.by_sym.get(&key) {
+            return known.local_id;
+        }
+        let path = format!("BITGET.{}.{}", self.category.board(), sanitize_symbol(&key));
+        let (px_decimals, qty_decimals) = (listed.px_decimals, listed.qty_decimals);
+        let local_id = self.pub_shm.register_instrument(
+            &path,
+            self.category.source_id(),
+            self.category.class(),
+            px_decimals,
+            qty_decimals,
+            &listed.refs,
+        );
+        let book = LocalOrderBook::new(px_decimals, qty_decimals, self.book_depth);
+        self.by_sym.insert(key, Instrument { local_id, book });
+        local_id
+    }
+
+    pub(crate) fn reset_books(&mut self) {
+        for instrument in self.by_sym.values_mut() {
+            instrument.book.reset();
+        }
+    }
+
+    /// Publish a message. Returns the instrument whose book must be loaded again.
+    pub(crate) fn on_ws_text(&mut self, raw: &str) -> Option<String> {
+        // Also ends here for "pong".
+        let message: Value = serde_json::from_str(raw).ok()?;
+        if let Some(event) = text(&message, "event") {
+            if event == "error" {
+                warn!(
+                    "[bitget] ws error code={} msg={}",
+                    text(&message, "code").unwrap_or(""),
+                    text(&message, "msg").unwrap_or("")
+                );
+            }
+            return None;
+        }
+        let arg = message.get("arg")?;
+        let topic = first(arg, &["topic", "channel"])?;
+        let key = first(arg, &["symbol", "instId"])?.to_ascii_uppercase();
+        let data = message.get("data")?.as_array()?;
+        match topic {
+            "books50" | "books15" | "books5" | "books1" | "books" => {
+                let action = text(&message, "action").unwrap_or("snapshot");
+                return self.handle_books(key, action, data);
+            }
+            "publicTrade" | "trade" => {
+                for item in data {
+                    self.handle_trade(&key, item);
+                }
+            }
+            "ticker" => {
+                for item in data {
+                    self.handle_ticker(&key, item);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_books(&mut self, key: String, action: &str, data: &[Value]) -> Option<String> {
+        let Instrument { local_id, book } = self.by_sym.get_mut(&key)?;
+        let snapshot = action == "snapshot";
+        if !snapshot && action != "update" {
+            return None;
+        }
+        for item in data {
+            let seq = unsigned(item, "seq").unwrap_or_else(|| book.last_seq.wrapping_add(1));
+            let side = |short, long| {
+                levels(
+                    item,
+                    if item.get(short).is_some() {
+                        short
+                    } else {
+                        long
+                    },
+                )
+            };
+            let (bids, asks) = (side("b", "bids"), side("a", "asks"));
+            let ops = if snapshot {
+                book.apply_snapshot(seq, &bids, &asks)
+            } else {
+                if !book.synced {
+                    continue;
+                }
+                book.apply_deltas(seq, &bids, &asks)
+            };
+            if checksum(item).is_some_and(|sum| !book.verify_okx_bitget_crc32(sum)) {
+                warn!("[bitget] {key}: wrong checksum after {action} {seq}; resync");
+                book.reset();
+                self.pub_shm.begin_resync(*local_id);
+                return Some(key);
+            }
+            self.pub_shm
+                .emit_book_ops(*local_id, time_ns(item, "ts"), low_word(seq), &ops);
+            if snapshot {
+                self.pub_shm.book_loaded(*local_id);
+            }
+        }
+        None
+    }
+
+    fn handle_trade(&mut self, key: &str, item: &Value) -> Option<()> {
+        let Instrument { local_id, book } = self.by_sym.get(key)?;
+        let px = first_decimal(item, &["P", "p", "price"], book.px_decimals)?;
+        let qty = first_decimal(item, &["V", "v", "size"], book.qty_decimals)?;
+        let trade_id = first(item, &["i", "tradeId"]).map_or(0, normalize_trade_id);
+        let side = aggressor(item, if item.get("S").is_some() { "S" } else { "side" });
+        let ts_ns = time_ns(item, if item.get("T").is_some() { "T" } else { "ts" });
+        self.pub_shm
+            .emit_trade(*local_id, ts_ns, px, qty, trade_id, side);
+        Some(())
+    }
+
+    fn handle_ticker(&mut self, key: &str, item: &Value) -> Option<()> {
+        let Instrument { local_id, book } = self.by_sym.get(key)?;
+        let (px, qty) = (book.px_decimals, book.qty_decimals);
+        let fields: [(&[&str], KeyId, u8); 9] = [
+            (&["bid1Price", "bidPr"], KEY_BID, px),
+            (&["bid1Size", "bidSz"], KEY_BIDDEPTH, qty),
+            (&["ask1Price", "askPr"], KEY_OFFER, px),
+            (&["ask1Size", "askSz"], KEY_OFFERDEPTH, qty),
+            (&["lastPrice", "lastPr"], KEY_LAST, px),
+            (&["markPrice"], KEY_MARK_PRICE, px),
+            (&["indexPrice"], KEY_INDEX_PRICE, px),
+            (&["openInterest", "holdingAmount"], KEY_OPENPOSITION, qty),
+            (&["fundingRate"], KEY_FUNDING_RATE, RATE_SCALE),
+        ];
+        let mut pairs: Vec<(KeyId, i64)> = fields
+            .into_iter()
+            .filter_map(|(names, key_id, scale)| Some((key_id, first_decimal(item, names, scale)?)))
+            .collect();
+        pairs.extend(time_value(item, "nextFundingTime").map(|at| (KEY_NEXT_FUNDING_TS, at)));
+        self.pub_shm
+            .emit_kv_diffed(*local_id, time_ns(item, "ts"), &pairs);
+        Some(())
+    }
+}
+
+/// The first of `names` that is there. The interface versions of the exchange differ in them.
+fn first<'a>(object: &'a Value, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|name| text(object, name))
+}
+
+fn first_decimal(object: &Value, names: &[&str], scale: u8) -> Option<i64> {
+    names.iter().find_map(|name| decimal(object, name, scale))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hw_crypto::okx_bitget_book_checksum;
+    use hw_types::SourceId;
+    use hw_types::SourceStatus;
+    use serde_json::json;
+
+    fn marks(slots: &[hw_types::BusSlot]) -> Vec<SourceStatus> {
+        let status =
+            |slot: &hw_types::BusSlot| slot.as_status().map(|s| SourceStatus::from_u8(s.status));
+        slots.iter().filter_map(status).collect()
+    }
+
+    fn register(mapper: &mut BitgetMapper, name: &str, px_decimals: u8, qty_decimals: u8) -> u32 {
+        let refs = Vec::new();
+        mapper.register(
+            name,
+            &Listed {
+                px_decimals,
+                qty_decimals,
+                refs,
+            },
+        )
+    }
+
+    #[test]
+    fn bitget_books50_crc32_ticker_and_trade() {
+        let mut mapper = BitgetMapper::new(
+            Category::UsdtFutures,
+            20,
+            CryptoShmPublisher::in_memory(SourceId::BitgetFut),
+        );
+        register(&mut mapper, "BTCUSDT", 1, 3);
+
+        let cs = okx_bitget_book_checksum([("95000.0", "2.500")], [("95000.5", "1.250")]);
+        let snap = format!(
+            r#"{{"action":"snapshot","arg":{{"instType":"USDT-FUTURES","topic":"books50","symbol":"BTCUSDT"}},"data":[{{"b":[["95000.0","2.500"]],"a":[["95000.5","1.250"]],"checksum":{cs},"ts":"1700000001000","seq":1}}]}}"#
+        );
+        assert!(mapper.on_ws_text(&snap).is_none());
+
+        let tk = r#"{"action":"snapshot","arg":{"instType":"USDT-FUTURES","topic":"ticker","symbol":"BTCUSDT"},"data":[{"lastPrice":"95000.5","markPrice":"95000.2","indexPrice":"94999.9","fundingRate":"0.0001","openInterest":"4500.000","ts":"1700000002000"}]}"#;
+        mapper.on_ws_text(tk);
+
+        let tr = r#"{"action":"update","arg":{"instType":"USDT-FUTURES","topic":"publicTrade","symbol":"BTCUSDT"},"data":[{"P":"95000.5","V":"0.100","S":"Buy","T":"1700000003000","i":"bg-991"}]}"#;
+        mapper.on_ws_text(tr);
+
+        let slots = mapper.pub_shm.take_mem_slots();
+        assert!(slots.iter().any(|s| s
+            .as_trade()
+            .is_some_and(|t| t.aggressor_side == 1 && t.qty == 100)));
+        assert!(slots.iter().any(|s| {
+            s.as_kv_update().is_some_and(|kv| {
+                (0..kv.count as usize)
+                    .any(|i| kv.key_ids[i] == KEY_MARK_PRICE && kv.values[i] == 950_002)
+            })
+        }));
+    }
+
+    #[test]
+    fn a_resync_ends_with_the_next_snapshot() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::BitgetFut);
+        let mut mapper = BitgetMapper::new(Category::UsdtFutures, 20, shm);
+        register(&mut mapper, "X", 1, 0);
+        let good = okx_bitget_book_checksum([("1.0", "7")], []);
+        let frame = |action, checksum: i32| {
+            json!({"arg": {"topic": "books50", "symbol": "X"}, "action": action, "data": [
+                {"b": [["1.0", "7"]], "a": [], "ts": "1", "seq": 1, "checksum": checksum}
+            ]})
+            .to_string()
+        };
+        assert_eq!(mapper.on_ws_text(&frame("snapshot", good)), None);
+        assert_eq!(mapper.on_ws_text(&frame("update", 1)).as_deref(), Some("X"));
+        assert_eq!(mapper.on_ws_text(&frame("snapshot", good)), None);
+        use SourceStatus::{Online, ResyncBegin, ResyncEnd};
+        assert_eq!(
+            marks(&mapper.pub_shm.take_mem_slots()),
+            [ResyncBegin, ResyncEnd, Online]
+        );
+    }
+}

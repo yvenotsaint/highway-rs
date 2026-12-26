@@ -1,0 +1,303 @@
+#![forbid(unsafe_code)]
+
+//! From the messages of the exchange to records for `hw-core`.
+
+use ahash::RandomState;
+use hashbrown::HashMap;
+use hw_crypto::fields::{
+    aggressor, checksum, decimal, levels, low_word, text, time_ns, time_value,
+};
+use hw_crypto::{normalize_trade_id, sanitize_symbol, CryptoShmPublisher, Listed, LocalOrderBook};
+use hw_types::keys::{
+    KEY_ASK_IV, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA, KEY_INDEX_PRICE, KEY_MARK_IV,
+    KEY_MARK_PRICE, KEY_NEXT_FUNDING_TS, KEY_OPENPOSITION, KEY_THETA, KEY_UNDERLYING_PX, KEY_VEGA,
+};
+use hw_types::KeyId;
+use log::warn;
+use serde_json::Value;
+
+use crate::product::InstType;
+
+const RATE_SCALE: u8 = 8;
+
+struct Instrument {
+    local_id: u32,
+    book: LocalOrderBook,
+}
+
+/// Turns the messages of the exchange into records for `hw-core`.
+pub(crate) struct OkxMapper {
+    inst_type: InstType,
+    book_depth: usize,
+    pub(crate) pub_shm: CryptoShmPublisher,
+    by_sym: HashMap<String, Instrument, RandomState>,
+}
+
+impl OkxMapper {
+    pub(crate) fn new(inst_type: InstType, book_depth: usize, pub_shm: CryptoShmPublisher) -> Self {
+        Self {
+            inst_type,
+            book_depth,
+            pub_shm,
+            by_sym: HashMap::with_hasher(RandomState::new()),
+        }
+    }
+
+    /// Returns the number under which it is published.
+    pub(crate) fn register(&mut self, name: &str, listed: &Listed) -> u32 {
+        let key = name.trim().to_ascii_uppercase();
+        if let Some(known) = self.by_sym.get(&key) {
+            return known.local_id;
+        }
+        let path = format!("OKX.{}.{}", self.inst_type.board(), sanitize_symbol(&key));
+        let (px_decimals, qty_decimals) = (listed.px_decimals, listed.qty_decimals);
+        let local_id = self.pub_shm.register_instrument(
+            &path,
+            self.inst_type.source_id(),
+            self.inst_type.class(),
+            px_decimals,
+            qty_decimals,
+            &listed.refs,
+        );
+        let book = LocalOrderBook::new(px_decimals, qty_decimals, self.book_depth);
+        self.by_sym.insert(key, Instrument { local_id, book });
+        local_id
+    }
+
+    pub(crate) fn reset_books(&mut self) {
+        for instrument in self.by_sym.values_mut() {
+            instrument.book.reset();
+        }
+    }
+
+    /// Publish a message. Returns the instrument whose book must be loaded again.
+    pub(crate) fn on_ws_text(&mut self, raw: &str) -> Option<String> {
+        // Also ends here for "pong".
+        let message: Value = serde_json::from_str(raw).ok()?;
+        if let Some(event) = text(&message, "event") {
+            if event == "error" {
+                warn!(
+                    "[okx] ws error code={} msg={}",
+                    text(&message, "code").unwrap_or(""),
+                    text(&message, "msg").unwrap_or("")
+                );
+            }
+            return None;
+        }
+        let arg = message.get("arg")?;
+        let channel = text(arg, "channel")?;
+        let data = message.get("data")?.as_array()?;
+        if matches!(
+            channel,
+            "books" | "books5" | "books50-l2-tbt" | "books-l2-tbt"
+        ) {
+            let action = text(&message, "action").unwrap_or("");
+            return self.handle_books(text(arg, "instId")?, action, data);
+        }
+        for item in data {
+            // An item that lacks something is skipped.
+            let _handled = match channel {
+                "trades" => self.handle_trade(item),
+                "index-tickers" => self.handle_index_price(item),
+                _ => self.handle_values(channel, item),
+            };
+        }
+        None
+    }
+
+    fn handle_books(&mut self, inst_id: &str, action: &str, data: &[Value]) -> Option<String> {
+        let key = inst_id.to_ascii_uppercase();
+        let Instrument { local_id, book } = self.by_sym.get_mut(&key)?;
+        let snapshot = matches!(action, "snapshot" | "");
+        if !snapshot && action != "update" {
+            return None;
+        }
+        for item in data {
+            let seq = item.get("seqId").and_then(Value::as_u64).unwrap_or(0);
+            let (bids, asks) = (levels(item, "bids"), levels(item, "asks"));
+            let ops = if snapshot {
+                book.apply_snapshot(seq, &bids, &asks)
+            } else {
+                // -1 in a snapshot
+                let previous = item.get("prevSeqId").and_then(Value::as_u64);
+                // The same number again is a sign of life without a change.
+                if !book.synced || previous == Some(seq) {
+                    continue;
+                }
+                if previous.is_some_and(|previous| previous != book.last_seq) {
+                    let last = book.last_seq;
+                    warn!("[okx] {key}: {previous:?} -> {seq} does not follow {last}; resync");
+                    book.reset();
+                    self.pub_shm.begin_resync(*local_id);
+                    return Some(key);
+                }
+                book.apply_deltas(seq, &bids, &asks)
+            };
+            if checksum(item).is_some_and(|sum| !book.verify_okx_bitget_crc32(sum)) {
+                warn!("[okx] {key}: wrong checksum after {action} {seq}; resync");
+                book.reset();
+                self.pub_shm.begin_resync(*local_id);
+                return Some(key);
+            }
+            self.pub_shm
+                .emit_book_ops(*local_id, time_ns(item, "ts"), low_word(seq), &ops);
+            if snapshot {
+                self.pub_shm.book_loaded(*local_id);
+            }
+        }
+        None
+    }
+
+    fn instrument(&self, item: &Value) -> Option<&Instrument> {
+        self.by_sym.get(&text(item, "instId")?.to_ascii_uppercase())
+    }
+
+    fn handle_trade(&mut self, item: &Value) -> Option<()> {
+        let Instrument { local_id, book } = self.instrument(item)?;
+        let local_id = *local_id;
+        let px = decimal(item, "px", book.px_decimals)?;
+        let qty = decimal(item, "sz", book.qty_decimals)?;
+        let trade_id = text(item, "tradeId").map_or(0, normalize_trade_id);
+        let side = aggressor(item, "side");
+        self.pub_shm
+            .emit_trade(local_id, time_ns(item, "ts"), px, qty, trade_id, side);
+        Some(())
+    }
+
+    /// The price of an index such as `BTC-USDT` goes to every instrument on it.
+    fn handle_index_price(&mut self, item: &Value) -> Option<()> {
+        let index = text(item, "instId")?.to_ascii_uppercase();
+        for (name, Instrument { local_id, book }) in &self.by_sym {
+            if !name.starts_with(&index) {
+                continue;
+            }
+            if let Some(px) = decimal(item, "idxPx", book.px_decimals) {
+                let pairs = [(KEY_INDEX_PRICE, px)];
+                self.pub_shm
+                    .emit_kv_diffed(*local_id, time_ns(item, "ts"), &pairs);
+            }
+        }
+        Some(())
+    }
+
+    fn handle_values(&mut self, channel: &str, item: &Value) -> Option<()> {
+        let Instrument { local_id, book } = self.instrument(item)?;
+        let local_id = *local_id;
+        let fields: &[(&str, KeyId, u8)] = match channel {
+            "mark-price" => &[("markPx", KEY_MARK_PRICE, book.px_decimals)],
+            "open-interest" => &[("oi", KEY_OPENPOSITION, book.qty_decimals)],
+            "funding-rate" => &[("fundingRate", KEY_FUNDING_RATE, RATE_SCALE)],
+            "opt-summary" => &[
+                ("delta", KEY_DELTA, RATE_SCALE),
+                ("gamma", KEY_GAMMA, RATE_SCALE),
+                ("vega", KEY_VEGA, RATE_SCALE),
+                ("theta", KEY_THETA, RATE_SCALE),
+                ("markVol", KEY_MARK_IV, RATE_SCALE),
+                ("bidVol", KEY_BID_IV, RATE_SCALE),
+                ("askVol", KEY_ASK_IV, RATE_SCALE),
+                ("fwdPx", KEY_UNDERLYING_PX, book.px_decimals),
+            ],
+            _ => return None,
+        };
+        let mut pairs: Vec<(KeyId, i64)> = fields
+            .iter()
+            .filter_map(|&(name, key, scale)| Some((key, decimal(item, name, scale)?)))
+            .collect();
+        if channel == "funding-rate" {
+            pairs.extend(time_value(item, "nextFundingTime").map(|at| (KEY_NEXT_FUNDING_TS, at)));
+        }
+        // The time of the message, not that of the next funding.
+        self.pub_shm
+            .emit_kv_diffed(local_id, time_ns(item, "ts"), &pairs);
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hw_crypto::okx_bitget_book_checksum;
+    use hw_types::SourceId;
+    use hw_types::SourceStatus;
+    use serde_json::json;
+
+    fn marks(slots: &[hw_types::BusSlot]) -> Vec<SourceStatus> {
+        let status =
+            |slot: &hw_types::BusSlot| slot.as_status().map(|s| SourceStatus::from_u8(s.status));
+        slots.iter().filter_map(status).collect()
+    }
+
+    fn register(mapper: &mut OkxMapper, name: &str, px_decimals: u8, qty_decimals: u8) -> u32 {
+        let refs = Vec::new();
+        mapper.register(
+            name,
+            &Listed {
+                px_decimals,
+                qty_decimals,
+                refs,
+            },
+        )
+    }
+
+    #[test]
+    fn okx_crc32_book_resync_funding_ts_and_opt_greeks() {
+        let mut mapper = OkxMapper::new(
+            InstType::Swap,
+            20,
+            CryptoShmPublisher::in_memory(SourceId::OkxDeriv),
+        );
+        register(&mut mapper, "BTC-USDT-SWAP", 1, 2);
+
+        let cs = okx_bitget_book_checksum(
+            [("3366.1", "7"), ("3366", "6")],
+            [("3366.8", "9"), ("3368", "8")],
+        );
+        let snap = format!(
+            r#"{{"arg":{{"channel":"books","instId":"BTC-USDT-SWAP"}},"action":"snapshot","data":[{{"bids":[["3366.1","7","0","1"],["3366","6","0","1"]],"asks":[["3366.8","9","0","1"],["3368","8","0","1"]],"ts":"1700000001000","checksum":{cs},"seqId":100,"prevSeqId":-1}}]}}"#
+        );
+        assert!(mapper.on_ws_text(&snap).is_none());
+
+        // Bad CRC32 triggers resync return value.
+        let bad = r#"{"arg":{"channel":"books","instId":"BTC-USDT-SWAP"},"action":"update","data":[{"bids":[["3366.1","5","0","1"]],"asks":[],"ts":"1700000001100","checksum":12345,"seqId":101,"prevSeqId":100}]}"#;
+        assert_eq!(mapper.on_ws_text(bad).as_deref(), Some("BTC-USDT-SWAP"));
+
+        // Funding rate uses frame `ts` (not future `nextFundingTime`).
+        let fund = r#"{"arg":{"channel":"funding-rate","instId":"BTC-USDT-SWAP"},"data":[{"instId":"BTC-USDT-SWAP","fundingRate":"0.0001","nextFundingTime":"1700028800000","ts":"1700000002000"}]}"#;
+        mapper.on_ws_text(fund);
+        let slots = mapper.pub_shm.take_mem_slots();
+        let fund_slot = slots
+            .iter()
+            .find(|s| {
+                s.as_kv_update().is_some_and(|kv| {
+                    (0..kv.count as usize).any(|i| kv.key_ids[i] == KEY_FUNDING_RATE)
+                })
+            })
+            .unwrap();
+        assert_eq!(fund_slot.hdr.ts_venue, 1_700_000_002_000_000_000);
+    }
+
+    #[test]
+    fn a_resync_ends_with_the_next_snapshot() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::OkxDeriv);
+        let mut mapper = OkxMapper::new(InstType::Swap, 20, shm);
+        register(&mut mapper, "X", 1, 0);
+        let frame = |action, seq: i64, prev: i64| {
+            json!({"arg": {"channel": "books", "instId": "X"}, "action": action, "data": [
+                {"bids": [["1.0", "7", "0", "1"]], "asks": [], "ts": "1", "seqId": seq, "prevSeqId": prev}
+            ]})
+            .to_string()
+        };
+        assert_eq!(mapper.on_ws_text(&frame("snapshot", 10, -1)), None);
+        assert_eq!(
+            mapper.on_ws_text(&frame("update", 13, 12)).as_deref(),
+            Some("X")
+        );
+        assert_eq!(mapper.on_ws_text(&frame("update", 14, 13)), None);
+        assert_eq!(mapper.on_ws_text(&frame("snapshot", 20, -1)), None);
+        use SourceStatus::{Online, ResyncBegin, ResyncEnd};
+        assert_eq!(
+            marks(&mapper.pub_shm.take_mem_slots()),
+            [ResyncBegin, ResyncEnd, Online]
+        );
+    }
+}
