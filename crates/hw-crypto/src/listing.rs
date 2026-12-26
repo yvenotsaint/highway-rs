@@ -90,22 +90,31 @@ pub fn statuses(listing: Listing) -> Statuses {
     listing.into_iter().map(of).collect()
 }
 
-/// The listed ones of `wanted`, in their order. Calls `ask` again until the exchange
-/// answers: a guess would put wrong prices on the bus.
-pub async fn listed<F, A>(venue: &str, wanted: &[String], ask: F) -> Vec<(String, Listed)>
+/// The list of the exchange. Calls `ask` again until it answers: a guess would put wrong prices
+/// on the bus.
+pub async fn first_listing<F, A>(venue: &str, ask: F) -> Listing
 where
     F: Fn() -> A,
     A: Future<Output = Result<Listing>>,
 {
     let mut wait = FIRST_RETRY;
-    let mut listing = loop {
+    loop {
         match ask().await {
-            Ok(listing) => break listing,
+            Ok(listing) => return listing,
             Err(e) => warn!("[{venue}] no list of instruments, asking again in {wait:?}: {e:#}"),
         }
         tokio::time::sleep(wait).await;
         wait = wait.saturating_mul(2).min(LAST_RETRY);
-    };
+    }
+}
+
+/// The listed ones of `wanted`, in their order, from the [`first_listing`].
+pub async fn listed<F, A>(venue: &str, wanted: &[String], ask: F) -> Vec<(String, Listed)>
+where
+    F: Fn() -> A,
+    A: Future<Output = Result<Listing>>,
+{
+    let mut listing = first_listing(venue, ask).await;
     let mut found = Vec::with_capacity(wanted.len());
     for name in wanted {
         match listing.remove(name) {

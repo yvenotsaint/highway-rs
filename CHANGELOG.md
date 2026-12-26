@@ -12,12 +12,17 @@ All from `hw-adapter-binance`, `hw-adapter-bybit`, `hw-adapter-okx`, `hw-adapter
 - `TRADINGSTATUS`: 17 trading, 2 halted or restricted, 21 not yet trading, 18 over or no longer listed, 20 unknown. All six exchanges use these numbers in the same way. Changes come from the websocket where the exchange sends them, and from the list of instruments every 60 seconds.
 - `OPEN24H`, `HIGH24H`, `LOW24H`, `VOL24H`, `VAL24H`: statistics of the last 24 hours. These are new keys (116 to 120), because `OPEN`, `HIGH`, `LOW`, `VOLTODAY` and `VALTODAY` belong to a trading day and start over with it.
 
+### Instruments selected by pattern
+
+`hw-adapter-deribit` and `hw-adapter-okx` have `--select`, for example `--select 'BTC-*' --max-instruments 1500`. They publish instruments that are listed while they run, and end the subscriptions of those that are delisted. Without `--select` nothing changes. See "Selecting by pattern" in `docs/05-adapters-and-ops.md`.
+
 ### Behaviour changes
 
 - `hw-core`: a subscription also covers instruments that are registered after it. Before, `BYBIT.OPT.*` meant the instruments that existed at that moment, and a name that did not exist yet stayed without data until the client subscribed again. The client gets a `PathInfo` for each new instrument, which can now arrive at any time. The wire format did not change. See "Instruments that come later" in `docs/04-protocol-and-rbac.md`.
 
 ### Fixes
 
+- `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50.
 - `hw-adapter-binance`: a perpetual that is being delisted (`PERPETUAL_DELIVERING`) is no longer published as a dated future.
 
 ### Upgrading
@@ -26,18 +31,18 @@ Upgrade `hw-core`, `hw-tap` and the clients together with the adapters. Older on
 
 ### Library changes
 
-- `hw-crypto`: `run_feed` has a third parameter, the receiver of the listed statuses, and `Listed` has the field `status`. New are the module `status`, `CryptoShmPublisher::emit_listed` and `emit_statuses`.
+- `hw-crypto`: `run_feed` has a third parameter, the receiver of the listed statuses, and `Listed` has the field `status`. New are the module `status`, `CryptoShmPublisher::emit_listed`, `emit_statuses` and `retire`, and the module `selection` with `run_selecting_feed` for instruments that come and go.
 - `hw-types`: the five new keys. 7 of the 128 places for keys are left.
 
 ### Tested
 
 On public feeds of the main networks, with 26 instruments: spot, perpetuals, dated futures and options where the exchange has them. Expiry dates, statistics and the starting status agree with the exchanges.
 
-**Not seen live:** a change of the status while the adapter runs. It is tested with made-up messages only. The documentation of Bitget does not show the symbol in these messages. If it is missing, the change comes with the next list, up to 60 seconds later.
+**Not seen live:** a new listing, a delisting or a change of the status while the adapter runs. It is tested with made-up messages only. The documentation of Bitget does not show the symbol in these messages. If it is missing, the change comes with the next list, up to 60 seconds later.
 
 ### Known problems
 
-- The crypto adapters still do not notice instruments that are listed while they run.
+- `hw-adapter-binance`, `hw-adapter-bybit`, `hw-adapter-bitget` and `hw-adapter-hyperliquid` still do not notice instruments that are listed while they run.
 - Bybit contracts in the state `PreLaunch` cannot be configured, because they are not in the list that the adapter asks for.
 
 ## 0.4.0

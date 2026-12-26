@@ -129,7 +129,7 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 
 ## Crypto Exchange Adapters
 
-`hw-adapter-binance`, `-bybit`, `-okx`, `-bitget`, `-deribit` and `-hyperliquid` read public data without a login. Besides prices, books and trades they publish the following. The names of the instruments are fixed at the start: a new listing is not noticed.
+`hw-adapter-binance`, `-bybit`, `-okx`, `-bitget`, `-deribit` and `-hyperliquid` read public data without a login. Besides prices, books and trades they publish the following. `hw-adapter-deribit` and `hw-adapter-okx` can also select instruments by pattern and follow new listings, see below. In the other four the names are fixed at the start.
 
 **`LASTTRADEDATE`** is the day on which a dated future or an option expires, as `YYYYMMDD` in UTC. Perpetuals and spot do not have it. Hyperliquid has no dated contracts.
 
@@ -150,6 +150,20 @@ Hyperliquid only says whether a perpetual is delisted (18). Everything else that
 - **An instrument that leaves the list** is 18 after it was missing twice in a row.
 - **`SRC_STATUS` is something else.** It says whether the adapter receives data. A halted instrument can be `ONLINE`, and one that is `STALE` keeps its last `TRADINGSTATUS`.
 - **Deribit** can lock a whole currency. That is not evaluated.
+
+**Selecting by pattern** (`hw-adapter-deribit`, `hw-adapter-okx`):
+
+```bash
+hw-adapter-deribit --network mainnet --select 'BTC-*' --instruments ETH-PERPETUAL --max-instruments 1500
+hw-adapter-okx --network mainnet --inst-type OPTION --select 'BTC-USD-*' --max-instruments 1500
+```
+
+- `--select` takes comma-separated patterns on the names of the exchange. A `*` stands for any characters. Put them in quotes, or the shell may replace them. OKX options must start with their family, such as `BTC-USD-*`. On Deribit, a pattern with a `*` before the first `-` asks for the list of all currencies, which takes about 10 seconds.
+- `--max-instruments` is required. The fixed names of `--instruments` or `--symbols` come first, then the others in the order of their names. What finds no room is left out, and the log says how many. It moves up when others are delisted.
+- **A new listing** is found with the next list, up to about a minute later. It is found sooner if the exchange announces it over the websocket. It is `STALE` until its order book is there.
+- **A delisted instrument** gets the status 18, is marked `STALE`, and its subscriptions end once it was missing from the list twice in a row.
+- Choose `instrument_capacity` and `max_books` of `hw-core` with room to spare. `hw-core` never gives the number of an instrument to another one, so every new listing takes one for good, also over restarts, as long as `registry.snap` is kept. Bitcoin options alone are several hundred instruments, with new ones every day.
+- Clients get a new instrument by themselves if a pattern they subscribed to covers it.
 
 **24-hour statistics** are `OPEN24H`, `HIGH24H`, `LOW24H`, `VOL24H` and `VAL24H`. They cover the last 24 hours at every moment. `OPEN`, `HIGH`, `LOW`, `VOLTODAY` and `VALTODAY` belong to a trading day and start over with it, so they are not used here.
 

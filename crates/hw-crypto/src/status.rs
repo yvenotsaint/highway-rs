@@ -117,7 +117,7 @@ where
 
 /// `missing` has the instruments that were not in the last answer. One such answer can be a
 /// fault of the exchange, two in a row mean that an instrument is no longer listed.
-fn compare(
+pub(crate) fn compare(
     venue: &str,
     watched: &mut [Watched],
     missing: &mut Vec<u32>,

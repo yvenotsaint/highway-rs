@@ -42,7 +42,16 @@ pub(crate) async fn fetch(
 
 /// Currency and kind to ask for. Perpetuals and spot are few, options and dated futures are
 /// asked for by the currency that they are paid in.
+///
+/// A pattern has its currency before the first `-`. If a `*` comes earlier, all is asked for.
 fn list_part(name: &str) -> (&str, Option<&str>) {
+    let is_open = name
+        .split('-')
+        .next()
+        .is_some_and(|pair| pair.contains('*'));
+    if is_open && classify(name).0 != "PERP" {
+        return ("any", None);
+    }
     match classify(name).0 {
         "PERP" => ("any", Some("future")),
         "SPOT" => ("any", Some("spot")),
@@ -105,6 +114,11 @@ mod tests {
             ("BTC-29JAN27-90000-C", ("BTC", None)),
             ("AVAX_USDC-27DEC26-5-P", ("USDC", None)),
             ("ETH-26MAR27", ("ETH", None)),
+            ("BTC-*", ("BTC", None)),
+            ("AVAX_USDC-*-C", ("USDC", None)),
+            ("*-PERPETUAL", ("any", Some("future"))),
+            ("BTC*", ("any", None)),
+            ("SOL_*", ("any", None)),
         ] {
             assert_eq!(list_part(name), part, "{name}");
         }
