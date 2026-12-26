@@ -22,7 +22,7 @@ const RETRY_OLD: Duration = Duration::from_millis(250);
 #[derive(PartialEq, Eq)]
 pub(crate) enum Ended {
     Finished,
-    HubRestarted,
+    StartOver,
 }
 
 /// Symbols that share a connection. The exchange closes a connection that takes its data too
@@ -94,8 +94,8 @@ impl Session {
                 _ = tokio::signal::ctrl_c() => return Ended::Finished,
                 _ = heartbeat.tick() => {
                     self.mapper.pub_shm.heartbeat();
-                    if self.mapper.pub_shm.hub_restarted() {
-                        return Ended::HubRestarted;
+                    if self.mapper.pub_shm.must_start_over() {
+                        return Ended::StartOver;
                     }
                 }
                 Some(loaded) = self.loads.join_next_with_id() => {

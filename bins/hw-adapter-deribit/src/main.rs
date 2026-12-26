@@ -107,8 +107,8 @@ fn endpoints(net: Network) -> (&'static str, &'static str) {
 async fn main() -> Result<()> {
     init_stderr_logger();
     let cli = Cli::parse();
-    while run(&cli).await? == Ended::HubRestarted {
-        info!("[deribit] hw-core restarted; starting over");
+    while run(&cli).await? == Ended::StartOver {
+        info!("[deribit] starting over with hw-core");
     }
     Ok(())
 }

@@ -190,6 +190,11 @@ impl RingView {
     }
 
     #[inline]
+    fn has_room(&self) -> bool {
+        spsc_next_free(&self.producer().tail, &self.consumer().head, self.mask).is_some()
+    }
+
+    #[inline]
     fn push(&mut self, slot: BusSlot) -> bool {
         let producer = self.producer();
         let Some(sequence) = spsc_next_free(&producer.tail, &self.consumer().head, self.mask)
@@ -380,6 +385,13 @@ impl ShmSpscProducer {
             .store(now_ns, Ordering::Release);
     }
 
+    /// Whether the next push will succeed. Unlike a push, this does not count as a drop.
+    #[inline]
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.view.has_room()
+    }
+
     /// Push a `BusSlot` into the ring. Returns `false` if full (increments `drop_count`).
     #[inline]
     pub fn push(&mut self, slot: BusSlot) -> bool {
@@ -556,11 +568,13 @@ mod tests {
             for i in 0..4 {
                 assert!(producer.push(numbered(lap * 4 + i)));
             }
+            assert!(!producer.has_room());
             assert!(!producer.push(numbered(99)), "a full ring rejects the push");
             for i in 0..4 {
                 assert_eq!(consumer.pop().unwrap().hdr.seq, lap * 4 + i);
             }
             assert!(consumer.pop().is_none());
+            assert!(producer.has_room());
         }
         // ORDERING: single-threaded test.
         assert_eq!(consumer.producer().drop_count.load(Ordering::Relaxed), 3);

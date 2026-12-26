@@ -148,8 +148,8 @@ async fn connect(cfg: &ManagedWsConfig, attempt: u64) -> Result<Option<Socket>, 
             request.headers_mut().insert(name, value);
         }
     }
-    // CANCEL-SAFE: after a timeout the unfinished connection is dropped and never used.
     match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request)).await {
+        // CANCEL-SAFE: after a timeout the unfinished connection is dropped and never used.
         Ok(Ok((socket, _))) => {
             info!(
                 "[{}] connected to {} (attempt={})",

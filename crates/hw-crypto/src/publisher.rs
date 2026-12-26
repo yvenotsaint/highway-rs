@@ -2,7 +2,8 @@
 
 //! Diffed SHM SPSC publisher for Highway crypto adapters.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
@@ -16,9 +17,67 @@ use log::warn;
 
 use crate::now_ns;
 
+/// Records that may wait for a hub that is slow for a moment. They take 8 MB.
+const MAX_BACKLOG: usize = 65_536;
+
+/// The ring to `hw-core`, with the records that did not fit yet.
+struct HubRing {
+    ring: ShmSpscProducer,
+    backlog: VecDeque<BusSlot>,
+    max_backlog: usize,
+    /// A record found no room in the backlog either.
+    overflowed: bool,
+}
+
+impl HubRing {
+    fn new(ring: ShmSpscProducer) -> Self {
+        Self {
+            ring,
+            backlog: VecDeque::new(),
+            max_backlog: MAX_BACKLOG,
+            overflowed: false,
+        }
+    }
+
+    /// Returns `false` if the record is lost.
+    #[inline]
+    fn push(&mut self, slot: BusSlot) -> bool {
+        if (self.backlog.is_empty() || self.send_backlog()) && self.ring.has_room() {
+            return self.ring.push(slot);
+        }
+        self.keep(slot)
+    }
+
+    #[cold]
+    fn keep(&mut self, slot: BusSlot) -> bool {
+        let has_room = self.backlog.len() < self.max_backlog;
+        if has_room {
+            if self.backlog.is_empty() {
+                warn!("the ring to hw-core is full; records wait");
+            }
+            self.backlog.push_back(slot);
+        } else if !self.overflowed {
+            warn!("hw-core does not read its ring; records are lost");
+            self.overflowed = true;
+        }
+        has_room
+    }
+
+    /// Send what waits, in order. Returns whether nothing waits any more.
+    #[cold]
+    fn send_backlog(&mut self) -> bool {
+        while self.ring.has_room() {
+            let Some(slot) = self.backlog.pop_front() else {
+                return true;
+            };
+            self.ring.push(slot);
+        }
+        self.backlog.is_empty()
+    }
+}
+
 enum Sink {
-    /// The flag says that the last record did not fit.
-    Shm(ShmSpscProducer, bool),
+    Shm(HubRing),
     Mem(Vec<BusSlot>),
 }
 
@@ -26,14 +85,7 @@ impl Sink {
     #[inline]
     fn push(&mut self, slot: BusSlot) -> bool {
         match self {
-            Sink::Shm(ring, full) => {
-                let pushed = ring.push(slot);
-                if !pushed && !*full {
-                    warn!("the ring to hw-core is full; records are lost");
-                }
-                *full = !pushed;
-                pushed
-            }
+            Sink::Shm(hub) => hub.push(slot),
             Sink::Mem(v) => {
                 v.push(slot);
                 true
@@ -42,9 +94,10 @@ impl Sink {
     }
 
     #[inline]
-    fn heartbeat(&self, ts_ns: u64) {
-        if let Sink::Shm(p, _) = self {
-            p.heartbeat(ts_ns);
+    fn heartbeat(&mut self, ts_ns: u64) {
+        if let Sink::Shm(hub) = self {
+            hub.ring.heartbeat(ts_ns);
+            hub.send_backlog();
         }
     }
 }
@@ -218,7 +271,7 @@ impl CryptoShmPublisher {
     pub fn from_shm(ring: ShmSpscProducer, default_source: SourceId) -> Self {
         let epoch = ring.register_adapter(now_ns());
         Self {
-            sink: Sink::Shm(ring, false),
+            sink: Sink::Shm(HubRing::new(ring)),
             default_source,
             epoch,
             next_local_id: 1,
@@ -248,7 +301,7 @@ impl CryptoShmPublisher {
     pub fn take_mem_slots(&mut self) -> Vec<BusSlot> {
         match &mut self.sink {
             Sink::Mem(v) => std::mem::take(v),
-            Sink::Shm(..) => Vec::new(),
+            Sink::Shm(_) => Vec::new(),
         }
     }
 
@@ -322,13 +375,28 @@ impl CryptoShmPublisher {
         }
     }
 
-    /// Whether `hw-core` has restarted. Start over with a new publisher then: this one's
-    /// records no longer arrive.
+    /// Whether to start over with a new publisher, which sends everything again: `hw-core` has
+    /// restarted and this publisher's records no longer arrive, or it did not read for so long
+    /// that records were lost, and reads again.
     #[must_use]
-    pub fn hub_restarted(&self) -> bool {
+    pub fn must_start_over(&self) -> bool {
         match &self.sink {
-            Sink::Shm(p, _) => p.ring_replaced(),
+            Sink::Shm(hub) => {
+                hub.ring.ring_replaced() || (hub.overflowed && hub.backlog.is_empty())
+            }
             Sink::Mem(_) => false,
+        }
+    }
+
+    /// Wait up to `limit` for `hw-core` to make room for every record that waits. For data from
+    /// a file, which comes faster than any exchange sends.
+    pub fn flush(&mut self, limit: Duration) {
+        let started = Instant::now();
+        while let Sink::Shm(hub) = &mut self.sink {
+            if hub.backlog.is_empty() || hub.send_backlog() || started.elapsed() >= limit {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -528,7 +596,15 @@ mod tests {
         let hub = ShmSpscConsumer::create(&path, 4, SOURCE.as_u16()).unwrap();
         let ring = ShmSpscProducer::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        (CryptoShmPublisher::from_shm(ring, SOURCE), hub)
+        let mut publisher = CryptoShmPublisher::from_shm(ring, SOURCE);
+        set_max_backlog(&mut publisher, 0);
+        (publisher, hub)
+    }
+
+    fn set_max_backlog(publisher: &mut CryptoShmPublisher, max: usize) {
+        if let Sink::Shm(hub) = &mut publisher.sink {
+            hub.max_backlog = max;
+        }
     }
 
     type Sent = (RecordKind, u32, Vec<(KeyId, i64)>);
@@ -732,5 +808,51 @@ mod tests {
         publisher.heartbeat();
         publisher.heartbeat();
         assert_eq!(marked(drain(&mut hub)), [4]);
+    }
+
+    /// Ids of the trades in the ring, in order.
+    fn ids(hub: &mut ShmSpscConsumer) -> Vec<u64> {
+        std::iter::from_fn(|| hub.pop())
+            .filter_map(|slot| Some(slot.as_trade()?.trade_id))
+            .collect()
+    }
+
+    #[test]
+    fn records_wait_in_order_while_the_ring_is_full() {
+        let (mut publisher, mut hub) = small_ring("backlog");
+        set_max_backlog(&mut publisher, 100);
+        let a = register(&mut publisher, "OKX.SPOT.A");
+        for id in 1..=12 {
+            publisher.emit_trade(a, 1, 1, 1, id, 1);
+        }
+        assert_eq!(ids(&mut hub), [1, 2]);
+        // A new record goes behind the waiting ones, and a heartbeat sends the rest.
+        publisher.emit_trade(a, 1, 1, 1, 13, 1);
+        assert_eq!(ids(&mut hub), [3, 4, 5, 6]);
+        publisher.heartbeat();
+        assert_eq!(ids(&mut hub), [7, 8, 9, 10]);
+        publisher.flush(Duration::ZERO);
+        assert_eq!(ids(&mut hub), [11, 12, 13]);
+        assert!(!publisher.must_start_over());
+    }
+
+    #[test]
+    fn after_a_loss_it_starts_over_once_the_hub_reads_again() {
+        let (mut publisher, mut hub) = small_ring("overflow");
+        set_max_backlog(&mut publisher, 2);
+        let a = register(&mut publisher, "OKX.SPOT.A");
+        for id in 1..=4 {
+            publisher.emit_trade(a, 1, 1, 1, id, 1);
+        }
+        assert!(!publisher.must_start_over());
+        publisher.emit_book_ops(a, 1, 1, &LEVEL);
+        // The hub still hangs: starting over would lose the same again.
+        publisher.heartbeat();
+        assert!(!publisher.must_start_over());
+        assert_eq!(ids(&mut hub), [1, 2]);
+        publisher.heartbeat();
+        assert_eq!(ids(&mut hub), [3, 4]);
+        // Its ring file is gone, which does not count as a new ring.
+        assert!(publisher.must_start_over());
     }
 }

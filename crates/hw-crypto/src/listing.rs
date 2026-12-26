@@ -94,8 +94,8 @@ where
 ///
 /// When there is no answer, or it is another error or no JSON.
 pub async fn get_json(request: reqwest::RequestBuilder) -> reqwest::Result<Option<Value>> {
-    // CANCEL-SAFE: after a timeout the unfinished answer is dropped, and asked for again.
     let answer = request.timeout(LISTING_TIMEOUT).send().await?;
+    // CANCEL-SAFE: after a timeout the unfinished answer is dropped, and asked for again.
     if answer.status() == StatusCode::BAD_REQUEST {
         warn!("the exchange refuses {}", answer.url());
         return Ok(None);

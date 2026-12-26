@@ -59,7 +59,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
     init_stderr_logger, run_managed_ws, CryptoShmPublisher, ManagedWsConfig, Network, PingStrategy,
-    WsEvent,
+    WsEvent, REPLAY_PATIENCE,
 };
 use hw_ring::ShmSpscProducer;
 use log::info;
@@ -101,8 +101,8 @@ struct Cli {
 async fn main() -> Result<()> {
     init_stderr_logger();
     let cli = Cli::parse();
-    while run(&cli).await? == Ended::HubRestarted {
-        info!("[binance] hw-core restarted; starting over");
+    while run(&cli).await? == Ended::StartOver {
+        info!("[binance] starting over with hw-core");
     }
     Ok(())
 }
@@ -175,6 +175,7 @@ fn replay(path: &Path, symbols: &[String], mapper: &mut BinanceMapper) -> Result
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         if !line.trim().is_empty() {
             mapper.on_ws_text(&line);
+            mapper.pub_shm.flush(REPLAY_PATIENCE);
         }
     }
     mapper.pub_shm.heartbeat();

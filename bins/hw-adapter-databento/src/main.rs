@@ -48,6 +48,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use hw_crypto::{init_stderr_logger, REPLAY_PATIENCE};
 use hw_ring::ShmSpscProducer;
 
 use crate::mapper::{DatabentoMapper, DbnEvent};
@@ -65,6 +66,7 @@ struct Cli {
 }
 
 fn main() -> Result<()> {
+    init_stderr_logger();
     let cli = Cli::parse();
     let ring = ShmSpscProducer::open(&cli.shm_path)
         .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
@@ -79,7 +81,7 @@ fn main() -> Result<()> {
             }
             let ev: DbnEvent = serde_json::from_str(&line)?;
             mapper.on_event(ev);
-            mapper.heartbeat();
+            mapper.heartbeat(REPLAY_PATIENCE);
         }
         return Ok(());
     }

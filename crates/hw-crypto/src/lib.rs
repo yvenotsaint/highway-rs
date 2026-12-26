@@ -60,7 +60,7 @@ pub use crc32::{crc32_ieee, okx_bitget_book_checksum};
 pub use decimal::{decimals_from_step, parse_fixed_decimal, parse_json_decimal};
 pub use listing::{get_json, listed, parse_names, Listed, Listing};
 pub use publisher::{CryptoShmPublisher, InstMeta};
-pub use session::{replay, run_feed, unless_stopped, Ended, Feed};
+pub use session::{replay, run_feed, unless_stopped, Ended, Feed, REPLAY_PATIENCE};
 pub use ws::{run_managed_ws, ManagedWsConfig, PingStrategy, WsEvent};
 
 /// Target exchange network profile.
@@ -148,6 +148,7 @@ pub fn build_rest_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(timeout_secs.max(5)))
+        // CANCEL-SAFE: a request that takes too long is dropped, and its answer never used.
         .pool_max_idle_per_host(4)
         .user_agent("highway-rs/0.1")
         .build()?)
