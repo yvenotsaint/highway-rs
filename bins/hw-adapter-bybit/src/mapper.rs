@@ -71,6 +71,10 @@ impl BybitMapper {
         local_id
     }
 
+    pub(crate) fn forget(&mut self, name: &str) {
+        self.by_sym.remove(name);
+    }
+
     pub(crate) fn reset_books(&mut self) {
         for instrument in self.by_sym.values_mut() {
             instrument.book.reset();

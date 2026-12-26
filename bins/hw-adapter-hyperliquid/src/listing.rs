@@ -1,19 +1,14 @@
 //! The decimal places of each coin, as the exchange lists them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
-use hw_crypto::{Statuses, TradingStatus};
-use log::warn;
+use hw_crypto::{matches_pattern, Listed, Listing, TradingStatus};
 use serde_json::{json, Value};
 
 /// A price has at most this many decimal places, less those of the quantity.
 const PERP_DECIMALS: u8 = 6;
 const SPOT_DECIMALS: u8 = 8;
-
-const FIRST_RETRY: Duration = Duration::from_secs(1);
-const LAST_RETRY: Duration = Duration::from_secs(30);
 
 /// Which list a coin is on.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,65 +31,29 @@ impl<'a> Market<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Decimals {
-    pub(crate) px: u8,
-    pub(crate) qty: u8,
-    pub(crate) status: TradingStatus,
-}
-
-impl Decimals {
-    fn new(total: u8, qty: u8) -> Self {
-        Self {
-            px: total.saturating_sub(qty).max(1),
-            qty,
-            status: TradingStatus::Trading,
-        }
+/// A coin whose price and quantity have at most `total` decimal places together.
+fn coin(total: u8, qty: u8, status: TradingStatus) -> Listed {
+    Listed {
+        px_decimals: total.saturating_sub(qty).max(1),
+        qty_decimals: qty,
+        refs: vec![status.pair()],
+        is_dated: false,
+        status,
     }
 }
 
-type Listing = BTreeMap<String, Decimals>;
+/// Only what a term chooses on its own market: `*` does not mean the pairs of the spot market.
+pub(crate) fn chosen(mut listing: Listing, terms: &[String]) -> Listing {
+    listing.retain(|name, _| {
+        let is_match =
+            |term: &String| Market::of(term) == Market::of(name) && matches_pattern(term, name);
+        terms.iter().any(is_match)
+    });
+    listing
+}
 
-/// The listed ones of `coins`. Asks again until the exchange answers: a guess would put
-/// wrong prices on the bus.
+/// The lists of the markets on which `coins` are.
 pub(crate) async fn fetch(
-    client: &reqwest::Client,
-    rest_base: &str,
-    coins: &[String],
-) -> Vec<(String, Decimals)> {
-    let mut wait = FIRST_RETRY;
-    let listing = loop {
-        match fetch_once(client, rest_base, coins).await {
-            Ok(listing) => break listing,
-            Err(e) => warn!("[hl] no list of coins, asking again in {wait:?}: {e:#}"),
-        }
-        tokio::time::sleep(wait).await;
-        wait = wait.saturating_mul(2).min(LAST_RETRY);
-    };
-    coins
-        .iter()
-        .filter_map(|coin| match listing.get(coin) {
-            Some(decimals) => Some((coin.clone(), *decimals)),
-            None => {
-                warn!("[hl] {coin} is not listed and left out");
-                None
-            }
-        })
-        .collect()
-}
-
-/// The status of `coins` and of others in the same lists.
-pub(crate) async fn fetch_statuses(
-    client: &reqwest::Client,
-    rest_base: &str,
-    coins: &[String],
-) -> Result<Statuses> {
-    let listing = fetch_once(client, rest_base, coins).await?;
-    let of = |(name, coin): (String, Decimals)| (name, coin.status);
-    Ok(listing.into_iter().map(of).collect())
-}
-
-async fn fetch_once(
     client: &reqwest::Client,
     rest_base: &str,
     coins: &[String],
@@ -138,14 +97,14 @@ fn builder_names(answer: &Value) -> Result<BTreeSet<String>> {
 fn perps(meta: &Value) -> Result<Listing> {
     Ok(array(meta, "universe")?
         .iter()
-        .filter_map(|coin| {
-            let name = coin.get("name")?.as_str()?.to_owned();
-            let mut decimals = Decimals::new(PERP_DECIMALS, qty_decimals(coin)?);
+        .filter_map(|row| {
+            let name = row.get("name")?.as_str()?.to_owned();
             // The only state that the exchange has.
-            if coin.get("isDelisted").and_then(Value::as_bool) == Some(true) {
-                decimals.status = TradingStatus::Closed;
-            }
-            Some((name, decimals))
+            let status = match row.get("isDelisted").and_then(Value::as_bool) {
+                Some(true) => TradingStatus::Closed,
+                _ => TradingStatus::Trading,
+            };
+            Some((name, coin(PERP_DECIMALS, qty_decimals(row)?, status)))
         })
         .collect())
 }
@@ -161,7 +120,8 @@ fn spot(meta: &Value) -> Result<Listing> {
         .filter_map(|pair| {
             let name = pair.get("name")?.as_str()?.to_owned();
             let base = pair.get("tokens")?.get(0)?.as_u64()?;
-            Some((name, Decimals::new(SPOT_DECIMALS, *tokens.get(&base)?)))
+            let status = TradingStatus::Trading;
+            Some((name, coin(SPOT_DECIMALS, *tokens.get(&base)?, status)))
         })
         .collect())
 }
@@ -184,9 +144,15 @@ mod tests {
     use std::net::TcpListener;
 
     /// What the list has for a coin that is traded.
-    fn traded(px: u8, qty: u8) -> Decimals {
+    fn traded(px_decimals: u8, qty_decimals: u8) -> Listed {
         let status = TradingStatus::Trading;
-        Decimals { px, qty, status }
+        Listed {
+            px_decimals,
+            qty_decimals,
+            refs: vec![status.pair()],
+            is_dated: false,
+            status,
+        }
     }
 
     #[tokio::test]
@@ -195,8 +161,8 @@ mod tests {
             {"name": "OLD", "szDecimals": 1, "isDelisted": true}]});
         let address = exchange(vec![(200, coins)]);
         let client = reqwest::Client::new();
-        let statuses = fetch_statuses(&client, &address, &["OLD".into()]).await;
-        let statuses = statuses.unwrap();
+        let listing = fetch(&client, &address, &["OLD".into()]).await;
+        let statuses = hw_crypto::statuses(listing.unwrap());
         assert_eq!(statuses["BTC"], TradingStatus::Trading);
         assert_eq!(statuses["OLD"], TradingStatus::Closed);
     }
@@ -211,6 +177,23 @@ mod tests {
         ] {
             assert_eq!(Market::of(coin), market);
         }
+    }
+
+    #[test]
+    fn a_pattern_chooses_on_its_own_market() {
+        let names = ["BTC", "kPEPE", "@1", "PURR/USDC", "xyz:TSLA", "flx:TSLA"];
+        let of = |name: &str| (name.to_owned(), traded(1, 1));
+        let choose = |terms: &[&str]| {
+            let terms: Vec<String> = terms.iter().map(|t| (*t).to_owned()).collect();
+            let chosen = chosen(names.map(of).into(), &terms);
+            chosen.into_keys().collect::<Vec<_>>()
+        };
+        assert_eq!(choose(&["*"]), ["BTC", "kPEPE"]);
+        assert_eq!(choose(&["@*", "k*"]), ["@1", "kPEPE"]);
+        assert_eq!(
+            choose(&["xyz:*", "*/USDC", "BTC"]),
+            ["BTC", "PURR/USDC", "xyz:TSLA"]
+        );
     }
 
     #[test]
@@ -278,7 +261,8 @@ mod tests {
         ]);
         let coins = ["BTC", "xyz:TSLA", "nope:TSLA", "OLD"].map(str::to_owned);
         let client = reqwest::Client::new();
-        let listed = fetch(&client, &address, &coins).await;
+        let ask = || fetch(&client, &address, &coins);
+        let listed = hw_crypto::listed("hl", &coins, ask).await;
         assert_eq!(
             listed,
             [

@@ -4,15 +4,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hw_crypto::{ListedStatuses, WsEvent};
+use hw_crypto::{ListedStatuses, Listing, Selected, WsEvent};
 use hw_types::SourceStatus;
 use log::warn;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::{AbortHandle, Id, JoinSet};
 
 use crate::mapper::BinanceMapper;
-use crate::product::Product;
 use crate::rest::{DepthSnapshot, Rest};
+use crate::streams::{Link, Streams};
 
 /// Wait before a snapshot is fetched again: after an error, and if it was too old.
 const RETRY_ERROR: Duration = Duration::from_secs(2);
@@ -28,16 +28,7 @@ pub(crate) enum Ended {
 /// Symbols that share a connection. The exchange closes a connection that takes its data too
 /// slowly, and then only these symbols are loaded again. It allows 300 new connections in five
 /// minutes.
-pub(crate) const GROUP: usize = 25;
-
-/// Which connection an event comes from.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Link {
-    /// The number of the group of symbols.
-    pub(crate) group: usize,
-    /// It has trades and mark prices only, not the books.
-    pub(crate) is_market: bool,
-}
+const GROUP: usize = 25;
 
 /// Symbols that share their connections.
 struct Group {
@@ -50,6 +41,13 @@ impl Group {
     fn is_up(&self) -> bool {
         self.books_up && self.market_up
     }
+
+    /// The connections that work. The second one is not there for every market.
+    fn links(&self, group: usize) -> impl Iterator<Item = Link> {
+        let links = [(self.books_up, false), (self.market_up, true)];
+        let works = links.into_iter().filter(|(is_up, _)| *is_up);
+        works.map(move |(_, is_market)| Link { group, is_market })
+    }
 }
 
 type Loaded = (String, reqwest::Result<DepthSnapshot>);
@@ -57,6 +55,8 @@ type Loaded = (String, reqwest::Result<DepthSnapshot>);
 pub(crate) struct Session {
     mapper: BinanceMapper,
     rest: Arc<Rest>,
+    streams: Streams,
+    pub(crate) selected: Selected,
     groups: Vec<Group>,
     /// Order books on their way. Meanwhile the mapper keeps the changes.
     loads: JoinSet<Loaded>,
@@ -68,21 +68,103 @@ impl Session {
     pub(crate) fn new(
         mapper: BinanceMapper,
         rest: Rest,
-        product: Product,
+        streams: Streams,
         symbols: &[String],
     ) -> Self {
-        let groups = symbols.chunks(GROUP).map(|symbols| Group {
-            symbols: symbols.to_vec(),
-            books_up: false,
-            // Only futures in USD have a second connection.
-            market_up: product != Product::Usdm,
-        });
-        Self {
+        let mut session = Self {
             mapper,
             rest: Arc::new(rest),
-            groups: groups.collect(),
+            streams,
+            selected: Selected::nothing("binance"),
+            groups: Vec::new(),
             loads: JoinSet::new(),
             loading: BTreeMap::new(),
+        };
+        session.add(symbols);
+        session
+    }
+
+    /// Publish what the list of the exchange changes.
+    pub(crate) fn on_listing(&mut self, listing: Listing) {
+        let update = self.selected.update(listing);
+        self.mapper.pub_shm.emit_statuses(&update.statuses);
+        let gone: Vec<String> = update.gone.iter().map(|w| w.name.clone()).collect();
+        self.remove(&gone);
+        for watched in update.gone {
+            self.mapper.pub_shm.retire(watched.local_id);
+        }
+        let mut added = Vec::with_capacity(update.added.len());
+        for (name, listed) in update.added {
+            let local_id = self.mapper.register(&name, &listed);
+            self.selected.watch(listed.watched(&name, local_id));
+            added.push(name);
+        }
+        self.add(&added);
+    }
+
+    /// Ask for registered symbols: on the connections that have room, and then on new ones.
+    fn add(&mut self, symbols: &[String]) {
+        let mut rest = symbols;
+        for group in 0.. {
+            if rest.is_empty() {
+                return;
+            }
+            if group == self.groups.len() {
+                self.streams.open(group);
+                self.groups.push(Group {
+                    symbols: Vec::new(),
+                    books_up: false,
+                    market_up: !self.streams.has_market(),
+                });
+            }
+            let used = self.groups.get(group).map_or(0, |g| g.symbols.len());
+            let room = GROUP.saturating_sub(used).min(rest.len());
+            let (part, later) = rest.split_at(room);
+            self.add_to(group, part);
+            rest = later;
+        }
+    }
+
+    fn add_to(&mut self, number: usize, symbols: &[String]) {
+        let Some(group) = self.groups.get_mut(number).filter(|_| !symbols.is_empty()) else {
+            return;
+        };
+        group.symbols.extend_from_slice(symbols);
+        for link in group.links(number) {
+            self.streams.change(link, "SUBSCRIBE", symbols);
+        }
+        if group.is_up() {
+            let local_ids = self.mapper.local_ids(symbols);
+            self.mapper.pub_shm.connected_for(&local_ids);
+        }
+        if group.books_up {
+            for sym in symbols {
+                self.load(sym.clone(), Duration::ZERO);
+            }
+        }
+    }
+
+    /// End the subscriptions of `symbols`.
+    fn remove(&mut self, symbols: &[String]) {
+        for (number, group) in self.groups.iter_mut().enumerate() {
+            let is_gone = |sym: &mut String| symbols.contains(sym);
+            let gone: Vec<String> = group.symbols.extract_if(.., is_gone).collect();
+            if !gone.is_empty() {
+                for link in group.links(number) {
+                    self.streams.change(link, "UNSUBSCRIBE", &gone);
+                }
+            }
+        }
+        let mut was_loading = false;
+        for sym in symbols {
+            self.mapper.forget(sym);
+            if let Some(load) = self.loading.remove(sym) {
+                load.abort();
+                was_loading = true;
+            }
+        }
+        if was_loading {
+            self.finish_loads();
         }
     }
 
@@ -90,6 +172,7 @@ impl Session {
         mut self,
         mut events: UnboundedReceiver<(Link, WsEvent)>,
         mut statuses: UnboundedReceiver<ListedStatuses>,
+        mut listings: UnboundedReceiver<Listing>,
     ) -> Ended {
         let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
         loop {
@@ -109,6 +192,7 @@ impl Session {
                     }
                 }
                 Some(answer) = statuses.recv() => self.mapper.pub_shm.emit_statuses(&answer),
+                Some(listing) = listings.recv() => self.on_listing(listing),
                 event = events.recv() => match event {
                     Some((link, event)) => self.on_event(link, event),
                     None => return Ended::Finished,
@@ -124,6 +208,9 @@ impl Session {
                 if let Some(sym) = self.mapper.on_ws_text(&text) {
                     self.load(sym, Duration::ZERO);
                 }
+                for (name, status) in self.mapper.take_unknown() {
+                    self.selected.heard_of(&name, status);
+                }
             }
             WsEvent::Binary(_) => {}
             WsEvent::Disconnected(_) => self.on_disconnected(link),
@@ -134,6 +221,7 @@ impl Session {
         let Some(group) = self.groups.get_mut(link.group) else {
             return;
         };
+        self.streams.start(link, &group.symbols);
         if link.is_market {
             group.market_up = true;
         } else {
@@ -143,7 +231,7 @@ impl Session {
             let local_ids = self.mapper.local_ids(&group.symbols);
             self.mapper.pub_shm.connected_for(&local_ids);
         }
-        if link.is_market {
+        if link.is_market || group.symbols.is_empty() {
             self.report_online();
             return;
         }
@@ -217,6 +305,10 @@ impl Session {
                 self.load(sym, RETRY_ERROR);
             }
         }
+        self.finish_loads();
+    }
+
+    fn finish_loads(&mut self) {
         if self.loading.is_empty() {
             self.mapper.pub_shm.emit_status(SourceStatus::ResyncEnd);
             self.report_online();
@@ -233,8 +325,9 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::product::Product;
     use crate::rest::tests::{exchange, rest};
-    use hw_crypto::CryptoShmPublisher;
+    use hw_crypto::{CryptoShmPublisher, Listed, Selection, TradingStatus};
     use hw_types::RecordKind;
 
     const CHANGE: &str =
@@ -260,6 +353,68 @@ mod tests {
         is_market: true,
     };
 
+    /// Its connections fail, so the only events are those of the test.
+    fn session(
+        product: Product,
+        base: &'static str,
+        mapper: BinanceMapper,
+        symbols: &[String],
+    ) -> Session {
+        let mut endpoints = product.endpoints(hw_crypto::Network::Testnet);
+        endpoints.ws_base = "";
+        endpoints.market_ws_base = endpoints.market_ws_base.map(|_| "");
+        let streams = Streams::new(product, endpoints).0;
+        Session::new(mapper, rest(product, base), streams, symbols)
+    }
+
+    #[tokio::test]
+    async fn symbols_come_and_go() {
+        const BOOK: (u16, &str) = (200, r#"{"lastUpdateId":9,"bids":[["5","1"]],"asks":[]}"#);
+        let listing = |names: &[String]| -> Listing {
+            let status = TradingStatus::Trading;
+            let listed = Listed::new("1", "1").unwrap().with_status(status);
+            names.iter().map(|n| (n.clone(), listed.clone())).collect()
+        };
+        let (base, _asked) = exchange(vec![BOOK; GROUP + 1]).await;
+        let product = Product::Usdm;
+        let publisher = CryptoShmPublisher::in_memory(product.source_id());
+        let mapper = BinanceMapper::new(product, 20, publisher);
+        let mut session = session(product, base, mapper, &[]);
+        let selection = Selection::new("", "S*", 100).unwrap();
+        session.selected = Selected::new("binance", selection);
+        let mut names: Vec<String> = (10..9 + GROUP).map(|n| format!("S{n}")).collect();
+        session.on_listing(listing(&names));
+        assert_eq!((session.groups.len(), session.loading.len()), (1, 0));
+        session.on_event(MARKET, WsEvent::Connected);
+        session.on_event(BOOKS, WsEvent::Connected);
+        assert_eq!(session.loading.len(), GROUP - 1);
+
+        // One finds room on the connections, and one needs new ones.
+        let mut books = session.streams.listen(BOOKS);
+        let mut market = session.streams.listen(MARKET);
+        names.extend(["S50".to_owned(), "S51".to_owned()]);
+        session.on_listing(listing(&names));
+        assert_eq!(session.groups[1].symbols, ["S51"]);
+        let new = r#"{"id":1,"method":"SUBSCRIBE","params":["s50@depth@100ms"]}"#;
+        assert_eq!(books.try_recv().unwrap(), new);
+        assert!(books.try_recv().is_err());
+        assert!(market.try_recv().unwrap().contains("s50@aggTrade"));
+        assert!(session.loading.contains_key("S50") && !session.loading.contains_key("S51"));
+
+        // The place of one that is gone is free again.
+        let gone = names.remove(0);
+        session.on_listing(listing(&names));
+        assert!(books.try_recv().is_err());
+        names.push("S52".to_owned());
+        session.on_listing(listing(&names));
+        let end = r#"{"id":1,"method":"UNSUBSCRIBE","params":["s10@depth@100ms"]}"#;
+        assert_eq!(books.try_recv().unwrap(), end);
+        assert!(books.try_recv().unwrap().contains("s52@depth"));
+        assert!(!session.loading.contains_key(&gone));
+        assert_eq!(session.groups[0].symbols.last().unwrap(), "S52");
+        assert_eq!((session.groups.len(), session.loading.len()), (2, GROUP));
+    }
+
     #[tokio::test]
     async fn a_snapshot_is_fetched_until_it_fits() {
         let (base, asked) = exchange(vec![
@@ -272,7 +427,7 @@ mod tests {
         let publisher = CryptoShmPublisher::in_memory(product.source_id());
         let mut mapper = BinanceMapper::new(product, 20, publisher);
         mapper.register_symbol("BTCUSDT", 2, 3, None, None, false);
-        let mut session = Session::new(mapper, rest(product, base), product, &["BTCUSDT".into()]);
+        let mut session = session(product, base, mapper, &["BTCUSDT".into()]);
         kinds(&mut session);
 
         session.on_event(BOOKS, WsEvent::Connected);
@@ -321,7 +476,7 @@ mod tests {
         for sym in &symbols {
             mapper.register_symbol(sym, 2, 3, None, None, false);
         }
-        let mut session = Session::new(mapper, rest(product, base), product, &symbols);
+        let mut session = session(product, base, mapper, &symbols);
         let last = Link { group: 1, ..BOOKS };
         session.on_event(BOOKS, WsEvent::Connected);
         session.on_event(last, WsEvent::Connected);

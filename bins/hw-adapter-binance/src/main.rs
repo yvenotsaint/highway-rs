@@ -48,36 +48,31 @@ mod mapper;
 mod product;
 mod rest;
 mod session;
+mod streams;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    init_stderr_logger, run_managed_ws, watch_statuses, CryptoShmPublisher, ManagedWsConfig,
-    Network, PingStrategy, Watched, WsEvent, REPLAY_PATIENCE, STATUS_INTERVAL,
+    first_listing, init_stderr_logger, parse_names, unless_stopped, watch_statuses,
+    CryptoShmPublisher, Network, Selected, Selection, Watched, REPLAY_PATIENCE, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 use log::info;
-use serde_json::json;
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::mpsc;
 
 use crate::mapper::BinanceMapper;
-use crate::product::{Endpoints, Product};
+use crate::product::Product;
 use crate::rest::{Rest, Steps};
-use crate::session::{Ended, Link, Session, GROUP};
+use crate::session::{Ended, Session};
+use crate::streams::Streams;
 
-const DEPTH: &str = "depth@100ms";
-const TRADES: &str = "aggTrade";
-const MARK_PRICE: &str = "markPrice@1s";
-const STATISTICS: &str = "ticker";
-
-/// The changes of all contracts. Spot has no such stream.
-const CONTRACT_INFO: &str = "!contractInfo";
+/// Published if the user names nothing.
+const DEFAULT_SYMBOLS: &str = "BTCUSDT,ETHUSDT";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -91,9 +86,15 @@ struct Cli {
     product: String,
     #[arg(long, default_value = "testnet")]
     network: String,
-    /// Comma-separated uppercase Binance symbols (e.g. `BTCUSDT,ETHUSDT`).
-    #[arg(long, default_value = "BTCUSDT,ETHUSDT")]
-    symbols: String,
+    /// Comma-separated Binance symbols. Without them and without `--select`: `BTCUSDT,ETHUSDT`.
+    #[arg(long)]
+    symbols: Option<String>,
+    /// Comma-separated patterns such as `ETH*`, also for symbols that are listed later.
+    #[arg(long, requires = "max_instruments")]
+    select: Option<String>,
+    /// The most symbols to publish with `--select`.
+    #[arg(long)]
+    max_instruments: Option<usize>,
     #[arg(long, default_value_t = 20)]
     book_depth: usize,
     /// Optional JSONL replay file for offline CI/staging verification.
@@ -114,13 +115,17 @@ async fn main() -> Result<()> {
 async fn run(cli: &Cli) -> Result<Ended> {
     let product = Product::parse(&cli.product)?;
     let net = Network::parse(&cli.network);
-    let mut requested: Vec<String> = Vec::new();
-    for sym in cli.symbols.split(',') {
-        let sym = sym.trim().to_ascii_uppercase();
-        if !sym.is_empty() && !requested.contains(&sym) {
-            requested.push(sym);
+    if let (Some(patterns), Some(max), None) = (&cli.select, cli.max_instruments, &cli.replay) {
+        let names = cli.symbols.as_deref().unwrap_or_default();
+        let mut selection = Selection::new(names, patterns, max)?;
+        if product == Product::Spot {
+            // Thousands of old pairs stay on its list, as halted.
+            selection = selection.without_halted();
         }
+        return run_selecting(cli, product, net, selection).await;
     }
+    let listed_names = cli.symbols.as_deref().unwrap_or(DEFAULT_SYMBOLS);
+    let requested = parse_names(listed_names);
     if requested.is_empty() {
         bail!("--symbols must contain at least one symbol");
     }
@@ -137,7 +142,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
         listed = rest.listed_symbols(&requested) => listed,
     };
     if listed.is_empty() {
-        bail!("the exchange lists none of --symbols {}", cli.symbols);
+        bail!("the exchange lists none of --symbols {listed_names}");
     }
     // Only now, because an open ring needs heartbeats.
     let mut mapper = open_mapper(cli, product)?;
@@ -151,19 +156,45 @@ async fn run(cli: &Cli) -> Result<Ended> {
         symbols.len()
     );
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let events = open_streams(product, &product.endpoints(net), &symbols, &shutdown);
-    let session = Session::new(mapper, rest, product, &symbols);
+    let (streams, events) = Streams::new(product, product.endpoints(net));
+    let session = Session::new(mapper, rest, streams, &symbols);
     let status_rest = Arc::new(Rest::new(product, product.endpoints(net))?);
     let ask_again = move || {
         let (source, names) = (Arc::clone(&status_rest), symbols.clone());
         async move { source.statuses(&names).await }
     };
     let statuses = watch_statuses("binance", STATUS_INTERVAL, watched, ask_again);
-    let ended = session.run(events, statuses).await;
-    // ORDERING: a plain stop flag for the websocket tasks; no other data goes with it.
-    shutdown.store(true, Ordering::Relaxed);
-    Ok(ended)
+    let no_listings = mpsc::unbounded_channel().1;
+    Ok(session.run(events, statuses, no_listings).await)
+}
+
+/// Publish what the patterns choose, and follow the changes of the exchange's list.
+async fn run_selecting(
+    cli: &Cli,
+    product: Product,
+    net: Network,
+    selection: Selection,
+) -> Result<Ended> {
+    let source = Arc::new(Rest::new(product, product.endpoints(net))?);
+    let ask = move || {
+        let all = Arc::clone(&source);
+        async move { all.all_listed().await }
+    };
+    let Some(listing) = unless_stopped(first_listing("binance", &ask)).await else {
+        return Ok(Ended::Finished);
+    };
+    // Only now, because an open ring needs heartbeats.
+    let mapper = open_mapper(cli, product)?;
+    let rest = Rest::new(product, product.endpoints(net))?;
+    let (streams, events) = Streams::new(product, product.endpoints(net));
+    let mut session = Session::new(mapper, rest, streams, &[]);
+    session.selected = Selected::new("binance", selection);
+    session.on_listing(listing);
+    let count = session.selected.names().len();
+    info!("[binance] product={product:?} network={net:?} selected {count} symbols");
+    let listings = session.selected.watch_listings(STATUS_INTERVAL, ask);
+    let no_statuses = mpsc::unbounded_channel().1;
+    Ok(session.run(events, no_statuses, listings).await)
 }
 
 fn open_mapper(cli: &Cli, product: Product) -> Result<BinanceMapper> {
@@ -188,91 +219,4 @@ fn replay(path: &Path, symbols: &[String], mapper: &mut BinanceMapper) -> Result
     }
     mapper.pub_shm.heartbeat();
     Ok(())
-}
-
-/// The request for these streams of all symbols. In the address there is only room for a few
-/// hundred.
-fn subscribe(symbols: &[String], names: &[&str], has_contracts: bool) -> String {
-    let of = |sym: &String| {
-        let lower = sym.to_ascii_lowercase();
-        names.iter().map(move |name| format!("{lower}@{name}"))
-    };
-    let mut streams: Vec<String> = symbols.iter().flat_map(of).collect();
-    if has_contracts {
-        streams.push(CONTRACT_INFO.to_owned());
-    }
-    json!({"method": "SUBSCRIBE", "params": streams, "id": 1}).to_string()
-}
-
-/// Connect to the exchange for each group of symbols, twice if it has another address for trades
-/// and mark prices.
-fn open_streams(
-    product: Product,
-    endpoints: &Endpoints,
-    symbols: &[String],
-    shutdown: &Arc<AtomicBool>,
-) -> UnboundedReceiver<(Link, WsEvent)> {
-    let (events, received) = mpsc::unbounded_channel();
-    let open = |link: Link, url: &str, subscribe: String| {
-        let kind = if link.is_market { "-market" } else { "" };
-        let name = format!("binance-{product:?}{kind}-{}", link.group);
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        let (outbound, outbound_rx) = mpsc::unbounded_channel();
-        let config = ManagedWsConfig::new(name, url, PingStrategy::ControlPing);
-        tokio::spawn(run_managed_ws(
-            config,
-            Arc::clone(shutdown),
-            events_tx,
-            outbound_rx,
-        ));
-        let events = events.clone();
-        tokio::spawn(async move {
-            while let Some(event) = events_rx.recv().await {
-                let is_new = matches!(event, WsEvent::Connected);
-                // Each fails only once the websocket task or the session has ended.
-                if (is_new && outbound.send(subscribe.clone()).is_err())
-                    || events.send((link, event)).is_err()
-                {
-                    return;
-                }
-            }
-        });
-    };
-    for (group, members) in symbols.chunks(GROUP).enumerate() {
-        let link = |is_market| Link { group, is_market };
-        let books: &[&str] = match product {
-            Product::Usdm => &[DEPTH],
-            Product::Spot => &[DEPTH, TRADES, STATISTICS],
-            Product::Coinm => &[DEPTH, TRADES, MARK_PRICE, STATISTICS],
-        };
-        open(
-            link(false),
-            endpoints.ws_base,
-            subscribe(members, books, product == Product::Coinm),
-        );
-        if let Some(market) = endpoints.market_ws_base {
-            let streams = subscribe(members, &[TRADES, MARK_PRICE, STATISTICS], true);
-            open(link(true), market, streams);
-        }
-    }
-    received
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A fault in an earlier version: the streams were in the address, which got too long.
-    #[test]
-    fn the_streams_of_all_symbols_are_in_one_request() {
-        let symbols = ["BTCUSDT".to_owned(), "ETHUSDT".to_owned()];
-        assert_eq!(
-            subscribe(&symbols, &[DEPTH, TRADES], false),
-            r#"{"id":1,"method":"SUBSCRIBE","params":["btcusdt@depth@100ms","btcusdt@aggTrade","ethusdt@depth@100ms","ethusdt@aggTrade"]}"#
-        );
-        assert_eq!(
-            subscribe(&symbols[..1], &[STATISTICS], true),
-            r#"{"id":1,"method":"SUBSCRIBE","params":["btcusdt@ticker","!contractInfo"]}"#
-        );
-    }
 }

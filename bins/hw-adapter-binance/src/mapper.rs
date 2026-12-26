@@ -6,7 +6,8 @@ use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_crypto::fields::statistic;
 use hw_crypto::{
-    now_ns, parse_fixed_decimal, sanitize_symbol, BookLevelRaw, CryptoShmPublisher, LocalOrderBook,
+    now_ns, parse_fixed_decimal, sanitize_symbol, BookLevelRaw, CryptoShmPublisher, Listed,
+    LocalOrderBook, TradingStatus,
 };
 use hw_types::keys::{
     KEY_FUNDING_RATE, KEY_HIGH24H, KEY_INDEX_PRICE, KEY_LOTSIZE, KEY_LOW24H, KEY_MARK_PRICE,
@@ -105,6 +106,8 @@ pub(crate) struct BinanceMapper {
     book_depth: usize,
     pub(crate) pub_shm: CryptoShmPublisher,
     by_sym: HashMap<String, SymState, RandomState>,
+    /// Contracts that the exchange has named and that are not published.
+    unknown: Vec<(String, TradingStatus)>,
 }
 
 impl BinanceMapper {
@@ -114,6 +117,7 @@ impl BinanceMapper {
             book_depth,
             pub_shm,
             by_sym: HashMap::with_hasher(RandomState::new()),
+            unknown: Vec::new(),
         }
     }
 
@@ -165,6 +169,22 @@ impl BinanceMapper {
             },
         );
         local_id
+    }
+
+    /// Like [`BinanceMapper::register_symbol`], with everything that the list says.
+    pub(crate) fn register(&mut self, symbol: &str, listed: &Listed) -> u32 {
+        let (px, qty) = (listed.px_decimals, listed.qty_decimals);
+        let local_id = self.register_symbol(symbol, px, qty, None, None, listed.is_dated);
+        self.pub_shm.emit_listed(local_id, &listed.refs);
+        local_id
+    }
+
+    pub(crate) fn forget(&mut self, symbol: &str) {
+        self.by_sym.remove(symbol);
+    }
+
+    pub(crate) fn take_unknown(&mut self) -> Vec<(String, TradingStatus)> {
+        std::mem::take(&mut self.unknown)
     }
 
     /// Forget the books of `symbols`. Returns the ids of these instruments.
@@ -352,10 +372,14 @@ impl BinanceMapper {
 
     /// The exchange sends this for every contract that is listed, settled or changed.
     fn handle_status(&mut self, sym: &str, data: &Value) -> Option<()> {
-        let local_id = self.by_sym.get(sym)?.local_id;
-        let pair = trading_status(text(data, "cs")?).pair();
+        let status = trading_status(text(data, "cs")?);
+        let Some(SymState { local_id, .. }) = self.by_sym.get(sym) else {
+            self.unknown.push((sym.to_owned(), status));
+            return None;
+        };
         let ts_ns = ms_to_ns(integer(data, "E").unwrap_or(0));
-        self.pub_shm.emit_kv_diffed(local_id, ts_ns, &[pair]);
+        self.pub_shm
+            .emit_kv_diffed(*local_id, ts_ns, &[status.pair()]);
         Some(())
     }
 

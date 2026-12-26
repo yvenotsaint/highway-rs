@@ -62,7 +62,7 @@ pub use crc32::{crc32_ieee, okx_bitget_book_checksum};
 pub use decimal::{decimals_from_step, parse_fixed_decimal, parse_json_decimal};
 pub use listing::{first_listing, get_json, listed, parse_names, statuses, Listed, Listing};
 pub use publisher::{CryptoShmPublisher, InstMeta};
-pub use selection::{changed_topics, Selected, Selection, Update};
+pub use selection::{changed_topics, matches_pattern, Selected, Selection, Update};
 pub use session::{
     apply_listing, replay, run_feed, run_selecting_feed, unless_stopped, Ended, Feed,
     SelectingFeed, REPLAY_PATIENCE,
