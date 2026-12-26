@@ -30,6 +30,7 @@ pub struct Contract {
     pub margin: Option<Decimal>,
     pub limit_up: Option<Decimal>,
     pub limit_down: Option<Decimal>,
+    /// The settlement price at the start of the trading day.
     pub open_settlement: Option<Decimal>,
     pub settlement: Option<Decimal>,
     /// `YYYYMMDD`
@@ -62,7 +63,8 @@ pub struct ContractColumns {
     code: TextColumn,
     decimals: IntColumn,
     last_trade_date: TimeColumn,
-    open_settlement: DecimalColumn,
+    /// Not in the schemes from 9.12 on.
+    open_settlement: Option<DecimalColumn>,
     settlement: DecimalColumn,
     session: Option<SessionColumns>,
     future: Option<FutureColumns>,
@@ -99,7 +101,7 @@ fn bind_common(binder: &Binder<'_>) -> Result<ContractColumns, SchemeError> {
         code: binder.text("short_isin")?,
         decimals: binder.int("roundto")?,
         last_trade_date: binder.time("last_trade_date")?,
-        open_settlement: binder.decimal("settlement_price_open")?,
+        open_settlement: binder.decimal_if_present("settlement_price_open")?,
         settlement: binder.decimal("settlement_price")?,
         session: None,
         future: None,
@@ -163,6 +165,13 @@ impl Columns for ContractColumns {
             }),
             None => None,
         };
+        let settlement = self.settlement.get(row);
+        let open_settlement = match &self.open_settlement {
+            Some(column) => column.get(row),
+            // The only clearing is between two trading days, so the price of the last one is
+            // that of the start of the day.
+            None => settlement,
+        };
         let session = self.session.as_ref();
         let future = self.future.as_ref();
         let limits = self.limits.as_ref();
@@ -177,8 +186,8 @@ impl Columns for ContractColumns {
             margin: limits.and_then(|columns| columns.margin.get(row)),
             limit_up: limits.and_then(|columns| columns.up.get(row)),
             limit_down: limits.and_then(|columns| columns.down.get(row)),
-            open_settlement: self.open_settlement.get(row),
-            settlement: self.settlement.get(row),
+            open_settlement,
+            settlement,
             last_trade_date: self.last_trade_date.get(row).map(scale::date),
             state: session.and_then(|columns| columns.state.get(row)),
             option,
