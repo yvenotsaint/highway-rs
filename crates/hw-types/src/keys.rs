@@ -185,6 +185,9 @@ pub const KEY_PORTFOLIO_DELTA: KeyId = 111;
 pub const KEY_PORTFOLIO_GAMMA: KeyId = 112;
 pub const KEY_PORTFOLIO_VEGA: KeyId = 113;
 pub const KEY_PORTFOLIO_THETA: KeyId = 114;
+// ── Later additions (slots 115..) ────────────────────────────────────────────
+/// Units that one lot is divided into where an exchange trades parts of a lot.
+pub const KEY_LOTDIVIDER: KeyId = 115;
 
 /// Static canonical key dictionary.
 pub static KEY_DICT: &[KeyDef] = &[
@@ -309,6 +312,8 @@ pub static KEY_DICT: &[KeyDef] = &[
     KeyDef { id: KEY_PORTFOLIO_GAMMA, name: "PORTFOLIO_GAMMA", aliases: &[], class: KeyClass::Live, value_type: ValueType::Rate },
     KeyDef { id: KEY_PORTFOLIO_VEGA, name: "PORTFOLIO_VEGA", aliases: &[], class: KeyClass::Live, value_type: ValueType::Rate },
     KeyDef { id: KEY_PORTFOLIO_THETA, name: "PORTFOLIO_THETA", aliases: &[], class: KeyClass::Live, value_type: ValueType::Rate },
+    // Later additions (115..)
+    KeyDef { id: KEY_LOTDIVIDER, name: "LOTDIVIDER", aliases: &[], class: KeyClass::Ref, value_type: ValueType::Int },
 ];
 
 /// Look up a canonical `KeyId` by name or alias (case-insensitive).
