@@ -9,14 +9,19 @@ use hw_lvc::book::PriceLevel;
 use hw_lvc::Lvc;
 use hw_proto::{encode_book_snap, encode_kv_batch};
 use hw_types::path::MAX_PATH_LEN;
-use hw_types::{flags, InstrumentId, KeyId, SourceStatus, MAX_SLOTS};
+use hw_types::{flags, stream_class, InstrumentId, KeyId, SourceStatus, MAX_SLOTS};
 use mio::net::TcpStream;
+use smallvec::SmallVec;
 
 use crate::rbac::SessionAcl;
 
 const INITIAL_OUT_BUF_CAP: usize = 64 * 1024;
 const HIGH_WATERMARK_BYTES: usize = 768 * 1024;
 const MAX_OUT_BUF_BYTES: usize = 1024 * 1024;
+
+/// Requests per instrument that a session can end one by one. A client that subscribes again
+/// and again must not make the list grow.
+const MAX_REQUESTS_PER_INSTRUMENT: usize = 8;
 
 /// Size of the largest `PathInfo` frame: header, instrument id, length field and path.
 const MAX_PATH_INFO_BYTES: usize = 6 + 4 + 2 + MAX_PATH_LEN;
@@ -48,6 +53,23 @@ impl SubEntry {
     pub(crate) fn wants(self, class: u8) -> bool {
         (self.class_mask & class) != 0
     }
+
+    /// What two subscriptions of the same instrument ask for together.
+    fn merged(self, other: Self) -> Self {
+        let has_book = |sub: Self| sub.wants(stream_class::CLASS_BOOK);
+        let book_depth = match (has_book(self), has_book(other)) {
+            (true, false) => self.book_depth,
+            (false, _) => other.book_depth,
+            // Without a depth means all levels.
+            (true, true) if self.book_depth == 0 || other.book_depth == 0 => 0,
+            (true, true) => self.book_depth.max(other.book_depth),
+        };
+        Self {
+            key_mask: self.key_mask | other.key_mask,
+            class_mask: self.class_mask | other.class_mask,
+            book_depth,
+        }
+    }
 }
 
 pub(crate) struct Session {
@@ -62,7 +84,10 @@ pub(crate) struct Session {
     last_flush: Instant,
     pub(crate) authenticated: bool,
     pub(crate) acl: SessionAcl,
-    /// `inst -> SubEntry` for this session's subscriptions.
+    /// What each request, by its id, asks for on an instrument. Without an id it cannot be
+    /// ended on its own any more.
+    requests: HashMap<InstrumentId, SmallVec<[(Option<u32>, SubEntry); 1]>, RandomState>,
+    /// `inst -> SubEntry` for this session's subscriptions: its `requests` together.
     pub(crate) subs: HashMap<InstrumentId, SubEntry, RandomState>,
     /// Dirty KV keys waiting for conflated flush (throttled or backpressured).
     dirty: HashMap<InstrumentId, u128, RandomState>,
@@ -85,6 +110,7 @@ impl Session {
             last_flush: Instant::now(),
             authenticated: false,
             acl: SessionAcl::market_only("unauthenticated", false),
+            requests: HashMap::with_hasher(RandomState::new()),
             subs: HashMap::with_hasher(RandomState::new()),
             dirty: HashMap::with_hasher(RandomState::new()),
             dirty_books: HashSet::with_hasher(RandomState::new()),
@@ -107,8 +133,61 @@ impl Session {
         self.throttle_ms > 0 || self.pending_bytes() >= HIGH_WATERMARK_BYTES
     }
 
+    /// Add what request `req_id` asks for. Returns the whole subscription of `inst`.
+    pub(crate) fn add_sub(
+        &mut self,
+        inst: InstrumentId,
+        req_id: u32,
+        wanted: SubEntry,
+    ) -> SubEntry {
+        let requests = self.requests.entry(inst).or_default();
+        if requests.len() >= MAX_REQUESTS_PER_INSTRUMENT {
+            // The two oldest become one.
+            let (_, oldest) = requests.remove(0);
+            if let Some((id, next)) = requests.first_mut() {
+                (*id, *next) = (None, next.merged(oldest));
+            }
+        }
+        match requests.iter_mut().find(|(id, _)| *id == Some(req_id)) {
+            Some((_, earlier)) => *earlier = earlier.merged(wanted),
+            None => requests.push((Some(req_id), wanted)),
+        }
+        let entry = self.subs.entry(inst).or_default();
+        *entry = entry.merged(wanted);
+        *entry
+    }
+
+    /// End what request `req_id` asked for. Returns the instruments that no other request of
+    /// this session wants.
+    pub(crate) fn end_request(&mut self, req_id: u32) -> Vec<InstrumentId> {
+        let mut ended = Vec::new();
+        for (&inst, requests) in &mut self.requests {
+            let before = requests.len();
+            requests.retain(|(id, _)| *id != Some(req_id));
+            if requests.is_empty() {
+                ended.push(inst);
+            } else if requests.len() < before {
+                let rest = requests
+                    .iter()
+                    .fold(SubEntry::default(), |all, (_, sub)| all.merged(*sub));
+                self.subs.insert(inst, rest);
+                if let Some(mask) = self.dirty.get_mut(&inst) {
+                    *mask &= rest.key_mask;
+                }
+                if !rest.wants(stream_class::CLASS_BOOK) {
+                    self.dirty_books.remove(&inst);
+                }
+            }
+        }
+        for &inst in &ended {
+            self.remove_sub(inst);
+        }
+        ended
+    }
+
     /// End the subscription of `inst` and forget what is waiting to be sent for it.
     pub(crate) fn remove_sub(&mut self, inst: InstrumentId) {
+        self.requests.remove(&inst);
         self.subs.remove(&inst);
         self.dirty.remove(&inst);
         self.dirty_books.remove(&inst);
@@ -186,12 +265,17 @@ impl Session {
         self.last_flush = now;
     }
 
+    /// Send the stored values of `mask`. Without room they follow once there is some.
     pub(crate) fn send_snapshot_from_lvc(&mut self, lvc: &Lvc, inst: InstrumentId, mask: u128) {
         let Some(rec) = lvc.read(inst) else {
             return;
         };
         let mut bits = rec.populated_mask() & mask;
-        if bits == 0 || !self.has_room() {
+        if bits == 0 {
+            return;
+        }
+        if !self.has_room() {
+            self.mark_dirty(inst, bits);
             return;
         }
         self.scratch_pairs.clear();
@@ -219,6 +303,7 @@ impl Session {
         );
     }
 
+    /// Send the stored book. Without room it follows once there is some.
     pub(crate) fn send_book_snapshot_from_lvc(
         &mut self,
         lvc: &Lvc,
@@ -229,6 +314,7 @@ impl Session {
             return;
         };
         if !self.has_room() {
+            self.dirty_books.insert(inst);
             return;
         }
         let depth = if depth_cap == 0 {

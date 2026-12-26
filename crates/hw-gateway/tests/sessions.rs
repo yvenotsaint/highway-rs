@@ -12,8 +12,8 @@ use hw_gateway::{
 };
 use hw_lvc::{InstrumentRegistry, Lvc};
 use hw_proto::{
-    decode_server_msg, encode_heartbeat, encode_login, encode_subscribe_classes, MsgType,
-    ProtoError, ServerMsg,
+    decode_server_msg, encode_heartbeat, encode_login, encode_subscribe_classes,
+    encode_unsubscribe, MsgType, ProtoError, ServerMsg,
 };
 use hw_ring::BroadcastRing;
 use hw_types::keys::{KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH, KEY_SRC_STATUS};
@@ -733,4 +733,73 @@ fn a_change_of_the_status_reaches_subscribers_as_a_value() {
         }
         gateway.stop();
     }
+}
+
+#[test]
+fn unsubscribe_ends_one_request_and_leaves_the_others() {
+    let gateway = Gateway::start();
+    let mut client = Client::connect(&gateway);
+    let subscribe = |client: &mut Client, req_id: u32, key: u16| {
+        let mut buf = Vec::new();
+        let kv = stream_class::CLASS_KV;
+        encode_subscribe_classes(&mut buf, req_id, 0, 1 << key, kv, PATH);
+        client.send(&buf);
+        client.expect_ack(1);
+        client.expect_path();
+    };
+    let unsubscribe = |client: &mut Client, req_id: u32| {
+        let mut buf = Vec::new();
+        encode_unsubscribe(&mut buf, req_id);
+        client.send(&buf);
+        client.ping(u64::from(req_id));
+    };
+    subscribe(&mut client, 1, KEY_BID);
+    subscribe(&mut client, 2, KEY_OFFER);
+    gateway.publish(kv(&gateway, &[(KEY_BID, 10), (KEY_OFFER, 11)]));
+    client.expect_values(&[10, 11]);
+
+    unsubscribe(&mut client, 1);
+    gateway.publish(kv(&gateway, &[(KEY_BID, 20), (KEY_OFFER, 21)]));
+    client.expect_values(&[21]);
+
+    // Unknown ids change nothing.
+    unsubscribe(&mut client, 9);
+    unsubscribe(&mut client, 2);
+    gateway.publish(kv(&gateway, &[(KEY_BID, 30), (KEY_OFFER, 31)]));
+    client.ping(77);
+    gateway.stop();
+}
+
+#[test]
+fn starting_values_that_find_no_room_follow_later() {
+    let instruments = 64;
+    let gateway = Gateway::with_capacity(4, 1024, RbacPolicy::open(), instruments);
+    gateway.publish(kv(&gateway, &[(KEY_BID, 10)]));
+    let mut client = Client::connect(&gateway);
+    // Many answers that the client does not read yet: far more than 1 MB.
+    let requests: u32 = 40_000;
+    let mut writer = client.stream.try_clone().expect("clone");
+    let sender = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        for req_id in 0..requests {
+            let kv = stream_class::CLASS_KV;
+            encode_subscribe_classes(&mut buf, req_id, 0, 1 << KEY_BID, kv, PATH);
+        }
+        writer.write_all(&buf).expect("send");
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let mut acks = 0;
+    let mut values_after_last_ack = 0;
+    while acks < requests || values_after_last_ack == 0 {
+        match client.next() {
+            ServerMsg::SubAck { .. } => {
+                acks += 1;
+                values_after_last_ack = 0;
+            }
+            ServerMsg::KvBatch { .. } => values_after_last_ack += 1,
+            _ => {}
+        }
+    }
+    sender.join().expect("sent");
+    gateway.stop();
 }

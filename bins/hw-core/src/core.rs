@@ -1,7 +1,8 @@
 //! Starts and stops the parts of the hub.
 
 use std::fs::Metadata;
-use std::net::SocketAddr;
+use std::io;
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use hw_gateway::{GatewayConfig, GatewayServer, RbacPolicy};
 use hw_lvc::{load_snapshot, save_snapshot, InstrumentRegistry, Lvc};
 use hw_ring::{BroadcastRing, ShmSpscConsumer};
@@ -31,6 +32,10 @@ pub(crate) fn run_core(
         "starting hw-core node={} profile={} idle={} instruments={}",
         cfg.node.name, cfg.runtime.profile, cfg.runtime.idle_strategy, cfg.node.instrument_capacity
     );
+    // Before anything else: a second hub must not take the rings of the first one, and one
+    // without clients is of no use.
+    let listener = TcpListener::bind(cfg.gateway.tcp)
+        .with_context(|| format!("bind the client gateway to {}", cfg.gateway.tcp))?;
     let store = Store::open(&cfg.node);
     let mut adapters = cfg
         .adapters
@@ -44,16 +49,17 @@ pub(crate) fn run_core(
         busy_spin: cfg.runtime.idle_strategy == "busy_spin",
     };
 
-    let gateway = spawn_gateway(&cfg, &store, Arc::clone(&shutdown), on_bound)?;
+    let gateway = spawn_gateway(&cfg, &store, listener, Arc::clone(&shutdown), on_bound)?;
     let snapshotter = spawn_snapshotter(cfg.node, store, Arc::clone(&shutdown))?;
     sequencer.run(&mut adapters, &shutdown);
 
-    for (name, handle) in [("gateway", gateway), ("snapshot", snapshotter)] {
-        if handle.join().is_err() {
-            warn!("{name} thread panicked");
-        }
+    if snapshotter.join().is_err() {
+        warn!("snapshot thread panicked");
     }
-    Ok(())
+    gateway
+        .join()
+        .map_err(|_| anyhow!("the client gateway panicked"))?
+        .context("the client gateway failed")
 }
 
 /// What the threads share.
@@ -141,12 +147,23 @@ fn open_adapter(adapter: &AdapterRingConfig) -> Result<AdapterLink> {
     ))
 }
 
+/// Stops the hub when the thread that holds it ends.
+struct StopAtEnd(Arc<AtomicBool>);
+
+impl Drop for StopAtEnd {
+    fn drop(&mut self) {
+        // ORDERING: a plain stop flag; no other data is published through it.
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 fn spawn_gateway(
     cfg: &CoreConfig,
     store: &Store,
+    listener: TcpListener,
     shutdown: Arc<AtomicBool>,
     on_bound: Option<Sender<SocketAddr>>,
-) -> Result<JoinHandle<()>> {
+) -> Result<JoinHandle<io::Result<()>>> {
     let gateway_cfg = GatewayConfig {
         bind_addr: cfg.gateway.tcp,
         max_sessions: cfg.gateway.max_sessions,
@@ -158,10 +175,10 @@ fn spawn_gateway(
     let handle = thread::Builder::new()
         .name("gw-worker-0".into())
         .spawn(move || {
-            let server = GatewayServer::new(gateway_cfg, lvc, registry, &bcast);
-            if let Err(e) = server.run(shutdown, on_bound) {
-                warn!("gateway worker exited with error: {e}");
-            }
+            // Also if it panics: nobody is served any more, so the hub ends.
+            let _stop = StopAtEnd(Arc::clone(&shutdown));
+            GatewayServer::new(gateway_cfg, lvc, registry, &bcast)
+                .run_on(listener, shutdown, on_bound)
         })?;
     Ok(handle)
 }

@@ -8,12 +8,13 @@ use hw_types::{is_private_path, stream_class, InstrumentId};
 use log::{debug, info, warn};
 
 use crate::server::GatewayServer;
-use crate::session::Session;
+use crate::session::{Session, SubEntry};
 use crate::{parse_ob_prefix, table_index};
 
 /// What a `Subscribe` asks for on each instrument its pattern matches.
 #[derive(Clone, Copy)]
 struct Request {
+    id: u32,
     key_mask: u128,
     class_mask: u8,
     /// `0` if the client named no depth.
@@ -54,13 +55,18 @@ impl GatewayServer {
                 }
                 sess.throttle_ms = throttle_ms;
                 let request = Request {
+                    id: req_id,
                     key_mask,
                     class_mask,
                     book_depth: 0,
                 };
-                self.subscribe(tok, sess, req_id, &pattern, request);
+                self.subscribe(tok, sess, &pattern, request);
             }
-            ClientMsg::Unsubscribe { .. } => {}
+            ClientMsg::Unsubscribe { req_id } => {
+                for inst in sess.end_request(req_id) {
+                    self.unindex(tok, inst);
+                }
+            }
             ClientMsg::Heartbeat { ts_ns } => encode_heartbeat(&mut sess.out_buf, ts_ns),
         }
     }
@@ -113,14 +119,7 @@ impl GatewayServer {
         }
     }
 
-    fn subscribe(
-        &mut self,
-        tok: usize,
-        sess: &mut Session,
-        req_id: u32,
-        pattern: &str,
-        mut request: Request,
-    ) {
+    fn subscribe(&mut self, tok: usize, sess: &mut Session, pattern: &str, mut request: Request) {
         // Virtual `OB.` / `OB10.` / `OB20.` / `OB50.` prefix routes directly
         // to `CLASS_BOOK` on the underlying canonical instrument path.
         let mut path_pattern = pattern;
@@ -142,7 +141,7 @@ impl GatewayServer {
         let snap_seq = self.snapshot_seq();
         // Always fits: instrument ids are `u32`.
         let resolved = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-        encode_sub_ack(&mut sess.out_buf, req_id, resolved, snap_seq);
+        encode_sub_ack(&mut sess.out_buf, request.id, resolved, snap_seq);
         for inst in ids {
             self.subscribe_instrument(tok, sess, inst, request);
         }
@@ -171,13 +170,12 @@ impl GatewayServer {
         request: Request,
     ) {
         let wants_kv = (request.class_mask & stream_class::CLASS_KV) != 0;
-        let entry = sess.subs.entry(inst).or_default();
-        if wants_kv {
-            entry.key_mask |= request.key_mask;
-        }
-        entry.class_mask |= request.class_mask;
-        entry.book_depth = entry.book_depth.max(request.book_depth);
-        let depth_cap = entry.book_depth;
+        let wanted = SubEntry {
+            key_mask: if wants_kv { request.key_mask } else { 0 },
+            class_mask: request.class_mask,
+            book_depth: request.book_depth,
+        };
+        let depth_cap = sess.add_sub(inst, request.id, wanted).book_depth;
 
         if let Some(list) = self.sub_index.get_mut(table_index(inst)) {
             if !list.contains(&tok) {

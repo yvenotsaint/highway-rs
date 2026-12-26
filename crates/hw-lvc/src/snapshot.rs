@@ -120,10 +120,10 @@ pub fn load_snapshot(
     let reg_str = fs::read_to_string(&reg_path)?;
     let reg_snap: RegistrySnapshot =
         toml::from_str(&reg_str).map_err(|e| SnapshotError::RegistryFormat(e.to_string()))?;
-    registry.import(reg_snap);
-
     let raw = fs::read(&lvc_path)?;
     let (hdr, records) = parse_lvc_snapshot(&raw)?;
+    // Only now: a cold start must not begin with half a snapshot.
+    registry.import(reg_snap);
     for bytes in records {
         // Unaligned, because a byte buffer promises no alignment.
         let mut rec: KvRecord = bytemuck::pod_read_unaligned(bytes);
@@ -246,6 +246,15 @@ mod tests {
         let curve_rec = lvc2.read(curve).unwrap();
         assert_eq!(curve_rec.get_slot(KEY_CONTRIB_VALUE), Some(185000));
         assert_eq!(curve_rec.status, SourceStatus::Online as u8);
+
+        // A damaged file leaves everything empty, also the names from the good one.
+        let path = dir.join("lvc.snap");
+        let mut raw = fs::read(&path).unwrap();
+        *raw.last_mut().unwrap() ^= 1;
+        fs::write(&path, raw).unwrap();
+        let empty = InstrumentRegistry::new(1024);
+        assert!(load_snapshot(&dir, &empty, &Lvc::new(1024)).is_err());
+        assert_eq!(empty.resolve("MOEX.TQBR.SBER"), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

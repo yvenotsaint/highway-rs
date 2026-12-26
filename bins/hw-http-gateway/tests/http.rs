@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hw_proto::{encode_kv_batch, encode_path_info};
+use hw_proto::{encode_heartbeat, encode_kv_batch, encode_path_info};
 use hw_types::flags;
 use hw_types::keys::{KEY_BID, KEY_DECIMALS, KEY_FUNDING_RATE, KEY_NEXT_FUNDING_TS};
 use serde_json::{json, Value};
@@ -55,8 +55,14 @@ fn fake_core() -> SocketAddr {
             stream.write_all(piece).expect("frames");
             thread::sleep(Duration::from_millis(1));
         }
-        // Keep the connection open for as long as the gateway lives.
-        while matches!(stream.read(&mut [0; 256]), Ok(n) if n > 0) {}
+        // Keep the connection open for as long as the gateway lives, and answer it.
+        let mut answer = Vec::new();
+        encode_heartbeat(&mut answer, 1);
+        while matches!(stream.read(&mut [0; 256]), Ok(n) if n > 0) {
+            if stream.write_all(&answer).is_err() {
+                break;
+            }
+        }
     });
     addr
 }
@@ -390,4 +396,66 @@ fn limits_open_connections() {
         }
         assert!(Instant::now() < give_up, "connections stay counted");
     }
+}
+
+#[test]
+fn other_web_pages_are_refused() {
+    let gateway = Gateway::start("");
+    let contribution = r#"{"path":"DESK.RATE.USD","fields":{"BID":1}}"#;
+    let post = |origin: &str| {
+        let len = contribution.len();
+        gateway.send(format!(
+            "POST /v1/contrib HTTP/1.1\r\nHost: hub:7490\r\nOrigin: {origin}\r\nContent-Length: {len}\r\n\r\n{contribution}"
+        ))
+    };
+    assert_eq!(post("https://example.org").0, 403);
+    assert_eq!(post("null").0, 403);
+    assert!(gateway.forwarded.try_recv().is_err());
+    // The built-in page.
+    assert_eq!(post("http://hub:7490").0, 200);
+    assert_eq!(gateway.get("/health").0, 200);
+}
+
+#[test]
+fn a_silent_hub_does_not_count_as_connected() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let hub = listener.local_addr().expect("address");
+    let process = Command::new(env!("CARGO_BIN_EXE_hw-http-gateway"))
+        .args(["--http-bind", "127.0.0.1:0", "--hw-addr", &hub.to_string()])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("gateway starts");
+    let mut gateway = Gateway {
+        process,
+        addr: hub,
+        forwarded: mpsc::channel().1,
+    };
+    let mut log = BufReader::new(gateway.process.stderr.take().expect("stderr"));
+    let mut line = String::new();
+    log.read_line(&mut line).expect("log");
+    let addr = line.split_once("http://").expect("address").1;
+    gateway.addr = addr
+        .split(' ')
+        .next()
+        .expect("address")
+        .parse()
+        .expect("address");
+
+    let (mut stream, _) = listener.accept().expect("gateway");
+    let mut frames = Vec::new();
+    encode_path_info(&mut frames, 1, "MOEX.TQBR.SBER");
+    stream.write_all(&frames).expect("frames");
+    let wait_for = |connected: bool| {
+        let give_up = Instant::now() + WAIT;
+        while gateway.get("/health").1["connected"] != connected {
+            assert!(
+                Instant::now() < give_up,
+                "connected must become {connected}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for(true);
+    // The connection stays open, but nothing comes any more.
+    wait_for(false);
 }

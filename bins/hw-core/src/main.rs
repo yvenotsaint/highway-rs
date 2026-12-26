@@ -52,6 +52,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::flag;
 
 use self::config::CoreConfig;
 use self::core::run_core;
@@ -69,5 +71,17 @@ fn main() -> Result<()> {
     let raw = std::fs::read_to_string(&cli.config)
         .with_context(|| format!("read config {}", cli.config.display()))?;
     let cfg: CoreConfig = toml::from_str(&raw)?;
-    run_core(cfg, Arc::new(AtomicBool::new(false)), None)
+    run_core(cfg, stop_on_signal()?, None)
+}
+
+/// A flag that the first signal sets, so that the hub saves a snapshot and ends. The second
+/// signal ends it at once.
+fn stop_on_signal() -> Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [SIGINT, SIGTERM] {
+        // In this order, or the first signal would already find the flag set.
+        flag::register_conditional_shutdown(signal, 1, Arc::clone(&stop))?;
+        flag::register(signal, Arc::clone(&stop))?;
+    }
+    Ok(stop)
 }

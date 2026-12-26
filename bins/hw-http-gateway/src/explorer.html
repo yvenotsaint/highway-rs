@@ -23,7 +23,7 @@
 <body>
 <header>
   <div><strong style="color:#f59e0b">MAVR HIGHWAY EXPLORER</strong> <span id="status" class="pill">connecting...</span></div>
-  <div><input id="q" placeholder="Filter (BYBIT, OKX, BTC, CONTRIB)..." style="width:260px" /></div>
+  <div><input id="token" type="password" placeholder="Token" hidden /> <input id="q" placeholder="Filter (BYBIT, OKX, BTC, CONTRIB)..." style="width:260px" /></div>
 </header>
 <main>
   <aside id="list"></aside>
@@ -32,7 +32,19 @@
 <script>
 let catalog = [], selected = null;
 async function refresh() {
-  const r = await fetch('/v1/catalog');
+  const token = sessionStorage.getItem('token');
+  let r;
+  try {
+    r = await fetch('/v1/catalog', token ? { headers: { Authorization: 'Bearer ' + token } } : {});
+  } catch {
+    document.getElementById('status').textContent = 'NO CONNECTION';
+    return;
+  }
+  document.getElementById('token').hidden = r.status !== 401;
+  if (r.status === 401) {
+    document.getElementById('status').textContent = 'TOKEN NEEDED';
+    return;
+  }
   const d = await r.json();
   document.getElementById('status').textContent = (d.connected ? 'LIVE' : 'RECONNECTING') + ' · ' + d.count + ' instruments';
   catalog = d.instruments || [];
@@ -65,6 +77,7 @@ function renderDetail(it) {
     <div style="color:#9ca3af;margin-bottom:8px">Venue: ${it.venue} · Board: ${it.board} · Decimals: ${it.decimals} · As Of UTC: ${it.as_of} · Stale: ${it.stale}</div>
     <table><thead><tr><th>Field</th><th>Scaled Value</th><th>Formulas</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
+document.getElementById('token').addEventListener('change', e => { sessionStorage.setItem('token', e.target.value); refresh(); });
 document.getElementById('q').addEventListener('input', renderList);
 refresh();
 setInterval(refresh, 1500);

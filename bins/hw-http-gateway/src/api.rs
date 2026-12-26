@@ -19,15 +19,26 @@ pub(crate) struct Api {
     contrib_addr: String,
     /// Empty if requests need no token.
     api_token: String,
+    /// The web page that may use the gateway from another address, or `*`.
+    allow_origin: Option<String>,
 }
 
 impl Api {
-    pub(crate) fn new(contrib_addr: String, api_token: String) -> Self {
+    pub(crate) fn new(
+        contrib_addr: String,
+        api_token: String,
+        allow_origin: Option<String>,
+    ) -> Self {
         Self {
             cache: SharedCache::default(),
             contrib_addr,
             api_token,
+            allow_origin,
         }
+    }
+
+    pub(crate) fn allow_origin(&self) -> Option<&str> {
+        self.allow_origin.as_deref()
     }
 
     pub(crate) fn cache(&self) -> &SharedCache {
@@ -41,6 +52,9 @@ impl Api {
         let target = parts.next().unwrap_or("/");
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
+        if !self.is_origin_allowed(request) {
+            return Response::error("403 Forbidden", "not allowed from this web page");
+        }
         if method == "OPTIONS" {
             return Response {
                 status: "204 No Content",
@@ -66,6 +80,17 @@ impl Api {
             }
             _ => Response::error("404 Not Found", "not found"),
         }
+    }
+
+    /// Whether the request comes from no web page, from the built-in one or from an allowed
+    /// one. A browser sends some requests of any page that is open, values to contribute too.
+    fn is_origin_allowed(&self, request: &Request) -> bool {
+        let allowed = self.allow_origin();
+        request.header("origin").all(|origin| {
+            let host = origin.split_once("://").map_or("", |(_, host)| host);
+            allowed.is_some_and(|allowed| allowed == "*" || allowed == origin)
+                || request.header("host").any(|own| own == host)
+        })
     }
 
     /// Whether the request carries the token, as the last word of an `Authorization` header

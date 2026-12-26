@@ -76,13 +76,29 @@ impl GatewayServer {
     ///
     /// If the address cannot be bound, or if polling fails.
     pub fn run(
+        self,
+        shutdown: Arc<AtomicBool>,
+        on_bound: Option<Sender<SocketAddr>>,
+    ) -> io::Result<()> {
+        let listener = std::net::TcpListener::bind(self.cfg.bind_addr)?;
+        self.run_on(listener, shutdown, on_bound)
+    }
+
+    /// Like [`GatewayServer::run`], on a socket that is already bound.
+    ///
+    /// # Errors
+    ///
+    /// If the socket cannot be used, or if polling fails.
+    pub fn run_on(
         mut self,
+        listener: std::net::TcpListener,
         shutdown: Arc<AtomicBool>,
         on_bound: Option<Sender<SocketAddr>>,
     ) -> io::Result<()> {
         let mut poll = Poll::new()?;
         let mut events = Events::with_capacity(1024);
-        let mut listener = TcpListener::bind(self.cfg.bind_addr)?;
+        listener.set_nonblocking(true)?;
+        let mut listener = TcpListener::from_std(listener);
         let local_addr = listener.local_addr()?;
         info!("hw-gateway listening on {local_addr}");
         if on_bound.is_some_and(|tx| tx.send(local_addr).is_err()) {
@@ -96,7 +112,11 @@ impl GatewayServer {
 
         // ORDERING: a plain stop flag; no other data is published through it.
         while !shutdown.load(Ordering::Relaxed) {
-            poll.poll(&mut events, Some(Duration::from_millis(1)))?;
+            match poll.poll(&mut events, Some(Duration::from_millis(1))) {
+                // A signal: look at the stop flag again.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                polled => polled?,
+            }
 
             let mut closing = Closing::new();
             for event in &events {
