@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hw_ring::{RingError, ShmSpscProducer};
-use hw_types::keys::KEY_DECIMALS;
+use hw_types::keys::{KEY_DECIMALS, KEY_LAST, KEY_QTY};
 use hw_types::{
     book_action, flags, BookLevelOp, BusSlot, InstrumentClass, KeyId, SourceId, SourceStatus,
     MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT,
@@ -37,6 +37,19 @@ pub struct Update {
     pub values: Vec<(KeyId, Option<i64>)>,
     /// `None` if nothing is known about the book.
     pub book: Option<Levels>,
+}
+
+/// One trade, as it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trade {
+    /// Time of the exchange in nanoseconds.
+    pub ts_venue: u64,
+    pub price: i64,
+    pub decimals: u8,
+    pub quantity: i64,
+    pub id: u64,
+    /// 0 is unknown, 1 bought, 2 sold: what the side did that came last.
+    pub aggressor: u8,
 }
 
 struct Instrument {
@@ -254,6 +267,30 @@ impl Publisher {
         }
         self.send_values(index, class, update.ts_venue, &values);
         self.send_levels(index, update.ts_venue, decimals, &ops);
+    }
+
+    /// Send a trade. Ignored if the instrument is stale or has never been sent.
+    pub fn trade(&mut self, index: usize, trade: &Trade) {
+        let Some(instrument) = self.instruments.get_mut(index) else {
+            return;
+        };
+        if instrument.is_stale || !instrument.registered {
+            return;
+        }
+        // `hw-core` takes both from the trade.
+        instrument.sent.insert(KEY_LAST, Some(trade.price));
+        instrument.sent.insert(KEY_QTY, Some(trade.quantity));
+        self.push(BusSlot::trade(
+            SourceId::Unknown,
+            local_id(index),
+            trade.ts_venue,
+            now_ns(),
+            trade.price,
+            trade.quantity,
+            trade.id,
+            trade.aggressor,
+            trade.decimals,
+        ));
     }
 
     fn send_values(

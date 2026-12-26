@@ -99,6 +99,8 @@ struct Streams {
     contracts: StreamConfig,
     money: StreamConfig,
     positions: StreamConfig,
+    /// The variation margin of the positions.
+    margin: Option<StreamConfig>,
 }
 
 fn main() -> Result<()> {
@@ -110,12 +112,19 @@ fn main() -> Result<()> {
     let portfolio = Portfolio::new(&entity, &currency);
     // `hw-core` would refuse paths with names that are too long.
     InstrumentPath::parse(&portfolio.money_path("X")).context("unusable entity or currency")?;
-    let streams = config.streams;
+    let Streams {
+        contracts,
+        money,
+        positions,
+        margin,
+    } = config.streams;
+    let mut streams = vec![contracts, money, positions];
+    streams.extend(margin);
     program::run(
         portfolio,
         (&config.ring, config.source_id),
         &config.cgate,
-        &[streams.contracts, streams.money, streams.positions],
+        &streams,
         cli.replay.as_deref(),
     )
 }

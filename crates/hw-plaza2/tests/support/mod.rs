@@ -15,7 +15,7 @@ use fake::{hex, Script, PATIENCE};
 use hw_lvc::{InstrumentRegistry, Lvc};
 use hw_plaza2::replay::{encode, scheme, TableSpec};
 use hw_ring::ShmSpscConsumer;
-use hw_types::{InstrumentClass, KeyId, RecordKind, SourceId, SourceStatus};
+use hw_types::{InstrumentClass, KeyId, RecordKind, SourceId, SourceStatus, TradePayload};
 use serde_json::{json, Value};
 
 pub const CONTRACTS: &str = "FORTS_REFDATA_REPL";
@@ -25,18 +25,23 @@ pub type Fields<'a> = (&'a str, &'a str);
 
 const KEYS: &str = "replID i8, replRev i8, replAct i8, ";
 
-pub const CONTRACT_TABLES: [Fields<'static>; 3] = [
+pub const CONTRACT_TABLES: [Fields<'static>; 4] = [
     (
         "fut_sess_contents",
         "sess_id i4, isin_id i4, short_isin c25, roundto i4, min_step d16.5, step_price d16.5, \
          lot_volume i4, buy_deposit d16.2, limit_up d16.5, limit_down d16.5, \
-         settlement_price_open d16.5, settlement_price d16.5, last_trade_date t, state i4",
+         settlement_price_open d16.5, settlement_price d16.5, settlement_price_clr d16.5, \
+         last_trade_date t, state i4",
     ),
     (
         "opt_sess_contents",
-        "sess_id i4, isin_id i4, short_isin c25, fut_isin_id i4, put i1, strike d16.5, \
-         roundto i4, settlement_price_open d16.5, settlement_price d16.5, last_trade_date t, \
-         state i4",
+        "sess_id i4, isin_id i4, short_isin c25, option_series_id i4, put i1, strike d16.5, \
+         roundto i4, settlement_price_open d16.5, settlement_price d16.5, \
+         settlement_price_clr d16.5, last_trade_date t, state i4",
+    ),
+    (
+        "sess_option_series",
+        "sess_id i4, series_id i4, min_step d16.5, step_price d16.5, lot_volume i4",
     ),
     (
         "fut_instruments",
@@ -190,6 +195,8 @@ pub struct Hub {
     pub source_states: Vec<SourceStatus>,
     /// How many records came since the last [`Hub::pump`] with this set to 0.
     pub records: usize,
+    /// The trades, with their instruments' paths.
+    pub trades: Vec<(String, TradePayload)>,
 }
 
 impl Hub {
@@ -203,6 +210,7 @@ impl Hub {
             lvc: Lvc::new(1000),
             source_states: Vec::new(),
             records: 0,
+            trades: Vec::new(),
         }
     }
 
@@ -237,6 +245,10 @@ impl Hub {
             }
             slot.hdr.inst = self.ids[&slot.hdr.inst];
             assert_ne!(slot.kind(), RecordKind::Empty);
+            if let Some(trade) = slot.as_trade() {
+                let meta = self.registry.meta_for(slot.hdr.inst).unwrap();
+                self.trades.push((meta.path.to_string(), trade));
+            }
             self.lvc.apply(&slot);
         }
     }

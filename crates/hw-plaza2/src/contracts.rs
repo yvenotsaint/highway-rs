@@ -1,9 +1,10 @@
-//! Futures and options from the instrument stream.
+//! Futures, options and series of options from the instrument stream.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hw_cgate::{Decimal, Row, Scheme};
 use hw_types::InstrumentClass;
+use log::warn;
 
 use crate::columns::{Binder, DecimalColumn, IntColumn, SchemeError, TextColumn, TimeColumn};
 use crate::replica::{Columns, Replica, Write};
@@ -13,6 +14,15 @@ use crate::scale;
 const STATIC_FUTURES: u8 = 0;
 const FUTURES: u8 = 1;
 const OPTIONS: u8 = 2;
+
+/// What a trade of a contract is worth. The options of a series share it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Steps {
+    pub min_step: Option<Decimal>,
+    pub step_price: Option<Decimal>,
+    /// `None` also if it is not a whole number.
+    pub lot: Option<i64>,
+}
 
 /// A future or an option, as the exchange describes it for one session.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,15 +34,16 @@ pub struct Contract {
     pub code: String,
     /// Digits after the point of its prices.
     pub decimals: u8,
-    pub min_step: Option<Decimal>,
-    pub step_price: Option<Decimal>,
-    pub lot: Option<i64>,
+    /// Empty for an option, see [`Contracts::steps`].
+    pub steps: Steps,
     pub margin: Option<Decimal>,
     pub limit_up: Option<Decimal>,
     pub limit_down: Option<Decimal>,
     /// The settlement price at the start of the trading day.
     pub open_settlement: Option<Decimal>,
-    pub settlement: Option<Decimal>,
+    /// The price that the next clearing will use, once the exchange has fixed it for the day.
+    /// Before that it is the price of the last clearing.
+    pub next_settlement: Option<Decimal>,
     /// `YYYYMMDD`
     pub last_trade_date: Option<i64>,
     pub state: Option<i64>,
@@ -41,7 +52,7 @@ pub struct Contract {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OptionTerms {
-    pub future_isin_id: i64,
+    pub series: i64,
     pub is_put: bool,
     pub strike: Decimal,
 }
@@ -66,8 +77,9 @@ pub struct ContractColumns {
     /// Not in the schemes from 9.12 on.
     open_settlement: Option<DecimalColumn>,
     settlement: DecimalColumn,
+    next_settlement: Option<DecimalColumn>,
     session: Option<SessionColumns>,
-    future: Option<FutureColumns>,
+    steps: Option<StepColumns>,
     limits: Option<LimitColumns>,
     option: Option<OptionColumns>,
 }
@@ -77,10 +89,41 @@ struct SessionColumns {
     state: IntColumn,
 }
 
-struct FutureColumns {
+struct StepColumns {
     min_step: DecimalColumn,
     step_price: DecimalColumn,
-    lot: IntColumn,
+    lot: LotColumn,
+}
+
+/// The size of a contract. Futures have it as a decimal from scheme 9.12 on, and will have
+/// only that from 10.3 on.
+enum LotColumn {
+    Whole(IntColumn),
+    Decimal(DecimalColumn),
+}
+
+impl StepColumns {
+    fn bind(binder: &Binder<'_>) -> Result<Self, SchemeError> {
+        Ok(Self {
+            min_step: binder.decimal("min_step")?,
+            step_price: binder.decimal("step_price")?,
+            lot: match binder.decimal_if_present("xlot_volume")? {
+                Some(column) => LotColumn::Decimal(column),
+                None => LotColumn::Whole(binder.int("lot_volume")?),
+            },
+        })
+    }
+
+    fn get(&self, row: &Row<'_>) -> Steps {
+        Steps {
+            min_step: self.min_step.get(row),
+            step_price: self.step_price.get(row),
+            lot: match &self.lot {
+                LotColumn::Whole(column) => column.get(row),
+                LotColumn::Decimal(column) => column.get(row).and_then(scale::whole),
+            },
+        }
+    }
 }
 
 struct LimitColumns {
@@ -90,7 +133,7 @@ struct LimitColumns {
 }
 
 struct OptionColumns {
-    future_isin_id: IntColumn,
+    series: IntColumn,
     put: IntColumn,
     strike: DecimalColumn,
 }
@@ -103,8 +146,9 @@ fn bind_common(binder: &Binder<'_>) -> Result<ContractColumns, SchemeError> {
         last_trade_date: binder.time("last_trade_date")?,
         open_settlement: binder.decimal_if_present("settlement_price_open")?,
         settlement: binder.decimal("settlement_price")?,
+        next_settlement: binder.decimal_if_present("settlement_price_clr")?,
         session: None,
-        future: None,
+        steps: None,
         limits: None,
         option: None,
     })
@@ -119,11 +163,7 @@ fn bind_session(binder: &Binder<'_>) -> Result<Option<SessionColumns>, SchemeErr
 
 fn bind_static_future(binder: &Binder<'_>) -> Result<ContractColumns, SchemeError> {
     Ok(ContractColumns {
-        future: Some(FutureColumns {
-            min_step: binder.decimal("min_step")?,
-            step_price: binder.decimal("step_price")?,
-            lot: binder.int("lot_volume")?,
-        }),
+        steps: Some(StepColumns::bind(binder)?),
         ..bind_common(binder)?
     })
 }
@@ -144,7 +184,7 @@ fn bind_option(binder: &Binder<'_>) -> Result<ContractColumns, SchemeError> {
     Ok(ContractColumns {
         session: bind_session(binder)?,
         option: Some(OptionColumns {
-            future_isin_id: binder.int("fut_isin_id")?,
+            series: binder.int("option_series_id")?,
             put: binder.int("put")?,
             strike: binder.decimal("strike")?,
         }),
@@ -159,7 +199,7 @@ impl Columns for ContractColumns {
         let code = path_code(self.code.get(row)?)?;
         let option = match &self.option {
             Some(columns) => Some(OptionTerms {
-                future_isin_id: columns.future_isin_id.get(row)?,
+                series: columns.series.get(row)?,
                 is_put: columns.put.get(row)? != 0,
                 strike: columns.strike.get(row)?,
             }),
@@ -173,21 +213,25 @@ impl Columns for ContractColumns {
             None => settlement,
         };
         let session = self.session.as_ref();
-        let future = self.future.as_ref();
         let limits = self.limits.as_ref();
         Some(Contract {
             isin_id: self.isin_id.get(row)?,
             session: session.map_or(Some(0), |columns| columns.session.get(row))?,
             code,
             decimals: u8::try_from(self.decimals.get(row)?).ok()?,
-            min_step: future.and_then(|columns| columns.min_step.get(row)),
-            step_price: future.and_then(|columns| columns.step_price.get(row)),
-            lot: future.and_then(|columns| columns.lot.get(row)),
+            steps: self
+                .steps
+                .as_ref()
+                .map(|columns| columns.get(row))
+                .unwrap_or_default(),
             margin: limits.and_then(|columns| columns.margin.get(row)),
             limit_up: limits.and_then(|columns| columns.up.get(row)),
             limit_down: limits.and_then(|columns| columns.down.get(row)),
             open_settlement,
-            settlement,
+            next_settlement: self
+                .next_settlement
+                .as_ref()
+                .and_then(|column| column.get(row)),
             last_trade_date: self.last_trade_date.get(row).map(scale::date),
             state: session.and_then(|columns| columns.state.get(row)),
             option,
@@ -195,19 +239,66 @@ impl Columns for ContractColumns {
     }
 }
 
-/// `text` in upper case, without what a path cannot hold. `None` if nothing is left.
-#[must_use]
-pub fn path_code(text: &str) -> Option<String> {
-    let allowed = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    let code: String = text.to_ascii_uppercase().chars().filter(allowed).collect();
-    (!code.is_empty()).then_some(code)
+/// `sess_option_series`: what the options of a series have in common.
+struct SeriesColumns {
+    session: IntColumn,
+    series: IntColumn,
+    steps: StepColumns,
 }
 
-/// A row of one of the contract tables.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ContractWrite {
-    source: u8,
-    write: Write<Contract>,
+struct Series {
+    key: SeriesKey,
+    steps: Steps,
+}
+
+/// Session and series.
+type SeriesKey = (i64, i64);
+
+fn bind_series(binder: &Binder<'_>) -> Result<SeriesColumns, SchemeError> {
+    Ok(SeriesColumns {
+        session: binder.int("sess_id")?,
+        series: binder.int("series_id")?,
+        steps: StepColumns::bind(binder)?,
+    })
+}
+
+impl Columns for SeriesColumns {
+    type Record = Series;
+
+    fn decode(&self, row: &Row<'_>) -> Option<Series> {
+        Some(Series {
+            key: (self.session.get(row)?, self.series.get(row)?),
+            steps: self.steps.get(row),
+        })
+    }
+}
+
+/// `text` in upper case, in the characters that a path can hold: `_` stands for any other
+/// ASCII character, and `U` with the number for one beyond ASCII. So `X1.5` and `X15` stay
+/// different. `None` if there is no letter or digit.
+#[must_use]
+pub fn path_code(text: &str) -> Option<String> {
+    let mut code = String::new();
+    for c in text.trim().chars() {
+        match c {
+            c if c.is_ascii_alphanumeric() || c == '-' => code.push(c.to_ascii_uppercase()),
+            c if c.is_ascii() => code.push('_'),
+            c => code.extend(format!("U{:04X}", u32::from(c)).chars()),
+        }
+    }
+    let is_usable = code.contains(|c: char| c.is_ascii_alphanumeric());
+    is_usable.then_some(code)
+}
+
+/// A row of one of the tables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContractWrite(TableWrite);
+
+#[derive(Debug, Clone, PartialEq)]
+enum TableWrite {
+    Contract(u8, Box<Write<Contract>>),
+    Series(Write<Series>),
 }
 
 /// Which row describes a contract: the session, the table and the row number. The greatest is
@@ -221,6 +312,7 @@ pub struct Contracts {
     static_futures: Replica<ContractColumns>,
     futures: Replica<ContractColumns>,
     options: Replica<ContractColumns>,
+    series: Replica<SeriesColumns>,
     index: Index,
 }
 
@@ -230,9 +322,11 @@ struct Index {
     /// The contracts with the same path. The one of the latest session has it.
     by_name: BTreeMap<Name, BTreeSet<(i64, i64)>>,
     names: BTreeMap<i64, (Name, i64)>,
-    options_of: BTreeMap<i64, BTreeSet<i64>>,
+    series: BTreeMap<SeriesKey, BTreeSet<i64>>,
+    options_of: BTreeMap<SeriesKey, BTreeSet<i64>>,
     /// Contracts whose rows changed since the last [`Contracts::take_changed`].
     dirty: BTreeSet<i64>,
+    dirty_series: BTreeSet<SeriesKey>,
 }
 
 impl Index {
@@ -248,11 +342,31 @@ impl Index {
             }
         }
         if let Some(option) = contract.option {
-            let options = self.options_of.entry(option.future_isin_id).or_default();
-            // Other rows of the option can remain. A name too many here only costs a look.
-            options.insert(contract.isin_id);
+            let of = (contract.session, option.series);
+            let options = self.options_of.entry(of).or_default();
+            if is_new {
+                options.insert(contract.isin_id);
+            } else {
+                options.remove(&contract.isin_id);
+                if options.is_empty() {
+                    self.options_of.remove(&of);
+                }
+            }
         }
         self.dirty.insert(contract.isin_id);
+    }
+
+    fn series(&mut self, id: i64, series: &Series, is_new: bool) {
+        let rows = self.series.entry(series.key).or_default();
+        if is_new {
+            rows.insert(id);
+        } else {
+            rows.remove(&id);
+            if rows.is_empty() {
+                self.series.remove(&series.key);
+            }
+        }
+        self.dirty_series.insert(series.key);
     }
 
     /// Give `isin_id` the name `name`, or none. Returns the contracts that share a name with
@@ -274,6 +388,15 @@ impl Index {
         if let Some((new, session)) = name {
             let owners = self.by_name.entry(new.clone()).or_default();
             sharing.extend(owners.iter().map(|(_, other)| *other));
+            // In different sessions the exchange has used a code again.
+            let same = |(other, _): &&(i64, i64)| session != 0 && *other == session;
+            if let Some((_, other)) = owners.iter().find(same) {
+                warn!(
+                    "only one of the contracts {isin_id} and {other} is published: both have \
+                     the path code {}",
+                    new.1
+                );
+            }
             owners.insert((session, isin_id));
             self.names.insert(isin_id, (new, session));
         }
@@ -287,6 +410,7 @@ impl Default for Contracts {
             static_futures: Replica::new("fut_instruments", bind_static_future),
             futures: Replica::new("fut_sess_contents", bind_future),
             options: Replica::new("opt_sess_contents", bind_option),
+            series: Replica::new("sess_option_series", bind_series),
             index: Index::default(),
         }
     }
@@ -299,55 +423,72 @@ impl Contracts {
     pub fn bind(&mut self, scheme: &Scheme) -> Result<(), SchemeError> {
         self.static_futures.bind(scheme)?;
         self.futures.bind(scheme)?;
-        self.options.bind(scheme)
+        self.options.bind(scheme)?;
+        self.series.bind(scheme)
     }
 
-    /// `None` if the row is not of a contract table.
+    /// `None` if the row is not of one of the tables.
     #[must_use]
     pub fn decode(&self, row: &Row<'_>) -> Option<ContractWrite> {
         let sources = [STATIC_FUTURES, FUTURES, OPTIONS];
         let tables = [&self.static_futures, &self.futures, &self.options];
-        sources.into_iter().zip(tables).find_map(|(source, table)| {
-            let write = table.decode(row)?;
-            Some(ContractWrite { source, write })
-        })
+        let mut contracts = sources.into_iter().zip(tables);
+        let contract = contracts.find_map(|(source, table)| Some((source, table.decode(row)?)));
+        let write = match contract {
+            Some((source, write)) => TableWrite::Contract(source, Box::new(write)),
+            None => TableWrite::Series(self.series.decode(row)?),
+        };
+        Some(ContractWrite(write))
     }
 
-    pub fn apply(&mut self, ContractWrite { source, write }: ContractWrite) {
+    pub fn apply(&mut self, ContractWrite(write): ContractWrite) {
         let index = &mut self.index;
+        let (source, write) = match write {
+            TableWrite::Contract(source, write) => (source, write),
+            TableWrite::Series(write) => {
+                self.series
+                    .write(write, |id, series, is_new| index.series(id, series, is_new));
+                return;
+            }
+        };
         let table = match source {
             STATIC_FUTURES => &mut self.static_futures,
             FUTURES => &mut self.futures,
             _ => &mut self.options,
         };
-        table.write(write, |id, contract, is_new| {
+        table.write(*write, |id, contract, is_new| {
             index.row(source, id, contract, is_new);
         });
     }
 
-    fn tables(&mut self) -> ([(u8, &mut Replica<ContractColumns>); 3], &mut Index) {
-        let tables = [
+    pub fn clear(&mut self, table_index: usize, revision: i64) {
+        let index = &mut self.index;
+        for (source, table) in [
             (STATIC_FUTURES, &mut self.static_futures),
             (FUTURES, &mut self.futures),
             (OPTIONS, &mut self.options),
-        ];
-        (tables, &mut self.index)
-    }
-
-    pub fn clear(&mut self, table_index: usize, revision: i64) {
-        let (tables, index) = self.tables();
-        for (source, table) in tables {
+        ] {
             table.clear(table_index, revision, |id, contract, is_new| {
                 index.row(source, id, contract, is_new);
             });
         }
+        self.series
+            .clear(table_index, revision, |id, series, is_new| {
+                index.series(id, series, is_new);
+            });
     }
 
     pub fn reset(&mut self) {
-        let (tables, index) = self.tables();
-        for (source, table) in tables {
+        let index = &mut self.index;
+        for (source, table) in [
+            (STATIC_FUTURES, &mut self.static_futures),
+            (FUTURES, &mut self.futures),
+            (OPTIONS, &mut self.options),
+        ] {
             table.reset(|id, contract, is_new| index.row(source, id, contract, is_new));
         }
+        self.series
+            .reset(|id, series, is_new| index.series(id, series, is_new));
     }
 
     /// The contract as of its latest session.
@@ -359,6 +500,18 @@ impl Contracts {
             FUTURES => self.futures.get(*id),
             _ => self.options.get(*id),
         }
+    }
+
+    /// Tick, value of a tick and size of `contract`. Those of an option are those of its series.
+    #[must_use]
+    pub fn steps(&self, contract: &Contract) -> Steps {
+        let Some(option) = contract.option else {
+            return contract.steps;
+        };
+        let rows = self.index.series.get(&(contract.session, option.series));
+        let row = rows.and_then(BTreeSet::last);
+        let series = row.and_then(|id| self.series.get(*id));
+        series.map(|series| series.steps).unwrap_or_default()
     }
 
     /// Whether the path of `contract` is its own. If the exchange has used a code again, only
@@ -376,7 +529,7 @@ impl Contracts {
     }
 
     /// The contracts to look at again since the last call: the changed ones, the options of
-    /// changed futures, and those that shared a path with a changed one.
+    /// changed series, and those that shared a path with a changed one.
     pub fn take_changed(&mut self) -> BTreeSet<i64> {
         let mut changed = std::mem::take(&mut self.index.dirty);
         let mut related = BTreeSet::new();
@@ -384,11 +537,28 @@ impl Contracts {
             let current = self.get(isin_id);
             let name = current.map(|c| ((c.option.is_some(), c.code.clone()), c.session));
             related.extend(self.index.rename(isin_id, name));
-            if let Some(options) = self.index.options_of.get(&isin_id) {
-                related.extend(options);
-            }
+        }
+        for key in std::mem::take(&mut self.index.dirty_series) {
+            related.extend(self.index.options_of.get(&key).into_iter().flatten());
         }
         changed.append(&mut related);
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_code;
+
+    #[test]
+    fn different_codes_stay_different_in_a_path() {
+        let code = |text| path_code(text).unwrap_or_default();
+        assert_eq!(code("AAH1 "), "AAH1");
+        assert_eq!(code("aa-12.5bc1"), "AA-12_5BC1");
+        assert_ne!(code("AA12.5BC1"), code("AA125BC1"));
+        // Two letters of another alphabet.
+        assert_eq!(code("\u{416}1"), "U04161");
+        assert_ne!(code("\u{416}1"), code("\u{417}1"));
+        assert_eq!(path_code(" . "), None);
     }
 }

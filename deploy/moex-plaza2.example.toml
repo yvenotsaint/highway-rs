@@ -34,3 +34,18 @@ scheme_file = "/opt/cgate/scheme/common.ini"
 [streams.book]
 name = "FORTS_AGGR50_REPL"
 scheme_file = "/opt/cgate/scheme/orders_aggr.ini"
+
+# Trades of the open market from now on. Those made while the stream is not open are missing.
+[streams.trades]
+name = "FORTS_DEALS_REPL"
+scheme_file = "/opt/cgate/scheme/deals.ini"
+
+# Volatility, theoretical price and price limits of options.
+[streams.volatility]
+name = "FORTS_VOLAT_REPL"
+scheme_file = "/opt/cgate/scheme/volat.ini"
+
+# Indices of the stock market, as MOEX.INDEX.<name>.
+[streams.indices]
+name = "RTS_INDEX_REPL"
+scheme_file = "/opt/cgate/scheme/rts_index.ini"

@@ -22,6 +22,15 @@ pub struct Write<T> {
     record: Option<T>,
 }
 
+impl<T> Write<T> {
+    /// The new state of the row, for a table of events that are used once. `None` if the row
+    /// has ended.
+    #[must_use]
+    pub fn into_record(self) -> Option<T> {
+        self.record
+    }
+}
+
 struct Bound<C> {
     index: usize,
     id: IntColumn,
