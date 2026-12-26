@@ -16,6 +16,9 @@
 - **Changed values:** `MARK_IV`, `BID_IV` and `ASK_IV` of Deribit are fractions, as from OKX and Bybit: 0.7876 instead of 78.76. Clients that divide them by 100 must stop doing so.
 - **Upgrading** these four adapters: some instruments have other `DECIMALS` and `QTY_DECIMALS` than before, and `hw-core` keeps old values such as `LAST` and `OPTIONTYPE` in its snapshot. Restart `hw-core` without its old snapshot.
 - New in `hw-crypto`: `Feed`, `run_feed` and `replay` run the part of an adapter that is the same for every exchange. `fields` reads the JSON fields of exchanges. `hw-adapter-okx`, `hw-adapter-bybit`, `hw-adapter-bitget` and `hw-adapter-deribit` use them and send the same records as before.
+- `hw-adapter-okx` connects to port 443. OKX will soon close port 8443. **Check that your firewall allows it.**
+- `hw-adapter-okx`: the index price of `BTC-USD` no longer reaches instruments on `BTC-USDT`. Futures such as `BTC-USD_UM-270129` now have an index price.
+- `hw-adapter-bitget` notices a missing order book update and loads the book again. Bitget no longer sends the checksum that was used for this, but the number of the previous update.
 
 ## 0.3.2
 

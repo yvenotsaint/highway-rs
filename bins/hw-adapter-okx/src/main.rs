@@ -6,7 +6,7 @@
 //! - Literal text `"ping"` / `"pong"` keepalive (not `{"op":"ping"}`)
 //! - Full `books` snapshot + update state machine with `prevSeqId`/`seqId` continuity AND
 //!   IEEE CRC32 `checksum` verification (automatic unsubscribe/resubscribe on mismatch)
-//! - Full demo/simulated trading (`wss://wspap.okx.com:8443/ws/v5/public` + `x-simulated-trading: 1`)
+//! - Full demo/simulated trading (`wss://wspap.okx.com/ws/v5/public` + `x-simulated-trading: 1`)
 //! - `funding-rate` uses frame `ts` (not future `nextFundingTime`)
 //! - `opt-summary` emits full Options Greeks & IV (`DELTA`, `GAMMA`, `VEGA`, `THETA`, `MARK_IV`, `BID_IV`, `ASK_IV`)
 
@@ -48,6 +48,7 @@ mod listing;
 mod mapper;
 mod product;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -96,9 +97,9 @@ struct Cli {
 
 fn ws_url(net: Network) -> &'static str {
     if net.is_sandbox() {
-        "wss://wspap.okx.com:8443/ws/v5/public"
+        "wss://wspap.okx.com/ws/v5/public"
     } else {
-        "wss://ws.okx.com:8443/ws/v5/public"
+        "wss://ws.okx.com/ws/v5/public"
     }
 }
 
@@ -180,10 +181,13 @@ fn subscription_args(inst_type: InstType, symbols: &[String]) -> Vec<Value> {
             args.push(json!({"channel": "funding-rate", "instId": sym}));
         }
     }
-    for fam in &listing::families(symbols) {
-        args.push(json!({"channel": "index-tickers", "instId": fam}));
-        if inst_type == InstType::Option {
-            args.push(json!({"channel": "opt-summary", "instFamily": fam}));
+    let indices: BTreeSet<&str> = symbols.iter().map(|name| listing::index_of(name)).collect();
+    for index in indices {
+        args.push(json!({"channel": "index-tickers", "instId": index}));
+    }
+    if inst_type == InstType::Option {
+        for family in listing::families(symbols) {
+            args.push(json!({"channel": "opt-summary", "instFamily": family}));
         }
     }
     args
@@ -255,6 +259,23 @@ mod tests {
         assert_eq!(
             feed.args[5],
             json!({"channel": "opt-summary", "instFamily": "BTC-USD"})
+        );
+    }
+
+    #[test]
+    fn futures_of_two_families_ask_for_their_index_once() {
+        let feed = feed(
+            InstType::Futures,
+            &parse_names("BTC-USD-270129,BTC-USD_UM-270129"),
+        );
+        let indices: Vec<_> = feed
+            .args
+            .iter()
+            .filter(|arg| arg["channel"] == "index-tickers")
+            .collect();
+        assert_eq!(
+            indices,
+            [&json!({"channel": "index-tickers", "instId": "BTC-USD"})]
         );
     }
 

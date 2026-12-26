@@ -7,7 +7,9 @@ use hashbrown::HashMap;
 use hw_crypto::fields::{
     aggressor, checksum, decimal, levels, low_word, text, time_ns, time_value, unsigned,
 };
-use hw_crypto::{normalize_trade_id, sanitize_symbol, CryptoShmPublisher, Listed, LocalOrderBook};
+use hw_crypto::{
+    normalize_trade_id, sanitize_symbol, BookLevelRaw, CryptoShmPublisher, Listed, LocalOrderBook,
+};
 use hw_types::keys::{
     KEY_BID, KEY_BIDDEPTH, KEY_FUNDING_RATE, KEY_INDEX_PRICE, KEY_LAST, KEY_MARK_PRICE,
     KEY_NEXT_FUNDING_TS, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPENPOSITION,
@@ -116,22 +118,20 @@ impl BitgetMapper {
         }
         for item in data {
             let seq = unsigned(item, "seq").unwrap_or_else(|| book.last_seq.wrapping_add(1));
-            let side = |short, long| {
-                levels(
-                    item,
-                    if item.get(short).is_some() {
-                        short
-                    } else {
-                        long
-                    },
-                )
-            };
-            let (bids, asks) = (side("b", "bids"), side("a", "asks"));
+            let (bids, asks) = (book_side(item, "b", "bids"), book_side(item, "a", "asks"));
             let ops = if snapshot {
                 book.apply_snapshot(seq, &bids, &asks)
             } else {
                 if !book.synced {
                     continue;
+                }
+                let previous = unsigned(item, "pseq").filter(|number| *number != 0);
+                if previous.is_some_and(|previous| previous != book.last_seq) {
+                    let last = book.last_seq;
+                    warn!("[bitget] {key}: {previous:?} -> {seq} does not follow {last}; resync");
+                    book.reset();
+                    self.pub_shm.begin_resync(*local_id);
+                    return Some(key);
                 }
                 book.apply_deltas(seq, &bids, &asks)
             };
@@ -185,6 +185,17 @@ impl BitgetMapper {
             .emit_kv_diffed(*local_id, time_ns(item, "ts"), &pairs);
         Some(())
     }
+}
+
+fn book_side(item: &Value, short: &str, long: &str) -> Vec<BookLevelRaw> {
+    levels(
+        item,
+        if item.get(short).is_some() {
+            short
+        } else {
+            long
+        },
+    )
 }
 
 /// The first of `names` that is there. The interface versions of the exchange differ in them.
@@ -253,6 +264,31 @@ mod tests {
                     .any(|i| kv.key_ids[i] == KEY_MARK_PRICE && kv.values[i] == 950_002)
             })
         }));
+    }
+
+    #[test]
+    fn a_missing_update_is_noticed() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::BitgetFut);
+        let mut mapper = BitgetMapper::new(Category::UsdtFutures, 20, shm);
+        register(&mut mapper, "X", 1, 0);
+        let mut send = |action, seq: u64, pseq: u64| {
+            let data = json!([{"b": [["1.0", seq.to_string()]], "a": [], "ts": "1", "seq": seq, "pseq": pseq}]);
+            let frame =
+                json!({"arg": {"topic": "books50", "symbol": "X"}, "action": action, "data": data});
+            mapper.on_ws_text(&frame.to_string())
+        };
+        assert_eq!(send("snapshot", 10, 0), None);
+        assert_eq!(send("update", 12, 10), None);
+        assert_eq!(send("update", 15, 14).as_deref(), Some("X"));
+        assert_eq!(send("update", 16, 15), None);
+        assert_eq!(send("snapshot", 20, 0), None);
+        assert_eq!(send("update", 21, 20), None);
+        let slots = mapper.pub_shm.take_mem_slots();
+        // Nothing of the updates 15 and 16.
+        let books = slots.iter().filter(|slot| slot.as_book_delta().is_some());
+        assert_eq!(books.count(), 4);
+        use SourceStatus::{Online, ResyncBegin, ResyncEnd};
+        assert_eq!(marks(&slots), [ResyncBegin, ResyncEnd, Online]);
     }
 
     #[test]

@@ -66,6 +66,16 @@ fn listed_row(row: &Value) -> Option<(String, Listed)> {
     Some((text("instId")?.to_ascii_uppercase(), listed))
 }
 
+/// The index of an instrument: `BTC-USD` of `BTC-USD-SWAP` and of `BTC-USD_UM-270129`, whose
+/// margin is in another currency.
+pub(crate) fn index_of(name: &str) -> &str {
+    let quote = name.find('-').map_or(0, |dash| dash.saturating_add(1));
+    let end = name
+        .char_indices()
+        .find(|&(at, c)| at > quote && matches!(c, '-' | '_'));
+    end.and_then(|(at, _)| name.get(..at)).unwrap_or(name)
+}
+
 /// `BTC-USD` of `BTC-USD-261225-50000-C`.
 pub(crate) fn families(symbols: &[String]) -> BTreeSet<String> {
     symbols
@@ -144,6 +154,20 @@ mod tests {
         let client = build_rest_client(5).unwrap();
         let answer = fetch(&client, &base, Network::Mainnet, InstType::Swap, &[]).await;
         assert!(answer.unwrap_err().to_string().contains("Too Many"));
+    }
+
+    #[test]
+    fn every_kind_of_name_has_its_index() {
+        for (name, index) in [
+            ("BTC-USDT", "BTC-USDT"),
+            ("BTC-USDT-SWAP", "BTC-USDT"),
+            ("BTC-USD-261225-50000-C", "BTC-USD"),
+            ("BTC-USD_UM-270129", "BTC-USD"),
+            ("BTC-USD_UM_XPERP-310404", "BTC-USD"),
+            ("BTC", "BTC"),
+        ] {
+            assert_eq!(index_of(name), index, "{name}");
+        }
     }
 
     #[test]
