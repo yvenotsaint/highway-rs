@@ -1,5 +1,6 @@
 //! What the adapter asks the exchange over HTTP.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use ahash::RandomState;
@@ -27,13 +28,20 @@ const SYMBOLS_PER_REQUEST: usize = 100;
 /// Order books that are fetched at the same time.
 const MAX_SNAPSHOTS: usize = 4;
 
+/// How long each of them blocks its place. The exchange allows 120 of them a minute.
+const SNAPSHOT_PAUSE: Duration = Duration::from_millis(2_500);
+
+/// Levels per side of an order book from the exchange. With 1000 it counts 20 to 50 points of
+/// the 2400 (futures) or 6000 (spot) for a minute.
+pub(crate) const SNAPSHOT_LEVELS: usize = 1000;
+
 type Listing = HashMap<String, Steps, RandomState>;
 
 pub(crate) struct Rest {
     client: reqwest::Client,
     product: Product,
     endpoints: Endpoints,
-    snapshots: Semaphore,
+    snapshots: Arc<Semaphore>,
 }
 
 pub(crate) struct DepthSnapshot {
@@ -55,6 +63,8 @@ struct RestDepthSnap {
 pub(crate) struct Steps {
     tick: Option<String>,
     lot: Option<String>,
+    /// It ends on a date, unlike a perpetual.
+    is_dated: bool,
 }
 
 impl Rest {
@@ -63,7 +73,7 @@ impl Rest {
             client: build_rest_client(10)?,
             product,
             endpoints,
-            snapshots: Semaphore::new(MAX_SNAPSHOTS),
+            snapshots: Arc::new(Semaphore::new(MAX_SNAPSHOTS)),
         })
     }
 
@@ -142,9 +152,13 @@ impl Rest {
             depth_path,
             ..
         } = self.endpoints;
-        let url = format!("{rest_base}{depth_path}?symbol={symbol}&limit=100");
+        let url = format!("{rest_base}{depth_path}?symbol={symbol}&limit={SNAPSHOT_LEVELS}");
         // It is never closed. Without a permit there would only be more requests at once.
-        let _permit = self.snapshots.acquire().await;
+        let permit = Arc::clone(&self.snapshots).acquire_owned().await;
+        tokio::spawn(async move {
+            tokio::time::sleep(SNAPSHOT_PAUSE).await;
+            drop(permit);
+        });
         let answer = self.client.get(&url).send().await?.error_for_status()?;
         let snapshot: RestDepthSnap = answer.json().await?;
         Ok(DepthSnapshot {
@@ -166,7 +180,7 @@ impl Steps {
     pub(crate) fn register(&self, sym: &str, mapper: &mut BinanceMapper) {
         let (px_decimals, tick) = scaled_step(self.tick.as_deref(), 2);
         let (qty_decimals, lot) = scaled_step(self.lot.as_deref(), 3);
-        mapper.register_symbol(sym, px_decimals, qty_decimals, tick, lot);
+        mapper.register_symbol(sym, px_decimals, qty_decimals, tick, lot, self.is_dated);
     }
 }
 
@@ -201,10 +215,17 @@ fn listed_steps(info: &Value) -> Listing {
             let steps = Steps {
                 tick: filter_value(item, "PRICE_FILTER", "tickSize"),
                 lot: filter_value(item, "LOT_SIZE", "stepSize"),
+                is_dated: is_dated(item),
             };
             Some((symbol, steps))
         })
         .collect()
+}
+
+/// Spot has no contract type. Others are `PERPETUAL`, `TRADIFI_PERPETUAL`, `NEXT_QUARTER`.
+fn is_dated(item: &Value) -> bool {
+    let kind = item.get("contractType").and_then(Value::as_str);
+    kind.is_some_and(|kind| !kind.is_empty() && !kind.ends_with("PERPETUAL"))
 }
 
 fn filter_value(item: &Value, filter_type: &str, name: &str) -> Option<String> {

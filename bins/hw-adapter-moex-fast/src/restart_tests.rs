@@ -18,6 +18,7 @@ use crate::hub_link::HubLink;
 use crate::mapper::Mapper;
 use crate::recovery::Origin;
 use crate::spectra::SpectraFastMapper;
+use crate::test_support::{feed as test_feed, spectra_definition, Adapter, SPECTRA};
 
 fn make_msg(pairs: Vec<(&str, FastValue)>) -> DecodedFastMsg {
     let mut fields = HashMap::with_hasher(RandomState::new());
@@ -749,4 +750,60 @@ fn a_path_that_is_too_long_sends_no_data() {
     mapper.on_message(&data(), Origin::Direct);
     assert_eq!(hub.read(64), 0);
     let _ = std::fs::remove_file(&shm);
+}
+
+/// A fault in an earlier version: nobody noticed when the multicast stopped.
+#[test]
+fn a_silent_channel_makes_everything_stale() {
+    const LIMIT: u64 = 75_000_000_000;
+    let feeds = [
+        test_feed("BOOK_A"),
+        test_feed("BOOK_B"),
+        test_feed("STATS_A"),
+    ];
+    let mut adapter = Adapter::new("silent", &SPECTRA, &feeds, |ring| {
+        Mapper::Spectra(SpectraFastMapper::new(ring))
+    });
+    let path = "MOEX.RFUD.SIH7";
+    let check = |adapter: &mut Adapter| {
+        let now = adapter.now_ns;
+        adapter
+            .channels
+            .check_silence(now, LIMIT, &mut adapter.mapper);
+        adapter.read_ring();
+        let known = adapter.paths.get(path);
+        known.map(|(inst, _)| SourceStatus::from_u8(adapter.lvc.read(*inst).unwrap().status))
+    };
+    let (online, stale) = (Some(SourceStatus::Online), Some(SourceStatus::Stale));
+
+    // One channel has never sent anything.
+    assert_eq!(check(&mut adapter), None);
+    adapter.send_on(0, 1, 47, &spectra_definition(4_001, "SiH7", "FXXXXX"));
+    assert_eq!(check(&mut adapter), stale);
+    adapter.send_on(2, 1, 6, &[]);
+    assert_eq!(check(&mut adapter), online);
+
+    // The other line and heartbeats are signs of life too.
+    adapter.now_ns += LIMIT / 2;
+    adapter.send_on(1, 2, 6, &[]);
+    adapter.send_on(2, 2, 6, &[]);
+    adapter.now_ns += LIMIT / 2 + 1;
+    assert_eq!(check(&mut adapter), online);
+
+    adapter.now_ns += LIMIT;
+    adapter.send_on(2, 3, 6, &[]);
+    assert_eq!(check(&mut adapter), stale);
+    // Data does not end it while another channel is silent.
+    adapter.send_on(2, 4, 47, &spectra_definition(5_001, "SiM7", "FXXXXX"));
+    let new = adapter.paths["MOEX.RFUD.SIM7"].0;
+    assert_eq!(
+        adapter.lvc.read(new).unwrap().status,
+        SourceStatus::Stale.as_u8()
+    );
+    adapter.send_on(0, 3, 6, &[]);
+    assert_eq!(check(&mut adapter), online);
+    assert_eq!(
+        adapter.lvc.read(new).unwrap().status,
+        SourceStatus::Online.as_u8()
+    );
 }

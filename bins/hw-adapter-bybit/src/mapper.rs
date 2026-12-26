@@ -11,7 +11,7 @@ use hw_types::keys::{
     KEY_INDEX_PRICE, KEY_LAST, KEY_MARK_IV, KEY_MARK_PRICE, KEY_NEXT_FUNDING_TS, KEY_OFFER,
     KEY_OFFERDEPTH, KEY_OPENPOSITION, KEY_THETA, KEY_UNDERLYING_PX, KEY_VEGA,
 };
-use hw_types::KeyId;
+use hw_types::{InstrumentClass, KeyId};
 use log::warn;
 use serde_json::Value;
 
@@ -53,7 +53,11 @@ impl BybitMapper {
         let local_id = self.pub_shm.register_instrument(
             &path,
             self.category.source_id(),
-            self.category.class(),
+            if listed.is_dated {
+                InstrumentClass::Future
+            } else {
+                self.category.class()
+            },
             px_decimals,
             qty_decimals,
             &listed.refs,
@@ -69,20 +73,18 @@ impl BybitMapper {
         }
     }
 
-    pub(crate) fn on_ws_text(&mut self, raw: &str) {
-        let Ok(message) = serde_json::from_str::<Value>(raw) else {
-            return;
-        };
+    /// Returns the `req_id` of a request that was refused.
+    pub(crate) fn on_ws_text(&mut self, raw: &str) -> Option<String> {
+        let message: Value = serde_json::from_str(raw).ok()?;
         if let Some(op) = text(&message, "op") {
             if message.get("success").and_then(Value::as_bool) == Some(false) {
                 let reason = text(&message, "ret_msg").unwrap_or("");
                 warn!("[bybit] op={op} failed: {reason}");
+                return text(&message, "req_id").map(str::to_owned);
             }
-            return;
+            return None;
         }
-        let (Some(topic), Some(data)) = (text(&message, "topic"), message.get("data")) else {
-            return;
-        };
+        let (topic, data) = (text(&message, "topic")?, message.get("data")?);
         let ts_ns = time_ns(&message, "ts");
         // A message that lacks something is skipped.
         let _handled = match topic.split('.').next() {
@@ -93,6 +95,7 @@ impl BybitMapper {
             Some("tickers") => self.handle_ticker(ts_ns, data),
             _ => None,
         };
+        None
     }
 
     fn handle_book(&mut self, kind: &str, ts_ns: u64, data: &Value) -> Option<()> {
@@ -183,6 +186,7 @@ mod tests {
                 px_decimals,
                 qty_decimals,
                 refs,
+                is_dated: false,
             },
         )
     }

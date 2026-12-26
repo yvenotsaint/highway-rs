@@ -2,21 +2,26 @@
 
 ## 0.4.0
 
-Fixes wrong prices, missing data and undetected gaps in the exchange adapters, and adds adapters for the Moscow Exchange (MOEX). Upgrade if you run an exchange adapter, `hw-core` or `hw-adapter-contrib`. **`hw-adapter-okx` must be upgraded before OKX closes port 8443**, which earlier versions use.
+Fixes wrong prices, missing data and undetected gaps in the exchange adapters, marks values as stale when an exchange connection is lost, and adds adapters for the Moscow Exchange (MOEX). Upgrade if you run an exchange adapter, `hw-core` or `hw-adapter-contrib`. **`hw-adapter-okx` must be upgraded before OKX closes port 8443**, which earlier versions use.
 
-Why 0.4.0: no public function was removed or changed, but some published values have another scale or meaning than before (see Behaviour changes).
+Why 0.4.0: some published values and paths have another scale, meaning or name than before, and one public function changed (see Behaviour changes).
 
 ### New programs
 
 **None of the MOEX programs has run against the exchange.** They were tested with packets and stand-in libraries made for the tests. They cannot send orders. See `docs/05-adapters-and-ops.md`.
 
-- `hw-adapter-moex-fast`: instruments, books and trades from the FAST multicast (equities, currency, derivatives), with recovery from the snapshot channels. (#40)
+- `hw-adapter-moex-fast`: instruments, books and trades from the FAST multicast (equities, currency, derivatives), with recovery from the snapshot channels. If a channel is silent for `silence_timeout_sec` (75 by default), every instrument is marked `STALE`. (#40, #51)
 - `hw-adapter-moex-asts` (instruments, statistics, trading status, order books) and `hw-adapter-moex-asts-priv` (cash and positions) for the ASTS Bridge, with the library wrapper `hw-mtesrl`. (#42)
-- `hw-adapter-moex-plaza2` and `hw-adapter-moex-plaza2-priv` for futures and options over Plaza2 (CGate), with the crates `hw-cgate` and `hw-plaza2`. (#43)
+- `hw-adapter-moex-plaza2` and `hw-adapter-moex-plaza2-priv` for futures and options over Plaza2 (CGate), with the crates `hw-cgate` and `hw-plaza2`. They read the schemes 9.6, 9.9 and 9.12. (#43, #50)
 
 The client libraries of the exchange are loaded at run time and are not included.
 
 ### Fixes
+
+**Values stayed `ONLINE` when an exchange connection was lost** (#51)
+- `hw-adapter-binance`, `hw-adapter-bybit`, `hw-adapter-okx`, `hw-adapter-bitget`, `hw-adapter-deribit` and `hw-adapter-hyperliquid` now mark the instruments of a lost websocket `STALE`. An instrument is `ONLINE` again once its order book has arrived.
+- `hw-core` marks all instruments of an adapter that stops, also those with another source id than its ring, such as Deribit spot.
+- Subscribers of `SRC_STATUS` get every change of it. Before, it came only with a snapshot.
 
 **OKX, Bybit, Bitget and Deribit**
 - **OKX options had wrong prices**: 0.0013 was sent as 0, because the adapter could not get their decimal places and used 2. (#45)
@@ -27,13 +32,19 @@ The client libraries of the exchange are loaded at run time and are not included
 - Bitget instruments have `MINSTEP` and `LOTSIZE`. (#45)
 - Bybit options have `MARK_IV`, `BID_IV` and `ASK_IV`. Options on other coins than BTC have `STRIKE`, `OPTIONTYPE`, `MINSTEP` and `LOTSIZE`, and `DECIMALS` for the finer step of cheap options. (#45)
 - After a gap in one order book, OKX, Bitget and Deribit send `RESYNC_END` and `ONLINE` once it is whole again. (#45)
+- OKX futures of the X-Perp kind have a funding rate. (#51)
+- Bitget `demo`, the default, sent live prices. It now uses the demo market. Bybit `demo` could not connect. It now gets the live market data, because Bybit has none for the demo. (#51)
+- Bybit: one symbol that the exchange no longer knows took up to 15 others with it. (#51)
 
-**Binance** (#38)
+**Binance** (#38, #51)
+- Order books lost levels when the price moved away from the 100 levels loaded at the start. Now 1000 are loaded, and the book is loaded again before levels are missing.
+- Long lists of symbols never connected. Now the adapter opens one connection for every 25 symbols, and two for `usdm`. If one is lost, only its symbols are stale. Loading the books takes a minute for about 90 of them.
 - USD-M futures on the main network got no trades, last prices and mark prices, because Binance moved them to another address.
 - Futures order books on the main network were loaded again and again, up to several times per second.
 - The decimal places of spot symbols were a guess: PEPEUSDT at 0.00000392 would be sent as 0.
 
-**Hyperliquid** (#36)
+**Hyperliquid** (#36, #51)
+- A side of the best quote that is gone kept its last value. It is now 0.
 - Spot and HIP-3 coins had prices with 2 decimals: PURR/USDC at 0.072366 was sent as 0.07. Every coin did if the exchange did not answer at the start.
 
 **`hw-core`**
@@ -52,28 +63,38 @@ The client libraries of the exchange are loaded at run time and are not included
 ### Behaviour changes
 
 - **Deribit volatility:** `MARK_IV`, `BID_IV` and `ASK_IV` are fractions, as from OKX and Bybit: 0.7876 instead of 78.76. Clients that divide them by 100 must stop doing so. (#45)
+- **OKX funding time:** `NEXT_FUNDING_TS` is the next funding. It was the one after that. (#51)
+- **OKX option greeks:** `DELTA`, `GAMMA`, `VEGA` and `THETA` are in dollars, as from Deribit and Bybit. They were in the coin. (#51)
+- **Paths of symbols with other letters than A to Z:** these letters become `U` and their Unicode number, for example `U5E01`. They were left out, so different instruments could share one path. (#51)
+- **Class of dated futures:** futures with an end date on Binance, Bybit and Bitget have the class `Future`, not `Perpetual`. (#51)
+- **Status:** a `Status` frame about one instrument goes only to the sessions that subscribe to it. The flag `STALE` of a `KvBatch` is set for stale values, so the HTTP gateway reports them as stale. (#51)
+- **Too many symbols:** `hw-adapter-bitget` with more than 333 symbols and `hw-adapter-hyperliquid` with more than 250 coins end with an error. Before, the rest was left out. (#51)
+- **Library `hw-crypto`:** `CryptoShmPublisher::from_shm` starts with stale instruments. Call `connected()`, `connection_lost()` or `offline()`. `heartbeat()` needs `&mut self`. (#51)
 - **Empty book sides:** the price and the size are 0. The size is the marker, because 0 can be a real price. A formula such as `(BID + OFFER) / 2` must check the size first. (#32)
 - **`GET /v1/lvc` of `hw-adapter-contrib`:** clients that corrected the wrong scale themselves must stop doing so. (#34)
 - The OKX, Bybit, Bitget, Deribit, Binance and Hyperliquid adapters no longer guess decimal places. If the exchange does not answer, they ask again after 1, 2, 4 and up to 30 seconds and publish nothing until then. An instrument that is not listed is left out with a warning. If none is listed, the adapter ends with an error.
 
 ### New functions
 
-All in `hw-crypto` (#46):
+All in `hw-crypto` (#46, #51):
 
 - `Feed`, `run_feed` and `replay` run the part of an adapter that is the same for every exchange.
 - `listed` and `get_json` read the instrument lists of exchanges, `fields` their JSON fields.
 - `CryptoShmPublisher::begin_resync`, `book_loaded` and `forget_resyncs` tell clients about the reload of a book.
+- `CryptoShmPublisher::connected_for` and `connection_lost_for` do the same as `connected` and `connection_lost` for some of the instruments.
 
 ### Upgrading
 
-1. Check your clients against the first three behaviour changes.
+1. Check your clients against the behaviour changes. Search them for paths of symbols with other letters than A to Z.
 2. Allow `hw-adapter-okx` to connect to port 443 of `ws.okx.com` and `wspap.okx.com`.
-3. Stop the exchange adapters and `hw-core`. **Move `lvc.snap` and `registry.snap` out of its `snapshot_dir`**, then start the new `hw-core`. Some instruments have other `DECIMALS` and `QTY_DECIMALS` than before, and an old `LAST` would be shown with the new ones. Contributed values come back from `hw-adapter-contrib`, which sends its stored values again.
+3. Stop the exchange adapters and `hw-core`. **Move `lvc.snap` and `registry.snap` out of its `snapshot_dir`**, then start the new `hw-core`. Some instruments have other `DECIMALS`, `QTY_DECIMALS`, classes or paths than before, and an old `LAST` would be shown with the new ones. Contributed values come back from `hw-adapter-contrib`, which sends its stored values again.
 4. Start the new adapters, and the new `hw-adapter-contrib`.
 
 The wire format, the shared memory layout and the format of the snapshot files did not change.
 
 The archives of the release contain `hw-core`, `hw-tap`, `hw-adapter-sim`, `hw-adapter-contrib` and the C library. Build the exchange adapters from the source.
+
+**Tested live** on public feeds: 450 Binance USD-M symbols for five minutes without a lost connection, on a fast line. Binance closes connections that take their data too slowly, and 450 symbols need about 0.5 MB/s.
 
 **Not tested:** the MOEX programs against the exchange, a real gap on Bitget, Bitget coin futures, and long runs of the exchange adapters.
 
@@ -82,6 +103,15 @@ The archives of the release contain `hw-core`, `hw-tap`, `hw-adapter-sim`, `hw-a
 - `BID` or `OFFER` can be 0 for a moment in the middle of a large book update, although that side is not empty. It is right again at the end of the update. #39 has a fix.
 - `hw-adapter-databento` is not ready for use. It cannot connect to Databento, and `--replay` reads only a simple JSON format of its own, not files of Databento.
 - Book updates of the exchange adapters that find the ring full are still lost, and so are trades.
+- The exchange adapters read public data only: no own orders, fills, positions or balances. They do not notice instruments that are listed while they run, and publish no trading status.
+- `hw-adapter-moex-fast`:
+  - The trading status of the derivatives market is not published, although `docs/05-adapters-and-ops.md` names it. Neither are changes of limits and margins during the day.
+  - The message that the equities and currency markets have restarted is ignored.
+  - Lots that are not whole numbers are cut to whole ones. Negotiated trades of derivatives count as normal ones.
+- `hw-adapter-moex-asts`: no trades and no index values. One level that cannot be read empties the whole book, which stays `ONLINE`.
+- `hw-adapter-moex-asts-priv`: of several rows with the same path only the first is published.
+- `hw-adapter-moex-plaza2`: options take their price step and lot from their future. `SETTLEPRICE_CLR` is the last settlement price, not that of the intermediate clearing.
+- `hw-adapter-moex-plaza2-priv`: no own orders and trades.
 - The known problems listed under 0.3.2 remain.
 
 ### Licence
@@ -101,6 +131,8 @@ The licences are still MIT or Apache-2.0. `LICENSE-APACHE` now has the full text
 - #43 MOEX Plaza2 adapters
 - #45 OKX, Bybit, Bitget and Deribit: instrument lists
 - #47 OKX port and index prices, Bitget gaps
+- #50 `hw-plaza2`: scheme 9.12
+- #51 Stale values after a lost connection, and books, values and subscriptions of the crypto adapters
 
 ## 0.3.2
 

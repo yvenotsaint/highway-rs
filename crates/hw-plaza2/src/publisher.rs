@@ -78,8 +78,7 @@ pub struct Publisher {
     last_heartbeat: Instant,
     /// A record was lost, so nothing more is sent before everything is sent again.
     lost: bool,
-    /// Every instrument is marked stale after its records, because a part of the data is
-    /// missing.
+    /// Every instrument stays marked as stale, because a part of the data is missing.
     incomplete: bool,
     /// Whether another process has written to this ring before.
     ring_is_used: bool,
@@ -159,6 +158,9 @@ impl Publisher {
             return;
         }
         slot.hdr.source = self.source_id;
+        if self.incomplete {
+            slot.hdr.flags |= flags::STALE;
+        }
         if self.ring.push(slot) {
             return;
         }
@@ -252,9 +254,6 @@ impl Publisher {
         }
         self.send_values(index, class, update.ts_venue, &values);
         self.send_levels(index, update.ts_venue, decimals, &ops);
-        if self.incomplete {
-            self.instrument_stale(local_id(index));
-        }
     }
 
     fn send_values(

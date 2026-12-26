@@ -250,8 +250,10 @@ impl Model for Portfolio {
         }
     }
 
-    fn clear(&mut self, stream: usize, table: usize, revision: i64) {
+    fn clear(&mut self, stream: usize, table: usize, revision: i64) -> bool {
         let index = &mut self.index;
+        // Without its row a position is closed, while the money of an account is only stale.
+        let mut lost_positions = false;
         match stream {
             CONTRACTS => self.contracts.clear(table, revision),
             MONEY => {
@@ -259,11 +261,14 @@ impl Model for Portfolio {
                 self.money.clear(table, revision, on);
             }
             POSITIONS => {
-                let on = |id, record: &_, is_new| index.position(id, record, is_new);
-                self.positions.clear(table, revision, on);
+                self.positions.clear(table, revision, |id, record, is_new| {
+                    index.position(id, record, is_new);
+                    lost_positions = true;
+                });
             }
             _ => {}
         }
+        lost_positions
     }
 
     fn reset(&mut self, stream: usize) {

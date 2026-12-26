@@ -120,6 +120,19 @@ impl<'a> Binder<'a> {
         field.map(DecimalColumn)
     }
 
+    /// A column that not every version of the scheme has.
+    ///
+    /// # Errors
+    ///
+    /// If there is such a field, but it is not a decimal.
+    pub fn decimal_if_present(
+        &self,
+        name: &'static str,
+    ) -> Result<Option<DecimalColumn>, SchemeError> {
+        let is_there = self.table.field(name).is_some();
+        is_there.then(|| self.decimal(name)).transpose()
+    }
+
     /// # Errors
     ///
     /// If there is no such field, or it is not a text.

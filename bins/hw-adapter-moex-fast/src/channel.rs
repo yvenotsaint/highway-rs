@@ -47,6 +47,10 @@ pub(crate) struct Channel {
     resets: VecDeque<(u32, u32, u64)>,
     /// Without recovery, a new numbering empties the books that came from this channel.
     fed_books: bool,
+    /// When the last packet came from one of the lines.
+    heard_ns: Option<u64>,
+    /// The log says that the channel is silent.
+    silence_logged: bool,
     errors: ErrorLog,
 }
 
@@ -70,6 +74,8 @@ impl Channel {
             last_seq: 0,
             resets: VecDeque::new(),
             fed_books: false,
+            heard_ns: None,
+            silence_logged: false,
             errors: ErrorLog::default(),
         }
     }
@@ -98,6 +104,7 @@ impl Channel {
                 return;
             }
         };
+        self.heard_ns = Some(now_ns);
         if self.role == Role::Replay {
             // Both lines and all cycles come here, so the packet before can be another one.
             self.template_is_sure &= seq == self.last_seq.wrapping_add(1);
@@ -274,6 +281,25 @@ impl Channel {
         };
         self.template = known.into_iter().flatten().find(fits);
         self.template_is_sure = self.template.is_some();
+    }
+
+    /// Whether nothing came for longer than `limit_ns`, not even a heartbeat, or nothing has
+    /// come yet. Writes to the log when that begins and ends.
+    pub(crate) fn is_silent(&mut self, now_ns: u64, limit_ns: u64) -> bool {
+        // The clock starts with the program.
+        let is_late = now_ns.saturating_sub(self.heard_ns.unwrap_or(0)) > limit_ns;
+        if is_late != self.silence_logged {
+            self.silence_logged = is_late;
+            let (name, secs) = (&self.name, limit_ns / 1_000_000_000);
+            if is_late {
+                eprintln!(
+                    "[hw-adapter-moex-fast] {name}: nothing for {secs} s; all instruments are STALE"
+                );
+            } else {
+                eprintln!("[hw-adapter-moex-fast] {name}: receiving again");
+            }
+        }
+        is_late || self.heard_ns.is_none()
     }
 
     pub(crate) fn role(&self) -> Role {

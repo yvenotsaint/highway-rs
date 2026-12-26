@@ -94,6 +94,7 @@ fn on_event(feed: &mut impl Feed, event: WsEvent, outbound: &UnboundedSender<Str
     match event {
         WsEvent::Connected => {
             reset(feed);
+            feed.publisher().connected();
             feed.publisher().emit_status(SourceStatus::ResyncBegin);
             send(outbound, feed.subscriptions());
             feed.publisher().emit_status(SourceStatus::ResyncEnd);
@@ -103,7 +104,7 @@ fn on_event(feed: &mut impl Feed, event: WsEvent, outbound: &UnboundedSender<Str
         WsEvent::Binary(_) => {}
         WsEvent::Disconnected(_) => {
             reset(feed);
-            feed.publisher().emit_status(SourceStatus::Stale);
+            feed.publisher().connection_lost(true);
         }
     }
 }
@@ -127,6 +128,7 @@ fn send(outbound: &UnboundedSender<String>, requests: Vec<String>) {
 /// When the file cannot be opened.
 pub fn replay(feed: &mut impl Feed, path: &Path) -> io::Result<()> {
     let file = File::open(path)?;
+    feed.publisher().offline();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         if !line.trim().is_empty() {
             // Nobody is there to answer.
@@ -157,8 +159,12 @@ mod tests {
 
     impl Echo {
         fn new() -> Self {
+            let source = SourceId::OkxSpot;
+            let mut publisher = CryptoShmPublisher::in_memory(source);
+            let class = hw_types::InstrumentClass::Spot;
+            publisher.register_instrument("OKX.SPOT.A", source, class, 2, 3, &[]);
             Self {
-                publisher: CryptoShmPublisher::in_memory(SourceId::OkxSpot),
+                publisher,
                 texts: Vec::new(),
                 resets: 0,
             }
@@ -213,10 +219,18 @@ mod tests {
             .publisher
             .take_mem_slots()
             .iter()
-            .map(|slot| SourceStatus::from_u8(slot.as_status().unwrap().status))
+            .filter_map(|slot| Some((slot.hdr.inst, slot.as_status()?.status)))
+            .map(|(inst, status)| (inst, SourceStatus::from_u8(status)))
             .collect();
         use SourceStatus::{Online, ResyncBegin, ResyncEnd, Stale};
-        assert_eq!(sent, [ResyncBegin, ResyncEnd, Online, Stale]);
+        let expected = [
+            (0, ResyncBegin),
+            (0, ResyncEnd),
+            (0, Online),
+            (0, Stale),
+            (1, Stale),
+        ];
+        assert_eq!(sent, expected);
     }
 
     #[test]

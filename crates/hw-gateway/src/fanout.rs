@@ -6,7 +6,7 @@
 use hw_proto::{encode_book_delta, encode_kv_batch, encode_status, encode_trade};
 use hw_ring::ReadOutcome;
 use hw_types::keys::{
-    KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH, KEY_QTY, KEY_TIME,
+    KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH, KEY_QTY, KEY_SRC_STATUS, KEY_TIME,
 };
 use hw_types::{
     book_action, stream_class, BookDeltaPayload, BookLevelOp, BusSlot, Hdr, InstrumentId, KeyId,
@@ -27,6 +27,8 @@ const BBO_MASK: u128 =
 
 /// Keys a trade changes.
 const LAST_MASK: u128 = key_bit(KEY_LAST) | key_bit(KEY_QTY) | key_bit(KEY_TIME);
+
+const STATUS_MASK: u128 = key_bit(KEY_SRC_STATUS);
 
 impl GatewayServer {
     /// Fan out up to `MAX_RING_BATCH` records.
@@ -73,7 +75,7 @@ impl GatewayServer {
             RecordKind::KvUpdate => self.fan_out_kv(slot, sessions),
             RecordKind::BookDelta => self.fan_out_book(slot, sessions),
             RecordKind::Trade => self.fan_out_trade(slot, sessions),
-            RecordKind::Status => fan_out_status(slot, sessions),
+            RecordKind::Status => self.fan_out_status(slot, sessions),
             RecordKind::Empty | RecordKind::PathReg => {}
         }
     }
@@ -165,6 +167,57 @@ impl GatewayServer {
                 sess.sync_keys(&self.lvc, inst, hit);
             }
         }
+    }
+
+    /// A status also changes the value of `SRC_STATUS`.
+    #[cold]
+    fn fan_out_status(&self, slot: &BusSlot, sessions: &mut Sessions) {
+        let Some(payload) = slot.as_status() else {
+            return;
+        };
+        let (source, inst) = (slot.hdr.source, slot.hdr.inst);
+        let status = SourceStatus::from_u8(payload.status);
+        if inst != 0 {
+            for tok in self.subscribers(inst) {
+                let Some((sess, sub)) = subscribed(sessions, *tok, inst) else {
+                    continue;
+                };
+                if sub.wants_status() {
+                    sess.sync_keys(&self.lvc, inst, STATUS_MASK);
+                }
+                if sess.has_room() {
+                    encode_status(&mut sess.out_buf, source, inst, status);
+                }
+            }
+            return;
+        }
+        for sess in sessions.values_mut().filter(|s| s.authenticated) {
+            if status == SourceStatus::Stale {
+                self.sync_stale(sess);
+            }
+            if sess.has_room() {
+                encode_status(&mut sess.out_buf, source, 0, status);
+            }
+        }
+    }
+
+    /// Tell a session which of its instruments are stale now.
+    fn sync_stale(&self, sess: &mut Session) {
+        let wanted = sess.subs.iter().filter(|(_, sub)| sub.wants_status());
+        let online = SourceStatus::Online.as_u8();
+        let stale: Vec<InstrumentId> = wanted
+            .map(|(&inst, _)| inst)
+            .filter(|&inst| self.lvc.read(inst).is_some_and(|rec| rec.status != online))
+            .collect();
+        for inst in stale {
+            sess.sync_keys(&self.lvc, inst, STATUS_MASK);
+        }
+    }
+}
+
+impl SubEntry {
+    fn wants_status(self) -> bool {
+        self.key_mask & STATUS_MASK != 0 && self.wants(stream_class::CLASS_KV)
     }
 }
 
@@ -265,18 +318,6 @@ fn send_trade(sess: &mut Session, hdr: &Hdr, trade: &TradePayload) {
     } else {
         for status in [SourceStatus::SlowConsumer, SourceStatus::Gap] {
             encode_status(&mut sess.out_buf, hdr.source, hdr.inst, status);
-        }
-    }
-}
-
-fn fan_out_status(slot: &BusSlot, sessions: &mut Sessions) {
-    let Some(payload) = slot.as_status() else {
-        return;
-    };
-    let status = SourceStatus::from_u8(payload.status);
-    for sess in sessions.values_mut().filter(|s| s.authenticated) {
-        if sess.has_room() {
-            encode_status(&mut sess.out_buf, slot.hdr.source, slot.hdr.inst, status);
         }
     }
 }

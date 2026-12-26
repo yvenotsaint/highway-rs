@@ -24,7 +24,11 @@ pub trait Model {
     fn decode(&self, stream: usize, row: &Row<'_>) -> Option<Self::Change>;
     fn apply(&mut self, change: Self::Change);
     /// Remove the rows of a table with a revision below `revision`.
-    fn clear(&mut self, stream: usize, table: usize, revision: i64);
+    ///
+    /// The exchange can send removed rows again later, and does not say when it is done.
+    /// Returns whether the model would take a row that is still to come for one that is gone.
+    /// Then the stream is loaded again, because the end of loading is announced.
+    fn clear(&mut self, stream: usize, table: usize, revision: i64) -> bool;
     /// Remove all rows of a stream.
     fn reset(&mut self, stream: usize);
     /// Publish what has changed since the last call, or everything.
@@ -177,11 +181,12 @@ impl<M: Model> Engine<M> {
             Event::Commit => self.commit(index),
             Event::ClearDeleted { table, revision } => {
                 stream.resume_from = None;
-                match &mut stream.transaction {
-                    Some(changes) => changes.push(Pending::Clear { table, revision }),
-                    None => self.model.clear(index, table, revision),
+                if let Some(changes) = &mut stream.transaction {
+                    changes.push(Pending::Clear { table, revision });
+                    Ok(())
+                } else {
+                    self.clear(index, table, revision)
                 }
-                Ok(())
             }
             Event::Fault(reason) => {
                 warn!("{}: {reason}", stream.name);
@@ -224,8 +229,18 @@ impl<M: Model> Engine<M> {
         for change in changes.ok_or("a commit without a transaction")? {
             match change {
                 Pending::Change(change) => self.model.apply(change),
-                Pending::Clear { table, revision } => self.model.clear(index, table, revision),
+                Pending::Clear { table, revision } => self.clear(index, table, revision)?,
             }
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self, index: usize, table: usize, revision: i64) -> Result<(), &'static str> {
+        let is_ambiguous = self.model.clear(index, table, revision);
+        let phase = self.streams.get(index).map(|stream| stream.phase);
+        // While the stream is loading, nothing is published before its end.
+        if is_ambiguous && phase == Some(Phase::Online) {
+            return Err("rows were removed and may be sent again");
         }
         Ok(())
     }

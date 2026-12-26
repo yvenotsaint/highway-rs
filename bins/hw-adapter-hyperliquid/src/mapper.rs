@@ -10,6 +10,7 @@ use hw_types::keys::{
     KEY_OFFERDEPTH, KEY_OPENPOSITION,
 };
 use hw_types::{InstrumentClass, KeyId, SourceId};
+use log::warn;
 use serde_json::Value;
 
 use crate::listing::Market;
@@ -86,6 +87,10 @@ impl HyperliquidMapper {
             "trades" => self.handle_trades(data),
             "bbo" => self.handle_bbo(data),
             "activeAssetCtx" | "activeSpotAssetCtx" => self.handle_asset_ctx(data),
+            "error" => {
+                warn!("[hl] a request was refused: {data}");
+                None
+            }
             _ => None,
         };
     }
@@ -134,6 +139,11 @@ impl HyperliquidMapper {
             (bbo.get(1), KEY_OFFER, KEY_OFFERDEPTH),
         ] {
             let Some(level) = level else { continue };
+            if level.is_null() {
+                // The side is empty. `hw-core` cannot forget a price, so it becomes 0.
+                pairs.extend([(px_key, 0), (qty_key, 0)]);
+                continue;
+            }
             pairs.extend(decimal(level, "px", coin.book.px_decimals).map(|px| (px_key, px)));
             pairs.extend(decimal(level, "sz", coin.book.qty_decimals).map(|qty| (qty_key, qty)));
         }
@@ -260,7 +270,6 @@ mod tests {
             r#"{"channel":"l2Book","data":{"coin":"BTC"}}"#,
             r#"{"channel":"l2Book","data":{"coin":"ETH","levels":[[],[]]}}"#,
             r#"{"channel":"trades","data":[{"coin":"BTC","px":"x","sz":"1"},7]}"#,
-            r#"{"channel":"bbo","data":{"coin":"BTC","bbo":[null,null]}}"#,
             r#"{"channel":"activeAssetCtx","data":{"coin":"BTC","ctx":{"markPx":1}}}"#,
         ] {
             mapper.on_ws_text(raw);
@@ -294,5 +303,29 @@ mod tests {
             assert_eq!(mapper.register_coin(coin, 2, 4), id);
             assert_eq!(mapper.pub_shm.meta(id).unwrap().path, path);
         }
+    }
+
+    /// A fault in an earlier version: the old price of a side that was gone stayed.
+    #[test]
+    fn an_empty_side_of_the_quote_is_zero() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::HyperliquidPerp);
+        let mut mapper = HyperliquidMapper::new(20, shm);
+        mapper.register_coin("BTC", 1, 2);
+        let mut quote = |bbo: &str| {
+            mapper.pub_shm.take_mem_slots();
+            mapper.on_ws_text(&format!(
+                r#"{{"channel":"bbo","data":{{"coin":"BTC","time":1,"bbo":{bbo}}}}}"#
+            ));
+            let kv = mapper.pub_shm.take_mem_slots()[0].as_kv_update().unwrap();
+            let pairs = kv.key_ids.into_iter().zip(kv.values);
+            pairs.take(usize::from(kv.count)).collect::<Vec<_>>()
+        };
+        let ask = r#"{"px":"5","sz":"1"}"#;
+        assert_eq!(quote(&format!(r#"[{{"px":"4","sz":"1"}},{ask}]"#)).len(), 4);
+        assert_eq!(
+            quote(&format!("[null,{ask}]")),
+            [(KEY_BID, 0), (KEY_BIDDEPTH, 0)]
+        );
+        assert_eq!(quote("[null,null]"), [(KEY_OFFER, 0), (KEY_OFFERDEPTH, 0)]);
     }
 }

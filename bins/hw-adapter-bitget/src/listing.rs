@@ -43,7 +43,9 @@ fn listed_row(row: &Value) -> Option<(String, Listed)> {
     let step =
         |field, digits: u8| text(field).map_or_else(|| format!("1e-{digits}"), str::to_owned);
     let (tick, lot) = (step("priceMultiplier", px), step("quantityMultiplier", qty));
-    let listed = Listed::with_min_decimals(&tick, &lot, px, qty)?;
+    let mut listed = Listed::with_min_decimals(&tick, &lot, px, qty)?;
+    listed.is_dated = text("type").is_some_and(|kind| kind != "perpetual")
+        && text("deliveryTime").is_some_and(|time| !time.is_empty());
     Some((text("symbol")?.to_ascii_uppercase(), listed))
 }
 

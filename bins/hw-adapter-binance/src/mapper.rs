@@ -11,17 +11,18 @@ use hw_types::keys::{
     KEY_FUNDING_RATE, KEY_INDEX_PRICE, KEY_LOTSIZE, KEY_MARK_PRICE, KEY_MINSTEP,
     KEY_NEXT_FUNDING_TS,
 };
-use hw_types::{KeyId, SourceStatus};
-use log::warn;
+use hw_types::{InstrumentClass, KeyId, SourceStatus};
+use log::{info, warn};
 use serde_json::Value;
 
 use crate::product::Product;
+use crate::rest::SNAPSHOT_LEVELS;
 
 const RATE_SCALE: u8 = 8;
 const NS_PER_MS: u64 = 1_000_000;
 
-/// Changes kept per symbol until its snapshot arrives.
-const MAX_BUFFERED: usize = 2048;
+/// Changes kept per symbol until its snapshot arrives: those of about 12 seconds.
+const MAX_BUFFERED: usize = 128;
 
 /// One change of an order book.
 #[derive(Debug, Clone)]
@@ -54,12 +55,24 @@ struct SymState {
     buffer: VecDeque<DepthUpdate>,
     /// No change has been applied since the snapshot.
     after_snapshot: bool,
+    /// The lowest bid and highest ask of the snapshot.
+    loaded: (i64, i64),
 }
 
 impl SymState {
     fn reset(&mut self) {
         self.book.reset();
         self.buffer.clear();
+    }
+
+    /// Whether the best `depth` levels are in the part of the book that was loaded. Beyond it
+    /// only the levels are known that have changed since.
+    fn has_all_levels(&self, depth: usize) -> bool {
+        let (lowest, highest) = self.loaded;
+        // With more, a book would be loaded again and again.
+        let (bid, ask) = self.book.nth_prices(depth.min(SNAPSHOT_LEVELS / 2));
+        (lowest == i64::MIN || bid.is_some_and(|px| px >= lowest))
+            && (highest == i64::MAX || ask.is_some_and(|px| px <= highest))
     }
 
     fn apply(&mut self, update: &DepthUpdate, pub_shm: &mut CryptoShmPublisher) {
@@ -69,6 +82,20 @@ impl SymState {
             .apply_deltas(update.final_id, &update.bids, &update.asks);
         pub_shm.emit_book_ops(self.local_id, update.ts_ns, low_word(update.final_id), &ops);
     }
+}
+
+/// The whole book is loaded.
+const ANY_PRICE: (i64, i64) = (i64::MIN, i64::MAX);
+
+/// The lowest bid and highest ask that a snapshot with so many levels has. A side with fewer
+/// levels than asked for is whole.
+fn loaded_prices(book: &LocalOrderBook, bids: usize, asks: usize) -> (i64, i64) {
+    let (bid, ask) = book.worst_prices();
+    let part = |levels: usize, px: Option<i64>| px.filter(|_| levels >= SNAPSHOT_LEVELS);
+    (
+        part(bids, bid).unwrap_or(i64::MIN),
+        part(asks, ask).unwrap_or(i64::MAX),
+    )
 }
 
 pub(crate) struct BinanceMapper {
@@ -95,6 +122,7 @@ impl BinanceMapper {
         qty_decimals: u8,
         min_step: Option<i64>,
         lot_size: Option<i64>,
+        is_dated: bool,
     ) -> u32 {
         let sym_upper = symbol.trim().to_ascii_uppercase();
         if let Some(st) = self.by_sym.get(&sym_upper) {
@@ -115,7 +143,11 @@ impl BinanceMapper {
         let local_id = self.pub_shm.register_instrument(
             &path,
             self.product.source_id(),
-            self.product.class(),
+            if is_dated {
+                InstrumentClass::Future
+            } else {
+                self.product.class()
+            },
             px_decimals,
             qty_decimals,
             &refs,
@@ -127,15 +159,27 @@ impl BinanceMapper {
                 book: LocalOrderBook::new(px_decimals, qty_decimals, self.book_depth),
                 buffer: VecDeque::new(),
                 after_snapshot: false,
+                loaded: ANY_PRICE,
             },
         );
         local_id
     }
 
-    pub(crate) fn reset_all_books(&mut self) {
-        for st in self.by_sym.values_mut() {
-            st.reset();
+    /// Forget the books of `symbols`. Returns the ids of these instruments.
+    pub(crate) fn reset_books(&mut self, symbols: &[String]) -> Vec<u32> {
+        let mut local_ids = Vec::with_capacity(symbols.len());
+        for sym in symbols {
+            if let Some(st) = self.by_sym.get_mut(sym) {
+                st.reset();
+                local_ids.push(st.local_id);
+            }
         }
+        local_ids
+    }
+
+    pub(crate) fn local_ids(&self, symbols: &[String]) -> Vec<u32> {
+        let ids = symbols.iter().filter_map(|sym| self.by_sym.get(sym));
+        ids.map(|st| st.local_id).collect()
     }
 
     /// Publish a REST depth snapshot and the buffered changes after it. Returns `false` if
@@ -162,6 +206,7 @@ impl BinanceMapper {
             }
         }
         let snap_ops = st.book.apply_snapshot(last_update_id, bids, asks);
+        st.loaded = loaded_prices(&st.book, bids.len(), asks.len());
         self.pub_shm
             .emit_book_ops(st.local_id, now_ns(), low_word(last_update_id), &snap_ops);
         st.after_snapshot = true;
@@ -185,6 +230,10 @@ impl BinanceMapper {
     /// requires a fresh REST snapshot.
     pub(crate) fn on_ws_text(&mut self, raw: &str) -> Option<String> {
         let message: Value = serde_json::from_str(raw).ok()?;
+        if let Some(error) = message.get("error") {
+            warn!("[binance] a request was refused: {error}");
+            return None;
+        }
         let data = message.get("data").unwrap_or(&message);
         let event_type = text(data, "e")?;
         let sym = text(data, "s")?.to_ascii_uppercase();
@@ -218,9 +267,11 @@ impl BinanceMapper {
 
         let st = self.by_sym.get_mut(sym)?;
         if !st.book.synced {
-            if st.buffer.len() < MAX_BUFFERED {
-                st.buffer.push_back(update);
+            if st.buffer.len() >= MAX_BUFFERED {
+                // The snapshot is still to come, so it has the oldest change already.
+                st.buffer.pop_front();
             }
+            st.buffer.push_back(update);
             return None;
         }
 
@@ -239,7 +290,13 @@ impl BinanceMapper {
             return Some(sym.to_string());
         }
         st.apply(&update, &mut self.pub_shm);
-        None
+        if st.has_all_levels(self.book_depth) {
+            return None;
+        }
+        info!("[binance] {sym} the price has left the loaded part of the book; loading it again");
+        st.reset();
+        self.pub_shm.emit_status(SourceStatus::ResyncBegin);
+        Some(sym.to_string())
     }
 
     fn handle_trade(&mut self, sym: &str, data: &Value) -> Option<()> {
@@ -330,7 +387,7 @@ mod tests {
             20,
             CryptoShmPublisher::in_memory(SourceId::BinanceUsdm),
         );
-        mapper.register_symbol("BTCUSDT", 2, 3, Some(1), Some(1));
+        mapper.register_symbol("BTCUSDT", 2, 3, Some(1), Some(1), false);
 
         // 1. Buffer a delta before REST snapshot arrives.
         let delta1 = r#"{"stream":"btcusdt@depth@100ms","data":{"e":"depthUpdate","E":1700000001000,"s":"BTCUSDT","U":100,"u":105,"pu":99,"b":[["95000.10","2.500"]],"a":[["95000.50","1.250"]]}}"#;
@@ -383,7 +440,7 @@ mod tests {
             20,
             CryptoShmPublisher::in_memory(product.source_id()),
         );
-        mapper.register_symbol("BTCUSDT", 2, 3, None, None);
+        mapper.register_symbol("BTCUSDT", 2, 3, None, None, false);
         mapper.pub_shm.take_mem_slots();
         mapper
     }
@@ -496,5 +553,47 @@ mod tests {
         assert_eq!(book(&mapper), (false, 0));
         assert!(mapper.on_rest_snapshot("BTCUSDT", 22, &[], &[]));
         assert_eq!(book(&mapper), (true, 25));
+    }
+
+    /// A fault in an earlier version: when the price moved away from the 100 levels that were
+    /// loaded, levels were missing between the known ones.
+    #[test]
+    fn a_book_is_loaded_again_before_levels_are_missing() {
+        let side = |from: i64, step: i64, levels: i64| -> Vec<BookLevelRaw> {
+            let price = |n| format!("{}", from + n * step);
+            (0..levels)
+                .map(|n| BookLevelRaw::new(price(n), "1", 0))
+                .collect()
+        };
+        let levels = i64::try_from(SNAPSHOT_LEVELS).unwrap();
+        // Bids 5000 to 4001. `kept` of them stay.
+        let remove = |mapper: &mut BinanceMapper, kept: i64| {
+            let gone: Vec<_> = (4_001 + kept..=5_000)
+                .map(|px| format!(r#"["{px}","0"]"#))
+                .collect();
+            let change = format!(
+                r#"{{"e":"depthUpdate","s":"BTCUSDT","U":11,"u":12,"pu":10,"b":[{}]}}"#,
+                gone.join(",")
+            );
+            mapper.on_ws_text(&change)
+        };
+        for (bids, kept, expected) in [
+            (levels, 20, None),
+            (levels, 19, Some("BTCUSDT")),
+            // Fewer levels than asked for are all there are.
+            (levels - 1, 19, None),
+        ] {
+            let mut mapper = mapper(Product::Usdm);
+            let bids = side(5_000, -1, bids);
+            assert!(mapper.on_rest_snapshot("BTCUSDT", 10, &bids, &side(5_001, 1, 3)));
+            assert_eq!(remove(&mut mapper, kept).as_deref(), expected, "{kept}");
+            assert_eq!(mapper.by_sym["BTCUSDT"].book.synced, expected.is_none());
+        }
+        // A depth that the exchange does not send is no reason to load the book for ever.
+        let mut mapper = mapper(Product::Usdm);
+        mapper.book_depth = 5_000;
+        let bids = side(5_000, -1, levels);
+        assert!(mapper.on_rest_snapshot("BTCUSDT", 10, &bids, &side(5_001, 1, 3)));
+        assert_eq!(remove(&mut mapper, 500), None);
     }
 }

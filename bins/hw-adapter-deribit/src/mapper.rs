@@ -254,6 +254,7 @@ mod tests {
                 px_decimals,
                 qty_decimals,
                 refs,
+                is_dated: false,
             },
         )
     }

@@ -67,6 +67,7 @@ const REPLAYED: Listed = Listed {
     px_decimals: 4,
     qty_decimals: 2,
     refs: Vec::new(),
+    is_dated: false,
 };
 
 #[derive(Parser, Debug)]

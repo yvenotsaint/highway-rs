@@ -71,6 +71,11 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::mapper::HyperliquidMapper;
 
+const CHANNELS: [&str; 4] = ["l2Book", "trades", "bbo", "activeAssetCtx"];
+
+/// The exchange allows 1000 subscriptions for all connections of an IP address.
+const MAX_COINS: usize = 1000 / CHANNELS.len();
+
 /// Why a session with `hw-core` ended.
 #[derive(PartialEq, Eq)]
 enum Ended {
@@ -148,6 +153,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
     if listed.is_empty() {
         bail!("the exchange lists none of --coins {}", cli.coins);
     }
+    if listed.len() > MAX_COINS {
+        bail!("Hyperliquid allows subscriptions for at most {MAX_COINS} coins from one address");
+    }
     // Only now, because an open ring needs heartbeats.
     let mut mapper = open_mapper(cli)?;
     let mut coins = Vec::with_capacity(listed.len());
@@ -187,6 +195,7 @@ fn replay(path: &Path, coins: &[String], mapper: &mut HyperliquidMapper) -> Resu
         mapper.register_coin(coin, 2, 5);
     }
     let file = File::open(path)?;
+    mapper.pub_shm.offline();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         if !line.trim().is_empty() {
             mapper.on_ws_text(&line);
@@ -230,6 +239,7 @@ fn on_event(
 ) {
     match event {
         WsEvent::Connected => {
+            mapper.pub_shm.connected();
             mapper.pub_shm.emit_status(SourceStatus::ResyncBegin);
             subscribe(coins, outbound);
             mapper.pub_shm.emit_status(SourceStatus::ResyncEnd);
@@ -237,13 +247,13 @@ fn on_event(
         }
         WsEvent::Text(text) => mapper.on_ws_text(&text),
         WsEvent::Binary(_) => {}
-        WsEvent::Disconnected(_) => mapper.pub_shm.emit_status(SourceStatus::Stale),
+        WsEvent::Disconnected(_) => mapper.pub_shm.connection_lost(true),
     }
 }
 
 fn subscribe(coins: &[String], outbound: &UnboundedSender<String>) {
     for coin in coins {
-        for sub_type in ["l2Book", "trades", "bbo", "activeAssetCtx"] {
+        for sub_type in CHANNELS {
             let request = json!({
                 "method": "subscribe",
                 "subscription": { "type": sub_type, "coin": coin }

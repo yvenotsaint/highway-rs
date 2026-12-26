@@ -372,6 +372,8 @@ impl Adapter {
             } else if let Some(status) = slot.as_status() {
                 self.statuses.push(status.status);
                 self.gaps += usize::from(status.status == SourceStatus::ResyncBegin as u8);
+                // As `hw-core` does. It matters for the status of one instrument.
+                self.lvc.apply(&slot);
             } else {
                 if slot.kind() == RecordKind::Trade {
                     let t = slot.as_trade().unwrap();

@@ -14,7 +14,7 @@ use hw_types::keys::{
     KEY_BID, KEY_BIDDEPTH, KEY_FUNDING_RATE, KEY_INDEX_PRICE, KEY_LAST, KEY_MARK_PRICE,
     KEY_NEXT_FUNDING_TS, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPENPOSITION,
 };
-use hw_types::KeyId;
+use hw_types::{InstrumentClass, KeyId};
 use log::warn;
 use serde_json::Value;
 
@@ -56,7 +56,11 @@ impl BitgetMapper {
         let local_id = self.pub_shm.register_instrument(
             &path,
             self.category.source_id(),
-            self.category.class(),
+            if listed.is_dated {
+                InstrumentClass::Future
+            } else {
+                self.category.class()
+            },
             px_decimals,
             qty_decimals,
             &listed.refs,
@@ -229,6 +233,7 @@ mod tests {
                 px_decimals,
                 qty_decimals,
                 refs,
+                is_dated: false,
             },
         )
     }

@@ -167,8 +167,8 @@ impl Exchange {
 
     /// Wait until the program has done everything that follows from the script so far.
     pub fn sync(&mut self) {
-        // The second mark is played in a later call than the first. In between, the program
-        // has dealt with the first call.
+        // A mark ends its call, so the second one is played in a later call. In between, the
+        // program has dealt with the first call.
         for _ in 0..2 {
             self.marks += 1;
             let mark = format!("mark {}.", self.marks);
