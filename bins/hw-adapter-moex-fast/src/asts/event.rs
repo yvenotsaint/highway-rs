@@ -11,50 +11,40 @@ use hw_types::{BookLevelOp, KeyId};
 use super::order_log::{OrderChange, OrderState};
 use super::AstsBookMode;
 use crate::book::{Side, BY_PRICE};
-use crate::fields::{identifier, order_count, scaled, text, whole, Decimal};
-use crate::hub::{aggressor, TradeRecord};
+use crate::fields::{asts_clock, identifier, order_count, scaled, text, trade_time, Decimal};
+use crate::hub::{aggressor, Decimals, TradeRecord};
 use crate::published::UpdateKind;
+use crate::stat::{Scale, Stat};
 
-/// How a statistics value is scaled.
-#[derive(Clone, Copy)]
-pub(super) enum Scale {
-    Price,
-    Fixed(u8),
-}
-
-/// A statistics value as it was sent.
-#[derive(Clone, Copy)]
-pub(super) struct Stat {
-    pub(super) key: KeyId,
-    pub(super) value: Decimal,
-    pub(super) scale: Scale,
-}
-
-impl Stat {
-    pub(super) fn scaled(self, price_decimals: u8) -> Option<(KeyId, i64)> {
-        let decimals = match self.scale {
-            Scale::Price => price_decimals,
-            Scale::Fixed(decimals) => decimals,
-        };
-        Some((self.key, scaled(self.value, decimals)?))
-    }
-}
+/// Statistics that end with the trading day. The others describe the instrument or the day before.
+pub(super) const SESSION_STATISTICS: [KeyId; 9] = [
+    KEY_OPEN,
+    KEY_CLOSEPRICE,
+    KEY_HIGH,
+    KEY_LOW,
+    KEY_WAPRICE,
+    KEY_MARKETPRICE,
+    KEY_YIELD,
+    KEY_VOLTODAY,
+    KEY_VALTODAY,
+];
 
 /// An aggregated price level.
 pub(super) struct Level {
     action: u8,
     side: Side,
     px: Option<Decimal>,
-    qty: i64,
+    qty: Decimal,
     orders: u32,
     level: u8,
 }
 
 impl Level {
-    pub(super) fn op(&self, decimals: u8) -> BookLevelOp {
+    pub(super) fn op(&self, decimals: Decimals) -> BookLevelOp {
+        let price = self.px.and_then(|px| scaled(px, decimals.price));
         BookLevelOp {
-            price: self.px.and_then(|px| scaled(px, decimals)).unwrap_or(0),
-            qty: self.qty,
+            price: price.unwrap_or(0),
+            qty: scaled(self.qty, decimals.qty).unwrap_or(0),
             num_orders: self.orders,
             side: self.side.code(),
             action: self.action,
@@ -64,20 +54,20 @@ impl Level {
     }
 }
 
-/// A trade before its price is scaled.
+/// A trade before its price and size are scaled.
 pub(super) struct Trade {
     px: Decimal,
-    qty: i64,
+    qty: Decimal,
     id: u64,
     aggressor: u8,
     ts_venue: u64,
 }
 
 impl Trade {
-    pub(super) fn scaled(&self, decimals: u8) -> Option<TradeRecord> {
+    pub(super) fn scaled(&self, decimals: Decimals) -> Option<TradeRecord> {
         Some(TradeRecord {
-            price: scaled(self.px, decimals)?,
-            qty: self.qty,
+            price: scaled(self.px, decimals.price)?,
+            qty: scaled(self.qty, decimals.qty).unwrap_or(0),
             id: self.id,
             aggressor: self.aggressor,
             ts_venue: self.ts_venue,
@@ -156,7 +146,7 @@ impl OrderEvent {
                 action: action(e),
                 side,
                 px: e.get_decimal("MDEntryPx"),
-                qty: whole(e, "MDEntrySize"),
+                qty: e.get_decimal("MDEntrySize"),
                 state: if text(e, "OrderStatus") == Some("T") {
                     OrderState::Inactive
                 } else {
@@ -180,7 +170,7 @@ fn parse_level(e: &DecodedFastMsg, side: Side) -> Level {
         action: action(e),
         side,
         px: e.get_decimal("MDEntryPx"),
-        qty: whole(e, "MDEntrySize").unwrap_or(0),
+        qty: e.get_decimal("MDEntrySize").unwrap_or((0, 0)),
         orders: order_count(e),
         level: e.get_uint("MDPriceLevel").map_or(BY_PRICE, level),
     }
@@ -189,12 +179,12 @@ fn parse_level(e: &DecodedFastMsg, side: Side) -> Level {
 fn parse_trade(e: &DecodedFastMsg, ctx: &Context) -> Option<Trade> {
     Some(Trade {
         px: e.get_decimal("MDEntryPx")?,
-        qty: whole(e, "MDEntrySize").unwrap_or(0),
+        qty: e.get_decimal("MDEntrySize").unwrap_or((0, 0)),
         id: identifier(e, "MDEntryID")
             .and_then(|id| id.parse().ok())
             .unwrap_or(0),
         aggressor: aggressor(e.get_str("OrderSide")),
-        ts_venue: ctx.ts_venue,
+        ts_venue: trade_time(e, ctx.ts_venue, asts_clock),
     })
 }
 
@@ -225,7 +215,8 @@ fn parse_statistics(e: &DecodedFastMsg, entry_type: &str) -> Option<Vec<Stat>> {
         "u" => stat(KEY_DURATION, px, Scale::Fixed(0)),
         "y" => stat(KEY_ACCRUEDINT, px, Scale::Fixed(2)),
         "B" => {
-            let volume = stat(KEY_VOLTODAY, e.get_decimal("MDEntrySize"), Scale::Fixed(0));
+            // In securities, with a fraction where lots have one.
+            let volume = stat(KEY_VOLTODAY, e.get_decimal("MDEntrySize"), Scale::Size);
             let value = stat(KEY_VALTODAY, e.get_decimal("TradeValue"), Scale::Fixed(2));
             Some(volume.into_iter().chain(value).flatten().collect())
         }

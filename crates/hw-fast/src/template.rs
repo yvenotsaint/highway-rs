@@ -153,23 +153,21 @@ fn parse_field_list(xml: &str, depth: usize) -> Result<Vec<FastFieldDef>, Templa
     Ok(fields)
 }
 
-/// One field from its opening tag and body. `None` when the tag is no FAST field type.
-fn parse_field(
+/// The type of a field, with the fields inside it. `None` when the tag is no FAST field type.
+fn parse_type(
     tag_name: &str,
     tag: &str,
     body: &str,
     depth: usize,
-) -> Result<Option<FastFieldDef>, TemplateError> {
+) -> Result<Option<FastFieldType>, TemplateError> {
     let parse_children = || parse_field_list(body, depth.saturating_add(1));
-    let is_attr = |key, value| attr(tag, key).is_some_and(|v| v.eq_ignore_ascii_case(value));
-    let optional = is_attr("presence", "optional");
-    let field_type = match tag_name {
+    Ok(Some(match tag_name {
         "uInt32" | "length" => FastFieldType::UInt32,
         "int32" => FastFieldType::Int32,
         "uInt64" => FastFieldType::UInt64,
         "int64" => FastFieldType::Int64,
         "decimal" => FastFieldType::Decimal,
-        "string" if is_attr("charset", "unicode") => FastFieldType::Utf8String,
+        "string" if is_attr(tag, "charset", "unicode") => FastFieldType::Utf8String,
         "string" => FastFieldType::AsciiString,
         "byteVector" => FastFieldType::ByteVector,
         "sequence" => {
@@ -177,14 +175,33 @@ fn parse_field(
             // The length says whether an optional sequence is there. Templates do not repeat
             // the presence on it.
             if let Some(length) = children.first_mut() {
-                length.optional |= optional;
+                length.optional |= is_optional(tag);
             }
             FastFieldType::Sequence(children)
         }
         "group" => FastFieldType::Group(parse_children()?),
         _ => return Ok(None),
-    };
+    }))
+}
 
+fn is_attr(tag: &str, key: &str, value: &str) -> bool {
+    attr(tag, key).is_some_and(|v| v.eq_ignore_ascii_case(value))
+}
+
+fn is_optional(tag: &str) -> bool {
+    is_attr(tag, "presence", "optional")
+}
+
+/// One field from its opening tag and body. `None` when the tag is no FAST field type.
+fn parse_field(
+    tag_name: &str,
+    tag: &str,
+    body: &str,
+    depth: usize,
+) -> Result<Option<FastFieldDef>, TemplateError> {
+    let Some(field_type) = parse_type(tag_name, tag, body, depth)? else {
+        return Ok(None);
+    };
     let (exp_operator, mant_operator) = if field_type == FastFieldType::Decimal {
         (
             extract_child_operator(body, "exponent"),
@@ -199,20 +216,54 @@ fn parse_field(
             field_type,
             FastFieldType::Sequence(_) | FastFieldType::Group(_)
         );
+    let name = attr(tag, "name").unwrap_or_default().to_string();
+    let operator = if has_children {
+        FastOperator::None
+    } else {
+        parse_operator(body)
+    };
+    // Both parts of a decimal are integers.
+    let is_wrong_part = [&exp_operator, &mant_operator]
+        .into_iter()
+        .flatten()
+        .any(|part| !is_applicable(part, &FastFieldType::Int64));
+    if is_wrong_part || !is_applicable(&operator, &field_type) {
+        let message = format!("{name}: a <{tag_name}> cannot have this operator");
+        return Err(TemplateError::Malformed(message));
+    }
 
     Ok(Some(FastFieldDef {
-        name: attr(tag, "name").unwrap_or_default().to_string(),
+        name,
         id: attr(tag, "id").and_then(|v| v.parse().ok()).unwrap_or(0),
         field_type,
-        optional,
-        operator: if has_children {
-            FastOperator::None
-        } else {
-            parse_operator(body)
-        },
+        optional: is_optional(tag),
+        operator,
         exp_operator,
         mant_operator,
     }))
+}
+
+/// Whether FAST 1.1 defines the operator for this type. The bytes of a field with another one
+/// would have no meaning.
+fn is_applicable(operator: &FastOperator, field_type: &FastFieldType) -> bool {
+    match operator {
+        FastOperator::Tail(_) => matches!(
+            field_type,
+            FastFieldType::AsciiString | FastFieldType::Utf8String | FastFieldType::ByteVector
+        ),
+        FastOperator::Increment(_) => matches!(
+            field_type,
+            FastFieldType::UInt32
+                | FastFieldType::Int32
+                | FastFieldType::UInt64
+                | FastFieldType::Int64
+        ),
+        FastOperator::None
+        | FastOperator::Constant(_)
+        | FastOperator::Default(_)
+        | FastOperator::Copy(_)
+        | FastOperator::Delta(_) => true,
+    }
 }
 
 fn extract_child_operator(body: &str, child_tag: &str) -> Option<FastOperator> {

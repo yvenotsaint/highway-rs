@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
-use hw_types::keys::KEY_TRADINGSTATUS;
 use hw_types::KeyId;
 
-use super::event::{Event, OrderEvent, Scale, Stat, Trade};
+use super::event::{Event, OrderEvent, Trade};
 use super::order_log::{Incomplete, Order};
 use crate::fields::Decimal;
+use crate::stat::Stat;
 
 /// Trades held for one instrument. The oldest are given up first.
 const MAX_HELD_TRADES: usize = 10_000;
@@ -27,6 +27,8 @@ pub(super) struct Held {
     pub(super) rpt_seq: u32,
     pub(super) trades: VecDeque<Trade>,
     pub(super) stats: BTreeMap<KeyId, Stat>,
+    /// The last trading status, and when it was sent.
+    pub(super) status: Option<(i64, u64)>,
     /// The log has a line about the definition without a price precision.
     pub(super) reported: bool,
 }
@@ -55,20 +57,5 @@ impl Held {
             None => self.orders.remove(&event.id),
         };
         Ok(())
-    }
-
-    pub(super) fn hold_status(&mut self, status: i64) {
-        self.stats.insert(
-            KEY_TRADINGSTATUS,
-            Stat {
-                key: KEY_TRADINGSTATUS,
-                value: (status, 0),
-                scale: Scale::Fixed(0),
-            },
-        );
-    }
-
-    pub(super) fn has_status(&self) -> bool {
-        self.stats.contains_key(&KEY_TRADINGSTATUS)
     }
 }

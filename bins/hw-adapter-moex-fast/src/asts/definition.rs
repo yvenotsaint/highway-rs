@@ -8,6 +8,9 @@ use crate::fields::{decimal_places, text, whole, Decimal, MAX_DECIMALS};
 /// `InstrAttribType` of the price precision.
 const ATTRIBUTE_PRICE_PRECISION: i64 = 27;
 
+/// Most decimal places of a size.
+const MAX_SIZE_DECIMALS: u8 = 8;
+
 /// One definition covers every board that the instrument is listed on.
 pub(super) struct Definition<'a> {
     pub(super) symbol: &'a str,
@@ -22,6 +25,8 @@ pub(super) struct Definition<'a> {
 pub(super) struct Listing<'a> {
     pub(super) board: &'a str,
     pub(super) lot_size: Option<i64>,
+    /// `LotDivider`: orders can be for this part of a lot. 1 if only whole lots are traded.
+    pub(super) lot_divider: Option<i64>,
     pub(super) status: Option<i64>,
 }
 
@@ -35,6 +40,16 @@ impl<'a> Definition<'a> {
             decimals: decimals(msg, price_step),
             listings: listings(msg),
         })
+    }
+}
+
+impl Listing<'_> {
+    /// Decimal places of the sizes, which are in lots: as many as the smallest part of a lot has.
+    pub(super) fn size_decimals(&self) -> u8 {
+        let divider = self.lot_divider.unwrap_or(1).max(1);
+        (0..MAX_SIZE_DECIMALS)
+            .find(|&places| hw_types::pow10(places).checked_rem(divider) == Some(0))
+            .unwrap_or(MAX_SIZE_DECIMALS)
     }
 }
 
@@ -77,6 +92,7 @@ fn listings(msg: &DecodedFastMsg) -> Vec<Listing<'_>> {
             Some(Listing {
                 board: text(session, "TradingSessionID")?,
                 lot_size: whole(segment, "RoundLot"),
+                lot_divider: segment.get_int("LotDivider"),
                 status: session.get_int("SecurityTradingStatus"),
             })
         }));
@@ -85,6 +101,7 @@ fn listings(msg: &DecodedFastMsg) -> Vec<Listing<'_>> {
         listings.extend(text(msg, "TradingSessionID").map(|board| Listing {
             board,
             lot_size: whole(msg, "RoundLot"),
+            lot_divider: msg.get_int("LotDivider"),
             status: None,
         }));
     }

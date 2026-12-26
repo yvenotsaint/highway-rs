@@ -24,6 +24,9 @@ pub(crate) const MAX_QUEUED: usize = 524_288;
 pub(crate) enum Origin {
     /// A channel that is not recovered: messages are taken as they come.
     Direct,
+    /// A channel that repeats the definitions. The cycle that the message belongs to started at
+    /// this time, in nanoseconds since 1970. `None` if that is not known.
+    Replay(Option<u64>),
     /// Packet `seq` of the recovered book channel.
     Increments(u32),
     /// The snapshot channel of the recovered book channel.

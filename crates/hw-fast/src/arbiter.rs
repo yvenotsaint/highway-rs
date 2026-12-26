@@ -125,7 +125,7 @@ impl<T> RecoveryStateMachine<T> {
         self.buffer.push_back((seq, item));
         if self.buffer.len() > self.max_buffer {
             // The oldest is the one the snapshot most likely has.
-            let oldest = self.buffer.pop_front().map(|(seq, _)| seq);
+            let oldest = self.buffer.pop_front().map(|(lost, _)| lost);
             self.newest_lost = self.newest_lost.max(oldest);
         }
         None

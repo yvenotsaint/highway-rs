@@ -29,12 +29,15 @@ fn own_templates_follow_the_official_ones() {
         (
             "FIX50SP2-2025-Oct.xml",
             OWN_ASTS,
-            &[2106, 2108, 2821, 2823, 2910, 2915, 2920][..],
+            &[
+                2106, 2107, 2108, 2704, 2803, 2811, 2821, 2823, 2910, 2915, 2920, 3700, 3701, 3710,
+                3711, 3813,
+            ][..],
         ),
         (
             "spectra-templates.xml",
             OWN_SPECTRA,
-            &[6, 7, 30, 31, 32, 47],
+            &[4, 6, 7, 30, 31, 32, 37, 45, 47, 48],
         ),
     ] {
         let own = parse_templates_xml(own).unwrap();

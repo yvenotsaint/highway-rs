@@ -27,15 +27,29 @@ const FULL_RING_PAUSE: Duration = Duration::from_micros(200);
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RingFull;
 
+/// Decimal places of the prices and of the sizes of an instrument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Decimals {
+    pub(crate) price: u8,
+    pub(crate) qty: u8,
+}
+
+impl Decimals {
+    /// Sizes are whole numbers.
+    pub(crate) fn of_price(price: u8) -> Self {
+        Self { price, qty: 0 }
+    }
+}
+
 /// The instrument that a record is about.
 #[derive(Clone, Copy)]
 pub(crate) struct Target {
     pub(crate) local_id: u32,
     pub(crate) class: InstrumentClass,
-    pub(crate) decimals: u8,
+    pub(crate) decimals: Decimals,
 }
 
-/// One trade, with its price in the decimals of the instrument.
+/// One trade, with its price and size in the decimals of the instrument.
 #[derive(Clone, Copy)]
 pub(crate) struct TradeRecord {
     pub(crate) price: i64,
@@ -69,8 +83,9 @@ pub(crate) struct HubRing {
     in_sync: bool,
     /// The clients were told that some data is not complete.
     resyncing: bool,
-    /// The feed is silent, so all records say that their instrument is stale.
-    stale: bool,
+    /// Either of these is a reason why all records say that their instrument is stale.
+    silent: bool,
+    disconnected: bool,
     next_local_id: u32,
     /// Instruments that cannot be registered. Kept to report each one only once.
     refused: HashSet<String, RandomState>,
@@ -84,7 +99,8 @@ impl HubRing {
             source,
             in_sync: true,
             resyncing: false,
-            stale: false,
+            silent: false,
+            disconnected: false,
             next_local_id: 1,
             refused: HashSet::default(),
         }
@@ -121,19 +137,37 @@ impl HubRing {
     }
 
     fn stamp(&self, mut slot: BusSlot) -> BusSlot {
-        if self.stale {
+        if self.is_stale() {
             slot.hdr.flags |= flags::STALE;
         }
         slot
     }
 
+    fn is_stale(&self) -> bool {
+        self.silent || self.disconnected
+    }
+
+    /// Whether a channel is silent.
+    pub(crate) fn set_silent(&mut self, silent: bool) {
+        let was_stale = self.is_stale();
+        self.silent = silent;
+        self.announce_stale(was_stale);
+    }
+
+    /// Whether the exchange says that its feed has no connection to the trading system.
+    pub(crate) fn set_disconnected(&mut self, disconnected: bool) {
+        let was_stale = self.is_stale();
+        self.disconnected = disconnected;
+        self.announce_stale(was_stale);
+    }
+
     /// Mark all instruments as stale, or end that. What was lost meanwhile shows as a gap in the
     /// packet numbers, which has marks of its own.
-    pub(crate) fn set_stale(&mut self, stale: bool) {
-        if stale == self.stale {
+    fn announce_stale(&mut self, was_stale: bool) {
+        let stale = self.is_stale();
+        if stale == was_stale {
             return;
         }
-        self.stale = stale;
         let status = if stale {
             SourceStatus::Stale
         } else {
@@ -201,7 +235,7 @@ impl HubRing {
     }
 
     pub(crate) fn push_trade(&mut self, target: Target, trade: &TradeRecord) {
-        self.push(BusSlot::trade(
+        self.push(BusSlot::trade_scaled(
             self.source,
             target.local_id,
             trade.ts_venue,
@@ -210,7 +244,8 @@ impl HubRing {
             trade.qty,
             trade.id,
             trade.aggressor,
-            target.decimals,
+            target.decimals.price,
+            target.decimals.qty,
         ));
     }
 
@@ -233,6 +268,33 @@ impl HubRing {
                 chunk,
             ));
         }
+    }
+
+    /// Send values of many instruments at once, waiting for room.
+    pub(crate) fn push_all_values(&mut self, target: Target, ts: u64, pairs: &[(KeyId, i64)]) {
+        self.in_sync = self.in_sync && self.send_values(target, ts, 0, pairs).is_ok();
+    }
+
+    fn send_values(
+        &mut self,
+        target: Target,
+        ts: u64,
+        base: u8,
+        pairs: &[(KeyId, i64)],
+    ) -> Result<(), RingFull> {
+        let (source, id, class) = (self.source, target.local_id, target.class);
+        for (chunk, f) in chunks(pairs, MAX_KV_PAIRS_PER_SLOT, base) {
+            self.push_waiting(BusSlot::kv_update(
+                source,
+                id,
+                class,
+                ts,
+                now_ns(),
+                f,
+                chunk,
+            ))?;
+        }
+        Ok(())
     }
 
     /// `base` are flags for all records of the update.
@@ -262,13 +324,14 @@ impl HubRing {
         update: &BookUpdate<'_>,
         ops: &[BookLevelOp],
     ) -> BusSlot {
-        BusSlot::book_delta(
+        BusSlot::book_delta_scaled(
             self.source,
             target.local_id,
             update.ts_venue,
             now_ns(),
             flags,
-            target.decimals,
+            target.decimals.price,
+            target.decimals.qty,
             update.rpt_seq,
             ops,
         )
@@ -306,11 +369,7 @@ impl HubRing {
             return Ok(());
         };
         self.push_waiting(reg)?;
-        let values = instrument.current_values();
-        for (chunk, f) in chunks(&values, MAX_KV_PAIRS_PER_SLOT, flags::SNAPSHOT) {
-            let (id, class) = (target.local_id, target.class);
-            self.push_waiting(BusSlot::kv_update(source, id, class, ts, ts, f, chunk))?;
-        }
+        self.send_values(target, ts, flags::SNAPSHOT, &instrument.current_values())?;
         let Some((rpt_seq, ops)) = instrument.current_book() else {
             return Ok(());
         };

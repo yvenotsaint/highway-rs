@@ -1,11 +1,23 @@
 //! What `hw-core` knows about one instrument.
 
+use std::collections::BTreeMap;
+
 use hw_lvc::OrderBook;
 use hw_types::keys::{KEY_DECIMALS, KEY_LAST, KEY_QTY, KEY_TIME};
 use hw_types::{book_action, flags, BookLevelOp, InstrumentClass, KeyId, MAX_SLOTS};
 
 use crate::book::{BookUpdate, PriceLevel, Side, CLEAR};
-use crate::hub::{HubRing, Target, TradeRecord};
+use crate::hub::{Decimals, HubRing, Target, TradeRecord};
+
+/// A definition says what was true when its cycle started. A cycle that started this long after
+/// a status message includes the message, whatever the delays of the two channels are.
+const CYCLE_MARGIN_NS: u64 = 1_000_000_000;
+
+/// Whether the definitions of the cycle that started at `cycle_ns` are newer than a status
+/// message from `sent_ns`.
+pub(crate) fn is_outdated(sent_ns: u64, cycle_ns: Option<u64>) -> bool {
+    cycle_ns.is_some_and(|start| start > sent_ns.saturating_add(CYCLE_MARGIN_NS))
+}
 
 /// Whether an update is a part of a full state or a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +42,8 @@ pub(crate) struct Published {
     path: String,
     /// Last value sent for each key.
     last: Box<[Option<i64>; MAX_SLOTS]>,
+    /// When the values were sent that came with a status message, not with a definition.
+    status_ns: BTreeMap<KeyId, u64>,
     book: Option<Box<OrderBook>>,
     trade: Option<TradeRecord>,
 }
@@ -40,7 +54,7 @@ impl Published {
         ring: &mut HubRing,
         path: &str,
         class: InstrumentClass,
-        decimals: u8,
+        decimals: Decimals,
     ) -> Option<Self> {
         Some(Self {
             target: Target {
@@ -50,6 +64,7 @@ impl Published {
             },
             path: path.to_string(),
             last: Box::new([None; MAX_SLOTS]),
+            status_ns: BTreeMap::new(),
             book: None,
             trade: None,
         })
@@ -63,13 +78,9 @@ impl Published {
         &self.path
     }
 
-    /// The scale of its prices.
-    pub(crate) fn decimals(&self) -> u8 {
+    /// The scale of its prices and sizes.
+    pub(crate) fn decimals(&self) -> Decimals {
         self.target.decimals
-    }
-
-    pub(crate) fn has_value(&self, key: KeyId) -> bool {
-        self.last.get(usize::from(key)).is_some_and(Option::is_some)
     }
 
     /// Whether `hw-core` has a book of this instrument, which can be empty.
@@ -92,6 +103,48 @@ impl Published {
             }
         }
         ring.push_values(self.target, ts_venue, kind.flags(), &changed);
+    }
+
+    /// Send the values of a definition from the cycle that started at `cycle_ns`. A status message
+    /// is newer than the definitions of its own cycle. Later ones replace it, so the loss of a
+    /// status message does not last.
+    pub(crate) fn send_definition(
+        &mut self,
+        ring: &mut HubRing,
+        ts_venue: u64,
+        cycle_ns: Option<u64>,
+        mut pairs: Vec<(KeyId, i64)>,
+    ) {
+        pairs.retain(|(key, _)| {
+            let status_ns = self.status_ns.get(key);
+            status_ns.is_none_or(|&sent_ns| is_outdated(sent_ns, cycle_ns))
+        });
+        self.send_changed_values(ring, ts_venue, UpdateKind::Snapshot, &pairs);
+    }
+
+    /// Send the values of a status message from `ts_venue`.
+    pub(crate) fn send_status(
+        &mut self,
+        ring: &mut HubRing,
+        ts_venue: u64,
+        pairs: &[(KeyId, i64)],
+    ) {
+        let times = pairs.iter().map(|&(key, _)| (key, ts_venue));
+        self.status_ns.extend(times);
+        self.send_changed_values(ring, ts_venue, UpdateKind::Change, pairs);
+    }
+
+    /// Set the values of a session that is over to 0. Clients never learn that a value is gone.
+    pub(crate) fn clear_values(&mut self, ring: &mut HubRing, ts_venue: u64, keys: &[KeyId]) {
+        let mut cleared = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let last = self.last.get_mut(usize::from(key));
+            if let Some(value) = last.and_then(Option::as_mut).filter(|value| **value != 0) {
+                *value = 0;
+                cleared.push((key, 0));
+            }
+        }
+        ring.push_all_values(self.target, ts_venue, &cleared);
     }
 
     /// Send all of these values, also those that are the same as before.
@@ -143,7 +196,7 @@ impl Published {
     fn remember_book(&mut self, depth: usize, update: &BookUpdate<'_>) {
         self.book
             .get_or_insert_with(|| Box::new(OrderBook::with_max_depth(depth)))
-            .apply_ops(0, 0, update.rpt_seq, self.target.decimals, update.ops);
+            .apply_ops(0, 0, update.rpt_seq, self.target.decimals.price, update.ops);
     }
 
     /// Trades are never left out or merged.
@@ -162,7 +215,7 @@ impl Published {
             // As in `hw-core`, where a trade also sets the decimals that its price is in.
             pairs.retain(|&(key, _)| key != KEY_DECIMALS);
             pairs.extend([
-                (KEY_DECIMALS, i64::from(self.target.decimals)),
+                (KEY_DECIMALS, i64::from(self.target.decimals.price)),
                 (KEY_LAST, trade.price),
                 (KEY_QTY, trade.qty),
                 (KEY_TIME, trade.ts_venue.cast_signed()),

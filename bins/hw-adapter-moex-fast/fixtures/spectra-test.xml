@@ -55,6 +55,7 @@
       <uInt32 name="MDEntryDate" id="272" presence="optional"/>
       <uInt64 name="MDEntryTime" id="273"/>
       <int32 name="NumberOfOrders" id="346" presence="optional"/>
+      <int32 name="TrdType" id="828" presence="optional"/>
       <int32 name="MDFlags" id="20017" presence="optional"/>
       <string name="Currency" id="15" presence="optional"/>
       <string name="OrderSide" id="10504" presence="optional"/>
@@ -83,6 +84,7 @@
       <int64 name="MDEntrySize" id="271" presence="optional"/>
       <uInt32 name="MDPriceLevel" id="1023" presence="optional"/>
       <int32 name="NumberOfOrders" id="346" presence="optional"/>
+      <int32 name="TrdType" id="828" presence="optional"/>
       <int32 name="MDFlags" id="20017" presence="optional"/>
       <string name="Currency" id="15" presence="optional"/>
       <string name="OrderSide" id="10504" presence="optional"/>
@@ -128,5 +130,44 @@
       <uInt64 name="EventTime" id="1145"/>
     </sequence>
     <decimal name="SettlPrice" id="730" presence="optional"/>
+  </template>
+  <template name="SecurityDefinitionUpdateReport" id="4">
+    <string name="MessageType" id="35"><constant value="BP"/></string>
+    <uInt32 name="MsgSeqNum" id="34"/>
+    <uInt64 name="SendingTime" id="52"/>
+    <uInt64 name="SecurityID" id="48"/>
+    <decimal name="Volatility" id="5678" presence="optional"/>
+    <decimal name="TheorPrice" id="20006" presence="optional"/>
+  </template>
+  <template name="SecurityMassStatus" id="37">
+    <string name="MessageType" id="35"><constant value="CO"/></string>
+    <uInt32 name="MsgSeqNum" id="34"/>
+    <uInt64 name="SendingTime" id="52"/>
+    <uInt32 name="LastFragment" id="893"/>
+    <sequence name="SecMassStatGrp">
+      <length name="NoRelatedSym" id="146"/>
+      <uInt64 name="SecurityID" id="48"/>
+      <uInt32 name="SecurityTradingStatus" id="326"/>
+    </sequence>
+  </template>
+  <template name="SecurityGroupStatus" id="45">
+    <string name="MessageType" id="35"><constant value="f"/></string>
+    <uInt32 name="MsgSeqNum" id="34"/>
+    <uInt64 name="SendingTime" id="52"/>
+    <int64 name="SecurityGroupID" id="20064" presence="optional"/>
+    <int32 name="HaltType" id="20058"/>
+    <uInt32 name="SecurityTradingStatus" id="326" presence="optional"/>
+    <uInt64 name="TransactTime" id="60"/>
+  </template>
+  <template name="SecurityStatus" id="48">
+    <string name="MessageType" id="35"><constant value="f"/></string>
+    <uInt32 name="MsgSeqNum" id="34"/>
+    <uInt64 name="SendingTime" id="52"/>
+    <uInt64 name="SecurityID" id="48"/>
+    <string name="Symbol" id="55"/>
+    <uInt32 name="SecurityTradingStatus" id="326" presence="optional"/>
+    <decimal name="HighLimitPx" id="1149" presence="optional"/>
+    <decimal name="LowLimitPx" id="1148" presence="optional"/>
+    <decimal name="InitialMarginOnBuy" id="20002" presence="optional"/>
   </template>
 </templates>

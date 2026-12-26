@@ -2,6 +2,8 @@
 //! - `FUT-INFO` and `OPT-INFO` definitions become `MOEX.RFUD.<SYMBOL>` and `MOEX.ROPT.<SYMBOL>`.
 //! - `FO-BOOK-5/20/50` become books. The full order log (`ORDERS-LOG`) is not supported.
 //! - `FO-TRADES` trades are sent one by one and never merged.
+//! - `SecurityStatus`, `SecurityMassStatus` and `SecurityDefinitionUpdateReport` change the
+//!   trading status, the limits, the margin and the theoretical values of a definition.
 //! - Statistics become values of the instrument, and index values become `MOEX.IDX.<SYMBOL>`.
 
 mod definition;
@@ -20,11 +22,12 @@ use hw_types::{book_action, BookLevelOp, InstrumentClass, KeyId, SourceId, Sourc
 use self::definition::Definition;
 use crate::book::{BookUpdate, PriceLevel, Side, CLEAR};
 use crate::clock::now_ns;
-use crate::fields::{number, order_count, scaled, venue_time};
-use crate::hub::{aggressor, HubRing, RingFull, TradeRecord};
+use crate::fields::{number, order_count, scaled, spectra_clock, trade_time, venue_time};
+use crate::hub::{aggressor, Decimals, HubRing, RingFull, TradeRecord};
 use crate::ladder::{Ladder, LadderEntry};
-use crate::published::{Published, UpdateKind};
+use crate::published::{is_outdated, Published, UpdateKind};
 use crate::recovery::{EmptyBook, Image, ImageHead, Origin, Recovery, Signal, Step};
+use crate::stat::Stat;
 
 /// Decimals of every index value.
 const INDEX_DECIMALS: u8 = 2;
@@ -32,16 +35,41 @@ const INDEX_DECIMALS: u8 = 2;
 /// levels.
 const ORDER_TEMPLATES: [&str; 2] = ["OrdersLogMessage", "BookMessage"];
 
+/// Statistics of one trading session. MOEX never sends that they are 0 again: the client has to
+/// set them to 0 when a new session starts (specification 9.12, section 4.4).
+const SESSION_STATISTICS: [KeyId; 5] = [
+    KEY_OPEN,
+    KEY_SETTLEPRICE,
+    KEY_HIGH,
+    KEY_LOW,
+    KEY_OPENPOSITION,
+];
+
 struct Security {
     published: Published,
+    /// `ExchangeTradingSessionID` of the statistics.
+    session: Option<u32>,
     /// The levels that `hw-core` has.
     shown: [Vec<PriceLevel>; 2],
 }
 
 impl Security {
+    /// Take the session that a definition or a statistics entry belongs to. Returns whether it
+    /// is a new one, which has no statistics yet. A definition can still have the last one.
+    fn enter_session(&mut self, session: Option<u32>, ring: &mut HubRing, ts_venue: u64) -> bool {
+        let last = self.session;
+        self.session = last.max(session);
+        let is_new = last.is_some() && self.session > last;
+        if is_new {
+            self.published
+                .clear_values(ring, ts_venue, &SESSION_STATISTICS);
+        }
+        is_new
+    }
+
     /// Remember the best levels of `book` as shown. Returns the levels that were shown before.
     fn show(&mut self, book: Option<&Ladder>, depth: usize) -> [Vec<PriceLevel>; 2] {
-        let decimals = self.published.decimals();
+        let decimals = self.published.decimals().price;
         let new = Side::BOTH.map(|side| {
             let levels = book.map(|book| book.side(side)).unwrap_or_default();
             let shown = levels.iter().take(depth).filter_map(|level| {
@@ -94,6 +122,8 @@ pub(crate) struct SpectraFastMapper {
     ring: HubRing,
     /// By `SecurityID`.
     securities: HashMap<u64, Security, RandomState>,
+    /// Values of status messages for instruments without a definition, with their times.
+    undefined: HashMap<u64, BTreeMap<KeyId, (Stat, u64)>, RandomState>,
     /// By symbol.
     indices: HashMap<String, Published, RandomState>,
     /// Price levels per side of the channel and of `hw-core`.
@@ -111,6 +141,7 @@ impl SpectraFastMapper {
         Self {
             ring: HubRing::new(ring, SourceId::FastSpectraFut),
             securities: HashMap::default(),
+            undefined: HashMap::default(),
             indices: HashMap::default(),
             book_depth: hw_lvc::DEFAULT_BOOK_DEPTH,
             books: HashMap::default(),
@@ -163,7 +194,7 @@ impl SpectraFastMapper {
     /// `J` and a snapshot without entries can also mean that there are no trades. A recovered
     /// book is emptied only by its own channels.
     fn can_empty_books(&self, origin: Origin) -> bool {
-        origin != Origin::Direct || !self.recovers_books()
+        matches!(origin, Origin::Increments(_) | Origin::Snapshot) || !self.recovers_books()
     }
 
     /// Whether books wait for the snapshot channel.
@@ -283,7 +314,21 @@ impl SpectraFastMapper {
             return true;
         }
         match msg_type {
-            "d" => self.on_definition(msg, ts_venue),
+            "d" => {
+                let cycle_ns = match origin {
+                    Origin::Replay(cycle_ns) => cycle_ns,
+                    Origin::Direct | Origin::Increments(_) | Origin::Snapshot => None,
+                };
+                self.on_definition(msg, ts_venue, cycle_ns);
+            }
+            // The status of a group of instruments is an `f` too, but it has no `SecurityID`. MOEX
+            // sends the status of each instrument as well.
+            "f" | "BP" => self.on_status(msg, ts_venue),
+            "CO" => {
+                for status in msg.get_sequence("SecMassStatGrp").unwrap_or_default() {
+                    self.on_status(status, ts_venue);
+                }
+            }
             "W" => return self.on_market_data(msg, ts_venue, UpdateKind::Snapshot, origin),
             "X" => return self.on_market_data(msg, ts_venue, UpdateKind::Change, origin),
             _ => {}
@@ -291,7 +336,40 @@ impl SpectraFastMapper {
         false
     }
 
-    fn on_definition(&mut self, msg: &DecodedFastMsg, ts_venue: u64) {
+    /// Values that have changed since the definition.
+    fn on_status(&mut self, msg: &DecodedFastMsg, ts_venue: u64) {
+        let Some(id) = security_id(msg) else {
+            return;
+        };
+        let values = definition::changing_values(msg);
+        if let Some(security) = self.securities.get_mut(&id) {
+            let decimals = security.published.decimals();
+            let pairs: Vec<_> = values.filter_map(|v| v.scaled(decimals)).collect();
+            let ring = &mut self.ring;
+            security.published.send_status(ring, ts_venue, &pairs);
+        } else {
+            let held = self.undefined.entry(id).or_default();
+            held.extend(values.map(|value| (value.key, (value, ts_venue))));
+        }
+    }
+
+    /// Publish what came before the definition, unless the definition is newer.
+    fn release_status(&mut self, id: u64, cycle_ns: Option<u64>) {
+        let (Some(security), Some(held)) =
+            (self.securities.get_mut(&id), self.undefined.remove(&id))
+        else {
+            return;
+        };
+        let published = &mut security.published;
+        for (value, ts_venue) in held.into_values() {
+            let pair = value.scaled(published.decimals());
+            if let Some(pair) = pair.filter(|_| !is_outdated(ts_venue, cycle_ns)) {
+                published.send_status(&mut self.ring, ts_venue, &[pair]);
+            }
+        }
+    }
+
+    fn on_definition(&mut self, msg: &DecodedFastMsg, ts_venue: u64, cycle_ns: Option<u64>) {
         let Some(definition) = Definition::parse(msg) else {
             return;
         };
@@ -300,13 +378,16 @@ impl SpectraFastMapper {
         if is_new && !self.register(definition) {
             return;
         }
+        self.release_status(id, cycle_ns);
         if let Some(security) = self.securities.get_mut(&id) {
+            let session = number(msg, "ExchangeTradingSessionID");
+            security.enter_session(session, &mut self.ring, ts_venue);
             // Published prices and book levels keep the scale of the first definition.
             let pairs = definition::values(msg, security.published.decimals());
-            let (ring, kind) = (&mut self.ring, UpdateKind::Snapshot);
+            let ring = &mut self.ring;
             security
                 .published
-                .send_changed_values(ring, ts_venue, kind, &pairs);
+                .send_definition(ring, ts_venue, cycle_ns, pairs);
         }
         if is_new {
             // The book can have started before.
@@ -322,11 +403,13 @@ impl SpectraFastMapper {
             class,
             decimals,
         } = definition;
+        let decimals = Decimals::of_price(decimals);
         let Some(published) = Published::register(&mut self.ring, &path, class, decimals) else {
             return false;
         };
         let security = Security {
             published,
+            session: None,
             shown: Default::default(),
         };
         self.securities.insert(security_id, security);
@@ -462,12 +545,16 @@ impl SpectraFastMapper {
                 batch.books.push((id, rpt_seq));
             }
         } else if let Some(security) = self.securities.get_mut(&id) {
-            let published = &mut security.published;
+            let decimals = security.published.decimals().price;
             if entry_type == "2" {
-                if let Some(trade) = trade(entry, published.decimals(), defaults.ts_venue) {
-                    published.send_trade(&mut self.ring, trade);
+                if let Some(trade) = trade(entry, decimals, defaults.ts_venue) {
+                    security.published.send_trade(&mut self.ring, trade);
                 }
-            } else if let Some(stat) = statistic(entry, entry_type, published.decimals()) {
+            } else if let Some(stat) = statistic(entry, entry_type, decimals) {
+                let session = number(entry, "ExchangeTradingSessionID");
+                if security.enter_session(session, &mut self.ring, defaults.ts_venue) {
+                    batch.stats.remove(&id);
+                }
                 batch.stats.entry(id).or_default().push(stat);
             } else {
                 // Nothing that is published.
@@ -489,7 +576,8 @@ impl SpectraFastMapper {
         if !self.indices.contains_key(&symbol) {
             let path = format!("MOEX.IDX.{symbol}");
             let class = InstrumentClass::Unknown;
-            let index = Published::register(&mut self.ring, &path, class, INDEX_DECIMALS);
+            let decimals = Decimals::of_price(INDEX_DECIMALS);
+            let index = Published::register(&mut self.ring, &path, class, decimals);
             self.indices
                 .extend(index.map(|index| (symbol.clone(), index)));
         }
@@ -555,13 +643,24 @@ fn book_entry(e: &DecodedFastMsg) -> Option<LadderEntry> {
     })
 }
 
-fn trade(e: &DecodedFastMsg, decimals: u8, ts_venue: u64) -> Option<TradeRecord> {
+/// `TrdType` of a trade in the order book. The others were agreed outside of it (22, 2001, 2002),
+/// or are no trades at all but bookings, such as the exercise of an option (45).
+const MARKET_TRADE: i64 = 0;
+
+/// A new trade in the order book. `None` for any other kind, whose price is not one of the market.
+fn trade(e: &DecodedFastMsg, decimals: u8, sent_ns: u64) -> Option<TradeRecord> {
+    let action = e.get_uint("MDUpdateAction");
+    let is_new = action.is_none_or(|action| action == u64::from(book_action::NEW));
+    let is_market = e.get_int("TrdType").unwrap_or(MARKET_TRADE) == MARKET_TRADE;
+    if !is_new || !is_market {
+        return None;
+    }
     Some(TradeRecord {
         price: e.get_scaled_px("MDEntryPx", decimals)?,
         qty: e.get_int("MDEntrySize").unwrap_or(0),
         id: e.get_uint("MDEntryID").unwrap_or(0),
         aggressor: aggressor(e.get_str("OrderSide").or_else(|| e.get_str("Side"))),
-        ts_venue,
+        ts_venue: trade_time(e, sent_ns, spectra_clock),
     })
 }
 

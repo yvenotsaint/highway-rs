@@ -47,14 +47,37 @@ The client libraries of the exchange are loaded at run time and are not included
 - A side of the best quote that is gone kept its last value. It is now 0.
 - Spot and HIP-3 coins had prices with 2 decimals: PURR/USDC at 0.072366 was sent as 0.07. Every coin did if the exchange did not answer at the start.
 
-**`hw-core`**
+**Records that found the ring full** were lost, and a book could stay wrong until the next snapshot. The crypto adapters now keep up to 65,536 records and send them later in order. If that is not enough, they start over once `hw-core` reads again.
+
+**`hw-core` and the client gateway**
 - When one side of a book became empty, `BID` or `OFFER` and its size kept their last value. They are now 0. (#32)
+- `BID` or `OFFER` could be 0 for a moment in the middle of a large book update, although that side was not empty. (#39)
+- `SIGTERM` and Ctrl+C save a snapshot before `hw-core` ends. The values since the last timed snapshot were lost.
+- If its port is in use or the gateway fails, `hw-core` ends with an error. It kept running without serving clients. A second `hw-core` on the same port no longer takes the rings of the first.
+- A damaged `lvc.snap` no longer replaces the registry.
+- `Unsubscribe` works. It was ignored.
+- Starting values that find no room in the queue of a client follow later. They were skipped without a notice.
+- A signal that interrupts the gateway's poll no longer ends the gateway.
+
+**`hw-http-gateway`**
+- It listened on all interfaces without a token and let every web page read and contribute values. See Behaviour changes for the new defaults.
+- `connected` becomes `false` if `hw-core` is silent for 5 seconds. The explorer page has a field for the token.
 
 **`hw-adapter-contrib`**
 - `GET /v1/lvc` divided every value by 10,000, which is wrong for prices, amounts, quantities and times. (#34)
 - A request body that came in a second packet was refused, and requests over 16 KiB were cut off. The limit is now 64 KiB. (#33)
 - A client that did not read its answer blocked the adapter, and `hw-core` marked its values stale. (#33)
 - Error answers could be invalid JSON. (#33)
+- The file store forces its data to disk, so a power loss no longer damages the file. A Redis host that does not answer stops a request after a second instead of blocking the adapter.
+- One stored value with an invalid path no longer keeps the others from being sent again. It is left out with a warning.
+
+**`hw-fast`**
+- `RecoveryStateMachine` no longer reports success if its buffer was too small and packets are missing. It waits for a newer snapshot.
+- Integers over 64 bits are errors. They lost their high bits.
+- `get_scaled_px` is right for scales above 10^12.
+- A template file in which a field has an operator that FAST does not allow for its type is refused.
+
+**`hw-adapter-databento`**, which still only plays files: a missing price is no longer sent as a huge number, trades are sent as trades, and instruments have the board and class of their dataset.
 
 **Tools**
 - `hw-tap | head` no longer crashes. (#30)
@@ -74,14 +97,27 @@ The client libraries of the exchange are loaded at run time and are not included
 - **`GET /v1/lvc` of `hw-adapter-contrib`:** clients that corrected the wrong scale themselves must stop doing so. (#34)
 - The OKX, Bybit, Bitget, Deribit, Binance and Hyperliquid adapters no longer guess decimal places. If the exchange does not answer, they ask again after 1, 2, 4 and up to 30 seconds and publish nothing until then. An instrument that is not listed is left out with a warning. If none is listed, the adapter ends with an error.
 
+- **`hw-http-gateway`** listens on `127.0.0.1:7490` and refuses other web pages than its own. Use `--http-bind`, always with `--api-token`, and `--allow-origin` if you need more.
+- **`hw-core` without its port** ends instead of running on. A service manager that restarts it will try again.
+- **Mixed book subscriptions:** a session that asks for a whole book and for its top levels gets the whole book.
+- **Library `hw-contrib`:** `replay_all` and `reattach` return `Replay`, with the numbers of sent and skipped values.
+- **Library `hw-crypto`:** `must_start_over` replaces `hub_restarted`. It is also true after records were lost.
+
 ### New functions
 
-All in `hw-crypto` (#46, #51):
+- `hw-client`: `unsubscribe`. `hw-proto`: `encode_unsubscribe`.
+- `hw-gateway`: `run_on` serves on a listener that is already open.
+- `hw-ring`: `ShmSpscProducer::has_room`.
+- `hw-fast`: `scale_decimal`, and the tail operator, delta on strings and all operators on byte vectors.
+- `hw-types`: `KEY_LOTDIVIDER`, for lots that are not whole numbers.
+
+In `hw-crypto` (#46, #51):
 
 - `Feed`, `run_feed` and `replay` run the part of an adapter that is the same for every exchange.
 - `listed` and `get_json` read the instrument lists of exchanges, `fields` their JSON fields.
 - `CryptoShmPublisher::begin_resync`, `book_loaded` and `forget_resyncs` tell clients about the reload of a book.
 - `CryptoShmPublisher::connected_for` and `connection_lost_for` do the same as `connected` and `connection_lost` for some of the instruments.
+- `CryptoShmPublisher::flush` waits until the kept records are in the ring.
 
 ### Upgrading
 
@@ -89,6 +125,7 @@ All in `hw-crypto` (#46, #51):
 2. Allow `hw-adapter-okx` to connect to port 443 of `ws.okx.com` and `wspap.okx.com`.
 3. Stop the exchange adapters and `hw-core`. **Move `lvc.snap` and `registry.snap` out of its `snapshot_dir`**, then start the new `hw-core`. Some instruments have other `DECIMALS`, `QTY_DECIMALS`, classes or paths than before, and an old `LAST` would be shown with the new ones. Contributed values come back from `hw-adapter-contrib`, which sends its stored values again.
 4. Start the new adapters, and the new `hw-adapter-contrib`.
+5. If other computers use `hw-http-gateway`, start it with `--http-bind` and `--api-token`.
 
 The wire format, the shared memory layout and the format of the snapshot files did not change.
 
@@ -100,19 +137,18 @@ The archives of the release contain `hw-core`, `hw-tap`, `hw-adapter-sim`, `hw-a
 
 ### Known problems
 
-- `BID` or `OFFER` can be 0 for a moment in the middle of a large book update, although that side is not empty. It is right again at the end of the update. #39 has a fix.
-- `hw-adapter-databento` is not ready for use. It cannot connect to Databento, and `--replay` reads only a simple JSON format of its own, not files of Databento.
-- Book updates of the exchange adapters that find the ring full are still lost, and so are trades.
-- The exchange adapters read public data only: no own orders, fills, positions or balances. They do not notice instruments that are listed while they run, and publish no trading status.
-- `hw-adapter-moex-fast`:
-  - The trading status of the derivatives market is not published, although `docs/05-adapters-and-ops.md` names it. Neither are changes of limits and margins during the day.
-  - The message that the equities and currency markets have restarted is ignored.
-  - Lots that are not whole numbers are cut to whole ones. Negotiated trades of derivatives count as normal ones.
-- `hw-adapter-moex-asts`: no trades and no index values. One level that cannot be read empties the whole book, which stays `ONLINE`.
-- `hw-adapter-moex-asts-priv`: of several rows with the same path only the first is published.
-- `hw-adapter-moex-plaza2`: options take their price step and lot from their future. `SETTLEPRICE_CLR` is the last settlement price, not that of the intermediate clearing.
-- `hw-adapter-moex-plaza2-priv`: no own orders and trades.
-- The known problems listed under 0.3.2 remain.
+This list replaces those of the earlier versions.
+
+- The exchange adapters read public data only: no own orders, fills, positions or balances. They do not notice instruments that are listed while they run, and publish no trading status, expiry dates or 24-hour statistics. There are no Binance options.
+- Trades of the exchange adapters are lost if the ring stays full for more than 65,536 records.
+- `hw-adapter-databento` cannot connect to Databento. `--replay` reads a simple JSON format of its own, not files of Databento.
+- `hw-adapter-moex-fast`: an outage of the exchange that began before the adapter started is not noticed. The full order log of derivatives is not supported.
+- `hw-adapter-moex-asts`: no trading schedule. An unreadable board status is only logged.
+- `hw-adapter-moex-asts-priv`: money of the type `ftFloat` in the tables of positions stays stale.
+- `hw-adapter-moex-plaza2`: `SETTLEPRICE` is not published. Trades made while the connection is lost are missing. The unit of `VOLAT` is not documented.
+- `hw-adapter-moex-plaza2-priv`: no own orders and trades. `CASH_OPEN` includes pledges.
+- `throttle_ms` applies to the whole session.
+- Nothing enforces one producer and one consumer per ring.
 
 ### Licence
 
@@ -125,6 +161,7 @@ The licences are still MIT or Apache-2.0. `LICENSE-APACHE` now has the full text
 - #34 `hw-adapter-contrib`: scale of `GET /v1/lvc`
 - #36 `hw-adapter-hyperliquid`: decimal places of every coin
 - #38 `hw-adapter-binance`: trades, whole books and right decimals on the main network
+- #39 `hw-lvc`: empty side in the middle of an update
 - #40 `hw-adapter-moex-fast`
 - #41, #44 Disclaimer, notice, and documentation of the ASTS Bridge programs
 - #42 MOEX ASTS Bridge adapters
