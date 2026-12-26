@@ -4,7 +4,7 @@
 //!
 //! Fixes all legacy BitGet MD gaps:
 //! - Managed WS reconnect with exponential backoff, literal `"ping"` keepalive, and idle watchdog
-//! - Full `books50` snapshot + delta sync with IEEE CRC32 `checksum` verification & auto-resync
+//! - Full `books50` snapshot + delta sync with `pseq` continuity (and IEEE CRC32 `checksum`, if it is sent) & auto-resync
 //! - Adds `ticker` channel (mark price, index price, funding rate, next funding time, open interest)
 //! - Supports `demo` / paper trading (`paptrading: 1` header) alongside `mainnet`
 

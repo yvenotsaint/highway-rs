@@ -16,6 +16,7 @@ use hw_types::KeyId;
 use log::warn;
 use serde_json::Value;
 
+use crate::listing::index_of;
 use crate::product::InstType;
 
 const RATE_SCALE: u8 = 8;
@@ -168,7 +169,7 @@ impl OkxMapper {
     fn handle_index_price(&mut self, item: &Value) -> Option<()> {
         let index = text(item, "instId")?.to_ascii_uppercase();
         for (name, Instrument { local_id, book }) in &self.by_sym {
-            if !name.starts_with(&index) {
+            if index_of(name) != index {
                 continue;
             }
             if let Some(px) = decimal(item, "idxPx", book.px_decimals) {
@@ -274,6 +275,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(fund_slot.hdr.ts_venue, 1_700_000_002_000_000_000);
+    }
+
+    #[test]
+    fn an_index_price_goes_only_to_instruments_on_it() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::OkxDeriv);
+        let mut mapper = OkxMapper::new(InstType::Futures, 20, shm);
+        let on_it =
+            ["BTC-USD-270129", "BTC-USD_UM-270129"].map(|name| register(&mut mapper, name, 1, 0));
+        register(&mut mapper, "BTC-USDT-270129", 1, 0);
+        mapper.pub_shm.take_mem_slots();
+        let price = json!({"arg": {"channel": "index-tickers", "instId": "BTC-USD"},
+            "data": [{"instId": "BTC-USD", "idxPx": "5.0", "ts": "1"}]});
+        assert_eq!(mapper.on_ws_text(&price.to_string()), None);
+        let slots = mapper.pub_shm.take_mem_slots();
+        let mut sent: Vec<u32> = slots.iter().map(|slot| slot.hdr.inst).collect();
+        sent.sort_unstable();
+        assert_eq!(sent, on_it);
     }
 
     #[test]
