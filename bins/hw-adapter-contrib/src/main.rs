@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use hw_contrib::{ContribPublisher, ContribStore, FileContribStore, RedisContribStore};
+use hw_contrib::{ContribPublisher, ContribStore, FileContribStore, RedisContribStore, Replay};
 use hw_ring::ShmSpscProducer;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
@@ -78,8 +78,7 @@ fn run_server<S: ContribStore>(
     shm_path: &Path,
     bind: &str,
 ) -> Result<()> {
-    let replayed = publisher.replay_all()?;
-    eprintln!("[hw-adapter-contrib] replayed {replayed} latest contrib records into SHM");
+    report(&publisher.replay_all()?);
 
     let listener = TcpListener::bind(bind).with_context(|| format!("bind HTTP on {bind}"))?;
     listener.set_nonblocking(true)?;
@@ -115,10 +114,18 @@ fn keep_attached<S: ContribStore>(
 ) -> Result<()> {
     publisher.heartbeat();
     if publisher.hub_restarted() {
-        let count = publisher.reattach(open_ring(shm_path)?)?;
-        eprintln!("[hw-adapter-contrib] hw-core restarted; sent {count} records again");
+        eprintln!("[hw-adapter-contrib] hw-core restarted");
+        report(&publisher.reattach(open_ring(shm_path)?)?);
     }
     Ok(())
+}
+
+fn report(replay: &Replay) {
+    let sent = replay.sent;
+    eprintln!("[hw-adapter-contrib] replayed {sent} latest contrib records into SHM");
+    for path in &replay.skipped {
+        eprintln!("[hw-adapter-contrib] the store has the invalid path {path:?}; left out");
+    }
 }
 
 /// Answer the one request of a connection.
