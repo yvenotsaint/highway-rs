@@ -190,7 +190,7 @@ fn malformed_input_is_an_error_every_time() {
 }
 
 #[test]
-fn a_message_may_arrive_in_pieces_and_after_a_timeout() {
+fn a_message_may_arrive_in_pieces_and_after_a_pause() {
     let addr = serve([|peer| {
         peer.accept_login();
         let all = frames(|out| {
@@ -368,7 +368,7 @@ fn a_snapshot_survives_the_server_closing_after_it() {
 }
 
 #[test]
-fn fetching_a_snapshot_keeps_the_callers_timeout() {
+fn fetching_a_snapshot_keeps_the_callers_time_limit() {
     let addr = serve([|peer| {
         peer.accept_login();
         let req_id = peer.receive_subscribe();

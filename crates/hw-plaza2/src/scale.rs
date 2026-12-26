@@ -24,6 +24,20 @@ pub fn fixed(value: Decimal, places: u8) -> Option<i64> {
     i64::try_from(scaled).ok()
 }
 
+/// `value` if it is a whole number.
+#[must_use]
+pub fn whole(value: Decimal) -> Option<i64> {
+    let whole = fixed(value, 0)?;
+    (fixed(
+        Decimal {
+            mantissa: whole,
+            scale: 0,
+        },
+        value.scale,
+    )? == value.mantissa)
+        .then_some(whole)
+}
+
 /// `YYYYMMDD`.
 #[must_use]
 pub fn date(time: DateTime) -> i64 {
@@ -50,6 +64,15 @@ mod tests {
         assert_eq!(fix(-125, 2, 1), Some(-13));
         assert_eq!(fix(124, 2, 1), Some(12));
         assert_eq!(fix(-124, 2, 1), Some(-12));
+    }
+
+    #[test]
+    fn a_fraction_is_not_a_whole_number() {
+        let whole = |mantissa, scale| super::whole(Decimal { mantissa, scale });
+        assert_eq!(whole(1_000_000_000, 8), Some(10));
+        assert_eq!(whole(10_000_000, 8), None);
+        assert_eq!(whole(150_000_000, 8), None);
+        assert_eq!(whole(7, 0), Some(7));
     }
 
     #[test]

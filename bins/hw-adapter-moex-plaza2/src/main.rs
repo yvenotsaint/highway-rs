@@ -88,6 +88,9 @@ struct Streams {
     session_state: Option<StreamConfig>,
     common: Option<StreamConfig>,
     book: Option<StreamConfig>,
+    trades: Option<StreamConfig>,
+    volatility: Option<StreamConfig>,
+    indices: Option<StreamConfig>,
 }
 
 impl Streams {
@@ -96,6 +99,9 @@ impl Streams {
             (Source::SessionState, self.session_state),
             (Source::Common, self.common),
             (Source::Book, self.book),
+            (Source::Trades, self.trades),
+            (Source::Theory, self.volatility),
+            (Source::Indices, self.indices),
         ];
         let optional = optional.into_iter();
         let optional = optional.filter_map(|(source, stream)| Some((source, stream?)));

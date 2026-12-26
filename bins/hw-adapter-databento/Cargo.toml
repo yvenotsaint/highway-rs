@@ -16,7 +16,9 @@ ahash      = { workspace = true }
 anyhow     = { workspace = true }
 clap       = { workspace = true }
 hashbrown  = { workspace = true }
+hw-crypto  = { workspace = true }
 hw-ring    = { workspace = true }
 hw-types   = { workspace = true }
+log        = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }

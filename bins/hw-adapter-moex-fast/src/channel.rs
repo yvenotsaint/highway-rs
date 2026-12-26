@@ -47,6 +47,10 @@ pub(crate) struct Channel {
     resets: VecDeque<(u32, u32, u64)>,
     /// Without recovery, a new numbering empties the books that came from this channel.
     fed_books: bool,
+    /// A new numbering ends the statistics that came from this channel.
+    fed_statistics: bool,
+    /// When the running cycle of a replay channel started.
+    cycle_ns: Option<u64>,
     /// When the last packet came from one of the lines.
     heard_ns: Option<u64>,
     /// The log says that the channel is silent.
@@ -74,17 +78,22 @@ impl Channel {
             last_seq: 0,
             resets: VecDeque::new(),
             fed_books: false,
+            fed_statistics: false,
+            cycle_ns: None,
             heard_ns: None,
             silence_logged: false,
             errors: ErrorLog::default(),
         }
     }
 
-    fn origin(&self, seq: u32) -> Origin {
+    /// `sent_ns` is the time of the message.
+    fn origin(&self, seq: u32, sent_ns: Option<u64>) -> Origin {
         match self.role {
             Role::Book => Origin::Increments(seq),
             Role::Snapshot => Origin::Snapshot,
-            Role::Replay | Role::Other => Origin::Direct,
+            // A packet of the cycle before can come after the first one of this cycle.
+            Role::Replay => Origin::Replay(self.cycle_ns.filter(|_| sent_ns >= self.cycle_ns)),
+            Role::Other => Origin::Direct,
         }
     }
 
@@ -183,6 +192,9 @@ impl Channel {
     }
 
     fn new_session(&mut self, mapper: &mut Mapper) {
+        if self.fed_statistics {
+            mapper.clear_statistics();
+        }
         if self.role == Role::Book {
             mapper.on_signal(Signal::NewSession);
         } else if self.fed_books && !mapper.recovers_books() {
@@ -253,13 +265,23 @@ impl Channel {
     }
 
     fn on_message(&mut self, seq: u32, msg: &DecodedFastMsg, mapper: &mut Mapper) {
-        if msg.template_id != SEQUENCE_RESET || !mapper.resets_by_message() {
-            self.fed_books |= mapper.on_message(msg, self.origin(seq));
+        let sent_ns = msg.get_uint("SendingTime").and_then(sending_time_ns);
+        let is_reset = msg.template_id == SEQUENCE_RESET && mapper.resets_by_message();
+        // SPECTRA starts a cycle with a reset, and ASTS with packet 1.
+        if is_reset || (seq == 1 && !mapper.resets_by_message()) {
+            self.cycle_ns = self.cycle_ns.max(sent_ns);
+        }
+        if !is_reset {
+            let content = mapper.on_message(msg, self.origin(seq, sent_ns));
+            self.fed_books |= content.books;
+            self.fed_statistics |= content.statistics;
+            if content.restart {
+                self.new_session(mapper);
+            }
             return;
         }
         if let (Some(new_seq), true) = (number(msg, "NewSeqNo"), self.role != Role::Replay) {
-            let sent = msg.get_uint("SendingTime").and_then(sending_time_ns);
-            self.reset(seq, new_seq, sent.unwrap_or(0), mapper);
+            self.reset(seq, new_seq, sent_ns.unwrap_or(0), mapper);
         }
     }
 

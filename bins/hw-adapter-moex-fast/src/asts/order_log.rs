@@ -8,6 +8,7 @@ use hw_types::{book_action, BookLevelOp};
 
 use crate::book::{PriceLevel, Side};
 use crate::fields::{scaled, Decimal};
+use crate::hub::Decimals;
 
 /// Whether an order that exists is in the book. A change can make an inactive order active
 /// without repeating its price.
@@ -17,43 +18,43 @@ pub(super) enum OrderState {
     Inactive,
 }
 
-/// An order of the order log. `P` is the type of its price.
+/// An order of the order log. `N` is the type of its price and size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Order<P> {
+pub(super) struct Order<N> {
     side: Side,
-    px: P,
-    qty: i64,
+    px: N,
+    qty: N,
     state: OrderState,
 }
 
 /// What an entry of the order log says about one order.
-pub(super) struct OrderChange<P> {
+pub(super) struct OrderChange<N> {
     pub(super) action: u8,
     pub(super) side: Side,
-    pub(super) px: Option<P>,
-    pub(super) qty: Option<i64>,
+    pub(super) px: Option<N>,
+    pub(super) qty: Option<N>,
     pub(super) state: OrderState,
 }
 
 impl Order<Decimal> {
-    /// `None` if the price does not fit in the scale.
-    pub(super) fn scaled(self, decimals: u8) -> Option<Order<i64>> {
+    /// `None` if the price or the size does not fit in the scale.
+    pub(super) fn scaled(self, decimals: Decimals) -> Option<Order<i64>> {
         Some(Order {
             side: self.side,
-            px: scaled(self.px, decimals)?,
-            qty: self.qty,
+            px: scaled(self.px, decimals.price)?,
+            qty: scaled(self.qty, decimals.qty)?,
             state: self.state,
         })
     }
 }
 
 impl OrderChange<Decimal> {
-    pub(super) fn scaled(&self, decimals: u8) -> OrderChange<i64> {
+    pub(super) fn scaled(&self, decimals: Decimals) -> OrderChange<i64> {
         OrderChange {
             action: self.action,
             side: self.side,
-            px: self.px.and_then(|px| scaled(px, decimals)),
-            qty: self.qty,
+            px: self.px.and_then(|px| scaled(px, decimals.price)),
+            qty: self.qty.and_then(|qty| scaled(qty, decimals.qty)),
             state: self.state,
         }
     }
@@ -63,9 +64,9 @@ impl OrderChange<Decimal> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Incomplete;
 
-impl<P: Copy> OrderChange<P> {
+impl<N: Copy> OrderChange<N> {
     /// The order after this change of `known`. `None` if it is gone.
-    pub(super) fn result(&self, known: Option<Order<P>>) -> Result<Option<Order<P>>, Incomplete> {
+    pub(super) fn result(&self, known: Option<Order<N>>) -> Result<Option<Order<N>>, Incomplete> {
         // Only a change can leave out what stays the same.
         let known = known.filter(|_| self.action == book_action::CHANGE);
         // Never invent a price: without one the order cannot be in the book.

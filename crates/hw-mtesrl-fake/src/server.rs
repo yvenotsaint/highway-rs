@@ -114,8 +114,10 @@ impl Session {
         })
     }
 
-    pub(crate) fn open(&mut self, table: String, params: String) -> i32 {
-        let call = format!("open {table} [{params}]");
+    /// Whether all rows are wanted at once only shows in the list of calls.
+    pub(crate) fn open(&mut self, table: String, params: String, complete: bool) -> i32 {
+        let parts = if complete { "" } else { " in parts" };
+        let call = format!("open {table} [{params}]{parts}");
         let file = open_file(&table, &params);
         let code = self.answer(&call, |session| Answer::read(&session.folder.join(file)));
         if code < 0 {

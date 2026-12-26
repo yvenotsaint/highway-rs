@@ -242,6 +242,50 @@ fn numbers_that_do_not_fit_are_absent() {
     assert_eq!(msg.get_scaled_px("Px", 0), Some(277));
 }
 
+/// A fault in an earlier version: the first bits were lost, and another number came out.
+#[test]
+fn integers_over_64_bits_are_rejected() {
+    let zeros = |n: usize| vec![0u8; n];
+    let max = stop_bits(u64::MAX, 10);
+    assert_eq!(decode_unsigned_stop_bit(&max).unwrap(), (u64::MAX, 10));
+    // Leading zeros do no harm.
+    let padded = [zeros(3), max.clone()].concat();
+    assert_eq!(decode_unsigned_stop_bit(&padded).unwrap(), (u64::MAX, 13));
+    let over = [&[0x02], &max[1..]].concat();
+    assert!(decode_unsigned_stop_bit(&over).is_err());
+    assert!(decode_unsigned_stop_bit(&[&[1], &*zeros(10), &[0x80]].concat()).is_err());
+
+    // The sign fills the first byte.
+    let mut min = stop_bits(1 << 63, 10);
+    min[0] = 0x7F;
+    assert_eq!(decode_signed_stop_bit(&min).unwrap(), (i64::MIN, 10));
+    let max = stop_bits(i64::MAX.cast_unsigned(), 10);
+    assert_eq!(decode_signed_stop_bit(&max).unwrap(), (i64::MAX, 10));
+    for first in [0x01, 0x7E] {
+        let mut over = min.clone();
+        over[0] = first;
+        assert!(decode_signed_stop_bit(&over).is_err(), "{first}");
+    }
+}
+
+/// A fault in an earlier version: every factor above 10^12 was taken for 10^12.
+#[test]
+fn decimals_are_scaled_by_any_power_of_ten() {
+    let scaled = |mantissa, exponent, decimals| {
+        let mut msg = DecodedFastMsg::default();
+        let px = FastValue::Decimal { mantissa, exponent };
+        msg.fields.insert("Px".into(), px);
+        msg.get_scaled_px("Px", decimals)
+    };
+    assert_eq!(scaled(5, 10, 4), Some(500_000_000_000_000));
+    assert_eq!(scaled(-9, 18, 0), Some(-9_000_000_000_000_000_000));
+    assert_eq!(scaled(5_000_000_000_000_000, -15, 0), Some(5));
+    assert_eq!(scaled(i64::MAX, -19, 0), Some(0));
+    assert_eq!(scaled(i64::MAX, -128, 0), Some(0));
+    assert_eq!(scaled(1, 19, 0), None);
+    assert_eq!(scaled(0, 127, 255), Some(0));
+}
+
 #[test]
 fn damaged_template_files_never_panic() {
     for end in (0..XML.len()).filter(|&at| XML.is_char_boundary(at)) {

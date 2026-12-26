@@ -37,14 +37,22 @@ impl Response {
         Self::json(status, json!({ "error": message }).to_string())
     }
 
-    pub(crate) fn send(&self, stream: &mut TcpStream) -> io::Result<()> {
+    /// `allow_origin` is the web page that may read the answer from another address.
+    pub(crate) fn send(
+        &self,
+        stream: &mut TcpStream,
+        allow_origin: Option<&str>,
+    ) -> io::Result<()> {
         let Self {
             status,
             content_type,
             body,
         } = self;
+        let cors = allow_origin.map_or(String::new(), |origin| {
+            format!("Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\n")
+        });
         let text = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         write_within(stream, text.as_bytes(), deadline_in(RESPONSE_TIMEOUT))

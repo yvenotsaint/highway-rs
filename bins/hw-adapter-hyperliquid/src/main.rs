@@ -61,7 +61,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
     build_rest_client, init_stderr_logger, run_managed_ws, CryptoShmPublisher, ManagedWsConfig,
-    Network, PingStrategy, WsEvent,
+    Network, PingStrategy, WsEvent, REPLAY_PATIENCE,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::{SourceId, SourceStatus};
@@ -80,7 +80,7 @@ const MAX_COINS: usize = 1000 / CHANNELS.len();
 #[derive(PartialEq, Eq)]
 enum Ended {
     Finished,
-    HubRestarted,
+    StartOver,
 }
 
 #[derive(Parser, Debug)]
@@ -120,8 +120,8 @@ fn endpoints(net: Network) -> (&'static str, &'static str) {
 async fn main() -> Result<()> {
     init_stderr_logger();
     let cli = Cli::parse();
-    while run(&cli).await? == Ended::HubRestarted {
-        info!("[hyperliquid] hw-core restarted; starting over");
+    while run(&cli).await? == Ended::StartOver {
+        info!("[hyperliquid] starting over with hw-core");
     }
     Ok(())
 }
@@ -199,6 +199,7 @@ fn replay(path: &Path, coins: &[String], mapper: &mut HyperliquidMapper) -> Resu
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         if !line.trim().is_empty() {
             mapper.on_ws_text(&line);
+            mapper.pub_shm.flush(REPLAY_PATIENCE);
         }
     }
     mapper.pub_shm.heartbeat();
@@ -219,8 +220,8 @@ async fn publish(
             _ = tokio::signal::ctrl_c() => return Ended::Finished,
             _ = heartbeat.tick() => {
                 mapper.pub_shm.heartbeat();
-                if mapper.pub_shm.hub_restarted() {
-                    return Ended::HubRestarted;
+                if mapper.pub_shm.must_start_over() {
+                    return Ended::StartOver;
                 }
             }
             event = events.recv() => match event {

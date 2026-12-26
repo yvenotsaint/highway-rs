@@ -54,15 +54,8 @@ pub(crate) fn decimal_places(exponent: i8) -> u8 {
 }
 
 /// `value` as an integer with `decimals` decimal places. Further places are cut off.
-pub(crate) fn scaled((mantissa, exponent): Decimal, decimals: u8) -> Option<i64> {
-    let shift = i16::from(decimals).saturating_add(i16::from(exponent));
-    // `pow10` stops at 12.
-    let factor = hw_types::pow10(u8::try_from(shift.unsigned_abs()).unwrap_or(u8::MAX));
-    if shift >= 0 {
-        mantissa.checked_mul(factor)
-    } else {
-        mantissa.checked_div(factor)
-    }
+pub(crate) fn scaled(value: Decimal, decimals: u8) -> Option<i64> {
+    hw_fast::scale_decimal(value, decimals)
 }
 
 /// When MOEX sent the message, in nanoseconds since 1970. 0 if the field makes no sense: the
@@ -95,11 +88,75 @@ pub(crate) fn sending_time_ns(raw: u64) -> Option<u64> {
         }
         _ => return None,
     };
-    let days = days_since_1970(date / 10_000, date / 100 % 100, date % 100)?;
+    since_1970(day_number(date)?, time, fraction_ns)
+}
+
+/// Nanoseconds since 1970 of the time `HHmmSS` on a day.
+fn since_1970(days: u64, time: u64, fraction_ns: u64) -> Option<u64> {
     days.checked_mul(86_400)?
         .checked_add(second_of_day(time)?)?
         .checked_mul(1_000_000_000)?
         .checked_add(fraction_ns)
+}
+
+/// A trade cannot be newer than its message, apart from differences between MOEX's clocks.
+const CLOCK_TOLERANCE_NS: u64 = 60_000_000_000;
+const DAY_NS: u64 = 86_400_000_000_000;
+
+/// When the trade in entry `e` was made, in nanoseconds since 1970. `sent_ns` is the time of the
+/// message. It is used if the entry has no time of its own, or one that is later than the message
+/// and thus cannot be right. `clock` reads `MDEntryTime` as `HHmmSS` and nanoseconds.
+///
+/// Both guides call `MDEntryDate` and `MDEntryTime` UTC. A missing date is the current one.
+pub(crate) fn trade_time(
+    e: &DecodedFastMsg,
+    sent_ns: u64,
+    clock: impl Fn(&DecodedFastMsg) -> Option<(u64, u64)>,
+) -> u64 {
+    let latest = sent_ns.saturating_add(CLOCK_TOLERANCE_NS);
+    let own_time = || {
+        let (time, fraction_ns) = clock(e)?;
+        if let Some(date) = e.get_uint("MDEntryDate") {
+            return since_1970(day_number(date)?, time, fraction_ns);
+        }
+        let today = since_1970(sent_ns / DAY_NS, time, fraction_ns)?;
+        // The message can come just after midnight.
+        let yesterday = today.checked_sub(DAY_NS);
+        if today > latest && today.saturating_sub(latest) > DAY_NS / 2 {
+            yesterday
+        } else {
+            Some(today)
+        }
+    };
+    own_time().filter(|&time| time <= latest).unwrap_or(sent_ns)
+}
+
+/// `MDEntryTime` of SPECTRA is `HHmmSS` and nine digits of the second.
+pub(crate) fn spectra_clock(e: &DecodedFastMsg) -> Option<(u64, u64)> {
+    let raw = e.get_uint("MDEntryTime")?;
+    Some((raw / 1_000_000_000, raw % 1_000_000_000))
+}
+
+/// `MDEntryTime` of ASTS is `HHmmSS`, perhaps with milliseconds: the guide does not say. The
+/// microseconds of the second are in `OrigTime`.
+pub(crate) fn asts_clock(e: &DecodedFastMsg) -> Option<(u64, u64)> {
+    let raw = e.get_uint("MDEntryTime")?;
+    let (time, millis) = if raw < 1_000_000 {
+        (raw, 0)
+    } else {
+        (raw / 1_000, raw % 1_000)
+    };
+    let micros = e.get_uint("OrigTime").filter(|&micros| micros < 1_000_000);
+    let fraction_ns = match micros {
+        Some(micros) => micros.checked_mul(1_000)?,
+        None => millis.checked_mul(1_000_000)?,
+    };
+    Some((time, fraction_ns))
+}
+
+/// Days since 1970 of the date `YYYYMMDD`.
+fn day_number(date: u64) -> Option<u64> {
+    days_since_1970(date / 10_000, date / 100 % 100, date % 100)
 }
 
 /// The time from its digits, `HHmmSS`.

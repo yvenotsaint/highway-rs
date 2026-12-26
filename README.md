@@ -63,7 +63,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-adapter-okx` | OKX Spot / Swap / Derivatives public adapter |
 | `hw-adapter-bitget` | Bitget Spot / Futures public adapter |
 | `hw-adapter-deribit` | Deribit Derivatives / Options public adapter |
-| `hw-adapter-databento` | Databento (`definition`, `mbp-1`, `trades`, `statistics`) adapter |
+| `hw-adapter-databento` | Plays Databento-like events from a file (JSON lines). No live connection yet |
 | `hw-adapter-moex-fast` | MOEX FAST multicast adapter: equities, currency, derivatives (never run on a live feed) |
 | `hw-adapter-moex-plaza2` | MOEX futures and options over Plaza2 (CGate): instruments, statistics, books. Not yet run against MOEX |
 | `hw-adapter-moex-plaza2-priv` | MOEX money and positions over Plaza2 (CGate), read only. Not yet run against MOEX |

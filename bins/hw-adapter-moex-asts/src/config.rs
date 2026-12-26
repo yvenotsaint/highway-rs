@@ -40,6 +40,10 @@ pub struct SessionConfig {
     pub reconnect_min_ms: u64,
     #[serde(default = "default_reconnect_max_ms")]
     pub reconnect_max_ms: u64,
+    /// A table with an unreadable value is loaded again at once. If that does not help, this is
+    /// the wait before the next attempt. It doubles with every further one, up to an hour.
+    #[serde(default = "default_reload_min_ms")]
+    pub reload_min_ms: u64,
 }
 
 fn default_refresh_ms() -> u64 {
@@ -54,11 +58,16 @@ fn default_reconnect_max_ms() -> u64 {
     60_000
 }
 
+fn default_reload_min_ms() -> u64 {
+    60_000
+}
+
 impl SessionConfig {
     /// Check the settings and add the password.
     pub fn connect_params(&self) -> Result<ConnectParams> {
         ensure!(self.refresh_ms > 0, "refresh_ms must not be 0");
         ensure!(self.reconnect_min_ms > 0, "reconnect_min_ms must not be 0");
+        ensure!(self.reload_min_ms > 0, "reload_min_ms must not be 0");
         for name in self.params.keys() {
             let reserved = RESERVED.iter().any(|r| r.eq_ignore_ascii_case(name));
             ensure!(!reserved, "{name} must not be in [session.params]");
@@ -140,6 +149,7 @@ mod tests {
         for bad in [
             "refresh_ms = 0",
             "reconnect_min_ms = 0",
+            "reload_min_ms = 0",
             "params = { password = 'x' }",
             "params = { LANGUAGE = 'Russian' }",
         ] {

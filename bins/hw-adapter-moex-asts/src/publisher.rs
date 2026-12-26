@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_ring::ShmSpscProducer;
-use hw_types::keys::KeyId;
+use hw_types::keys::{KeyId, KEY_LAST, KEY_QTY, KEY_TIME};
 use hw_types::{
     book_action, flags, BookLevelOp, BusSlot, InstrumentClass, InstrumentPath, SourceId,
     SourceStatus, MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT, MAX_SLOTS,
@@ -30,6 +30,10 @@ const HEARTBEAT_GAP: Duration = Duration::from_secs(2);
 /// How long one call may wait for room in the ring.
 const FULL_RING_LIMIT: Duration = Duration::from_millis(100);
 const FULL_RING_POLL: Duration = Duration::from_micros(200);
+/// Trades of one instrument that may wait for room. Beyond that the oldest ones are lost.
+const MAX_WAITING_TRADES: usize = 10_000;
+/// The keys that a trade sets in `hw-core`.
+const TRADE_KEYS: [KeyId; 3] = [KEY_LAST, KEY_QTY, KEY_TIME];
 /// `StatusPayload::scope`.
 const WHOLE_SOURCE: u8 = 0;
 const ONE_INSTRUMENT: u8 = 1;
@@ -39,6 +43,19 @@ const ONE_INSTRUMENT: u8 = 1;
 pub struct Level {
     pub price: i64,
     pub quantity: i64,
+}
+
+/// One trade, with the units of [`Level`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trade {
+    pub number: u64,
+    pub price: i64,
+    pub quantity: i64,
+    pub decimals: u8,
+    /// Who made the trade happen: 1 the buyer, 2 the seller, 0 if it is not known.
+    pub aggressor: u8,
+    /// Nanoseconds since 1970.
+    pub time_ns: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,6 +96,8 @@ struct Instrument {
     /// `None` for an instrument that never had a book.
     book: Option<Book>,
     book_unsent: bool,
+    /// Trades that wait for room, oldest first.
+    trades: VecDeque<Trade>,
     registered: bool,
     state: State,
     stale_unsent: bool,
@@ -148,6 +167,7 @@ impl Instrument {
     /// Send what `hw-core` lacks. Returns whether all of it found room.
     fn send(&mut self, link: &mut Link) -> bool {
         self.register(link)
+            && self.send_trades(link)
             && match self.state {
                 State::Stale => self.send_stale(link),
                 State::Live | State::Deleted => {
@@ -165,6 +185,33 @@ impl Instrument {
             self.registered = slot.is_some_and(|slot| link.push(slot));
         }
         self.registered
+    }
+
+    /// `hw-core` takes the last price from a trade. The exchange's own last price may be a
+    /// newer one, or leave this trade out, so it is sent again behind the trades. In the same
+    /// way a trade would take away the mark of a stale instrument.
+    fn send_trades(&mut self, link: &mut Link) -> bool {
+        while let Some(trade) = self.trades.front() {
+            let slot = BusSlot::trade(
+                SourceId::Unknown,
+                self.id,
+                trade.time_ns,
+                now_ns(),
+                trade.price,
+                trade.quantity,
+                trade.number,
+                trade.aggressor,
+                trade.decimals,
+            );
+            if !link.push(slot) {
+                return false;
+            }
+            self.trades.pop_front();
+            let keys = TRADE_KEYS.iter().fold(0, |bits, key| bits | key_bit(*key));
+            self.unsent |= self.known & keys;
+            self.stale_unsent |= self.state == State::Stale;
+        }
+        true
     }
 
     fn send_stale(&mut self, link: &mut Link) -> bool {
@@ -328,6 +375,8 @@ pub struct Publisher {
     after: Option<SourceStatus>,
     /// Whether the last flush found the ring full, to log it only once.
     full: bool,
+    /// The same for lost trades.
+    trades_lost: bool,
 }
 
 /// An instrument of a [`Publisher`].
@@ -349,6 +398,7 @@ impl Publisher {
             before: None,
             after: None,
             full: false,
+            trades_lost: false,
         }
     }
 
@@ -371,6 +421,7 @@ impl Publisher {
             unsent: 0,
             book: None,
             book_unsent: false,
+            trades: VecDeque::new(),
             registered: false,
             state: State::Stale,
             stale_unsent: false,
@@ -412,9 +463,38 @@ impl Publisher {
         });
     }
 
-    #[must_use]
-    pub fn value(&self, InstrumentRef(index): InstrumentRef, key: KeyId) -> Option<i64> {
-        self.instruments.get(index)?.value(key)
+    /// Remember values without calling the instrument up to date: while it is stale they wait
+    /// for the next [`Self::set`].
+    pub fn keep(&mut self, instrument: InstrumentRef, pairs: &[(KeyId, Option<i64>)]) {
+        self.change(instrument, |instrument| {
+            for (key, value) in pairs {
+                instrument.set(*key, *value);
+            }
+        });
+    }
+
+    /// Forget all values, but not the book. For an instrument whose values are loaded again.
+    pub fn forget(&mut self, instrument: InstrumentRef) {
+        self.change(instrument, |instrument| {
+            instrument.known = 0;
+            instrument.unsent |= instrument.ever;
+        });
+    }
+
+    /// Send a trade. Every trade is sent, unlike older values.
+    pub fn trade(&mut self, instrument: InstrumentRef, trade: Trade) {
+        let mut full = false;
+        self.change(instrument, |instrument| {
+            full = instrument.trades.len() >= MAX_WAITING_TRADES;
+            if full {
+                instrument.trades.pop_front();
+            }
+            instrument.trades.push_back(trade);
+        });
+        if full && !self.trades_lost {
+            warn!("[ring] hw-core does not read it; the oldest waiting trades are lost");
+            self.trades_lost = true;
+        }
     }
 
     /// Replace a whole book. The levels may come in any order.
@@ -570,6 +650,7 @@ impl Publisher {
             self.queue.pop_front();
         }
         self.full = false;
+        self.trades_lost = false;
         send_mark(&mut self.after, link)
     }
 }

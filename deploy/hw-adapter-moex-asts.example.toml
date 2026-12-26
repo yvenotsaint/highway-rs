@@ -9,6 +9,9 @@ password_env = "HW_ASTS_PASSWORD"
 refresh_ms = 1000
 reconnect_min_ms = 1000
 reconnect_max_ms = 60000
+# A table with an unreadable value is loaded again at once, then after this wait, which doubles
+# up to an hour.
+reload_min_ms = 60000
 
 # Connection parameters under the names of the exchange's guide.
 [session.params]
@@ -24,6 +27,11 @@ boards = ["EXMP"]
 # markets = ["EXMK"]
 # Levels per side.
 depth = 20
+# Every trade, from the table ALL_TRADES. After the start the exchange first sends all trades of
+# the day, which are left out. That can take a while.
+trades = false
+# The indices of the table INDEXES, as MOEX.IDX.<CODE>.
+indexes = false
 
 [[market.books]]
 board = "EXMP"

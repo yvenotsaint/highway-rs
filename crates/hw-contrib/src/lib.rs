@@ -42,9 +42,11 @@
 )]
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ahash::RandomState;
@@ -64,6 +66,13 @@ const REDIS_PREFIX: &str = "hw:contrib:";
 /// How long a full ring may take to get room for one record. `hw-core` empties it within
 /// microseconds unless it hangs.
 const RING_FULL_LIMIT: Duration = Duration::from_millis(100);
+
+/// How long Redis may take for one request, with the connection it needs. A contribution takes
+/// two requests, and `hw-core` calls an adapter without a heartbeat for 3 seconds stale.
+const REDIS_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Requests that may wait for a Redis that does not answer.
+const MAX_REDIS_REQUESTS: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum ContribError {
@@ -87,6 +96,15 @@ pub struct ContribRecord {
     pub pairs: Vec<(KeyId, i64)>,
 }
 
+/// What a replay did with the stored records.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Replay {
+    /// Number of records sent.
+    pub sent: usize,
+    /// Paths of the records that are not valid, which were left out.
+    pub skipped: Vec<String>,
+}
+
 /// Persistence abstraction storing **only the last contributed value** per path.
 pub trait ContribStore: Send + Sync {
     fn put_latest(&self, rec: &ContribRecord) -> Result<(), ContribError>;
@@ -97,69 +115,96 @@ pub trait ContribStore: Send + Sync {
 /// Redis-backed last-value store (use with Redis AOF `appendonly yes`).
 pub struct RedisContribStore {
     client: redis::Client,
+    /// Each request holds a clone, so the count says how many there are.
+    requests: Arc<()>,
+}
+
+fn store_error(e: impl std::fmt::Display) -> ContribError {
+    ContribError::Store(e.to_string())
 }
 
 impl RedisContribStore {
     pub fn connect(redis_url: &str) -> Result<Self, ContribError> {
-        let client =
-            redis::Client::open(redis_url).map_err(|e| ContribError::Store(e.to_string()))?;
-        Ok(Self { client })
+        let client = redis::Client::open(redis_url).map_err(store_error)?;
+        Ok(Self {
+            client,
+            requests: Arc::new(()),
+        })
     }
 
-    fn conn(&self) -> Result<redis::Connection, ContribError> {
-        self.client
-            .get_connection()
-            .map_err(|e| ContribError::Store(e.to_string()))
+    /// Run `request` on a new connection, but wait only `REDIS_TIMEOUT` for the result.
+    ///
+    /// It has a thread of its own, because the login of the Redis client has no time limit.
+    fn with_connection<T: Send + 'static>(
+        &self,
+        request: impl FnOnce(&mut redis::Connection) -> redis::RedisResult<T> + Send + 'static,
+    ) -> Result<T, ContribError> {
+        if Arc::strong_count(&self.requests) > MAX_REDIS_REQUESTS {
+            return Err(store_error("Redis does not answer"));
+        }
+        let (client, running) = (self.client.clone(), Arc::clone(&self.requests));
+        let (done, result) = mpsc::channel();
+        thread::Builder::new()
+            .name("redis-request".into())
+            .spawn(move || {
+                // Fails only if nobody waits any more.
+                drop(done.send(run_request(&client, request)));
+                drop(running);
+            })
+            .map_err(store_error)?;
+        match result.recv_timeout(REDIS_TIMEOUT) {
+            // CANCEL-SAFE: a late result is dropped. A late write is what the caller wanted.
+            Ok(answer) => answer.map_err(store_error),
+            Err(_) => Err(store_error("Redis does not answer")),
+        }
     }
+}
+
+fn run_request<T>(
+    client: &redis::Client,
+    request: impl FnOnce(&mut redis::Connection) -> redis::RedisResult<T>,
+) -> redis::RedisResult<T> {
+    let mut conn = client.get_connection_with_timeout(REDIS_TIMEOUT)?;
+    conn.set_read_timeout(Some(REDIS_TIMEOUT))?;
+    conn.set_write_timeout(Some(REDIS_TIMEOUT))?;
+    // CANCEL-SAFE: a connection serves one request, so nobody uses it after a timeout.
+    request(&mut conn)
 }
 
 impl ContribStore for RedisContribStore {
     fn put_latest(&self, rec: &ContribRecord) -> Result<(), ContribError> {
-        let mut conn = self.conn()?;
-        let key = format!("{REDIS_PREFIX}{}", rec.path);
-        let payload = serde_json::to_string(rec).map_err(|e| ContribError::Store(e.to_string()))?;
-        redis::pipe()
-            .atomic()
-            .set(&key, payload)
-            .sadd(REDIS_INDEX_KEY, &rec.path)
-            .query::<()>(&mut conn)
-            .map_err(|e| ContribError::Store(e.to_string()))?;
-        Ok(())
+        let path = rec.path.clone();
+        let payload = serde_json::to_string(rec).map_err(store_error)?;
+        self.with_connection(move |conn| {
+            redis::pipe()
+                .atomic()
+                .set(format!("{REDIS_PREFIX}{path}"), payload)
+                .sadd(REDIS_INDEX_KEY, &path)
+                .query::<()>(conn)
+        })
     }
 
     fn get_latest(&self, path: &str) -> Result<Option<ContribRecord>, ContribError> {
-        let mut conn = self.conn()?;
         let key = format!("{REDIS_PREFIX}{}", path.trim().to_ascii_uppercase());
-        let raw: Option<String> = conn
-            .get(&key)
-            .map_err(|e| ContribError::Store(e.to_string()))?;
-        match raw {
-            Some(s) => serde_json::from_str(&s)
-                .map(Some)
-                .map_err(|e| ContribError::Store(e.to_string())),
-            None => Ok(None),
-        }
+        let raw: Option<String> = self.with_connection(move |conn| conn.get(&key))?;
+        raw.map(|raw| serde_json::from_str(&raw).map_err(store_error))
+            .transpose()
     }
 
     fn list_all(&self) -> Result<Vec<ContribRecord>, ContribError> {
-        let mut conn = self.conn()?;
-        let paths: Vec<String> = conn
-            .smembers(REDIS_INDEX_KEY)
-            .map_err(|e| ContribError::Store(e.to_string()))?;
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        let keys: Vec<String> = paths.iter().map(|p| format!("{REDIS_PREFIX}{p}")).collect();
-        let vals: Vec<Option<String>> = conn
-            .mget(&keys)
-            .map_err(|e| ContribError::Store(e.to_string()))?;
-        let mut out = Vec::with_capacity(vals.len());
-        for raw in vals.into_iter().flatten() {
-            if let Ok(rec) = serde_json::from_str::<ContribRecord>(&raw) {
-                out.push(rec);
+        let records: Vec<Option<String>> = self.with_connection(|conn| {
+            let paths: Vec<String> = conn.smembers(REDIS_INDEX_KEY)?;
+            if paths.is_empty() {
+                return Ok(Vec::new());
             }
-        }
-        Ok(out)
+            let keys: Vec<String> = paths.iter().map(|p| format!("{REDIS_PREFIX}{p}")).collect();
+            conn.mget(&keys)
+        })?;
+        let parsed = records
+            .iter()
+            .flatten()
+            .filter_map(|raw| serde_json::from_str(raw).ok());
+        Ok(parsed.collect())
     }
 }
 
@@ -190,16 +235,29 @@ impl FileContribStore {
     }
 
     fn flush(&self, map: &BTreeMap<String, ContribRecord>) -> Result<(), ContribError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| ContribError::Store(e.to_string()))?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
         let raw =
             serde_json::to_string_pretty(map).map_err(|e| ContribError::Store(e.to_string()))?;
-        fs::write(&tmp, raw).map_err(|e| ContribError::Store(e.to_string()))?;
-        fs::rename(&tmp, &self.path).map_err(|e| ContribError::Store(e.to_string()))?;
-        Ok(())
+        replace_file(&self.path, raw.as_bytes()).map_err(|e| ContribError::Store(e.to_string()))
     }
+}
+
+/// Replace a file in one step. After a power loss it has either the old or the new content.
+fn replace_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut file = File::create(&tmp)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)?;
+    // The new name is on disk only once its directory is. Windows cannot open a directory.
+    if cfg!(unix) {
+        File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    Ok(())
 }
 
 impl ContribStore for FileContribStore {
@@ -267,7 +325,7 @@ impl<S: ContribStore> ContribPublisher<S> {
     /// # Errors
     ///
     /// If the store cannot be read or the ring is full.
-    pub fn reattach(&mut self, ring: ShmSpscProducer) -> Result<usize, ContribError> {
+    pub fn reattach(&mut self, ring: ShmSpscProducer) -> Result<Replay, ContribError> {
         ring.register_adapter(now_ns());
         self.ring = ring;
         self.path_to_local.clear();
@@ -280,13 +338,22 @@ impl<S: ContribStore> ContribPublisher<S> {
     }
 
     /// Replay every stored last contributed value into `hw-core` on startup.
-    pub fn replay_all(&mut self) -> Result<usize, ContribError> {
-        let records = self.store.list_all()?;
-        let count = records.len();
-        for rec in &records {
-            self.push_to_ring(rec, flags::SNAPSHOT)?;
+    ///
+    /// # Errors
+    ///
+    /// If the store cannot be read or the ring stays full.
+    pub fn replay_all(&mut self) -> Result<Replay, ContribError> {
+        let mut replay = Replay::default();
+        for rec in self.store.list_all()? {
+            // Only a store that was edited by hand has a path that `contribute` refuses.
+            if InstrumentPath::parse(&rec.path).is_ok_and(|path| path.as_str() == rec.path) {
+                self.push_to_ring(&rec, flags::SNAPSHOT)?;
+                replay.sent = replay.sent.saturating_add(1);
+            } else {
+                replay.skipped.push(rec.path);
+            }
         }
-        Ok(count)
+        Ok(replay)
     }
 
     /// Validate, persist last value to store, and push atomically (`LAST_IN_TXN`) to `hw-core`.
@@ -370,7 +437,7 @@ impl<S: ContribStore> ContribPublisher<S> {
         }
         let started = Instant::now();
         while started.elapsed() < RING_FULL_LIMIT {
-            std::thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1));
             if self.ring.push(slot) {
                 return Ok(());
             }
@@ -429,7 +496,7 @@ mod tests {
         let prod2 = ShmSpscProducer::open(&shm_path).unwrap();
         let mut pub2 = ContribPublisher::new(store2, prod2);
         let replayed = pub2.replay_all().unwrap();
-        assert_eq!(replayed, 1);
+        assert_eq!(replayed.sent, 1);
 
         let s_reg = consumer.pop().expect("PathReg");
         assert_eq!(s_reg.kind(), RecordKind::PathReg);
@@ -469,7 +536,8 @@ mod tests {
         assert_eq!(
             publisher
                 .reattach(ShmSpscProducer::open(&path).unwrap())
-                .unwrap(),
+                .unwrap()
+                .sent,
             2
         );
         assert!(!publisher.hub_restarted());
@@ -546,11 +614,49 @@ mod tests {
         assert_eq!(
             publisher
                 .reattach(ShmSpscProducer::open(&ring).unwrap())
-                .unwrap(),
+                .unwrap()
+                .sent,
             3
         );
         let one = [RecordKind::PathReg, RecordKind::KvUpdate];
         assert_eq!(hub.join().unwrap(), [one, one, one].concat());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stored_record_with_an_invalid_path_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("hw-contrib-path-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ring = dir.join("ring");
+        let mut hub = ShmSpscConsumer::create(&ring, 32, SourceId::Contrib as u16).unwrap();
+        let store = FileContribStore::open(dir.join("store.json")).unwrap();
+        for path in ["ACME.RATE.A", "acme rate", "ACME.RATE.Z"] {
+            let rec = ContribRecord {
+                path: path.into(),
+                class: InstrumentClass::Curve.as_u8(),
+                version: 1,
+                as_of_ns: 1,
+                updated_by: "x".into(),
+                pairs: vec![(KEY_CONTRIB_VALUE, 1)],
+            };
+            store.put_latest(&rec).unwrap();
+        }
+        let mut publisher = ContribPublisher::new(store, ShmSpscProducer::open(&ring).unwrap());
+        let replay = publisher.replay_all().unwrap();
+        assert_eq!((replay.sent, replay.skipped), (2, vec!["acme rate".into()]));
+        let sent = std::iter::from_fn(|| hub.pop()).count();
+        assert_eq!(sent, 4, "a registration and the values of two records");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_redis_that_does_not_answer_is_an_error() {
+        // It accepts connections, but nobody reads them.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("redis://{}", silent.local_addr().unwrap());
+        let store = RedisContribStore::connect(&url).unwrap();
+        let started = Instant::now();
+        assert!(store.get_latest("ACME.RATE.A").is_err());
+        assert!(started.elapsed() < REDIS_TIMEOUT * 3);
     }
 }

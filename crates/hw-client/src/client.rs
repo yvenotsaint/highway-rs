@@ -10,7 +10,7 @@ use hashbrown::HashMap;
 use hw_lvc::{OrderBook, MAX_BOOK_DEPTH};
 use hw_proto::{
     decode_server_msg, encode_heartbeat, encode_login, encode_subscribe, encode_subscribe_classes,
-    ProtoError, ServerMsg,
+    encode_unsubscribe, ProtoError, ServerMsg,
 };
 use hw_types::{flags, InstrumentId, KeyId, Seq};
 
@@ -159,6 +159,15 @@ impl HighwayClient {
         self.request_subscription(|out, req_id| {
             encode_subscribe_classes(out, req_id, throttle_ms, key_mask, class_mask, pattern);
         })
+    }
+
+    /// End a subscription, by the `req_id` of its [`SubSummary`]. What other subscriptions ask
+    /// for goes on, and messages that were already sent still arrive.
+    pub fn unsubscribe(&mut self, req_id: u32) -> Result<(), ClientError> {
+        self.out_buf.clear();
+        encode_unsubscribe(&mut self.out_buf, req_id);
+        self.stream.write_all(&self.out_buf)?;
+        Ok(())
     }
 
     /// Send the request that `encode` writes for a new request id, and wait for its ack.

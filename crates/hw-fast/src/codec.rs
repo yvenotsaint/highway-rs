@@ -12,8 +12,9 @@ use crate::template::{FastFieldDef, FastFieldType, FastOperator, TemplateRegistr
 
 #[derive(Debug, Error)]
 pub enum FastError {
-    /// The buffer ends before the message does. Also returned for a decimal exponent that
-    /// does not fit `i8`, which no valid message contains.
+    /// The buffer ends before the message does. Also returned for a number that does not fit
+    /// (an integer over 64 bits, a decimal exponent beyond `i8`) and for a delta that removes
+    /// more characters than there are. No valid message contains these.
     #[error("truncated FAST buffer")]
     Truncated,
     #[error("unknown template id {0}")]
@@ -87,15 +88,7 @@ impl DecodedFastMsg {
 
     /// Convert a FAST `(mantissa, exponent)` decimal to Highway's `decimals`-scaled `i64`.
     pub fn get_scaled_px(&self, name: &str, target_decimals: u8) -> Option<i64> {
-        let (mant, exp) = self.get_decimal(name)?;
-        let shift = i16::from(target_decimals).saturating_add(i16::from(exp));
-        // `pow10` stops at 12.
-        let scale = hw_types::pow10(u8::try_from(shift.unsigned_abs()).unwrap_or(u8::MAX));
-        if shift >= 0 {
-            mant.checked_mul(scale)
-        } else {
-            mant.checked_div(scale)
-        }
+        scale_decimal(self.get_decimal(name)?, target_decimals)
     }
 
     pub fn get_sequence(&self, name: &str) -> Option<&[DecodedFastMsg]> {
@@ -110,6 +103,21 @@ impl DecodedFastMsg {
     }
 }
 
+/// `mantissa * 10^exponent` as an integer with `decimals` decimal places. Further places are cut
+/// off. `None` if the result does not fit.
+#[inline]
+pub fn scale_decimal((mantissa, exponent): (i64, i8), decimals: u8) -> Option<i64> {
+    let shift = i16::from(decimals).saturating_add(i16::from(exponent));
+    let factor = 10_i64.checked_pow(u32::from(shift.unsigned_abs()));
+    match factor {
+        Some(factor) if shift >= 0 => mantissa.checked_mul(factor),
+        Some(factor) => mantissa.checked_div(factor),
+        // Beyond every `i64`: nothing is left of a smaller number, and only 0 can be larger.
+        None if shift < 0 || mantissa == 0 => Some(0),
+        None => None,
+    }
+}
+
 /// MOEX FAST UDP packets start with a 4-byte little-endian `MsgSeqNum`.
 #[inline]
 pub fn decode_moex_preamble(packet: &[u8]) -> Result<(u32, &[u8]), FastError> {
@@ -118,10 +126,14 @@ pub fn decode_moex_preamble(packet: &[u8]) -> Result<(u32, &[u8]), FastError> {
 }
 
 /// Decode a FAST 1.1 stop-bit-encoded unsigned integer. Returns `(value, bytes_consumed)`.
+/// A number over 64 bits is an error.
 #[inline]
 pub fn decode_unsigned_stop_bit(buf: &[u8]) -> Result<(u64, usize), FastError> {
     let mut val = 0u64;
     for (consumed, &b) in (1..).zip(buf) {
+        if val >> 57 != 0 {
+            break;
+        }
         val = (val << 7) | u64::from(b & 0x7F);
         if (b & 0x80) != 0 {
             return Ok((val, consumed));
@@ -131,12 +143,17 @@ pub fn decode_unsigned_stop_bit(buf: &[u8]) -> Result<(u64, usize), FastError> {
 }
 
 /// Decode a FAST 1.1 stop-bit-encoded signed integer (two's complement sign-extended).
+/// A number over 64 bits is an error.
 #[inline]
 pub fn decode_signed_stop_bit(buf: &[u8]) -> Result<(i64, usize), FastError> {
     let first = buf.first().ok_or(FastError::Truncated)?;
     let negative = (first & 0x40) != 0;
     let mut val: i64 = if negative { -1 } else { 0 };
     for (consumed, &b) in (1..).zip(buf) {
+        // The next seven bits must not push out more than copies of the sign.
+        if (val << 7) >> 7 != val {
+            break;
+        }
         val = (val << 7) | i64::from(b & 0x7F);
         if (b & 0x80) != 0 {
             return Ok((val, consumed));
@@ -223,24 +240,29 @@ impl<'a> Input<'a> {
         self.take(len).map(Some)
     }
 
-    /// A unicode string is sent as sized UTF-8 bytes, without stop bits.
-    fn unicode(&mut self, optional: bool) -> Result<Option<String>, FastError> {
-        self.sized_bytes(optional)?
-            .map(|bytes| String::from_utf8(bytes.to_vec()))
-            .transpose()
-            .map_err(|_| FastError::InvalidString)
-    }
-
-    fn ascii(&mut self, optional: bool) -> Result<Option<String>, FastError> {
+    /// Seven-bit characters up to the stop bit.
+    fn ascii(&mut self, optional: bool) -> Result<Option<Vec<u8>>, FastError> {
         let bytes = self.take_to_stop_bit()?;
         if optional && bytes == [0x80] {
             return Ok(None);
         }
         let mut text = Vec::with_capacity(bytes.len());
         text.extend(bytes.iter().map(|b| b & 0x7F).filter(|&ch| ch != 0));
-        String::from_utf8(text)
-            .map(Some)
-            .map_err(|_| FastError::InvalidString)
+        Ok(Some(text))
+    }
+
+    /// The bytes of a string or byte vector. Unicode strings and byte vectors are sent after
+    /// their length, without stop bits.
+    fn bytes_of(
+        &mut self,
+        field_type: &FastFieldType,
+        optional: bool,
+    ) -> Result<Option<Vec<u8>>, FastError> {
+        if *field_type == FastFieldType::AsciiString {
+            self.ascii(optional)
+        } else {
+            Ok(self.sized_bytes(optional)?.map(<[u8]>::to_vec))
+        }
     }
 
     fn pmap(&mut self) -> Result<PmapReader<'a>, FastError> {
@@ -354,7 +376,7 @@ impl FastDecoder {
     pub fn reset_with_template(&mut self, template: Option<u32>) {
         self.prev_template = template.unwrap_or(0);
         self.prev.ints.clear();
-        self.prev.strings.clear();
+        self.prev.bytes.clear();
         self.prev.decimals.clear();
     }
 
@@ -398,7 +420,8 @@ impl FastDecoder {
 #[derive(Default)]
 struct Dictionary {
     ints: Previous<i64>,
-    strings: Previous<String>,
+    /// Of strings and byte vectors.
+    bytes: Previous<Vec<u8>>,
     /// Of decimals with one operator for both parts. Otherwise each part is in `ints`.
     decimals: Previous<(i64, i8)>,
 }
@@ -476,12 +499,15 @@ impl Dictionary {
                 .decode_int(&f.name, f.optional, &f.operator, input, pmap)?
                 .map(FastValue::Int),
             FastFieldType::Decimal => self.decode_decimal(f, input, pmap)?,
-            FastFieldType::AsciiString | FastFieldType::Utf8String => {
-                self.decode_str(f, input, pmap)?.map(FastValue::Str)
+            FastFieldType::AsciiString | FastFieldType::Utf8String => self
+                .decode_bytes(f, input, pmap)?
+                .map(String::from_utf8)
+                .transpose()
+                .map_err(|_| FastError::InvalidString)?
+                .map(FastValue::Str),
+            FastFieldType::ByteVector => {
+                self.decode_bytes(f, input, pmap)?.map(FastValue::Bytes)
             }
-            FastFieldType::ByteVector => input
-                .sized_bytes(f.optional)?
-                .map(|bytes| FastValue::Bytes(bytes.to_vec())),
             FastFieldType::Sequence(sub_fields) => self
                 .decode_sequence(sub_fields, input, pmap)?
                 .map(FastValue::Sequence),
@@ -675,34 +701,98 @@ impl Dictionary {
         Ok(parts)
     }
 
-    fn decode_str(
+    /// A string or a byte vector.
+    fn decode_bytes(
         &mut self,
         f: &FastFieldDef,
         input: &mut Input<'_>,
         pmap: &mut PmapReader<'_>,
-    ) -> Result<Option<String>, FastError> {
-        let read = if f.field_type == FastFieldType::Utf8String {
-            Input::unicode
-        } else {
-            Input::ascii
-        };
+    ) -> Result<Option<Vec<u8>>, FastError> {
+        let initial = |text: &Option<String>| initial_bytes(&f.field_type, text.as_ref());
         match &f.operator {
             FastOperator::Constant(_) if f.optional && !pmap.next_bit() => Ok(None),
-            FastOperator::Constant(s) => Ok(Some(s.clone())),
-            FastOperator::Default(def) if !pmap.next_bit() => Ok(def.clone()),
-            FastOperator::Copy(_) if pmap.next_bit() => {
-                let value = read(input, f.optional)?;
-                remember(&mut self.strings, &f.name, value.clone());
+            FastOperator::Constant(s) => Ok(initial_bytes(&f.field_type, Some(s))),
+            FastOperator::Default(init) if !pmap.next_bit() => Ok(initial(init)),
+            FastOperator::Copy(init) | FastOperator::Tail(init) if !pmap.next_bit() => {
+                Ok(copied(&self.bytes, &f.name, || initial(init)))
+            }
+            FastOperator::Copy(_) => {
+                let value = input.bytes_of(&f.field_type, f.optional)?;
+                remember(&mut self.bytes, &f.name, value.clone());
                 Ok(value)
             }
-            FastOperator::Copy(init) => Ok(copied(&self.strings, &f.name, || init.clone())),
-            FastOperator::Default(_)
-            | FastOperator::None
-            | FastOperator::Increment(_)
-            | FastOperator::Delta(_)
-            | FastOperator::Tail(_) => read(input, f.optional),
+            FastOperator::Tail(init) => {
+                let tail = input.bytes_of(&f.field_type, f.optional)?;
+                let value = tail.map(|tail| {
+                    let mut value = self.base(&f.name, || initial(init));
+                    value.truncate(value.len().saturating_sub(tail.len()));
+                    value.extend(tail);
+                    value
+                });
+                remember(&mut self.bytes, &f.name, value.clone());
+                Ok(value)
+            }
+            FastOperator::Delta(init) => {
+                let Some(removed) = input.nullable_signed(f.optional)? else {
+                    return Ok(None);
+                };
+                let added = input.bytes_of(&f.field_type, false)?.unwrap_or_default();
+                let base = self.base(&f.name, || initial(init));
+                let value = apply_delta(base, removed, added)?;
+                remember(&mut self.bytes, &f.name, Some(value.clone()));
+                Ok(Some(value))
+            }
+            FastOperator::Default(_) | FastOperator::None | FastOperator::Increment(_) => {
+                input.bytes_of(&f.field_type, f.optional)
+            }
         }
     }
+
+    /// What a tail or a delta builds on: the value before, or else the initial one.
+    fn base(&self, name: &str, initial: impl FnOnce() -> Option<Vec<u8>>) -> Vec<u8> {
+        let previous = self.bytes.get(name).cloned().flatten();
+        previous.or_else(initial).unwrap_or_default()
+    }
+}
+
+/// `removed` counts the bytes to take from the end of `base` before `added` follows. A negative
+/// one takes them from the front, where `added` then goes: -1 takes none, -2 takes one.
+fn apply_delta(mut base: Vec<u8>, removed: i64, mut added: Vec<u8>) -> Result<Vec<u8>, FastError> {
+    let at_front = removed < 0;
+    // `!removed` is `-removed - 1`.
+    let count = if at_front { !removed } else { removed };
+    let kept = usize::try_from(count)
+        .ok()
+        .and_then(|count| base.len().checked_sub(count))
+        .ok_or(FastError::Truncated)?;
+    if at_front {
+        added.extend(base.iter().rev().take(kept).rev());
+        Ok(added)
+    } else {
+        base.truncate(kept);
+        base.extend(added);
+        Ok(base)
+    }
+}
+
+/// The value in a template: a text, or the hexadecimal digits of a byte vector.
+fn initial_bytes(field_type: &FastFieldType, text: Option<&String>) -> Option<Vec<u8>> {
+    let text = text?;
+    if *field_type != FastFieldType::ByteVector {
+        return Some(text.clone().into_bytes());
+    }
+    let digits: Option<Vec<u8>> = text
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_digit(16).and_then(|digit| u8::try_from(digit).ok()))
+        .collect();
+    digits?
+        .chunks(2)
+        .map(|pair| match pair {
+            [high, low] => Some(high << 4 | low),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

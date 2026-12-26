@@ -14,6 +14,16 @@ const INCREMENTS: u32 = 31;
 const SNAPSHOTS: u32 = 32;
 const DEFINITIONS: u32 = 47;
 
+/// What a message was about, as far as it matters for its channel.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Content {
+    pub(crate) books: bool,
+    /// Statistics that hold until the channel starts a new numbering.
+    pub(crate) statistics: bool,
+    /// The trading system has started again. Nothing from this channel is valid any more.
+    pub(crate) restart: bool,
+}
+
 pub(crate) enum Mapper {
     Asts(AstsFastMapper),
     Spectra(SpectraFastMapper),
@@ -34,11 +44,22 @@ impl Mapper {
         }
     }
 
-    /// Returns whether it was a message about books.
-    pub(crate) fn on_message(&mut self, msg: &DecodedFastMsg, origin: Origin) -> bool {
+    pub(crate) fn on_message(&mut self, msg: &DecodedFastMsg, origin: Origin) -> Content {
         match self {
             Self::Asts(m) => m.on_message(msg, origin),
-            Self::Spectra(m) => m.on_message(msg, origin),
+            Self::Spectra(m) => Content {
+                books: m.on_message(msg, origin),
+                ..Content::default()
+            },
+        }
+    }
+
+    /// The channel of the statistics has started a new numbering.
+    pub(crate) fn clear_statistics(&mut self) {
+        match self {
+            Self::Asts(m) => m.clear_statistics(),
+            // Every value says which session it belongs to.
+            Self::Spectra(_) => {}
         }
     }
 

@@ -50,7 +50,7 @@ pub mod udp;
 pub use arbiter::{ArbiterAction, FeedArbitrator, RecoveryPhase, RecoveryStateMachine};
 pub use codec::{
     decode_moex_preamble, decode_pmap, decode_signed_stop_bit, decode_unsigned_stop_bit,
-    DecodedFastMsg, FastDecoder, FastError, FastValue,
+    scale_decimal, DecodedFastMsg, FastDecoder, FastError, FastValue,
 };
 pub use sequencer::{FeedSequencer, Offered, Ready, SequencerConfig};
 pub use template::{

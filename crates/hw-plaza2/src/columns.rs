@@ -112,6 +112,16 @@ impl<'a> Binder<'a> {
         self.field(name, "an integer", fits).map(IntColumn)
     }
 
+    /// An integer column that not every version of the scheme has.
+    ///
+    /// # Errors
+    ///
+    /// If there is such a field, but it is not an integer.
+    pub fn int_if_present(&self, name: &'static str) -> Result<Option<IntColumn>, SchemeError> {
+        let is_there = self.table.field(name).is_some();
+        is_there.then(|| self.int(name)).transpose()
+    }
+
     /// # Errors
     ///
     /// If there is no such field, or it is not a decimal.

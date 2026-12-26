@@ -44,7 +44,7 @@ fn serve(mut stream: TcpStream, api: &Api) {
         Ok(request) => (Some(api.handle(&request)), true),
         Err(refusal) => (refusal.response(), false),
     };
-    let sent = response.is_some_and(|r| r.send(&mut stream).is_ok());
+    let sent = response.is_some_and(|r| r.send(&mut stream, api.allow_origin()).is_ok());
     if sent && !complete {
         discard_rest(&mut stream);
     }

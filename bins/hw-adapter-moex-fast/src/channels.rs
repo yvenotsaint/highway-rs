@@ -126,7 +126,7 @@ impl Channels {
                 is_silent |= channel.is_silent(now_ns, limit_ns);
             }
         }
-        mapper.ring_mut().set_stale(is_silent);
+        mapper.ring_mut().set_silent(is_silent);
     }
 
     /// The snapshot channel was left.

@@ -213,3 +213,129 @@ fn unicode_strings_have_a_length_and_no_stop_bit() {
     let broken = decode(fields, &[0xC0, 0x81, 0x81, 0xFF, 0x80, 0x89]);
     assert!(matches!(broken, Err(FastError::InvalidString)));
 }
+
+/// Tail replaces the end of the last value. Without its presence map bit the value is repeated.
+#[test]
+fn a_tail_replaces_the_end_of_the_last_value() {
+    for (kind, wire) in [
+        // "ABCD", then the tail "XY", nothing, a longer value, absent, a tail after that.
+        (
+            r#"<string name="F" presence="optional"><tail value="ABZZ"/></string>"#,
+            [
+                &[0xC0, b'C', b'D' | 0x80][..],
+                &[0xC0, b'X', b'Y' | 0x80],
+                &[0x80],
+                &[0xC0, b'1', b'2', b'3', b'4', b'5' | 0x80],
+                &[0xC0, 0x80],
+                &[0x80],
+                &[0xC0, b'Q' | 0x80],
+            ]
+            .concat(),
+        ),
+        (
+            r#"<byteVector name="F" presence="optional"><tail value="41 42 5A5a"/></byteVector>"#,
+            [
+                &[0xC0, 0x83, b'C', b'D'][..],
+                &[0xC0, 0x83, b'X', b'Y'],
+                &[0x80],
+                &[0xC0, 0x86, b'1', b'2', b'3', b'4', b'5'],
+                &[0xC0, 0x80],
+                &[0x80],
+                &[0xC0, 0x82, b'Q'],
+            ]
+            .concat(),
+        ),
+    ] {
+        let want = [
+            Some("ABCD"),
+            Some("ABXY"),
+            Some("ABXY"),
+            Some("12345"),
+            None,
+            None,
+            Some("ABZQ"),
+        ];
+        assert_eq!(texts(kind, 7, &wire), want, "{kind}");
+    }
+}
+
+#[test]
+fn a_delta_changes_one_end_of_the_last_value() {
+    for (kind, wire) in [
+        (
+            r#"<string name="F" presence="optional"><delta value="SiH7"/></string>"#,
+            [
+                &[0x82, b'8' | 0x80][..],   // one off the end, then "8"
+                &[0xFD, b'M', b'i' | 0x80], // two off the front, then "Mi" before it
+                &[0x80],                    // absent
+                &[0x81, 0x80],              // the same again
+                &[0xFF, b'x' | 0x80],       // nothing off the front
+            ]
+            .concat(),
+        ),
+        (
+            r#"<byteVector name="F" presence="optional"><delta value="53694837"/></byteVector>"#,
+            [
+                &[0x82, 0x81, b'8'][..],
+                &[0xFD, 0x82, b'M', b'i'],
+                &[0x80],
+                &[0x81, 0x80],
+                &[0xFF, 0x81, b'x'],
+            ]
+            .concat(),
+        ),
+    ] {
+        let want = [Some("SiH8"), Some("MiH8"), None, Some("MiH8"), Some("xMiH8")];
+        assert_eq!(texts(kind, 5, &wire), want, "{kind}");
+    }
+    let field = r#"<string name="F"><delta value="AB"/></string>"#;
+    for removed in [0x83, 0xFC] {
+        assert!(decode(field, &[0xC0, 0x81, removed, 0x80]).is_err());
+    }
+}
+
+/// The values of `field` in `count` sequence items.
+fn texts(field: &str, count: u8, items_on_wire: &[u8]) -> Vec<Option<&'static str>> {
+    let fields = format!(r#"<sequence name="Entries"><length name="N"/>{field}</sequence>"#);
+    let msg = decode_all(&fields, 0, &[&[count | 0x80], items_on_wire]);
+    let text = |item: &DecodedFastMsg| match item.fields.get("F")? {
+        FastValue::Str(text) => Some(&*text.clone().leak()),
+        FastValue::Bytes(bytes) => Some(&*String::from_utf8(bytes.clone()).unwrap().leak()),
+        other => panic!("{other:?}"),
+    };
+    items(&msg).iter().map(text).collect()
+}
+
+/// A fault in an earlier version: byte vectors were read as if they had no operator.
+#[test]
+fn byte_vectors_can_have_every_operator() {
+    let fields = r#"
+        <byteVector name="C"><constant value="4d4F"/></byteVector>
+        <byteVector name="D"><default value="01ff"/></byteVector>
+        <sequence name="Entries"><length name="N"/>
+          <byteVector name="F" presence="optional"><copy/></byteVector>
+        </sequence>
+        <uInt32 name="After"/>"#;
+    let copies = [&[0x84][..], &[0xC0, 0x83, 1, 0x80], &[0x80], &[0xC0, 0x80], &[0x80]].concat();
+    let msg = decode_all(fields, 0, &[&copies, &[0x89]]);
+    assert_eq!(msg.fields["C"], FastValue::Bytes(b"MO".into()));
+    assert_eq!(msg.fields["D"], FastValue::Bytes(vec![1, 0xFF]));
+    let sent = Some(&FastValue::Bytes(vec![1, 0x80]));
+    let got: Vec<_> = items(&msg).iter().map(|i| i.fields.get("F")).collect();
+    assert_eq!(got, [sent, sent, None, None]);
+    assert_eq!(msg.get_uint("After"), Some(9));
+}
+
+#[test]
+fn an_operator_that_the_type_cannot_have_is_refused() {
+    for field in [
+        r#"<uInt32 name="F"><tail/></uInt32>"#,
+        r#"<string name="F"><increment/></string>"#,
+        r#"<byteVector name="F"><increment/></byteVector>"#,
+        r#"<decimal name="F"><increment/></decimal>"#,
+        r#"<decimal name="F"><exponent/><mantissa><tail/></mantissa></decimal>"#,
+    ] {
+        let xml = format!(r#"<template name="T" id="1">{field}</template>"#);
+        assert!(parse_templates_xml(&xml).is_err(), "{field}");
+    }
+}

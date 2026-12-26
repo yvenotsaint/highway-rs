@@ -60,6 +60,7 @@ mod published;
 mod recovery;
 mod sockets;
 mod spectra;
+mod stat;
 
 #[cfg(test)]
 mod deploy_tests;
@@ -69,6 +70,8 @@ mod garbage_tests;
 mod recovery_tests;
 #[cfg(test)]
 mod restart_tests;
+#[cfg(test)]
+mod status_tests;
 #[cfg(test)]
 mod template_tests;
 #[cfg(test)]

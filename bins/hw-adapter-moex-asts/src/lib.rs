@@ -53,7 +53,7 @@ mod stop;
 
 pub use config::SessionConfig;
 pub use logger::log_to_stderr;
-pub use publisher::{Absent, Level, Publisher};
+pub use publisher::{Absent, Level, Publisher, Trade};
 pub use record::{Record, Scale};
 pub use session::{Mapper, Request};
 pub use stop::Stop;

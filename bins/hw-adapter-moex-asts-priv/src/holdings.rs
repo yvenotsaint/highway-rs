@@ -2,7 +2,7 @@
 
 //! From rows with cash or positions to values under `PRIV.*`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ahash::RandomState;
 use anyhow::{bail, ensure, Context, Result};
@@ -36,6 +36,9 @@ struct TableConfig {
     /// Column with the currency or the security.
     item: String,
     settle: Settle,
+    /// Add the rows with the same path up. Without it they make the path stale.
+    #[serde(default)]
+    sum: bool,
     /// Opening parameters.
     #[serde(default)]
     params: BTreeMap<String, String>,
@@ -55,6 +58,8 @@ enum Kind {
 #[serde(rename_all = "lowercase")]
 enum Settle {
     Column(String),
+    /// Several columns, joined by `_`.
+    Columns(Vec<String>),
     /// The same for all rows of the table.
     Label(String),
 }
@@ -118,11 +123,18 @@ struct Source {
     columns: Vec<(String, KeyId)>,
 }
 
-/// What a row is about.
+/// What a row says.
 struct Holding {
-    instrument: InstrumentRef,
+    path: String,
+    values: BTreeMap<KeyId, Option<i64>>,
     /// A value could not be read. Only a whole row, or a new load, makes it good again.
     broken: bool,
+}
+
+/// What is published under one path.
+struct Place {
+    instrument: InstrumentRef,
+    rows: BTreeSet<RowId>,
 }
 
 /// What identifies a row: the number of its table and the key fields. A table without key
@@ -134,8 +146,8 @@ pub(crate) struct HoldingsMapper {
     sources: Vec<Source>,
     requests: Vec<Request>,
     holdings: HashMap<RowId, Holding, RandomState>,
-    /// Which row a path belongs to.
-    owners: HashMap<String, RowId, RandomState>,
+    /// The rows of every path.
+    places: HashMap<String, Place, RandomState>,
     reported: HashSet<String, RandomState>,
 }
 
@@ -153,7 +165,7 @@ impl HoldingsMapper {
             requests: sources.iter().map(Source::request).collect(),
             sources,
             holdings: HashMap::with_hasher(RandomState::new()),
-            owners: HashMap::with_hasher(RandomState::new()),
+            places: HashMap::with_hasher(RandomState::new()),
             reported: HashSet::with_hasher(RandomState::new()),
         })
     }
@@ -166,36 +178,33 @@ impl HoldingsMapper {
         }
     }
 
-    /// Returns which row it was, if it is published.
+    /// Remember what a row says. Returns which row it was.
     fn on_row(
         &mut self,
         index: usize,
         row: &dyn Record,
         publisher: &mut Publisher,
-    ) -> Result<Option<RowId>, BadValue> {
-        let Some(id) = self.identify(index, row, publisher)? else {
-            return Ok(None);
-        };
+    ) -> Result<RowId, BadValue> {
+        let id = self.identify(index, row, publisher)?;
         let Some((source, holding)) = self.sources.get(index).zip(self.holdings.get_mut(&id))
         else {
-            return Ok(None);
+            return Ok(id);
         };
         if holding.broken && !row.is_complete() {
-            return Ok(Some(id));
+            return Ok(id);
         }
-        match source.read(row, holding.instrument, publisher) {
-            Ok(pairs) => {
+        match source.read(row) {
+            Ok(values) => {
                 holding.broken = false;
-                publisher.set(holding.instrument, &pairs);
+                holding.values.extend(values);
             }
             Err(problem) => {
                 holding.broken = true;
-                publisher.set_stale(holding.instrument);
                 let table = &source.table.name;
                 self.report(format!("{table}: {problem}; the holding is stale"));
             }
         }
-        Ok(Some(id))
+        Ok(id)
     }
 
     /// Find the holding of a row, or make it. A change may lack the columns of the path, and
@@ -205,49 +214,91 @@ impl HoldingsMapper {
         index: usize,
         row: &dyn Record,
         publisher: &mut Publisher,
-    ) -> Result<Option<RowId>, BadValue> {
-        let Some(source) = self.sources.get(index) else {
-            return Ok(None);
-        };
+    ) -> Result<RowId, BadValue> {
         let key = row.key().map(|key| (index, key));
         if let Some(id) = key.as_ref().filter(|id| self.holdings.contains_key(*id)) {
-            return Ok(Some(id.clone()));
+            return Ok(id.clone());
         }
+        let Some(source) = self.sources.get(index) else {
+            return Err(bad("", "a row of an unknown table"));
+        };
         let path = source.path(&self.entity, row)?;
         let id = key.unwrap_or_else(|| (index, path.clone().into_bytes()));
-        let owner = self
-            .owners
-            .entry(path.clone())
-            .or_insert_with(|| id.clone());
-        if *owner != id {
-            let table = &source.table.name;
-            self.report(format!(
-                "{table}: two rows have the same path; only the first is published"
-            ));
-            return Ok(None);
-        }
-        if !self.holdings.contains_key(&id) {
+        if !self.places.contains_key(&path) {
             let Some(instrument) = publisher.instrument(&path, InstrumentClass::Unknown) else {
                 return Err(bad(&source.table.item, "does not make a valid path"));
             };
-            let broken = false;
-            let holding = Holding { instrument, broken };
-            self.holdings.insert(id.clone(), holding);
+            let rows = BTreeSet::new();
+            self.places.insert(path.clone(), Place { instrument, rows });
         }
-        Ok(Some(id))
+        if let Some(place) = self.places.get_mut(&path) {
+            place.rows.insert(id.clone());
+        }
+        self.holdings.entry(id.clone()).or_insert_with(|| Holding {
+            path,
+            values: BTreeMap::new(),
+            broken: false,
+        });
+        Ok(id)
     }
 
-    /// Delete the holdings of a table that are not among `present`.
-    fn keep_only(&mut self, index: usize, present: &HashSet<RowId>, publisher: &mut Publisher) {
-        self.holdings.retain(|id, holding| {
-            let keep = id.0 != index || present.contains(id);
-            if !keep {
-                publisher.delete(holding.instrument);
+    /// Forget the holdings of a table that are not among `present`. Returns their paths.
+    fn keep_only(&mut self, index: usize, present: &HashSet<RowId>) -> Vec<String> {
+        let gone = self
+            .holdings
+            .extract_if(|id, _| id.0 == index && !present.contains(id));
+        let mut paths = Vec::new();
+        gone.for_each(|(id, holding)| {
+            if let Some(place) = self.places.get_mut(&holding.path) {
+                place.rows.remove(&id);
             }
-            keep
+            paths.push(holding.path);
         });
-        let holdings = &self.holdings;
-        self.owners.retain(|_, id| holdings.contains_key(id));
+        paths
+    }
+
+    /// Publish what the rows of a path say together.
+    fn publish(&mut self, path: &str, publisher: &mut Publisher) {
+        let Some(place) = self.places.get(path) else {
+            return;
+        };
+        let instrument = place.instrument;
+        let Some((index, _)) = place.rows.first() else {
+            publisher.delete(instrument);
+            self.places.remove(path);
+            return;
+        };
+        let sources = || place.rows.iter().filter_map(|id| self.sources.get(id.0));
+        let table = self.sources.get(*index).map(|s| s.table.name.clone());
+        let table = table.unwrap_or_default();
+        if place.rows.len() > 1 && !sources().all(|source| source.table.sum) {
+            publisher.set_stale(instrument);
+            self.report(format!(
+                "{table}: several rows have the same path, which is stale; name more columns \
+                 in settle, or set sum = true"
+            ));
+            return;
+        }
+        let rows = || place.rows.iter().filter_map(|id| self.holdings.get(id));
+        if rows().any(|holding| holding.broken) {
+            publisher.set_stale(instrument);
+            return;
+        }
+        let Some(mut values) = total(rows()) else {
+            publisher.set_stale(instrument);
+            self.report(format!("{table}: a sum does not fit; the holding is stale"));
+            return;
+        };
+        if let Some(source) = sources().next() {
+            source.add_net(&mut values);
+            // A value that came only from a row that is gone must not stay.
+            for (_, key) in source.layout.values {
+                values.entry(*key).or_default();
+            }
+            values.entry(source.layout.net_oblig).or_default();
+        }
+        let pairs: Vec<(KeyId, Option<i64>)> = values.into_iter().collect();
+        publisher.set(instrument, &pairs);
     }
 }
 
@@ -262,7 +313,7 @@ impl Mapper for HoldingsMapper {
 
     fn begin_load(&mut self) {
         self.holdings.clear();
-        self.owners.clear();
+        self.places.clear();
         self.reported.clear();
     }
 
@@ -274,10 +325,14 @@ impl Mapper for HoldingsMapper {
         publisher: &mut Publisher,
     ) {
         let mut present = HashSet::new();
+        let mut changed = BTreeSet::new();
         let mut all_known = true;
         for row in rows.iter().filter(|row| !row.is_empty()) {
             match self.on_row(request, *row, publisher) {
-                Ok(id) => present.extend(id),
+                Ok(id) => {
+                    changed.extend(self.holdings.get(&id).map(|holding| holding.path.clone()));
+                    present.insert(id);
+                }
                 Err(problem) => {
                     all_known = false;
                     let table = self.requests.get(request).map(|r| r.table.clone());
@@ -287,8 +342,29 @@ impl Mapper for HoldingsMapper {
         }
         // With an unknown row in between, a holding that seems to be gone may be that row.
         if replaces && !rows.is_empty() && all_known {
-            self.keep_only(request, &present, publisher);
+            changed.extend(self.keep_only(request, &present));
         }
+        for path in &changed {
+            self.publish(path, publisher);
+        }
+    }
+
+    fn damaged(&self) -> Vec<usize> {
+        let broken = self.holdings.iter().filter(|(_, holding)| holding.broken);
+        let requests: BTreeSet<usize> = broken.map(|((request, _), _)| *request).collect();
+        requests.into_iter().collect()
+    }
+
+    /// What is broken starts again from nothing, as at the first load. It stays stale until
+    /// its row has come.
+    fn begin_reload(&mut self, request: usize, _publisher: &mut Publisher) {
+        let of_table = self.holdings.iter_mut().filter(|(id, _)| id.0 == request);
+        of_table.for_each(|(_, holding)| {
+            if holding.broken {
+                holding.broken = false;
+                holding.values.clear();
+            }
+        });
     }
 }
 
@@ -296,6 +372,9 @@ impl Source {
     fn new(table: &TableConfig) -> Result<Self> {
         let layout = table.kind.layout();
         ensure!(!table.values.is_empty(), "no values");
+        if let Settle::Columns(columns) = &table.settle {
+            ensure!(!columns.is_empty(), "settle: no columns");
+        }
         let mut columns = Vec::new();
         for (name, column) in &table.values {
             let Some((_, key)) = layout.values.iter().find(|(known, _)| known == name) else {
@@ -313,14 +392,17 @@ impl Source {
 
     fn request(&self) -> Request {
         let mut columns = vec![self.table.account.clone(), self.table.item.clone()];
-        if let Settle::Column(column) = &self.table.settle {
-            columns.push(column.clone());
+        match &self.table.settle {
+            Settle::Column(column) => columns.push(column.clone()),
+            Settle::Columns(names) => columns.extend(names.iter().cloned()),
+            Settle::Label(_) => {}
         }
         columns.extend(self.columns.iter().map(|(column, _)| column.clone()));
         Request {
             table: self.table.name.clone(),
             params: self.table.params.clone().into_iter().collect(),
             columns,
+            in_parts: false,
         }
     }
 
@@ -329,6 +411,11 @@ impl Source {
         let item = segment(row, &self.table.item)?;
         let settle = match &self.table.settle {
             Settle::Column(column) => segment(row, column)?,
+            Settle::Columns(columns) => {
+                let parts: Result<Vec<String>, BadValue> =
+                    columns.iter().map(|column| segment(row, column)).collect();
+                parts?.join("_")
+            }
             Settle::Label(label) => label.clone(),
         };
         let prefix = self.layout.prefix;
@@ -339,42 +426,55 @@ impl Source {
         }
     }
 
-    /// The values of a row, and the net obligation if both sides are known.
-    fn read(
-        &self,
-        row: &dyn Record,
-        instrument: InstrumentRef,
-        publisher: &Publisher,
-    ) -> Result<Vec<(KeyId, Option<i64>)>, BadValue> {
+    /// The values that a row has.
+    fn read(&self, row: &dyn Record) -> Result<Vec<(KeyId, Option<i64>)>, BadValue> {
         let mut pairs = Vec::new();
         for (column, key) in &self.columns {
             if let Some(value) = number(row, column, self.layout.scale, None)? {
                 pairs.push((*key, value));
             }
         }
-        let latest = |wanted: KeyId| match pairs.iter().find(|(key, _)| *key == wanted) {
-            Some((_, value)) => *value,
-            None => publisher.value(instrument, wanted),
-        };
+        Ok(pairs)
+    }
+
+    /// Add the net obligation if both sides are known.
+    fn add_net(&self, values: &mut BTreeMap<KeyId, Option<i64>>) {
         let layout = self.layout;
-        if let Some((buy, sell)) = latest(layout.oblig_buy).zip(latest(layout.oblig_sell)) {
+        let side = |key| values.get(&key).copied().flatten();
+        if let Some((buy, sell)) = side(layout.oblig_buy).zip(side(layout.oblig_sell)) {
             // A purchase brings securities and costs cash.
             let net = match self.table.kind {
                 Kind::Cash => sell.checked_sub(buy),
                 Kind::Position => buy.checked_sub(sell),
             };
-            pairs.push((layout.net_oblig, net));
+            values.insert(layout.net_oblig, net);
         }
-        Ok(pairs)
     }
 }
 
-/// A column as a part of a path. Characters that a path cannot have become `_`.
+/// The values of all rows together. `None` if a sum does not fit.
+fn total<'a>(rows: impl Iterator<Item = &'a Holding>) -> Option<BTreeMap<KeyId, Option<i64>>> {
+    let mut total: BTreeMap<KeyId, Option<i64>> = BTreeMap::new();
+    for (key, value) in rows.flat_map(|row| &row.values) {
+        let sum = total.entry(*key).or_default();
+        *sum = match (*sum, *value) {
+            (Some(sum), Some(value)) => Some(sum.checked_add(value)?),
+            (sum, value) => sum.or(value),
+        };
+    }
+    Some(total)
+}
+
+/// A column as a part of a path. Characters that a path cannot have become `_`. A plus becomes
+/// `__`, because accounts can differ in nothing but a plus and a minus.
 fn segment(row: &dyn Record, column: &str) -> Result<String, BadValue> {
     let clean = |text: &str| {
-        text.chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect()
+        let letters = text.chars().map(|c| match c {
+            '+' => "__".to_string(),
+            c if c.is_ascii_alphanumeric() => c.to_string(),
+            _ => "_".to_string(),
+        });
+        letters.collect()
     };
     match row.value(column)? {
         Some(Value::Number(number)) if number.scale == 0 => Ok(number.mantissa.to_string()),

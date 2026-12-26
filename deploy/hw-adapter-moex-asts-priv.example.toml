@@ -12,7 +12,9 @@ password_file = "/etc/example/asts-password"
 [session.params]
 HOST = "192.0.2.10:12345"
 SERVER = "EXAMPLE_SERVER"
-INTERFACE = "EXAMPLE_INTERFACE"
+# The tables below belong to the interfaces for risk management. The trading interfaces, which
+# hw-adapter-moex-asts uses, do not have them.
+INTERFACE = "EXAMPLE_RISK_INTERFACE"
 
 [private]
 # The second part of every path: PRIV.<entity>.<account>...
@@ -20,13 +22,26 @@ entity = "DESK1"
 
 # Tables and columns differ between the markets. If a name is wrong, the log lists the
 # columns that the server has.
+#
+# DEBIT and CREDIT of this table are the turnover of the day, not obligations.
 [[private.tables]]
 name = "POSITIONS"
 kind = "cash"
 account = "BANKACCID"
 item = "CURRCODE"
 settle = { column = "TAG" }
-values = { open = "OPENBAL", current = "CURRENTPOS", oblig_buy = "DEBIT", oblig_sell = "CREDIT" }
+values = { open = "OPENBAL", current = "CURRENTPOS" }
+
+# What has to be paid and what will come in, for every settlement date. All columns that tell
+# two rows apart must be in the path: rows with the same path make it stale. To add them up
+# instead, for example over all dates, leave those columns out and set sum = true.
+[[private.tables]]
+name = "RM_POSN"
+kind = "cash"
+account = "BANKACCID"
+item = "ASSET"
+settle = { columns = ["DATE", "RMPOSTYPE"] }
+values = { oblig_buy = "VALUEDEBIT", oblig_sell = "VALUECREDIT" }
 
 [[private.tables]]
 name = "ACCOUNT_BALANCE"

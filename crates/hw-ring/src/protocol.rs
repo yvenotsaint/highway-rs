@@ -34,9 +34,9 @@ pub(crate) fn slot_index(sequence: u64, mask: u64) -> Result<usize, TryFromIntEr
 /// Must precede the payload write. Only the single writer may call this.
 #[inline]
 pub(crate) fn stamp_begin_write(stamp: &AtomicU64, writing: u64) {
-    // ORDERING: the Release fence below orders this store before the payload write. A
-    // reader that copies any new byte and then runs the Acquire fence in
-    // `stamp_unchanged` therefore also sees this stamp, or a later one.
+    // A reader that copies any new byte and then runs the Acquire fence in
+    // `stamp_unchanged` also sees this stamp, or a later one.
+    // ORDERING: the Release fence below orders this store before the payload write.
     stamp.store(writing, Ordering::Relaxed);
     fence(Ordering::Release);
 }
@@ -55,8 +55,8 @@ pub(crate) fn stamp_end_write(stamp: &AtomicU64, ready: u64) {
 #[inline]
 pub(crate) fn stamp_unchanged(stamp: &AtomicU64, seen: u64) -> bool {
     fence(Ordering::Acquire);
-    // ORDERING: the Acquire fence above orders the payload copy before this load, and
-    // pairs with the Release fence in `stamp_begin_write`.
+    // The fence above pairs with the Release fence in `stamp_begin_write`.
+    // ORDERING: that Acquire fence orders the payload copy before this load.
     stamp.load(Ordering::Relaxed) == seen
 }
 

@@ -85,6 +85,8 @@ pub struct RecoveryStateMachine<T> {
     phase: RecoveryPhase,
     buffer: VecDeque<(u32, T)>,
     max_buffer: usize,
+    /// The newest packet that did not fit into the buffer.
+    newest_lost: Option<u32>,
 }
 
 impl<T> RecoveryStateMachine<T> {
@@ -93,6 +95,7 @@ impl<T> RecoveryStateMachine<T> {
             phase: RecoveryPhase::WaitIdf,
             buffer: VecDeque::with_capacity(max_buffer.min(4096)),
             max_buffer,
+            newest_lost: None,
         }
     }
 
@@ -110,6 +113,7 @@ impl<T> RecoveryStateMachine<T> {
     pub fn on_gap(&mut self) {
         self.phase = RecoveryPhase::WaitSnapshot;
         self.buffer.clear();
+        self.newest_lost = None;
     }
 
     /// Push a live incremental packet. Returns `Some(item)` immediately when `Online`,
@@ -118,15 +122,26 @@ impl<T> RecoveryStateMachine<T> {
         if self.phase == RecoveryPhase::Online {
             return Some(item);
         }
-        if self.buffer.len() < self.max_buffer {
-            self.buffer.push_back((seq, item));
+        self.buffer.push_back((seq, item));
+        if self.buffer.len() > self.max_buffer {
+            // The oldest is the one the snapshot most likely has.
+            let oldest = self.buffer.pop_front().map(|(lost, _)| lost);
+            self.newest_lost = self.newest_lost.max(oldest);
         }
         None
     }
 
     /// Complete snapshot at `last_seq_processed`, returning all buffered incrementals
     /// strictly newer than `last_seq_processed` and transitioning to `Online`.
+    ///
+    /// If the buffer was too small for all of those, the phase stays `WaitSnapshot` and
+    /// nothing is returned: only a newer snapshot closes the gap.
     pub fn on_snapshot_complete(&mut self, last_seq_processed: u32) -> Vec<T> {
+        if self.newest_lost.is_some_and(|lost| lost > last_seq_processed) {
+            self.phase = RecoveryPhase::WaitSnapshot;
+            return Vec::new();
+        }
+        self.newest_lost = None;
         self.phase = RecoveryPhase::Online;
         let mut replay = Vec::new();
         while let Some((seq, item)) = self.buffer.pop_front() {
@@ -167,5 +182,23 @@ mod tests {
         assert_eq!(rec.phase(), RecoveryPhase::Online);
         assert_eq!(drained, vec!["new1", "new2"]);
         assert_eq!(rec.on_incremental(104, "live"), Some("live"));
+    }
+    #[test]
+    fn a_buffer_that_was_too_small_does_not_pass_for_a_recovery() {
+        let mut rec = RecoveryStateMachine::new(2);
+        rec.on_idf_complete();
+        for seq in 10..14 {
+            assert!(rec.on_incremental(seq, seq).is_none());
+        }
+        // 10 and 11 are lost, and this snapshot ends before 11.
+        assert!(rec.on_snapshot_complete(10).is_empty());
+        assert_eq!(rec.phase(), RecoveryPhase::WaitSnapshot);
+        assert_eq!(rec.on_snapshot_complete(11), [12, 13]);
+        assert_eq!(rec.phase(), RecoveryPhase::Online);
+
+        // A new gap starts with an empty buffer.
+        rec.on_gap();
+        assert!(rec.on_incremental(20, 20).is_none());
+        assert_eq!(rec.on_snapshot_complete(5), [20]);
     }
 }

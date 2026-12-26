@@ -7,7 +7,7 @@ mod support;
 
 use hw_types::keys::{
     KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_COLLATERAL, KEY_CASH_CURRENT, KEY_CASH_OPEN,
-    KEY_DECIMALS, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN,
+    KEY_DECIMALS, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN, KEY_POS_VM,
 };
 use hw_types::SourceStatus::Online;
 use hw_types::{is_private_path, KeyId};
@@ -50,6 +50,11 @@ struct Setup {
 impl Setup {
     /// The program, online with one future, one account and one position.
     fn online(name: &str) -> Self {
+        Self::with(name, "", |_| {})
+    }
+
+    /// The same with more in the config, and streams that `load` opens.
+    fn with(name: &str, more: &str, load: impl FnOnce(&mut Exchange)) -> Self {
         let mut exchange = Exchange::new(name);
         exchange.define(CONTRACTS, &CONTRACT_TABLES);
         exchange.define(MONEY, &[MONEY_TABLE]);
@@ -60,7 +65,7 @@ impl Setup {
             format!("[streams.{key}]\nname = \"{name}\"\nscheme_file = \"none.ini\"\n")
         };
         let config = format!(
-            "ring = \"{}\"\nsource_id = {SOURCE_ID}\nentity = \"demo\"\n{}{}{}",
+            "ring = \"{}\"\nsource_id = {SOURCE_ID}\nentity = \"demo\"\n{}{}{}{more}",
             ring.display(),
             stream("contracts", CONTRACTS),
             stream("money", MONEY),
@@ -74,6 +79,7 @@ impl Setup {
             hub,
         };
         setup.load(1);
+        load(&mut setup.exchange);
         setup.settle();
         assert_eq!(setup.hub.source_states.last(), Some(&Online));
         setup
@@ -131,7 +137,7 @@ fn money_and_positions_are_published_under_private_paths() {
         ),
         [
             Some(90_000),
-            Some(-100_025),
+            Some(-101_025),
             Some(25_050),
             Some(74_975),
             Some(1000)
@@ -273,7 +279,7 @@ fn a_restarted_hub_gets_everything_from_memory() {
     setup.hub.restart();
     let state = |hub: &Hub| hub.source_states.last() == Some(&Online);
     setup.hub.wait("everything", state);
-    assert_eq!(setup.hub.value(CASH, KEY_CASH_CURRENT), Some(-100_025));
+    assert_eq!(setup.hub.value(CASH, KEY_CASH_CURRENT), Some(-101_025));
     assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(-3));
     assert_eq!(setup.exchange.script.count("conn_new"), 1);
     setup.end();
@@ -303,5 +309,50 @@ fn a_missing_field_stops_the_stream_and_leaves_the_mark() {
     // The old position is still there to see, but marked, and so is the money.
     assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(-3));
     assert!(setup.hub.is_stale(POSITION) && setup.hub.is_stale(CASH));
+    setup.end();
+}
+
+#[test]
+fn positions_have_the_variation_margin_of_a_clearing_now() {
+    const MARGIN: &str = "FORTS_VM_REPL";
+    let common = "isin_id i4, sess_id i4, client_code c7, vm d16.5, vm_at_settl d16.5";
+    let of_future = format!("{common}, swap_rate d16.5, index_div d18.4");
+    let of_option = format!("{common}, premium d26.2");
+    let row = |session: i64, amount: &str| {
+        json!({"isin_id": 10, "sess_id": session, "client_code": "TEST001", "vm": amount,
+               "vm_at_settl": "7.00000", "swap_rate": "2.50400", "index_div": "0.2500"})
+    };
+    let config = format!("[streams.margin]\nname = \"{MARGIN}\"\nscheme_file = \"none.ini\"\n");
+    let mut setup = Setup::with("margin", &config, |exchange| {
+        exchange.define(MARGIN, &[("fut_vm", &of_future), ("opt_vm", &of_option)]);
+        exchange.open(MARGIN, 1);
+        // The row of the older day comes last and must not win.
+        let rows = [((1, 1), row(7, "-100.12300")), ((2, 2), row(6, "5.00000"))];
+        exchange.rows(MARGIN, "fut_vm", &rows);
+        let mut option = row(7, "12.34000");
+        option["isin_id"] = 20.into();
+        for field in ["swap_rate", "index_div"] {
+            option.as_object_mut().unwrap().remove(field);
+        }
+        exchange.rows(MARGIN, "opt_vm", &[((1, 3), option)]);
+        exchange.online(MARGIN);
+    });
+    // -100.123 less a funding of 2.504, with a dividend of 0.25.
+    assert_eq!(setup.hub.value(POSITION, KEY_POS_VM), Some(-10_238));
+
+    let option = json!({"sess_id": 7, "isin_id": 20, "short_isin": "AA100BC1", "put": 1,
+                        "option_series_id": 3, "strike": "100.00000", "roundto": 2});
+    let rows = [((1, 9), option)];
+    setup.exchange.rows(CONTRACTS, "opt_sess_contents", &rows);
+    let rows = [((2, 9), position(20, 5))];
+    setup.exchange.rows(POSITIONS, "position", &rows);
+    let rows = [((1, 10), row(7, "1.00000"))];
+    setup.exchange.rows(MARGIN, "fut_vm", &rows);
+    setup.settle();
+    let of_option = setup
+        .hub
+        .value("PRIV.DEMO.TEST001.POS_AA100BC1", KEY_POS_VM);
+    assert_eq!(of_option, Some(1234));
+    assert_eq!(setup.hub.value(POSITION, KEY_POS_VM), Some(-125));
     setup.end();
 }

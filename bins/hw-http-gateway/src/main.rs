@@ -71,7 +71,7 @@ struct Cli {
     hw_addr: String,
     #[arg(long, default_value = "dev")]
     hw_token: String,
-    #[arg(long, default_value = "0.0.0.0:7490")]
+    #[arg(long, default_value = "127.0.0.1:7490")]
     http_bind: String,
     /// Optional contrib adapter TCP address for POST /v1/contrib proxy.
     #[arg(long, default_value = "127.0.0.1:7480")]
@@ -79,17 +79,25 @@ struct Cli {
     /// Optional bearer token required on HTTP requests (empty = open).
     #[arg(long, default_value = "")]
     api_token: String,
+    /// Web page that may use the gateway from another address, such as
+    /// `https://example.org`, or `*` for all. Without it only the built-in page may.
+    #[arg(long)]
+    allow_origin: Option<String>,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let api = Arc::new(Api::new(cli.contrib_addr, cli.api_token));
+    let is_protected = !cli.api_token.is_empty();
+    let api = Arc::new(Api::new(cli.contrib_addr, cli.api_token, cli.allow_origin));
     let subscriber = Arc::clone(&api);
     let (hw_addr, hw_token) = (cli.hw_addr.clone(), cli.hw_token);
     thread::spawn(move || subscriber::run(&hw_addr, &hw_token, subscriber.cache()));
 
     let listener = TcpListener::bind(&cli.http_bind)
         .with_context(|| format!("bind HTTP {}", cli.http_bind))?;
+    if !is_protected && !listener.local_addr()?.ip().is_loopback() {
+        eprintln!("[hw-http-gateway] WARNING: open to the network without --api-token");
+    }
     eprintln!(
         "[hw-http-gateway] listening on http://{} (hw-core={})",
         listener.local_addr().context("HTTP address")?,

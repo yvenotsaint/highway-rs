@@ -29,8 +29,13 @@ pub trait Model {
     /// Returns whether the model would take a row that is still to come for one that is gone.
     /// Then the stream is loaded again, because the end of loading is announced.
     fn clear(&mut self, stream: usize, table: usize, revision: i64) -> bool;
-    /// Remove all rows of a stream.
+    /// Remove all rows of a stream, because it is loaded from the start.
     fn reset(&mut self, stream: usize);
+    /// Whether a stream carries events, of which only those from now on are wanted. Such a
+    /// stream is never loaded or resumed: what happens while it is closed is not seen.
+    fn is_events(&self, _stream: usize) -> bool {
+        false
+    }
     /// Publish what has changed since the last call, or everything.
     fn publish(&mut self, out: &mut Publisher, everything: bool);
 }
@@ -54,6 +59,8 @@ enum Pending<C> {
 struct Stream<C> {
     name: String,
     phase: Phase,
+    /// See [`Model::is_events`].
+    is_events: bool,
     transaction: Option<Vec<Pending<C>>>,
     life_number: Option<u32>,
     /// Where to go on. Set only while the rows held are exactly the rows of that state.
@@ -72,17 +79,19 @@ pub struct Engine<M: Model> {
 
 impl<M: Model> Engine<M> {
     pub fn new(model: M, out: Publisher, streams: impl IntoIterator<Item = String>) -> Self {
-        let stream = |name| Stream {
+        let stream = |(index, name)| Stream {
             name,
             phase: Phase::Closed,
+            is_events: model.is_events(index),
             transaction: None,
             life_number: None,
             resume_from: None,
         };
+        let streams = streams.into_iter().enumerate().map(stream).collect();
         Self {
             model,
             out,
-            streams: streams.into_iter().map(stream).collect(),
+            streams,
             live: false,
             announced_resync: false,
         }
@@ -120,7 +129,14 @@ impl<M: Model> Engine<M> {
         };
         stream.phase = Phase::Loading;
         stream.transaction = None;
-        if let Some(state) = stream.resume_from.take() {
+        let state = stream.resume_from.take();
+        if stream.is_events {
+            info!("{}: opening for new rows only", stream.name);
+            stream.life_number = None;
+            self.model.reset(index);
+            return "mode=online".into();
+        }
+        if let Some(state) = state {
             info!("{}: resuming", stream.name);
             return format!("mode=snapshot+online;replstate={state}");
         }
@@ -204,7 +220,11 @@ impl<M: Model> Engine<M> {
     }
 
     fn opened(&mut self, index: usize, scheme: &Scheme) {
-        let Err(error) = self.model.bind(index, scheme) else {
+        let bound = self.model.bind(index, scheme);
+        let Err(error) = bound else {
+            if let Some(stream) = self.streams.get_mut(index).filter(|s| s.is_events) {
+                stream.phase = Phase::Online;
+            }
             return;
         };
         if let Some(stream) = self.streams.get_mut(index) {
@@ -327,7 +347,7 @@ impl<C> Stream<C> {
                     return Err("online within a transaction");
                 }
                 // A second time without a new start means that rows may be missing in between.
-                if self.phase == Phase::Online {
+                if self.phase == Phase::Online && !self.is_events {
                     return Err("online for a second time");
                 }
                 self.phase = Phase::Online;

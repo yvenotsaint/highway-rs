@@ -102,8 +102,8 @@ struct Cli {
 async fn main() -> Result<()> {
     init_stderr_logger();
     let cli = Cli::parse();
-    while run(&cli).await? == Ended::HubRestarted {
-        info!("[bitget] hw-core restarted; starting over");
+    while run(&cli).await? == Ended::StartOver {
+        info!("[bitget] starting over with hw-core");
     }
     Ok(())
 }

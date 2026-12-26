@@ -18,12 +18,15 @@ use crate::{run_managed_ws, CryptoShmPublisher, ManagedWsConfig, WsEvent};
 
 const HEARTBEAT: Duration = Duration::from_millis(500);
 
+/// How long a replay waits for `hw-core` to make room in the ring.
+pub const REPLAY_PATIENCE: Duration = Duration::from_secs(5);
+
 /// Why a session with `hw-core` ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
     Finished,
     /// Start over with a new ring.
-    HubRestarted,
+    StartOver,
 }
 
 /// The messages of one exchange.
@@ -78,8 +81,8 @@ async fn publish(
             _ = tokio::signal::ctrl_c() => return Ended::Finished,
             _ = heartbeat.tick() => {
                 feed.publisher().heartbeat();
-                if feed.publisher().hub_restarted() {
-                    return Ended::HubRestarted;
+                if feed.publisher().must_start_over() {
+                    return Ended::StartOver;
                 }
             }
             event = events.recv() => match event {
@@ -133,6 +136,7 @@ pub fn replay(feed: &mut impl Feed, path: &Path) -> io::Result<()> {
         if !line.trim().is_empty() {
             // Nobody is there to answer.
             drop(feed.on_text(&line));
+            feed.publisher().flush(REPLAY_PATIENCE);
         }
     }
     feed.publisher().heartbeat();

@@ -3,11 +3,14 @@
 use hw_fast::DecodedFastMsg;
 use hw_types::keys::{
     KEY_DECIMALS, KEY_HIGHLIMIT, KEY_INITIALMARGIN, KEY_LASTTRADEDATE, KEY_LOWLIMIT, KEY_MINSTEP,
-    KEY_OPTIONTYPE, KEY_PREVSETTLEPRICE, KEY_STEPPRICE, KEY_STRIKE, KEY_THEORPRICE, KEY_VOLAT,
+    KEY_OPTIONTYPE, KEY_PREVSETTLEPRICE, KEY_STEPPRICE, KEY_STRIKE, KEY_THEORPRICE,
+    KEY_TRADINGSTATUS, KEY_VOLAT,
 };
 use hw_types::{InstrumentClass, KeyId};
 
 use crate::fields::{decimal_places, text};
+use crate::hub::Decimals;
+use crate::stat::{Scale, Stat};
 
 /// `EventType` of the last trading day in `EvntGrp`.
 const EVENT_LAST_TRADE_DATE: i64 = 7;
@@ -47,24 +50,40 @@ fn is_option(msg: &DecodedFastMsg) -> bool {
         || msg.get_str("SecurityType").is_some_and(is_option_type)
 }
 
-/// The values of a definition, with prices in the decimals of the instrument.
-pub(super) fn values(msg: &DecodedFastMsg, decimals: u8) -> Vec<(KeyId, i64)> {
+/// Values of a definition that can change during the day. `SecurityStatus`, `SecurityMassStatus`
+/// and `SecurityDefinitionUpdateReport` then have the same fields.
+const CHANGING: [(KeyId, &str, Scale); 6] = [
+    (KEY_TRADINGSTATUS, "SecurityTradingStatus", Scale::Fixed(0)),
+    (KEY_HIGHLIMIT, "HighLimitPx", Scale::Price),
+    (KEY_LOWLIMIT, "LowLimitPx", Scale::Price),
+    (KEY_INITIALMARGIN, "InitialMarginOnBuy", Scale::Fixed(2)),
+    (KEY_VOLAT, "Volatility", Scale::Fixed(4)),
+    (KEY_THEORPRICE, "TheorPrice", Scale::Price),
+];
+
+/// Those of the [`CHANGING`] values that the message has.
+pub(super) fn changing_values(msg: &DecodedFastMsg) -> impl Iterator<Item = Stat> + '_ {
+    CHANGING.into_iter().filter_map(|(key, name, scale)| {
+        let value = msg.get_decimal(name)?;
+        Some(Stat { key, value, scale })
+    })
+}
+
+/// The values of a definition.
+pub(super) fn values(msg: &DecodedFastMsg, decimals: Decimals) -> Vec<(KeyId, i64)> {
     let value = |key, name, scale| Some((key, msg.get_scaled_px(name, scale)?));
+    let price = |key, name| value(key, name, decimals.price);
     let values = [
-        Some((KEY_DECIMALS, i64::from(decimals))),
-        value(KEY_MINSTEP, "MinPriceIncrement", decimals),
+        Some((KEY_DECIMALS, i64::from(decimals.price))),
+        price(KEY_MINSTEP, "MinPriceIncrement"),
         value(KEY_STEPPRICE, "MinPriceIncrementAmount", 2),
-        value(KEY_HIGHLIMIT, "HighLimitPx", decimals),
-        value(KEY_LOWLIMIT, "LowLimitPx", decimals),
-        value(KEY_PREVSETTLEPRICE, "SettlPrice", decimals),
-        value(KEY_INITIALMARGIN, "InitialMarginOnBuy", 2),
+        price(KEY_PREVSETTLEPRICE, "SettlPrice"),
         last_trade_date(msg).map(|date| (KEY_LASTTRADEDATE, date)),
-        value(KEY_STRIKE, "StrikePrice", decimals),
+        price(KEY_STRIKE, "StrikePrice"),
         option_type(msg).map(|kind| (KEY_OPTIONTYPE, i64::from(kind))),
-        value(KEY_VOLAT, "Volatility", 4),
-        value(KEY_THEORPRICE, "TheorPrice", decimals),
     ];
-    values.into_iter().flatten().collect()
+    let changing = changing_values(msg).filter_map(|stat| stat.scaled(decimals));
+    values.into_iter().flatten().chain(changing).collect()
 }
 
 /// The last trading day as `YYYYMMDD`. MOEX replaced `MaturityDate` by `EvntGrp`.

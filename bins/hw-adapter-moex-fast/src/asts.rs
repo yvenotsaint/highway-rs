@@ -11,6 +11,7 @@
 //! because prices with a guessed precision would be cut off or change their scale later. An
 //! instrument whose definition has no precision is not published until one with it arrives.
 
+mod connection;
 mod definition;
 mod event;
 mod held;
@@ -22,18 +23,22 @@ use ahash::RandomState;
 use hashbrown::{HashMap, HashSet};
 use hw_fast::DecodedFastMsg;
 use hw_ring::ShmSpscProducer;
-use hw_types::keys::{KEY_DECIMALS, KEY_LOTSIZE, KEY_MINSTEP, KEY_TRADINGSTATUS};
+use hw_types::keys::{
+    KEY_DECIMALS, KEY_LOTDIVIDER, KEY_LOTSIZE, KEY_MINSTEP, KEY_QTY_DECIMALS, KEY_TRADINGSTATUS,
+};
 use hw_types::{book_action, BookLevelOp, InstrumentClass, KeyId, SourceId, SourceStatus};
 
+use self::connection::Connection;
 use self::definition::{Definition, Listing};
-use self::event::{Context, Event, Feed, OrderEvent, Stat, Trade};
+use self::event::{Context, Event, Feed, OrderEvent, Trade, SESSION_STATISTICS};
 use self::held::{Held, ImageOrder};
 use self::order_log::{Incomplete, OrderLog};
 use crate::book::{BookUpdate, Side, CLEAR};
 use crate::clock::now_ns;
 use crate::fields::{number, scaled, text, venue_time, whole};
-use crate::hub::{HubRing, RingFull};
-use crate::published::{Published, UpdateKind};
+use crate::hub::{Decimals, HubRing, RingFull};
+use crate::mapper::Content;
+use crate::published::{is_outdated, Published, UpdateKind};
 use crate::recovery::{EmptyBook, Image, ImageHead, Origin, Queued, Recovery, Signal, Step};
 
 /// What the entries of a book message are.
@@ -61,7 +66,7 @@ impl AstsBookMode {
 struct Instrument {
     published: Published,
     /// The scale that the latest definition asks for.
-    defined_decimals: u8,
+    defined_decimals: Decimals,
     orders: OrderLog,
 }
 
@@ -101,6 +106,7 @@ pub(crate) struct AstsFastMapper {
     book_depth: usize,
     /// If the order log has a snapshot channel. By path.
     recovery: Option<Recovery<String, OrderEvent, ImageOrder>>,
+    connection: Connection,
 }
 
 impl AstsFastMapper {
@@ -112,6 +118,7 @@ impl AstsFastMapper {
             undefined: HashMap::default(),
             book_depth: hw_lvc::DEFAULT_BOOK_DEPTH,
             recovery: None,
+            connection: Connection::default(),
         }
     }
 
@@ -201,6 +208,17 @@ impl AstsFastMapper {
         }
     }
 
+    /// Set the statistics of the last trading day to 0, because a new one starts.
+    pub(crate) fn clear_statistics(&mut self) {
+        for held in self.undefined.values_mut() {
+            held.stats.clear();
+        }
+        for inst in self.defined.values_mut() {
+            let published = &mut inst.published;
+            published.clear_values(&mut self.ring, now_ns(), &SESSION_STATISTICS);
+        }
+    }
+
     /// Replace a book by an image and the increments after it.
     fn install(&mut self, image: Image<String, ImageOrder, OrderEvent>, ts_venue: u64) {
         let Image { head, items, queue } = image;
@@ -239,24 +257,54 @@ impl AstsFastMapper {
         }
     }
 
-    /// Handle a decoded message. Returns whether it was one about books.
-    pub(crate) fn on_message(&mut self, msg: &DecodedFastMsg, origin: Origin) -> bool {
+    /// Handle a decoded message.
+    pub(crate) fn on_message(&mut self, msg: &DecodedFastMsg, origin: Origin) -> Content {
         let msg_type = msg.get_str("MessageType").unwrap_or_default();
         let ts_venue = venue_time(msg);
+        if msg_type == "h" {
+            return self.on_connection_status(msg, ts_venue);
+        }
         if origin == Origin::Snapshot {
             if msg_type == "W" {
                 self.on_image(msg, ts_venue);
             }
-            return true;
+            return Content {
+                books: true,
+                ..Content::default()
+            };
+        }
+        if matches!(msg_type, "f" | "X") {
+            self.connection.on_data(ts_venue);
+            self.ring.set_disconnected(self.connection.is_lost());
         }
         match msg_type {
-            "d" => self.on_definition(msg, ts_venue),
+            "d" => {
+                let cycle_ns = match origin {
+                    Origin::Replay(cycle_ns) => cycle_ns,
+                    Origin::Direct | Origin::Increments(_) | Origin::Snapshot => None,
+                };
+                self.on_definition(msg, ts_venue, cycle_ns);
+            }
             "f" => self.on_status(msg, ts_venue),
             "W" => return self.on_market_data(msg, ts_venue, UpdateKind::Snapshot, origin),
             "X" => return self.on_market_data(msg, ts_venue, UpdateKind::Change, origin),
             _ => {}
         }
-        false
+        Content::default()
+    }
+
+    /// `TradingSessionStatus`, which every channel sends when the connection of the feed to the
+    /// trading system changes.
+    fn on_connection_status(&mut self, msg: &DecodedFastMsg, ts_venue: u64) -> Content {
+        let Some(status) = msg.get_int("TradSesStatus") else {
+            return Content::default();
+        };
+        let restart = self.connection.on_status(status, ts_venue);
+        self.ring.set_disconnected(self.connection.is_lost());
+        Content {
+            restart,
+            ..Content::default()
+        }
     }
 
     /// `ISF`: the trading status of an instrument.
@@ -271,28 +319,28 @@ impl AstsFastMapper {
         let path = canonical_path(board, symbol);
         if let Some(inst) = self.defined.get_mut(&path) {
             let pairs = [(KEY_TRADINGSTATUS, status)];
-            inst.published.send_changed_values(
-                &mut self.ring,
-                ts_venue,
-                UpdateKind::Change,
-                &pairs,
-            );
+            inst.published.send_status(&mut self.ring, ts_venue, &pairs);
         } else if !self.ring.refused(&path) {
-            self.undefined.entry(path).or_default().hold_status(status);
+            self.undefined.entry(path).or_default().status = Some((status, ts_venue));
         } else {
             // The instrument is not published at all.
         }
     }
 
     /// `IDF`: a definition, which covers every board that the instrument is listed on.
-    fn on_definition(&mut self, msg: &DecodedFastMsg, ts_venue: u64) {
+    fn on_definition(&mut self, msg: &DecodedFastMsg, ts_venue: u64, cycle_ns: Option<u64>) {
         let Some(definition) = Definition::parse(msg, self.ring.source()) else {
             return;
         };
         for listing in &definition.listings {
             let path = canonical_path(listing.board, definition.symbol);
-            if self.define(&path, definition.decimals, definition.class) {
-                self.send_definition(&path, &definition, listing, ts_venue);
+            let decimals = definition.decimals.map(|price| Decimals {
+                price,
+                qty: listing.size_decimals(),
+            });
+            if self.define(&path, decimals, definition.class) {
+                self.release_status(&path, cycle_ns);
+                self.send_definition(&path, &definition, listing, ts_venue, cycle_ns);
                 self.release_held(&path, ts_venue);
             }
         }
@@ -303,15 +351,16 @@ impl AstsFastMapper {
     /// cannot be registered. Its data must then be ignored.
     ///
     /// Without `decimals`, a new instrument stays undefined and its data is held on.
-    fn define(&mut self, path: &str, decimals: Option<u8>, class: InstrumentClass) -> bool {
+    fn define(&mut self, path: &str, decimals: Option<Decimals>, class: InstrumentClass) -> bool {
         if let Some(inst) = self.defined.get_mut(path) {
             let decimals = decimals.unwrap_or(inst.defined_decimals);
             if inst.defined_decimals != decimals {
                 inst.defined_decimals = decimals;
                 let published = inst.published.decimals();
                 eprintln!(
-                    "[hw-adapter-moex-fast] {path} now has {decimals} decimals; its prices keep \
-                     {published} until the adapter restarts"
+                    "[hw-adapter-moex-fast] {path} now has {} decimals in prices and {} in sizes; \
+                     it keeps {} and {} until the adapter restarts",
+                    decimals.price, decimals.qty, published.price, published.qty
                 );
             }
             return true;
@@ -347,28 +396,42 @@ impl AstsFastMapper {
         }
     }
 
+    /// Publish a trading status that arrived before the definition, unless the definition is newer.
+    fn release_status(&mut self, path: &str, cycle_ns: Option<u64>) {
+        let (Some(inst), Some(held)) = (self.defined.get_mut(path), self.undefined.get_mut(path))
+        else {
+            return;
+        };
+        let held_status = held.status.take();
+        if let Some((status, ts)) = held_status.filter(|&(_, ts)| !is_outdated(ts, cycle_ns)) {
+            let pairs = [(KEY_TRADINGSTATUS, status)];
+            inst.published.send_status(&mut self.ring, ts, &pairs);
+        }
+    }
+
     fn send_definition(
         &mut self,
         path: &str,
         definition: &Definition<'_>,
         listing: &Listing<'_>,
         ts_venue: u64,
+        cycle_ns: Option<u64>,
     ) {
         let Some(inst) = self.defined.get_mut(path) else {
             return;
         };
         let decimals = inst.published.decimals();
-        // The status in a definition can be older than the last one from the status feed.
-        let has_status = inst.published.has_value(KEY_TRADINGSTATUS)
-            || self.undefined.get(path).is_some_and(Held::has_status);
-        let step = definition.price_step.and_then(|v| scaled(v, decimals));
-        let status = listing.status.filter(|_| !has_status);
-        let mut pairs = vec![(KEY_DECIMALS, i64::from(decimals))];
+        let step = definition.price_step;
+        let step = step.and_then(|v| scaled(v, decimals.price));
+        let has_fractions = decimals.qty > 0;
+        let mut pairs = vec![(KEY_DECIMALS, i64::from(decimals.price))];
+        pairs.extend(has_fractions.then_some((KEY_QTY_DECIMALS, i64::from(decimals.qty))));
         pairs.extend(step.map(|v| (KEY_MINSTEP, v)));
         pairs.extend(listing.lot_size.map(|v| (KEY_LOTSIZE, v)));
-        pairs.extend(status.map(|v| (KEY_TRADINGSTATUS, v)));
+        pairs.extend(listing.lot_divider.map(|v| (KEY_LOTDIVIDER, v)));
+        pairs.extend(listing.status.map(|v| (KEY_TRADINGSTATUS, v)));
         inst.published
-            .send_changed_values(&mut self.ring, ts_venue, UpdateKind::Snapshot, &pairs);
+            .send_definition(&mut self.ring, ts_venue, cycle_ns, pairs);
     }
 
     /// Publish what had arrived before the definition.
@@ -424,20 +487,20 @@ impl AstsFastMapper {
         }
     }
 
-    /// Books, trades and statistics. Returns whether it was a message about books.
+    /// Books, trades and statistics.
     fn on_market_data(
         &mut self,
         msg: &DecodedFastMsg,
         ts_venue: u64,
         kind: UpdateKind,
         origin: Origin,
-    ) -> bool {
+    ) -> Content {
         // All ASTS templates call it `GroupMDEntries`.
         let Some(entries) = msg
             .get_sequence("GroupMDEntries")
             .or_else(|| msg.get_sequence("MDEntries"))
         else {
-            return false;
+            return Content::default();
         };
         let ctx = Context {
             ts_venue,
@@ -465,7 +528,12 @@ impl AstsFastMapper {
         }
         self.send_batch(batch, &ctx);
         self.announce();
-        has_book
+        Content {
+            books: has_book,
+            // A snapshot channel starts a new numbering with every cycle.
+            statistics: ctx.feed == Feed::Statistics && kind == UpdateKind::Change,
+            restart: false,
+        }
     }
 
     fn book_mode_of(&self, template: &str) -> AstsBookMode {
@@ -560,9 +628,7 @@ impl AstsFastMapper {
             }
             Event::Trade(trade) => send_trade(&mut inst.published, &mut self.ring, &trade),
             Event::Stats(stats) => {
-                let pairs = stats
-                    .into_iter()
-                    .filter_map(|stat: Stat| stat.scaled(decimals));
+                let pairs = stats.into_iter().filter_map(|stat| stat.scaled(decimals));
                 let all = batch.stats.entry(path.to_string()).or_default();
                 all.extend(pairs);
             }
@@ -654,9 +720,9 @@ fn image_order(e: &DecodedFastMsg) -> Option<ImageOrder> {
 }
 
 /// Add orders whose price and size are known.
-fn load(log: &mut OrderLog, orders: impl IntoIterator<Item = ImageOrder>, decimals: u8) {
+fn load(log: &mut OrderLog, orders: impl IntoIterator<Item = ImageOrder>, decimals: Decimals) {
     for (id, order) in orders {
-        // A price that does not fit in the scale is left out, as in every other record.
+        // An order that does not fit in the scale is left out, as in every other record.
         if let Some(order) = order.scaled(decimals) {
             log.insert(&id, order);
         }

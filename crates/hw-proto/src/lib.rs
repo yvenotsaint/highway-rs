@@ -302,6 +302,12 @@ pub fn encode_subscribe_classes(
     pattern.write(buf);
 }
 
+/// End what the `Subscribe` with this id asked for. There is no answer.
+pub fn encode_unsubscribe(buf: &mut Vec<u8>, req_id: u32) {
+    write_header(buf, MsgType::Unsubscribe, 0, 4);
+    buf.extend_from_slice(&req_id.to_le_bytes());
+}
+
 pub fn encode_sub_ack(buf: &mut Vec<u8>, req_id: u32, resolved_count: u32, snapshot_seq: Seq) {
     write_header(buf, MsgType::SubAck, 0, 16);
     buf.extend_from_slice(&req_id.to_le_bytes());

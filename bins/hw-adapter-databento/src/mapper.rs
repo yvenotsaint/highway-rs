@@ -2,18 +2,18 @@
 
 //! From Databento's records to records for `hw-core`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ahash::RandomState;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
+use hw_crypto::{sanitize_symbol, CryptoShmPublisher};
 use hw_ring::ShmSpscProducer;
 use hw_types::keys::{
-    KEY_BID, KEY_BIDDEPTH, KEY_DECIMALS, KEY_LAST, KEY_MINSTEP, KEY_OFFER, KEY_OFFERDEPTH,
-    KEY_OPENPOSITION, KEY_QTY, KEY_SETTLEPRICE, KEY_TIME,
+    KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_MINSTEP, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPENPOSITION,
+    KEY_QTY, KEY_SETTLEPRICE, KEY_TIME,
 };
-use hw_types::{
-    flags, pow10, BusSlot, InstrumentClass, KeyId, SourceId, MAX_KV_PAIRS_PER_SLOT, MAX_SLOTS,
-};
+use hw_types::{pow10, InstrumentClass, KeyId, SourceId};
+use log::warn;
 use serde::Deserialize;
 
 /// Decimal places of the prices of Databento.
@@ -32,23 +32,14 @@ pub(crate) enum DbnEvent {
         decimals: u8,
         #[serde(default)]
         min_price_increment_1e9: Option<i64>,
+        /// Databento's letter for the kind of instrument, such as `F` for a future.
+        #[serde(default)]
+        instrument_class: Option<char>,
     },
     #[serde(rename = "mbp-1")]
-    Mbp1 {
-        instrument_id: u32,
-        ts_event: u64,
-        bid_px_1e9: i64,
-        bid_sz: i64,
-        ask_px_1e9: i64,
-        ask_sz: i64,
-    },
+    Mbp1(Quote),
     #[serde(rename = "trades")]
-    Trade {
-        instrument_id: u32,
-        ts_event: u64,
-        price_1e9: i64,
-        size: i64,
-    },
+    Trade(Trade),
     #[serde(rename = "statistics")]
     Stat {
         instrument_id: u32,
@@ -60,44 +51,87 @@ pub(crate) enum DbnEvent {
     },
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct Quote {
+    instrument_id: u32,
+    ts_event: u64,
+    bid_px_1e9: i64,
+    bid_sz: i64,
+    ask_px_1e9: i64,
+    ask_sz: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Trade {
+    instrument_id: u32,
+    ts_event: u64,
+    price_1e9: i64,
+    size: i64,
+    /// Side of the one who took the liquidity: `B`, `A`, or `N` if there is none.
+    #[serde(default)]
+    side: Option<char>,
+    #[serde(default)]
+    sequence: u64,
+}
+
+/// What Databento sends where there is no price.
+const NO_PRICE: i64 = i64::MAX;
+
 /// A price of Databento with `decimals` places. The places after them are cut off.
-fn scale_1e9(px_1e9: i64, decimals: u8) -> i64 {
+fn scale_1e9(px_1e9: i64, decimals: u8) -> Option<i64> {
     let divisor = pow10(DBN_DECIMALS.saturating_sub(decimals));
-    px_1e9.checked_div(divisor).unwrap_or(px_1e9)
+    (px_1e9 != NO_PRICE).then(|| px_1e9.checked_div(divisor).unwrap_or(px_1e9))
 }
 
-fn now_ns() -> u64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.map_or(0, |now| u64::try_from(now.as_nanos()).unwrap_or(u64::MAX))
+/// Datasets of US stocks. Those of other markets need paths of their own.
+const US_STOCKS: [&str; 7] = ["XNAS", "XNYS", "XASE", "ARCX", "BATS", "DBEQ", "EQUS"];
+
+/// Source, class and first two parts of the path. `None` if the adapter does not know them.
+fn market(dataset: &str, class: Option<char>) -> Option<(SourceId, InstrumentClass, &'static str)> {
+    let dataset = dataset.to_ascii_uppercase();
+    let venue = dataset.split('.').next().unwrap_or_default();
+    if venue == "GLBX" {
+        let (class, prefix) = match class {
+            None | Some('F') => (InstrumentClass::Future, "CME.FUT"),
+            Some('C' | 'P') => (InstrumentClass::Option, "CME.OPT"),
+            Some('S' | 'T' | 'M') => (InstrumentClass::Unknown, "CME.SPREAD"),
+            Some(_) => return None,
+        };
+        return Some((SourceId::DatabentoGlbx, class, prefix));
+    }
+    let is_stock = US_STOCKS.contains(&venue) && matches!(class, None | Some('K'));
+    is_stock.then_some((SourceId::DatabentoEq, InstrumentClass::Equity, "US.EQ"))
 }
 
+#[derive(Clone, Copy)]
 struct Instrument {
     local_id: u32,
-    source: SourceId,
-    class: InstrumentClass,
     decimals: u8,
-    /// The last value of each key.
-    last: [Option<i64>; MAX_SLOTS],
 }
 
 pub(crate) struct DatabentoMapper {
-    ring: ShmSpscProducer,
+    publisher: CryptoShmPublisher,
     by_dbn_id: HashMap<u32, Instrument, RandomState>,
-    next_local_id: u32,
+    /// Datasets and classes that were reported as unknown.
+    unknown: HashSet<(String, Option<char>), RandomState>,
 }
 
 impl DatabentoMapper {
+    /// For events from a file.
     pub(crate) fn new(ring: ShmSpscProducer) -> Self {
-        ring.register_adapter(now_ns());
+        let mut publisher = CryptoShmPublisher::from_shm(ring, SourceId::DatabentoGlbx);
+        publisher.offline();
         Self {
-            ring,
+            publisher,
             by_dbn_id: HashMap::with_hasher(RandomState::new()),
-            next_local_id: 1,
+            unknown: HashSet::with_hasher(RandomState::new()),
         }
     }
 
-    pub(crate) fn heartbeat(&self) {
-        self.ring.heartbeat(now_ns());
+    /// Give a sign of life, and wait up to `patience` while the ring is full.
+    pub(crate) fn heartbeat(&mut self, patience: Duration) {
+        self.publisher.heartbeat();
+        self.publisher.flush(patience);
     }
 
     pub(crate) fn on_event(&mut self, event: DbnEvent) {
@@ -108,76 +142,94 @@ impl DatabentoMapper {
                 raw_symbol,
                 decimals,
                 min_price_increment_1e9,
+                instrument_class,
             } => {
-                self.register(instrument_id, &dataset, &raw_symbol, decimals);
-                let step = min_price_increment_1e9.map(|step| scale_1e9(step, decimals));
-                let values = [(KEY_DECIMALS, Some(decimals.into())), (KEY_MINSTEP, step)];
-                self.publish(instrument_id, 0, |_| values);
+                let step = min_price_increment_1e9
+                    .and_then(|step| scale_1e9(step, decimals))
+                    .map(|step| (KEY_MINSTEP, step));
+                let class = instrument_class;
+                self.register(instrument_id, &dataset, class, &raw_symbol, decimals, step);
             }
-            DbnEvent::Mbp1 {
-                instrument_id,
-                ts_event,
-                bid_px_1e9,
-                bid_sz,
-                ask_px_1e9,
-                ask_sz,
-            } => self.publish(instrument_id, ts_event, |decimals| {
-                [
-                    (KEY_BID, Some(scale_1e9(bid_px_1e9, decimals))),
-                    (KEY_BIDDEPTH, Some(bid_sz)),
-                    (KEY_OFFER, Some(scale_1e9(ask_px_1e9, decimals))),
-                    (KEY_OFFERDEPTH, Some(ask_sz)),
-                ]
-            }),
-            DbnEvent::Trade {
-                instrument_id,
-                ts_event,
-                price_1e9,
-                size,
-            } => self.publish(instrument_id, ts_event, |decimals| {
-                [
-                    (KEY_LAST, Some(scale_1e9(price_1e9, decimals))),
-                    (KEY_QTY, Some(size)),
-                    (KEY_TIME, Some(ts_event.cast_signed())),
-                ]
-            }),
+            DbnEvent::Mbp1(quote) => self.on_quote(&quote),
+            DbnEvent::Trade(trade) => self.on_trade(&trade),
             DbnEvent::Stat {
                 instrument_id,
                 ts_event,
                 settle_px_1e9,
                 open_interest,
             } => self.publish(instrument_id, ts_event, |decimals| {
-                let settle = settle_px_1e9.map(|px| scale_1e9(px, decimals));
+                let settle = settle_px_1e9.and_then(|px| scale_1e9(px, decimals));
                 [(KEY_SETTLEPRICE, settle), (KEY_OPENPOSITION, open_interest)]
             }),
         }
     }
 
-    /// The first definition of an instrument gives it its path and decimal places.
-    fn register(&mut self, dbn_id: u32, dataset: &str, raw_symbol: &str, decimals: u8) {
-        if self.by_dbn_id.contains_key(&dbn_id) {
+    fn on_quote(&mut self, quote: &Quote) {
+        self.publish(quote.instrument_id, quote.ts_event, |decimals| {
+            // An empty side is 0, as in every other adapter.
+            let side = |px, size| scale_1e9(px, decimals).map_or((0, 0), |px| (px, size));
+            let (bid, bid_size) = side(quote.bid_px_1e9, quote.bid_sz);
+            let (ask, ask_size) = side(quote.ask_px_1e9, quote.ask_sz);
+            [
+                (KEY_BID, Some(bid)),
+                (KEY_BIDDEPTH, Some(bid_size)),
+                (KEY_OFFER, Some(ask)),
+                (KEY_OFFERDEPTH, Some(ask_size)),
+            ]
+        });
+    }
+
+    fn on_trade(&mut self, trade: &Trade) {
+        let Some(instrument) = self.by_dbn_id.get(&trade.instrument_id).copied() else {
+            return;
+        };
+        let Some(price) = scale_1e9(trade.price_1e9, instrument.decimals) else {
+            return;
+        };
+        let aggressor = match trade.side {
+            Some('B') => 1,
+            Some('A') => 2,
+            _ => 0,
+        };
+        let (id, ts, size) = (instrument.local_id, trade.ts_event, trade.size);
+        self.publisher
+            .emit_trade(id, ts, price, size, trade.sequence, aggressor);
+        self.publish(trade.instrument_id, ts, |_| {
+            [
+                (KEY_LAST, Some(price)),
+                (KEY_QTY, Some(size)),
+                (KEY_TIME, Some(ts.cast_signed())),
+            ]
+        });
+    }
+
+    /// The first definition of an instrument gives it its path and decimal places. Later ones
+    /// only change its price step.
+    fn register(
+        &mut self,
+        dbn_id: u32,
+        dataset: &str,
+        class: Option<char>,
+        raw_symbol: &str,
+        decimals: u8,
+        step: Option<(KeyId, i64)>,
+    ) {
+        if let Some(known) = self.by_dbn_id.get(&dbn_id) {
+            self.publisher
+                .emit_kv_diffed(known.local_id, 0, step.as_slice());
             return;
         }
-        let symbol = raw_symbol.trim().to_ascii_uppercase();
-        let (source, class, path) = if dataset.to_ascii_uppercase().starts_with("GLBX") {
-            let path = format!("CME.FUT.{symbol}");
-            (SourceId::DatabentoGlbx, InstrumentClass::Future, path)
-        } else {
-            let path = format!("US.EQ.{symbol}");
-            (SourceId::DatabentoEq, InstrumentClass::Equity, path)
+        let Some((source, kind, prefix)) = market(dataset, class) else {
+            if self.unknown.insert((dataset.to_owned(), class)) {
+                warn!("instruments of class {class:?} in {dataset} are not supported");
+            }
+            return;
         };
-        let local_id = self.next_local_id;
-        self.next_local_id = local_id.saturating_add(1);
-        if let Some(record) = BusSlot::path_reg(source, local_id, &path, class, now_ns()) {
-            self.ring.push(record);
-        }
-        let instrument = Instrument {
-            local_id,
-            source,
-            class,
-            decimals,
-            last: [None; MAX_SLOTS],
-        };
+        let path = format!("{prefix}.{}", sanitize_symbol(raw_symbol));
+        let local_id =
+            self.publisher
+                .register_instrument(&path, source, kind, decimals, 0, step.as_slice());
+        let instrument = Instrument { local_id, decimals };
         self.by_dbn_id.insert(dbn_id, instrument);
     }
 
@@ -188,30 +240,15 @@ impl DatabentoMapper {
         ts_venue: u64,
         values: impl FnOnce(u8) -> [(KeyId, Option<i64>); N],
     ) {
-        let Some(instrument) = self.by_dbn_id.get_mut(&dbn_id) else {
+        let Some(instrument) = self.by_dbn_id.get(&dbn_id) else {
             return;
         };
-        let mut changed = Vec::with_capacity(N);
-        for (key, value) in values(instrument.decimals) {
-            let last = instrument.last.get_mut(usize::from(key));
-            if let (Some(value), Some(last)) = (value, last) {
-                if last.replace(value) != Some(value) {
-                    changed.push((key, value));
-                }
-            }
-        }
-        let ts_recv = now_ns();
-        for chunk in changed.chunks(MAX_KV_PAIRS_PER_SLOT) {
-            self.ring.push(BusSlot::kv_update(
-                instrument.source,
-                instrument.local_id,
-                instrument.class,
-                ts_venue,
-                ts_recv,
-                flags::LAST_IN_TXN,
-                chunk,
-            ));
-        }
+        let pairs: Vec<(KeyId, i64)> = values(instrument.decimals)
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value?)))
+            .collect();
+        self.publisher
+            .emit_kv_diffed(instrument.local_id, ts_venue, &pairs);
     }
 }
 
@@ -219,11 +256,13 @@ impl DatabentoMapper {
 mod tests {
     use super::*;
     use hw_ring::ShmSpscConsumer;
+    use hw_types::keys::{KEY_DECIMALS, KEY_QTY_DECIMALS};
     use hw_types::RecordKind;
 
     #[test]
     fn databento_scales_1e9_prices_and_maps_cme_paths() {
-        assert_eq!(scale_1e9(5_950_250_000_000, 2), 595_025);
+        assert_eq!(scale_1e9(5_950_250_000_000, 2), Some(595_025));
+        assert_eq!(scale_1e9(i64::MAX, 2), None);
 
         let shm = std::env::temp_dir().join(format!("hw-dbn-test-{}.ring", std::process::id()));
         let mut consumer =
@@ -281,19 +320,77 @@ mod tests {
         let path = hub.pop().unwrap().as_path_reg().unwrap();
         assert_eq!(path.path_str(), Some("US.EQ.AAPL"));
         let sent: Vec<Vec<(KeyId, i64)>> = std::iter::from_fn(|| hub.pop())
-            .map(|slot| {
-                let kv = slot.as_kv_update().unwrap();
+            .filter_map(|slot| {
+                let kv = slot.as_kv_update()?;
                 let pairs = kv.key_ids.into_iter().zip(kv.values);
-                pairs.take(usize::from(kv.count)).collect()
+                Some(pairs.take(usize::from(kv.count)).collect())
             })
             .collect();
         assert_eq!(
             sent,
             [
-                vec![(KEY_DECIMALS, 2)],
+                vec![(KEY_DECIMALS, 2), (KEY_QTY_DECIMALS, 0)],
                 vec![(KEY_LAST, -150), (KEY_QTY, 3), (KEY_TIME, 7)],
                 vec![(KEY_OPENPOSITION, 4)],
             ]
         );
+    }
+
+    fn mapper(name: &str) -> (DatabentoMapper, ShmSpscConsumer) {
+        let path = std::env::temp_dir().join(format!("hw-dbn-{name}-{}", std::process::id()));
+        let hub = ShmSpscConsumer::create(&path, 32, 1).unwrap();
+        let mapper = DatabentoMapper::new(ShmSpscProducer::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        (mapper, hub)
+    }
+
+    #[test]
+    fn a_missing_price_is_an_empty_side_and_no_trade() {
+        let (mut mapper, mut hub) = mapper("none");
+        mapper.on_event(event(
+            r#"{"schema":"definition","instrument_id":5,"dataset":"XNAS.ITCH","raw_symbol":"A","decimals":2}"#,
+        ));
+        while hub.pop().is_some() {}
+        mapper.on_event(event(
+            r#"{"schema":"mbp-1","instrument_id":5,"ts_event":1,"bid_px_1e9":9223372036854775807,"bid_sz":0,"ask_px_1e9":1000000000,"ask_sz":4}"#,
+        ));
+        let kv = hub.pop().unwrap().as_kv_update().unwrap();
+        assert_eq!(kv.values[..4], [0, 0, 100, 4]);
+        mapper.on_event(event(
+            r#"{"schema":"trades","instrument_id":5,"ts_event":1,"price_1e9":9223372036854775807,"size":1}"#,
+        ));
+        mapper.on_event(event(
+            r#"{"schema":"statistics","instrument_id":5,"ts_event":1,"settle_px_1e9":9223372036854775807}"#,
+        ));
+        assert!(hub.pop().is_none());
+    }
+
+    #[test]
+    fn every_trade_is_sent_even_if_nothing_changed() {
+        let (mut mapper, mut hub) = mapper("trades");
+        mapper.on_event(event(
+            r#"{"schema":"definition","instrument_id":5,"dataset":"GLBX.MDP3","raw_symbol":"X","decimals":2}"#,
+        ));
+        while hub.pop().is_some() {}
+        let trade = r#"{"schema":"trades","instrument_id":5,"ts_event":1,"price_1e9":1000000000,"size":1,"side":"B","sequence":3}"#;
+        mapper.on_event(event(trade));
+        mapper.on_event(event(trade));
+        let trades: Vec<_> = std::iter::from_fn(|| hub.pop())
+            .filter_map(|slot| slot.as_trade())
+            .map(|trade| (trade.price, trade.qty, trade.trade_id, trade.aggressor_side))
+            .collect();
+        assert_eq!(trades, [(100, 1, 3, 1); 2]);
+    }
+
+    #[test]
+    fn only_known_markets_get_a_path() {
+        let prefix = |dataset, class| market(dataset, class).map(|(_, _, prefix)| prefix);
+        assert_eq!(prefix("GLBX.MDP3", Some('F')), Some("CME.FUT"));
+        assert_eq!(prefix("GLBX.MDP3", Some('P')), Some("CME.OPT"));
+        assert_eq!(prefix("GLBX.MDP3", Some('S')), Some("CME.SPREAD"));
+        assert_eq!(prefix("ARCX.PILLAR", None), Some("US.EQ"));
+        // Options on US stocks and futures of other exchanges used to pass for stocks.
+        assert_eq!(prefix("OPRA.PILLAR", None), None);
+        assert_eq!(prefix("IFEU.IMPACT", Some('F')), None);
     }
 }

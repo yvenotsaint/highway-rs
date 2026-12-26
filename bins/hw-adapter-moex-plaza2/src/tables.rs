@@ -1,8 +1,10 @@
 //! The tables besides the contracts, and what is used of their rows.
 
 use hw_cgate::{Decimal, Row};
-use hw_plaza2::columns::{Binder, DecimalColumn, IntColumn, SchemeError};
+use hw_plaza2::columns::{Binder, DecimalColumn, IntColumn, SchemeError, TextColumn};
+use hw_plaza2::contracts::path_code;
 use hw_plaza2::replica::Columns;
+use hw_plaza2::scale;
 
 /// `session_state`: whether a trading session is running.
 pub(crate) struct SessionStateColumns {
@@ -40,6 +42,7 @@ pub(crate) struct CommonColumns {
     session: IntColumn,
     isin_id: IntColumn,
     time_ns: IntColumn,
+    trade_time_ns: Option<IntColumn>,
     prices: PriceColumns,
     amounts: AmountColumns,
 }
@@ -76,6 +79,8 @@ pub(crate) struct Common {
     pub(crate) session: i64,
     pub(crate) isin_id: i64,
     pub(crate) time_ns: u64,
+    /// The time of the last trade, or 0 if it is not known.
+    pub(crate) trade_time_ns: u64,
     pub(crate) prices: Prices,
     pub(crate) amounts: Amounts,
 }
@@ -114,6 +119,7 @@ pub(crate) fn bind_common(binder: &Binder<'_>) -> Result<CommonColumns, SchemeEr
         session: binder.int("sess_id")?,
         isin_id: binder.int("isin_id")?,
         time_ns: binder.int("mod_time_ns")?,
+        trade_time_ns: binder.int_if_present("deal_time_ns")?,
         prices: PriceColumns {
             bid: binder.decimal("best_buy")?,
             offer: binder.decimal("best_sell")?,
@@ -185,6 +191,10 @@ impl Columns for CommonColumns {
             session: self.session.get(row)?,
             isin_id: self.isin_id.get(row)?,
             time_ns: nanoseconds(&self.time_ns, row),
+            trade_time_ns: match &self.trade_time_ns {
+                Some(column) => nanoseconds(column, row),
+                None => 0,
+            },
             prices: self.prices.get(row),
             amounts: self.amounts.get(row),
         })
@@ -240,6 +250,200 @@ impl Columns for LevelColumns {
             volume,
             side,
             time_ns: nanoseconds(&self.time_ns, row),
+        })
+    }
+}
+
+/// The bits of a trade's status, one status for each side.
+const NOT_IN_QUOTES: i64 = 0x4;
+const ACTIVE_SIDE: i64 = 0x200_0000_0000;
+
+/// `deal`: one trade.
+pub(crate) struct TradeColumns {
+    session: IntColumn,
+    isin_id: IntColumn,
+    id: IntColumn,
+    price: DecimalColumn,
+    quantity: IntColumn,
+    time_ns: IntColumn,
+    off_system: IntColumn,
+    buyer: IntColumn,
+    seller: IntColumn,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Deal {
+    pub(crate) session: i64,
+    pub(crate) isin_id: i64,
+    pub(crate) id: u64,
+    pub(crate) price: Decimal,
+    pub(crate) quantity: i64,
+    pub(crate) time_ns: u64,
+    /// Whether it was made in the open market. Negotiated trades, exercises, expirations and
+    /// the legs of spreads were not.
+    pub(crate) in_market: bool,
+    /// As in a trade record: 1 if the buyer came last, 2 if the seller did.
+    pub(crate) aggressor: u8,
+}
+
+pub(crate) fn bind_trade(binder: &Binder<'_>) -> Result<TradeColumns, SchemeError> {
+    Ok(TradeColumns {
+        session: binder.int("sess_id")?,
+        isin_id: binder.int("isin_id")?,
+        id: binder.int("id_deal")?,
+        price: binder.decimal("price")?,
+        quantity: binder.int("xamount")?,
+        time_ns: binder.int("moment_ns")?,
+        off_system: binder.int("nosystem")?,
+        buyer: binder.int("xstatus_buy")?,
+        seller: binder.int("xstatus_sell")?,
+    })
+}
+
+impl Columns for TradeColumns {
+    type Record = Deal;
+
+    fn decode(&self, row: &Row<'_>) -> Option<Deal> {
+        let buyer = self.buyer.get(row).unwrap_or(0);
+        let seller = self.seller.get(row).unwrap_or(0);
+        let is_active = |status: i64| status & ACTIVE_SIDE != 0;
+        Some(Deal {
+            session: self.session.get(row)?,
+            isin_id: self.isin_id.get(row)?,
+            id: u64::try_from(self.id.get(row)?).ok()?,
+            price: self.price.get(row)?,
+            quantity: self.quantity.get(row)?,
+            time_ns: nanoseconds(&self.time_ns, row),
+            in_market: self.off_system.get(row)? == 0 && (buyer | seller) & NOT_IN_QUOTES == 0,
+            aggressor: match (is_active(buyer), is_active(seller)) {
+                (true, false) => 1,
+                (false, true) => 2,
+                _ => 0,
+            },
+        })
+    }
+}
+
+/// `volat`: what the exchange calculates for an option.
+pub(crate) struct TheoryColumns {
+    session: IntColumn,
+    isin_id: IntColumn,
+    volatility: DecimalColumn,
+    price: DecimalColumn,
+    limits: PairColumns,
+    weekend_limits: Option<PairColumns>,
+}
+
+struct PairColumns {
+    up: DecimalColumn,
+    down: DecimalColumn,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Theory {
+    pub(crate) session: i64,
+    pub(crate) isin_id: i64,
+    pub(crate) volatility: Option<Decimal>,
+    pub(crate) price: Option<Decimal>,
+    /// Those that apply now.
+    pub(crate) limit_up: Option<Decimal>,
+    pub(crate) limit_down: Option<Decimal>,
+}
+
+pub(crate) fn bind_theory(binder: &Binder<'_>) -> Result<TheoryColumns, SchemeError> {
+    let weekend = (
+        binder.decimal_if_present("up_prem_weekend")?,
+        binder.decimal_if_present("down_prem_weekend")?,
+    );
+    Ok(TheoryColumns {
+        session: binder.int("sess_id")?,
+        isin_id: binder.int("isin_id")?,
+        volatility: binder.decimal("volat")?,
+        price: binder.decimal("theor_price")?,
+        limits: PairColumns {
+            up: binder.decimal("up_prem")?,
+            down: binder.decimal("down_prem")?,
+        },
+        weekend_limits: match weekend {
+            (Some(up), Some(down)) => Some(PairColumns { up, down }),
+            _ => None,
+        },
+    })
+}
+
+impl PairColumns {
+    fn get(&self, row: &Row<'_>) -> (Option<Decimal>, Option<Decimal>) {
+        (self.up.get(row), self.down.get(row))
+    }
+}
+
+impl Columns for TheoryColumns {
+    type Record = Theory;
+
+    fn decode(&self, row: &Row<'_>) -> Option<Theory> {
+        // Both are -1 except in a trading session at the weekend. One alone can be a price,
+        // because some options have prices below zero.
+        let unused = |value: Option<Decimal>| {
+            value.is_none_or(|value| scale::fixed(value, 5) == Some(-100_000))
+        };
+        let weekend = self.weekend_limits.as_ref().map(|limits| limits.get(row));
+        let weekend = weekend.filter(|(up, down)| !(unused(*up) && unused(*down)));
+        let (limit_up, limit_down) = weekend.unwrap_or_else(|| self.limits.get(row));
+        Some(Theory {
+            session: self.session.get(row)?,
+            isin_id: self.isin_id.get(row)?,
+            volatility: self.volatility.get(row),
+            price: self.price.get(row),
+            limit_up,
+            limit_down,
+        })
+    }
+}
+
+/// `rts_index`: an index of the stock market.
+pub(crate) struct IndexColumns {
+    name: TextColumn,
+    value: DecimalColumn,
+    open: DecimalColumn,
+    high: DecimalColumn,
+    low: DecimalColumn,
+    previous: DecimalColumn,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IndexValue {
+    /// In the form used in paths.
+    pub(crate) name: String,
+    pub(crate) value: Option<Decimal>,
+    pub(crate) open: Option<Decimal>,
+    pub(crate) high: Option<Decimal>,
+    pub(crate) low: Option<Decimal>,
+    /// The value at the end of the day before.
+    pub(crate) previous: Option<Decimal>,
+}
+
+pub(crate) fn bind_index(binder: &Binder<'_>) -> Result<IndexColumns, SchemeError> {
+    Ok(IndexColumns {
+        name: binder.text("name")?,
+        value: binder.decimal("value_highprec")?,
+        open: binder.decimal("open_value_highprec")?,
+        high: binder.decimal("max_value_highprec")?,
+        low: binder.decimal("min_value_highprec")?,
+        previous: binder.decimal("prev_close_value_highprec")?,
+    })
+}
+
+impl Columns for IndexColumns {
+    type Record = IndexValue;
+
+    fn decode(&self, row: &Row<'_>) -> Option<IndexValue> {
+        Some(IndexValue {
+            name: path_code(self.name.get(row)?)?,
+            value: self.value.get(row),
+            open: self.open.get(row),
+            high: self.high.get(row),
+            low: self.low.get(row),
+            previous: self.previous.get(row),
         })
     }
 }

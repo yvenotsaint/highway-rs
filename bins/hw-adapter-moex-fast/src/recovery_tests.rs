@@ -71,7 +71,7 @@ const SI: &str = "MOEX.RFUD.SIH7";
 const RI: &str = "MOEX.RFUD.RIH7";
 
 /// `SendingTime` as both markets send it, `ms` after 10:00.
-fn sending_time(is_asts: bool, ms: u64) -> u64 {
+pub(crate) fn sending_time(is_asts: bool, ms: u64) -> u64 {
     let clock = 100_000 + ms / 60_000 * 100 + ms / 1_000 % 60;
     if is_asts {
         (261_223_000_000 + clock) * 1_000_000 + ms % 1_000 * 1_000
@@ -81,12 +81,12 @@ fn sending_time(is_asts: bool, ms: u64) -> u64 {
 }
 
 impl Adapter {
-    fn is_asts(&self) -> bool {
+    pub(crate) fn is_asts(&self) -> bool {
         matches!(self.mapper, Mapper::Asts(_))
     }
 
     /// Packet `seq` on one line, sent `ms` after 10:00.
-    fn at(
+    pub(crate) fn at(
         &mut self,
         feed: usize,
         ms: u64,
@@ -120,7 +120,7 @@ impl Adapter {
         }
     }
 
-    fn take_statuses(&mut self) -> Vec<u8> {
+    pub(crate) fn take_statuses(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.statuses)
     }
 }

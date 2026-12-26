@@ -28,3 +28,8 @@ scheme_file = "/opt/cgate/scheme/part.ini"
 [streams.positions]
 name = "FORTS_POS_REPL"
 scheme_file = "/opt/cgate/scheme/pos.ini"
+
+# Variation margin of the positions. This stream can be left out.
+[streams.margin]
+name = "FORTS_VM_REPL"
+scheme_file = "/opt/cgate/scheme/vm.ini"
