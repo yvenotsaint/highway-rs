@@ -330,7 +330,7 @@ impl Model for Market {
         }
     }
 
-    fn clear(&mut self, stream: usize, table: usize, revision: i64) {
+    fn clear(&mut self, stream: usize, table: usize, revision: i64) -> bool {
         let source = self.source(stream);
         let index = &mut self.index;
         match source {
@@ -349,6 +349,9 @@ impl Model for Market {
             }
             None => {}
         }
+        // Without its rows a contract is stale, or its book and statistics are empty until
+        // they come.
+        false
     }
 
     fn reset(&mut self, stream: usize) {

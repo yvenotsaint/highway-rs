@@ -80,11 +80,9 @@ impl Setup {
     }
 
     fn load(&mut self, times: usize) {
-        let exchange = &mut self.exchange;
         // The position is there before the contract that gives it its name.
-        exchange.open(POSITIONS, times);
-        exchange.rows(POSITIONS, "position", &[((1, 1), position(10, -3))]);
-        exchange.online(POSITIONS);
+        self.load_positions(times, &[((1, 1), position(10, -3))]);
+        let exchange = &mut self.exchange;
         exchange.open(MONEY, times);
         exchange.rows(MONEY, "part", &[((1, 1), money("749.75"))]);
         exchange.online(MONEY);
@@ -92,6 +90,13 @@ impl Setup {
         let rows = [((1, 1), future(10, 7, "AAH1"))];
         exchange.rows(CONTRACTS, "fut_sess_contents", &rows);
         exchange.online(CONTRACTS);
+    }
+
+    fn load_positions(&mut self, times: usize, rows: &[((i64, i64), Value)]) {
+        let how = self.exchange.open(POSITIONS, times);
+        assert_eq!(how, "mode=snapshot+online");
+        self.exchange.rows(POSITIONS, "position", rows);
+        self.exchange.online(POSITIONS);
     }
 
     fn settle(&mut self) {
@@ -162,7 +167,10 @@ fn money_and_positions_are_published_under_private_paths() {
 #[test]
 fn a_closed_position_is_zero_and_missing_money_is_stale() {
     let mut setup = Setup::online("closed");
-    setup.exchange.clear(POSITIONS, "position", i64::MAX);
+    let mut gone = position(10, -3);
+    gone["replAct"] = 9.into();
+    let rows = [((1, 5), gone)];
+    setup.exchange.rows(POSITIONS, "position", &rows);
     setup.exchange.clear(MONEY, "part", i64::MAX);
     setup.settle();
     assert_eq!(
@@ -174,14 +182,65 @@ fn a_closed_position_is_zero_and_missing_money_is_stale() {
     setup.end();
 }
 
+/// The exchange clears the table before it sends the positions again.
+#[test]
+fn a_cleared_position_is_stale_until_the_stream_is_loaded_again() {
+    let mut setup = Setup::online("cleared");
+    let mut check = |times: usize, revision: i64, in_transaction: bool| {
+        if in_transaction {
+            setup.exchange.begin(POSITIONS);
+        }
+        setup.exchange.clear(POSITIONS, "position", revision);
+        if in_transaction {
+            setup.exchange.commit(POSITIONS);
+        }
+        setup.settle();
+        assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(-3));
+        assert!(setup.hub.is_stale(POSITION));
+
+        setup.load_positions(times, &[((1, 1), position(10, -3))]);
+        setup.settle();
+        assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(-3));
+        assert!(setup.hub.is_online(POSITION) && setup.hub.is_online(CASH));
+    };
+    check(2, i64::MAX, false);
+    check(3, i64::MAX, true);
+    check(4, 2, false);
+
+    // A clear that removes nothing changes nothing.
+    setup.exchange.clear(POSITIONS, "position", 1);
+    setup.settle();
+    assert!(setup.hub.is_online(POSITION));
+
+    // Now the position does not come back.
+    setup.exchange.clear(POSITIONS, "position", i64::MAX);
+    setup.load_positions(5, &[]);
+    setup.settle();
+    assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(0));
+    assert!(setup.hub.is_online(POSITION));
+    setup.end();
+}
+
 #[test]
 fn a_position_closed_while_the_connection_was_lost_becomes_zero() {
     let mut setup = Setup::online("lost");
     setup.exchange.script.play("drop\n");
     setup.hub.wait("the mark", |hub| hub.is_stale(CASH));
     assert!(setup.hub.is_stale(POSITION));
-    setup.load(2);
+    setup.exchange.open(POSITIONS, 2);
+    let rows = [((1, 1), position(10, -3))];
+    setup.exchange.rows(POSITIONS, "position", &rows);
+    // A clear while the stream is loading does not start it again.
     setup.exchange.clear(POSITIONS, "position", i64::MAX);
+    setup.exchange.online(POSITIONS);
+    setup.exchange.open(MONEY, 2);
+    let rows = [((1, 1), money("749.75"))];
+    setup.exchange.rows(MONEY, "part", &rows);
+    setup.exchange.online(MONEY);
+    setup.exchange.open(CONTRACTS, 2);
+    let rows = [((1, 1), future(10, 7, "AAH1"))];
+    setup.exchange.rows(CONTRACTS, "fut_sess_contents", &rows);
+    setup.exchange.online(CONTRACTS);
     setup.settle();
     assert!(setup.hub.is_online(CASH) && setup.hub.is_online(POSITION));
     assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(0));

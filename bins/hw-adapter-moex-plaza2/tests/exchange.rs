@@ -8,7 +8,8 @@ mod support;
 use hw_types::keys::{
     KEY_BID, KEY_DECIMALS, KEY_HIGHLIMIT, KEY_INITIALMARGIN, KEY_LAST, KEY_LASTTRADEDATE,
     KEY_LOTSIZE, KEY_MINSTEP, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPENPOSITION, KEY_OPTIONTYPE,
-    KEY_STEPPRICE, KEY_STRIKE, KEY_TRADINGSTATUS, KEY_VALTODAY,
+    KEY_PREVSETTLEPRICE, KEY_SETTLEPRICE_CLR, KEY_STEPPRICE, KEY_STRIKE, KEY_TRADINGSTATUS,
+    KEY_VALTODAY,
 };
 use hw_types::SourceStatus::{Gap, Online, ResyncBegin, ResyncEnd, Stale};
 use serde_json::{json, Value};
@@ -324,6 +325,34 @@ fn a_lost_connection_is_resumed_from_the_reported_state() {
         [vec![(1000, 5)], vec![(1010, 60), (1015, 7)]]
     );
     assert_eq!(setup.hub.value(FUTURE, KEY_LAST), Some(1005));
+    setup.end();
+}
+
+/// Scheme 9.12 has no `settlement_price_open`.
+#[test]
+fn contracts_need_no_settlement_price_of_the_start_of_the_day() {
+    let mut setup = Setup::online("settlement");
+    let prices = [KEY_PREVSETTLEPRICE, KEY_SETTLEPRICE_CLR];
+    let values = |setup: &Setup| prices.map(|key| setup.hub.value(FUTURE, key));
+    assert_eq!(values(&setup), [Some(1005), None]);
+
+    let fields = CONTRACT_TABLES
+        .map(|(name, fields)| (name, fields.replace("settlement_price_open d16.5, ", "")));
+    let tables: Vec<Fields<'_>> = fields.iter().map(|(name, f)| (*name, f.as_str())).collect();
+    assert!(tables.iter().all(|table| !table.1.contains("_open")));
+    setup.exchange.define(CONTRACTS, &tables);
+    setup.exchange.life_number(CONTRACTS, 2);
+    setup.exchange.open(CONTRACTS, 2);
+    let mut contract = future(10, 7, "AAH1");
+    contract["settlement_price"] = "101.50000".into();
+    let removed = contract.as_object_mut().unwrap();
+    assert!(removed.remove("settlement_price_open").is_some());
+    let rows = [((1, 2), contract)];
+    setup.exchange.rows(CONTRACTS, "fut_sess_contents", &rows);
+    setup.exchange.online(CONTRACTS);
+    setup.settle();
+    assert_eq!(values(&setup), [Some(1015), Some(1015)]);
+    assert!(setup.hub.is_online(FUTURE));
     setup.end();
 }
 
