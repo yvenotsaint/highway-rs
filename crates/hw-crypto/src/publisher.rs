@@ -63,6 +63,12 @@ pub struct InstMeta {
     registered: bool,
     /// Bit `k` is set while `hw-core` still needs `last[k]`, because the ring was full.
     unsent: u128,
+    /// The values are from before an outage. All records say so.
+    stale: bool,
+    /// The book is from before an outage, so the instrument stays stale until it comes.
+    needs_book: bool,
+    /// `hw-core` still has to be told `stale`, because the ring was full.
+    mark_unsent: bool,
 }
 
 /// The bit of `key` in [`InstMeta::unsent`].
@@ -71,6 +77,37 @@ fn key_bit(key: KeyId) -> u128 {
 }
 
 impl InstMeta {
+    /// Send a record, which says whether the instrument is stale.
+    #[inline]
+    fn push(&self, sink: &mut Sink, mut slot: BusSlot) -> bool {
+        if self.stale {
+            slot.hdr.flags |= flags::STALE;
+        }
+        sink.push(slot)
+    }
+
+    /// Tell `hw-core` that the instrument is stale, or that it no longer is. It learns it from
+    /// the first record if it does not know the instrument yet.
+    fn send_mark(&mut self, sink: &mut Sink, epoch: u64) {
+        let status = if self.stale {
+            SourceStatus::Stale
+        } else {
+            SourceStatus::Online
+        };
+        let slot = BusSlot::status(self.source, self.local_id, status, 1, epoch, now_ns());
+        self.mark_unsent = self.registered && !sink.push(slot);
+    }
+
+    /// New data has come over a working connection. Returns whether that made it live again.
+    #[inline]
+    fn refresh(&mut self) -> bool {
+        let is_live_again = self.stale && !self.needs_book;
+        if is_live_again {
+            self.stale = false;
+        }
+        is_live_again
+    }
+
     /// Send what did not fit earlier. Returns whether records may be sent now.
     #[inline]
     fn prepare(&mut self, sink: &mut Sink) -> bool {
@@ -99,11 +136,33 @@ impl InstMeta {
         self.registered
     }
 
+    /// Send the values that differ from the last ones. Returns how many do.
+    fn send_changed(&mut self, sink: &mut Sink, ts_venue: u64, pairs: &[(KeyId, i64)]) -> usize {
+        let ready = self.prepare(sink);
+        let mut changed = Vec::with_capacity(pairs.len());
+        for &(key, value) in pairs {
+            if let Some(last) = self.last.get_mut(usize::from(key)) {
+                if *last != Some(value) {
+                    *last = Some(value);
+                    changed.push((key, value));
+                }
+            }
+        }
+        if ready {
+            self.send_values(sink, ts_venue, &changed);
+        } else {
+            self.unsent |= changed
+                .iter()
+                .fold(0, |bits, (key, _)| bits | key_bit(*key));
+        }
+        changed.len()
+    }
+
     fn send_values(&mut self, sink: &mut Sink, ts_venue: u64, values: &[(KeyId, i64)]) {
         let ts_recv = now_ns();
         let mut chunks = values.chunks(MAX_KV_PAIRS_PER_SLOT).peekable();
         while let Some(chunk) = chunks.next() {
-            let pushed = sink.push(BusSlot::kv_update(
+            let slot = BusSlot::kv_update(
                 self.source,
                 self.local_id,
                 self.class,
@@ -111,7 +170,8 @@ impl InstMeta {
                 ts_recv,
                 last_flag(chunks.peek().is_none()),
                 chunk,
-            ));
+            );
+            let pushed = self.push(sink, slot);
             if !pushed {
                 self.unsent |= chunk.iter().fold(0, |bits, (key, _)| bits | key_bit(*key));
             }
@@ -138,9 +198,14 @@ pub struct CryptoShmPublisher {
     by_path: HashMap<String, u32, RandomState>,
     /// Instruments whose book has a gap and is loaded again.
     resyncing: BTreeSet<u32>,
+    /// Whether all connections to the exchange work.
+    connected: bool,
+    /// Some instrument has `mark_unsent`.
+    marks_unsent: bool,
 }
 
 impl CryptoShmPublisher {
+    /// Everything is stale until [`CryptoShmPublisher::connected`].
     pub fn from_shm(ring: ShmSpscProducer, default_source: SourceId) -> Self {
         let epoch = ring.register_adapter(now_ns());
         Self {
@@ -151,10 +216,12 @@ impl CryptoShmPublisher {
             by_local_id: HashMap::with_hasher(RandomState::new()),
             by_path: HashMap::with_hasher(RandomState::new()),
             resyncing: BTreeSet::new(),
+            connected: false,
+            marks_unsent: false,
         }
     }
 
-    /// In-memory publisher for unit tests and offline verification.
+    /// In-memory publisher for unit tests and offline verification. It counts as connected.
     pub fn in_memory(default_source: SourceId) -> Self {
         Self {
             sink: Sink::Mem(Vec::new()),
@@ -164,6 +231,8 @@ impl CryptoShmPublisher {
             by_local_id: HashMap::with_hasher(RandomState::new()),
             by_path: HashMap::with_hasher(RandomState::new()),
             resyncing: BTreeSet::new(),
+            connected: true,
+            marks_unsent: false,
         }
     }
 
@@ -174,9 +243,51 @@ impl CryptoShmPublisher {
         }
     }
 
-    #[inline]
-    pub fn heartbeat(&self) {
+    pub fn heartbeat(&mut self) {
         self.sink.heartbeat(now_ns());
+        if self.marks_unsent {
+            self.mark_all(|meta| meta.mark_unsent);
+        }
+    }
+
+    /// All connections to the exchange work. Each instrument stays stale until its data comes:
+    /// the book, if that was lost, or else anything.
+    pub fn connected(&mut self) {
+        self.connected = true;
+    }
+
+    /// A connection to the exchange is lost: mark every instrument stale. `books_lost` says
+    /// whether it was the one with the books, which then come again.
+    pub fn connection_lost(&mut self, books_lost: bool) {
+        self.connected = false;
+        self.emit_status(SourceStatus::Stale);
+        self.mark_all(|meta| {
+            meta.needs_book |= books_lost;
+            !std::mem::replace(&mut meta.stale, true)
+        });
+    }
+
+    /// The data comes from a file, so it does not wait for a connection.
+    pub fn offline(&mut self) {
+        self.connected = true;
+        self.mark_all(|meta| {
+            meta.needs_book = false;
+            std::mem::replace(&mut meta.stale, false)
+        });
+    }
+
+    /// Change every instrument, and send the mark of those for which `change` returns true.
+    fn mark_all(&mut self, change: impl Fn(&mut InstMeta) -> bool) {
+        self.marks_unsent = false;
+        for local_id in 1..self.next_local_id {
+            let Some(meta) = self.by_local_id.get_mut(&local_id) else {
+                continue;
+            };
+            if change(meta) {
+                meta.send_mark(&mut self.sink, self.epoch);
+            }
+            self.marks_unsent |= meta.mark_unsent;
+        }
     }
 
     /// Whether `hw-core` has restarted. Start over with a new publisher then: this one's
@@ -233,8 +344,8 @@ impl CryptoShmPublisher {
         ref_pairs: &[(KeyId, i64)],
     ) -> u32 {
         if let Some(&existing) = self.by_path.get(path) {
-            if !ref_pairs.is_empty() {
-                self.emit_kv_diffed(existing, now_ns(), ref_pairs);
+            if let Some(meta) = self.by_local_id.get_mut(&existing) {
+                meta.send_changed(&mut self.sink, now_ns(), ref_pairs);
             }
             return existing;
         }
@@ -245,27 +356,29 @@ impl CryptoShmPublisher {
             warn!("the path {path:?} is empty or too long; nothing is sent for it");
         }
         self.by_path.insert(path.to_string(), local_id);
-        self.by_local_id.insert(
+        let mut meta = InstMeta {
             local_id,
-            InstMeta {
-                local_id,
-                path: path.to_string(),
-                source,
-                class,
-                px_decimals,
-                qty_decimals,
-                last: [None; MAX_SLOTS],
-                registered: false,
-                unsent: 0,
-            },
-        );
+            path: path.to_string(),
+            source,
+            class,
+            px_decimals,
+            qty_decimals,
+            last: [None; MAX_SLOTS],
+            registered: false,
+            unsent: 0,
+            stale: !self.connected,
+            needs_book: !self.connected,
+            mark_unsent: false,
+        };
 
+        // These do not come over the websocket, so they do not end an outage.
         let mut init_pairs = vec![
             (KEY_DECIMALS, i64::from(px_decimals)),
             (KEY_QTY_DECIMALS, i64::from(qty_decimals)),
         ];
         init_pairs.extend_from_slice(ref_pairs);
-        self.emit_kv_diffed(local_id, ts, &init_pairs);
+        meta.send_changed(&mut self.sink, ts, &init_pairs);
+        self.by_local_id.insert(local_id, meta);
         local_id
     }
 
@@ -281,24 +394,14 @@ impl CryptoShmPublisher {
         let Some(meta) = self.by_local_id.get_mut(&local_id) else {
             return 0;
         };
-        let ready = meta.prepare(&mut self.sink);
-        let mut changed = Vec::with_capacity(pairs.len());
-        for &(key, value) in pairs {
-            if let Some(last) = meta.last.get_mut(usize::from(key)) {
-                if *last != Some(value) {
-                    *last = Some(value);
-                    changed.push((key, value));
-                }
-            }
+        let refreshed = self.connected && meta.refresh();
+        let changed = meta.send_changed(&mut self.sink, ts_venue, pairs);
+        if refreshed && changed == 0 {
+            // No record says that the values are good again.
+            meta.send_mark(&mut self.sink, self.epoch);
+            self.marks_unsent |= meta.mark_unsent;
         }
-        if ready {
-            meta.send_values(&mut self.sink, ts_venue, &changed);
-        } else {
-            meta.unsent |= changed
-                .iter()
-                .fold(0, |bits, (key, _)| bits | key_bit(*key));
-        }
-        changed.len()
+        changed
     }
 
     /// Emit a slice of `BookLevelOp`s chunked into 3-op `BookDelta` slots with `qty_decimals`.
@@ -309,19 +412,25 @@ impl CryptoShmPublisher {
         rpt_seq: u32,
         ops: &[BookLevelOp],
     ) {
-        if ops.is_empty() {
-            return;
-        }
         let Some(meta) = self.by_local_id.get_mut(&local_id) else {
             return;
         };
+        meta.needs_book &= !self.connected;
+        let refreshed = self.connected && meta.refresh();
+        if ops.is_empty() {
+            if refreshed {
+                meta.send_mark(&mut self.sink, self.epoch);
+                self.marks_unsent |= meta.mark_unsent;
+            }
+            return;
+        }
         if !meta.prepare(&mut self.sink) {
             return;
         }
         let ts_recv = now_ns();
         let mut chunks = ops.chunks(MAX_BOOK_OPS_PER_SLOT).peekable();
         while let Some(chunk) = chunks.next() {
-            self.sink.push(BusSlot::book_delta_scaled(
+            let slot = BusSlot::book_delta_scaled(
                 meta.source,
                 local_id,
                 ts_venue,
@@ -331,7 +440,8 @@ impl CryptoShmPublisher {
                 meta.qty_decimals,
                 rpt_seq,
                 chunk,
-            ));
+            );
+            meta.push(&mut self.sink, slot);
         }
     }
 
@@ -348,10 +458,13 @@ impl CryptoShmPublisher {
         let Some(meta) = self.by_local_id.get_mut(&local_id) else {
             return;
         };
+        if self.connected {
+            meta.refresh();
+        }
         if !meta.prepare(&mut self.sink) {
             return;
         }
-        self.sink.push(BusSlot::trade_scaled(
+        let slot = BusSlot::trade_scaled(
             meta.source,
             local_id,
             ts_venue,
@@ -362,7 +475,8 @@ impl CryptoShmPublisher {
             aggressor_side,
             meta.px_decimals,
             meta.qty_decimals,
-        ));
+        );
+        meta.push(&mut self.sink, slot);
     }
 }
 
@@ -482,5 +596,108 @@ mod tests {
             sent,
             [ResyncBegin, ResyncBegin, ResyncEnd, Online, ResyncBegin]
         );
+    }
+
+    /// What `hw-core` makes of the records: the status after each of them.
+    fn statuses(publisher: &mut CryptoShmPublisher) -> Vec<(RecordKind, SourceStatus)> {
+        let slots = publisher.take_mem_slots();
+        let status = |slot: &BusSlot| match slot.as_status() {
+            Some(payload) => SourceStatus::from_u8(payload.status),
+            None if slot.hdr.flags & flags::STALE != 0 => SourceStatus::Stale,
+            None => SourceStatus::Online,
+        };
+        slots.iter().map(|s| (s.kind(), status(s))).collect()
+    }
+
+    const LEVEL: [BookLevelOp; 1] = [BookLevelOp {
+        price: 1,
+        qty: 1,
+        num_orders: 0,
+        side: 0,
+        action: 0,
+        level: 0,
+        _pad: 0,
+    }];
+
+    /// A fault in an earlier version: only the source was marked, which changed no instrument.
+    #[test]
+    fn an_outage_makes_instruments_stale_until_their_book_comes() {
+        use RecordKind::{BookDelta, KvUpdate, Status, Trade};
+        use SourceStatus::{Online, Stale};
+        let mut publisher = CryptoShmPublisher::in_memory(SOURCE);
+        let a = register(&mut publisher, "OKX.SPOT.A");
+        let b = register(&mut publisher, "OKX.SPOT.B");
+        statuses(&mut publisher);
+
+        publisher.connection_lost(true);
+        let marks: Vec<_> = publisher
+            .take_mem_slots()
+            .iter()
+            .map(|slot| (slot.hdr.inst, slot.as_status().unwrap().scope))
+            .collect();
+        assert_eq!(marks, [(0, 0), (a, 1), (b, 1)]);
+
+        // Still without a connection, for example from another one.
+        publisher.emit_book_ops(a, 1, 1, &LEVEL);
+        assert_eq!(statuses(&mut publisher), [(BookDelta, Stale)]);
+        publisher.connected();
+        publisher.emit_trade(a, 1, 1, 1, 1, 1);
+        publisher.emit_kv_diffed(a, 1, &[(0, 5)]);
+        assert_eq!(
+            statuses(&mut publisher),
+            [(Trade, Stale), (KvUpdate, Stale)]
+        );
+        publisher.emit_book_ops(a, 1, 1, &LEVEL);
+        publisher.emit_trade(a, 1, 1, 1, 1, 1);
+        assert_eq!(
+            statuses(&mut publisher),
+            [(BookDelta, Online), (Trade, Online)]
+        );
+        // An empty book is one too, and only a mark can say so.
+        publisher.emit_book_ops(b, 1, 1, &[]);
+        assert_eq!(statuses(&mut publisher), [(Status, Online)]);
+    }
+
+    #[test]
+    fn without_the_loss_of_books_any_data_ends_the_outage() {
+        use RecordKind::Status;
+        use SourceStatus::{Online, Stale};
+        let mut publisher = CryptoShmPublisher::in_memory(SOURCE);
+        let a = register(&mut publisher, "OKX.SPOT.A");
+        publisher.emit_kv_diffed(a, 1, &[(0, 5)]);
+        statuses(&mut publisher);
+        publisher.connection_lost(false);
+        assert_eq!(statuses(&mut publisher), [(Status, Stale), (Status, Stale)]);
+        publisher.connected();
+        // The same value again.
+        publisher.emit_kv_diffed(a, 1, &[(0, 5)]);
+        publisher.emit_kv_diffed(a, 1, &[(0, 5)]);
+        assert_eq!(statuses(&mut publisher), [(Status, Online)]);
+    }
+
+    #[test]
+    fn a_new_adapter_is_stale_until_it_is_connected() {
+        let (mut publisher, mut hub) = small_ring("start");
+        let a = register(&mut publisher, "OKX.SPOT.A");
+        publisher.connected();
+        publisher.emit_book_ops(a, 1, 1, &LEVEL);
+        let stale = std::iter::from_fn(|| hub.pop()).map(|s| s.hdr.flags & flags::STALE != 0);
+        assert_eq!(stale.collect::<Vec<_>>(), [false, true, false]);
+    }
+
+    #[test]
+    fn a_mark_that_did_not_fit_comes_with_a_heartbeat() {
+        let (mut publisher, mut hub) = small_ring("marks");
+        publisher.offline();
+        for name in ["A", "B", "C", "D"] {
+            register(&mut publisher, &format!("OKX.SPOT.{name}"));
+            drain(&mut hub);
+        }
+        publisher.connection_lost(true);
+        let marked = |sent: Vec<Sent>| sent.iter().map(|s| s.1).collect::<Vec<_>>();
+        assert_eq!(marked(drain(&mut hub)), [0, 1, 2, 3]);
+        publisher.heartbeat();
+        publisher.heartbeat();
+        assert_eq!(marked(drain(&mut hub)), [4]);
     }
 }

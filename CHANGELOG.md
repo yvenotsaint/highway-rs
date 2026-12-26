@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Values stayed `ONLINE` when an exchange connection was lost.** Now they are `STALE`:
+  - `hw-adapter-binance`, `hw-adapter-bybit`, `hw-adapter-okx`, `hw-adapter-bitget`, `hw-adapter-deribit` and `hw-adapter-hyperliquid` mark every instrument when a websocket is lost. It is `ONLINE` again once its order book has arrived.
+  - `hw-adapter-moex-fast` marks every instrument when a channel is silent for `silence_timeout_sec` (75 by default).
+  - `hw-core` marks all instruments of an adapter that stops, also those with another source id than its ring, such as Deribit spot.
+  - Subscribers of `SRC_STATUS` get every change of it. Before, it came only with a snapshot.
+- **Changed:** a `Status` frame about one instrument goes only to the sessions that subscribe to it. The flag `STALE` of a `KvBatch` is set for stale values, so the HTTP gateway reports them as stale.
+- **Changed in the library:** `CryptoShmPublisher::from_shm` starts with stale instruments. Call `connected()`, `connection_lost()` or `offline()`. `heartbeat()` needs `&mut self`.
 - New program `hw-adapter-moex-fast`: instruments, books and trades from the FAST multicast of the Moscow Exchange (equities, currency, derivatives), with recovery from the snapshot channels. **It has never run on a live feed.** See `docs/05-adapters-and-ops.md`.
 - New `DISCLAIMER.md` and `NOTICE`: what the project does not cover, in particular the software and market data of exchanges. `LICENSE-APACHE` now has the full text of the licence. The licences are still MIT or Apache-2.0.
 - New adapters for the MOEX ASTS Bridge: `hw-adapter-moex-asts` (instruments, statistics, trading status, order books) and `hw-adapter-moex-asts-priv` (cash and positions, read only), with the library wrapper `hw-mtesrl`. They need the exchange's client library and were not run against MOEX.

@@ -43,6 +43,10 @@ pub(crate) struct FastAdapterConfig {
     /// limit, use the `book_depth` of `hw-core`.
     #[serde(default = "default_book_depth")]
     pub(crate) book_depth: usize,
+    /// All instruments are stale once a channel has sent nothing for this long. SPECTRA sends a
+    /// heartbeat after 30 seconds without data. ASTS does not say how often.
+    #[serde(default = "default_silence")]
+    pub(crate) silence_timeout_sec: u32,
     #[serde(default)]
     pub(crate) feeds: Vec<FeedEndpoint>,
 }
@@ -55,6 +59,11 @@ fn default_book_depth() -> usize {
     hw_lvc::DEFAULT_BOOK_DEPTH
 }
 
+/// Two heartbeats of SPECTRA and some time to spare.
+fn default_silence() -> u32 {
+    75
+}
+
 impl FastAdapterConfig {
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
@@ -62,6 +71,9 @@ impl FastAdapterConfig {
         let config: Self = toml::from_str(&raw)?;
         if !(1..=hw_lvc::MAX_BOOK_DEPTH).contains(&config.book_depth) {
             bail!("book_depth must be 1 to {}", hw_lvc::MAX_BOOK_DEPTH);
+        }
+        if config.silence_timeout_sec == 0 {
+            bail!("silence_timeout_sec must be 1 or more");
         }
         Ok(config)
     }

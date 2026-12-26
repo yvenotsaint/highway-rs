@@ -9,7 +9,7 @@ use hw_lvc::book::PriceLevel;
 use hw_lvc::Lvc;
 use hw_proto::{encode_book_snap, encode_kv_batch};
 use hw_types::path::MAX_PATH_LEN;
-use hw_types::{flags, InstrumentId, KeyId, MAX_SLOTS};
+use hw_types::{flags, InstrumentId, KeyId, SourceStatus, MAX_SLOTS};
 use mio::net::TcpStream;
 
 use crate::rbac::SessionAcl;
@@ -205,11 +205,16 @@ impl Session {
                 }
             }
         }
+        let stale = if rec.status == SourceStatus::Stale.as_u8() {
+            flags::STALE
+        } else {
+            0
+        };
         encode_kv_batch(
             &mut self.out_buf,
             inst,
             rec.seq,
-            flags::SNAPSHOT,
+            flags::SNAPSHOT | stale,
             &self.scratch_pairs,
         );
     }

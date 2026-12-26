@@ -99,6 +99,7 @@ impl Session {
         match event {
             WsEvent::Connected => {
                 self.books_up = true;
+                self.note_connected();
                 self.mapper.reset_all_books();
                 self.mapper.pub_shm.emit_status(SourceStatus::ResyncBegin);
                 self.loads = JoinSet::new();
@@ -116,7 +117,7 @@ impl Session {
                 self.books_up = false;
                 self.loads = JoinSet::new();
                 self.mapper.reset_all_books();
-                self.mapper.pub_shm.emit_status(SourceStatus::Stale);
+                self.mapper.pub_shm.connection_lost(true);
             }
         }
     }
@@ -125,6 +126,7 @@ impl Session {
         match event {
             WsEvent::Connected => {
                 self.market_up = true;
+                self.note_connected();
                 self.report_online();
             }
             WsEvent::Text(text) => {
@@ -133,7 +135,7 @@ impl Session {
             WsEvent::Binary(_) => {}
             WsEvent::Disconnected(_) => {
                 self.market_up = false;
-                self.mapper.pub_shm.emit_status(SourceStatus::Stale);
+                self.mapper.pub_shm.connection_lost(false);
             }
         }
     }
@@ -170,6 +172,12 @@ impl Session {
         if self.loads.is_empty() {
             self.mapper.pub_shm.emit_status(SourceStatus::ResyncEnd);
             self.report_online();
+        }
+    }
+
+    fn note_connected(&mut self) {
+        if self.books_up && self.market_up {
+            self.mapper.pub_shm.connected();
         }
     }
 
@@ -250,5 +258,24 @@ mod tests {
         // Online once trades and mark prices are connected too.
         session.on_market(WsEvent::Connected);
         assert_eq!(kinds(&mut session), [RecordKind::Status]);
+
+        // Without trades and mark prices the instrument is stale, although its book goes on.
+        session.on_market(WsEvent::Disconnected(String::new()));
+        assert_eq!(kinds(&mut session), [RecordKind::Status; 2]);
+        let mut is_stale_after = |event: WsEvent, market: bool| {
+            if market {
+                session.on_market(event);
+            } else {
+                session.on_books(event);
+            }
+            let slots = session.mapper.pub_shm.take_mem_slots();
+            let last = slots.last().unwrap().hdr;
+            last.flags & hw_types::flags::STALE != 0
+        };
+        let change = r#"{"e":"depthUpdate","s":"BTCUSDT","U":16,"u":17,"pu":15,"b":[["5","2"]]}"#;
+        assert!(is_stale_after(WsEvent::Text(change.into()), false));
+        let trade = r#"{"e":"aggTrade","s":"BTCUSDT","a":1,"p":"5","q":"1"}"#;
+        assert!(!is_stale_after(WsEvent::Connected, true));
+        assert!(!is_stale_after(WsEvent::Text(trade.into()), true));
     }
 }

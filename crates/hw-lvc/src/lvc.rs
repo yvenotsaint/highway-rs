@@ -24,8 +24,9 @@ const fn key_bit(key: KeyId) -> u128 {
     1 << key
 }
 
-/// Keys every KV mutation sets from the slot header.
-const HEADER_KEYS: u128 = key_bit(KEY_UPDATETIME) | key_bit(KEY_SEQ) | key_bit(KEY_SRC_STATUS);
+/// Keys every KV mutation sets from the slot header. `KEY_SRC_STATUS` is set too, and counts
+/// as changed only when it is another status than before.
+const HEADER_KEYS: u128 = key_bit(KEY_UPDATETIME) | key_bit(KEY_SEQ);
 
 /// Fixed-layout value record for one instrument (128 `i64` key slots).
 ///
@@ -81,20 +82,30 @@ impl KvRecord {
     }
 
     /// Take over what a slot header says about this record. It wins over the slot's own
-    /// pairs, so it comes after them.
+    /// pairs, so it comes after them. Returns the mask of the keys changed.
     #[inline]
-    fn apply_header(&mut self, hdr: &Hdr) {
+    fn apply_header(&mut self, hdr: &Hdr) -> u128 {
         self.inst = hdr.inst;
         self.seq = hdr.seq;
         self.ts_recv = hdr.ts_recv;
         if hdr.source != 0 {
             self.source = hdr.source;
         }
-        let online = SourceStatus::Online.as_u8();
-        self.status = online;
+        let status = if hdr.flags & flags::STALE == 0 {
+            SourceStatus::Online.as_u8()
+        } else {
+            SourceStatus::Stale.as_u8()
+        };
+        let is_new = status != self.status;
+        self.status = status;
         self.set_slot(KEY_UPDATETIME, hdr.ts_recv.cast_signed());
         self.set_slot(KEY_SEQ, hdr.seq.cast_signed());
-        self.set_slot(KEY_SRC_STATUS, i64::from(online));
+        self.set_slot(KEY_SRC_STATUS, i64::from(status));
+        if is_new {
+            const { HEADER_KEYS | key_bit(KEY_SRC_STATUS) }
+        } else {
+            HEADER_KEYS
+        }
     }
 
     #[inline]
@@ -279,14 +290,15 @@ impl Lvc {
         let Some(cell) = self.records.get(table_index(hdr.inst)) else {
             return 0;
         };
+        let mut mask = const { key_bit(KEY_LAST) | key_bit(KEY_QTY) | key_bit(KEY_TIME) };
         cell.write_with(|rec| {
             rec.set_slot(KEY_LAST, trade.price);
             rec.set_slot(KEY_QTY, trade.qty);
             rec.set_slot(KEY_TIME, hdr.ts_venue.cast_signed());
             rec.set_decimals(trade.decimals, trade.qty_decimals);
-            rec.apply_header(hdr);
+            mask |= rec.apply_header(hdr);
         });
-        const { key_bit(KEY_LAST) | key_bit(KEY_QTY) | key_bit(KEY_TIME) | HEADER_KEYS }
+        mask
     }
 
     /// The order book of `inst`, taken from the slab on first use. `None` once the slab is full.
@@ -338,7 +350,7 @@ impl Lvc {
             return 0;
         };
         let more_follows = is_partial_update(hdr, delta);
-        let mut mask = HEADER_KEYS;
+        let mut mask = 0;
         cell.write_with(|rec| {
             rec.set_decimals(delta.decimals, delta.qty_decimals);
             if best_bid.is_some() || !more_follows {
@@ -347,7 +359,7 @@ impl Lvc {
             if best_ask.is_some() || !more_follows {
                 mask |= rec.set_best_level(KEY_OFFER, KEY_OFFERDEPTH, best_ask);
             }
-            rec.apply_header(hdr);
+            mask |= rec.apply_header(hdr);
         });
         mask
     }
@@ -357,7 +369,7 @@ impl Lvc {
         let Some(cell) = self.records.get(table_index(hdr.inst)) else {
             return 0;
         };
-        let mut changed_mask = HEADER_KEYS;
+        let mut changed_mask = 0;
         cell.write_with(|rec| {
             if kv.class != InstrumentClass::Unknown.as_u8() {
                 rec.class = kv.class;
@@ -369,7 +381,7 @@ impl Lvc {
                     changed_mask |= key_bit(key);
                 }
             }
-            rec.apply_header(hdr);
+            changed_mask |= rec.apply_header(hdr);
         });
         changed_mask
     }

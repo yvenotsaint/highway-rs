@@ -168,6 +168,7 @@ fn replay(path: &Path, symbols: &[String], mapper: &mut BinanceMapper) -> Result
         mapper.register_symbol(sym, 2, 3, Some(1), Some(1));
     }
     let file = File::open(path)?;
+    mapper.pub_shm.offline();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         if !line.trim().is_empty() {
             mapper.on_ws_text(&line);

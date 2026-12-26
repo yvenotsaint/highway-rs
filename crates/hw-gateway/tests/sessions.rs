@@ -16,10 +16,10 @@ use hw_proto::{
     ProtoError, ServerMsg,
 };
 use hw_ring::BroadcastRing;
-use hw_types::keys::{KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH};
+use hw_types::keys::{KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH, KEY_SRC_STATUS};
 use hw_types::{
-    book_action, stream_class, BookLevelOp, BusSlot, InstrumentClass, InstrumentId, SourceId,
-    SourceStatus,
+    book_action, flags, stream_class, BookLevelOp, BusSlot, InstrumentClass, InstrumentId,
+    SourceId, SourceStatus,
 };
 
 const PATH: &str = "MOEX.TQBR.TEST";
@@ -694,4 +694,43 @@ fn a_slow_reader_gets_the_answer_to_every_large_subscribe() {
     limit_reads(&client.stream, Duration::from_millis(20));
     client.ping(1);
     gateway.stop();
+}
+
+/// A fault in an earlier version: the value `SRC_STATUS` only came with a snapshot.
+#[test]
+fn a_change_of_the_status_reaches_subscribers_as_a_value() {
+    let status = |inst, status, scope| BusSlot::status(SourceId::System, inst, status, scope, 1, 2);
+    for throttle in [0, 1] {
+        let gateway = Gateway::start();
+        gateway.publish(kv(&gateway, &[(KEY_LAST, 5)]));
+        let mut client = Client::connect(&gateway);
+        let keys = 1 << KEY_SRC_STATUS;
+        client.subscribe(keys, stream_class::CLASS_KV, throttle, PATH);
+        for (scope, state) in [
+            (1, SourceStatus::Stale),
+            (1, SourceStatus::Online),
+            // `hw-core` marks the instruments itself and then sends one record for all.
+            (0, SourceStatus::Stale),
+        ] {
+            let inst = if scope == 0 { 0 } else { gateway.inst };
+            if scope == 0 {
+                gateway.lvc.set_instrument_status(gateway.inst, 9, 9, state);
+            }
+            gateway.publish(status(inst, state, scope));
+            let wanted = i64::from(state.as_u8());
+            // `next` fails if it does not come.
+            let is_stale = loop {
+                if let ServerMsg::KvBatch {
+                    pairs, flags: sent, ..
+                } = client.next()
+                {
+                    if pairs == [(KEY_SRC_STATUS, wanted)] {
+                        break sent & flags::STALE != 0;
+                    }
+                }
+            };
+            assert_eq!(is_stale, state == SourceStatus::Stale);
+        }
+        gateway.stop();
+    }
 }

@@ -69,6 +69,8 @@ pub(crate) struct HubRing {
     in_sync: bool,
     /// The clients were told that some data is not complete.
     resyncing: bool,
+    /// The feed is silent, so all records say that their instrument is stale.
+    stale: bool,
     next_local_id: u32,
     /// Instruments that cannot be registered. Kept to report each one only once.
     refused: HashSet<String, RandomState>,
@@ -82,6 +84,7 @@ impl HubRing {
             source,
             in_sync: true,
             resyncing: false,
+            stale: false,
             next_local_id: 1,
             refused: HashSet::default(),
         }
@@ -113,7 +116,41 @@ impl HubRing {
 
     /// Write a live record. The caller must remember what it says, in case it is lost.
     fn push(&mut self, slot: BusSlot) {
+        let slot = self.stamp(slot);
         self.in_sync = self.in_sync && self.ring.push(slot);
+    }
+
+    fn stamp(&self, mut slot: BusSlot) -> BusSlot {
+        if self.stale {
+            slot.hdr.flags |= flags::STALE;
+        }
+        slot
+    }
+
+    /// Mark all instruments as stale, or end that. What was lost meanwhile shows as a gap in the
+    /// packet numbers, which has marks of its own.
+    pub(crate) fn set_stale(&mut self, stale: bool) {
+        if stale == self.stale {
+            return;
+        }
+        self.stale = stale;
+        let status = if stale {
+            SourceStatus::Stale
+        } else {
+            SourceStatus::Online
+        };
+        self.push(self.status(status));
+        for local_id in 1..self.next_local_id {
+            let (source, epoch) = (self.source, self.epoch);
+            self.push(BusSlot::status(
+                source,
+                local_id,
+                status,
+                1,
+                epoch,
+                now_ns(),
+            ));
+        }
     }
 
     pub(crate) fn push_status(&mut self, status: SourceStatus) {
@@ -287,6 +324,7 @@ impl HubRing {
 
     /// Push `slot`, waiting for room. All instruments together can be more than the ring holds.
     fn push_waiting(&mut self, slot: BusSlot) -> Result<(), RingFull> {
+        let slot = self.stamp(slot);
         if self.ring.push(slot) {
             return Ok(());
         }

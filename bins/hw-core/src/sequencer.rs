@@ -7,7 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hw_lvc::{InstrumentRegistry, Lvc};
 use hw_ring::{BroadcastRing, ShmSpscConsumer};
-use hw_types::{BusSlot, InstrumentClass, InstrumentId, RecordKind, SourceId, SourceStatus};
+use hw_types::keys::KEY_SRC_STATUS;
+use hw_types::{flags, BusSlot, InstrumentClass, InstrumentId, RecordKind, SourceId, SourceStatus};
 use log::{info, warn};
 
 const SEQUENCER_BATCH_LIMIT: usize = 256;
@@ -24,6 +25,9 @@ const UNREGISTERED: InstrumentId = 0;
 /// In the id table: the registry refused this id's path. Its records are dropped, because the
 /// global instrument with the same number is a different one.
 const REFUSED: InstrumentId = InstrumentId::MAX;
+
+/// In the mask of changed keys: the instrument went stale, or is no longer.
+const STATUS_CHANGED: u128 = 1 << KEY_SRC_STATUS;
 
 pub(crate) fn now_ns() -> u64 {
     SystemTime::now()
@@ -83,6 +87,12 @@ impl AdapterLink {
         if let Some(entry) = self.local_to_global.get_mut(index) {
             *entry = global_id;
         }
+    }
+
+    /// The global ids of the instruments that this adapter has registered.
+    fn instruments(&self) -> impl Iterator<Item = InstrumentId> + '_ {
+        let is_known = |id: &InstrumentId| *id != UNREGISTERED && *id != REFUSED;
+        self.local_to_global.iter().copied().filter(is_known)
     }
 
     /// Whether the adapter has just stopped sending heartbeats.
@@ -203,8 +213,27 @@ impl Sequencer {
         slot.hdr.inst = inst;
         // Assign global seq via broadcast ring after applying to LVC.
         slot.hdr.seq = self.next_seq();
-        self.lvc.apply(&slot);
+        let changed = self.lvc.apply(&slot);
         self.bcast.publish(slot);
+        if changed & STATUS_CHANGED != 0 && slot.kind() != RecordKind::Status {
+            self.announce_status(link, &slot);
+        }
+    }
+
+    /// The data in `slot` has made its instrument stale, or has ended that. The record does not
+    /// say so to the clients, so they get a record of its own.
+    #[cold]
+    fn announce_status(&self, link: &AdapterLink, slot: &BusSlot) {
+        let status = if slot.hdr.flags & flags::STALE == 0 {
+            SourceStatus::Online
+        } else {
+            SourceStatus::Stale
+        };
+        let source = SourceId::from_u16(slot.hdr.source);
+        let epoch = link.ring.epoch();
+        let mut mark = BusSlot::status(source, slot.hdr.inst, status, 1, epoch, slot.hdr.ts_recv);
+        mark.hdr.source = slot.hdr.source;
+        self.bcast.publish(mark);
     }
 
     #[inline]
@@ -227,12 +256,18 @@ impl Sequencer {
             "adapter={} heartbeat timeout; marking source STALE",
             link.name
         );
-        let affected = self.lvc.mark_source_status_raw(
-            link.source_id,
-            self.next_seq(),
-            now,
-            SourceStatus::Stale,
-        );
+        let (seq, stale) = (self.next_seq(), SourceStatus::Stale);
+        let mut affected = self
+            .lvc
+            .mark_source_status_raw(link.source_id, seq, now, stale);
+        // An adapter can also send records with other source ids than that of its ring.
+        for inst in link.instruments() {
+            let record = self.lvc.read(inst);
+            if record.is_some_and(|r| r.populated_mask() != 0 && r.status != stale.as_u8()) {
+                self.lvc.set_instrument_status(inst, seq, now, stale);
+                affected.push(inst);
+            }
+        }
         let mut status = BusSlot::status(
             SourceId::from_u16(link.source_id),
             0,
@@ -446,5 +481,63 @@ mod tests {
         assert!(ring.push(quote(1, 11)));
         hub.sequencer.drain(&mut links[0]);
         assert!(!links[0].marked_stale);
+    }
+
+    /// A fault in an earlier version: clients never heard that an instrument was live again.
+    #[test]
+    fn clients_hear_of_every_change_of_the_status() {
+        let mut hub = Hub::new("status", 8);
+        let (mut link, mut ring) = hub.adapter("a");
+        let stale = |bid| {
+            let mut slot = quote(1, bid);
+            slot.hdr.flags |= flags::STALE;
+            slot
+        };
+        let slots = [
+            register(1, "TEST.MAIN.A"),
+            quote(1, 10),
+            stale(11),
+            stale(12),
+            quote(1, 13),
+            quote(1, 14),
+        ];
+        for slot in slots {
+            assert!(ring.push(slot));
+        }
+        hub.sequencer.drain(&mut link);
+        let (reg, kv, status) = (
+            RecordKind::PathReg,
+            RecordKind::KvUpdate,
+            RecordKind::Status,
+        );
+        let kinds: Vec<_> = hub.sent().into_iter().map(|(kind, _)| kind).collect();
+        assert_eq!(kinds, [reg, kv, kv, status, kv, kv, status, kv]);
+        let record = hub.sequencer.lvc.read(1).unwrap();
+        assert_eq!(record.status, SourceStatus::Online.as_u8());
+    }
+
+    /// A fault in an earlier version: only instruments with the source id of the ring were
+    /// marked. Deribit spot has another one than Deribit futures, on the same ring.
+    #[test]
+    fn a_silent_adapter_makes_all_its_instruments_stale() {
+        let hub = Hub::new("sources", 8);
+        let (mut link, mut ring) = hub.adapter("a");
+        ring.register_adapter(1_000);
+        let mut other = quote(2, 20);
+        other.hdr.source = SourceId::DeribitSpot.as_u16();
+        for slot in [
+            register(1, "TEST.MAIN.A"),
+            register(2, "TEST.MAIN.B"),
+            quote(1, 10),
+            other,
+        ] {
+            assert!(ring.push(slot));
+        }
+        hub.sequencer.drain(&mut link);
+        hub.sequencer.check_heartbeats(&mut [link], u64::MAX);
+        for inst in [1, 2] {
+            let record = hub.sequencer.lvc.read(inst).unwrap();
+            assert_eq!(record.status, SourceStatus::Stale.as_u8(), "{inst}");
+        }
     }
 }
