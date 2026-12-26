@@ -84,9 +84,7 @@ pub(crate) struct Session {
     last_flush: Instant,
     pub(crate) authenticated: bool,
     pub(crate) acl: SessionAcl,
-    /// What each request, by its id, asks for on an instrument. Without an id it cannot be
-    /// ended on its own any more.
-    requests: HashMap<InstrumentId, SmallVec<[(Option<u32>, SubEntry); 1]>, RandomState>,
+    requests: HashMap<InstrumentId, Requests, RandomState>,
     /// `inst -> SubEntry` for this session's subscriptions: its `requests` together.
     pub(crate) subs: HashMap<InstrumentId, SubEntry, RandomState>,
     /// Dirty KV keys waiting for conflated flush (throttled or backpressured).
@@ -96,6 +94,10 @@ pub(crate) struct Session {
     /// Pre-allocated scratch buffer for encoding KV pairs without heap allocs.
     scratch_pairs: Vec<(KeyId, i64)>,
 }
+
+/// What each request, by its id, asks for on an instrument. Without an id it cannot be ended on
+/// its own any more.
+type Requests = SmallVec<[(Option<u32>, SubEntry); 1]>;
 
 impl Session {
     pub(crate) fn new(id: u32, stream: TcpStream) -> Self {
@@ -164,19 +166,22 @@ impl Session {
         for (&inst, requests) in &mut self.requests {
             let before = requests.len();
             requests.retain(|(id, _)| *id != Some(req_id));
+            if requests.len() == before {
+                continue;
+            }
             if requests.is_empty() {
                 ended.push(inst);
-            } else if requests.len() < before {
-                let rest = requests
-                    .iter()
-                    .fold(SubEntry::default(), |all, (_, sub)| all.merged(*sub));
-                self.subs.insert(inst, rest);
-                if let Some(mask) = self.dirty.get_mut(&inst) {
-                    *mask &= rest.key_mask;
-                }
-                if !rest.wants(stream_class::CLASS_BOOK) {
-                    self.dirty_books.remove(&inst);
-                }
+                continue;
+            }
+            let rest = requests
+                .iter()
+                .fold(SubEntry::default(), |all, (_, sub)| all.merged(*sub));
+            self.subs.insert(inst, rest);
+            if let Some(mask) = self.dirty.get_mut(&inst) {
+                *mask &= rest.key_mask;
+            }
+            if !rest.wants(stream_class::CLASS_BOOK) {
+                self.dirty_books.remove(&inst);
             }
         }
         for &inst in &ended {

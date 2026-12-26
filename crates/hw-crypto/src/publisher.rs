@@ -56,8 +56,10 @@ impl HubRing {
                 warn!("the ring to hw-core is full; records wait");
             }
             self.backlog.push_back(slot);
-        } else if !self.overflowed {
-            warn!("hw-core does not read its ring; records are lost");
+        } else {
+            if !self.overflowed {
+                warn!("hw-core does not read its ring; records are lost");
+            }
             self.overflowed = true;
         }
         has_room

@@ -37,26 +37,9 @@ pub(crate) enum DbnEvent {
         instrument_class: Option<char>,
     },
     #[serde(rename = "mbp-1")]
-    Mbp1 {
-        instrument_id: u32,
-        ts_event: u64,
-        bid_px_1e9: i64,
-        bid_sz: i64,
-        ask_px_1e9: i64,
-        ask_sz: i64,
-    },
+    Mbp1(Quote),
     #[serde(rename = "trades")]
-    Trade {
-        instrument_id: u32,
-        ts_event: u64,
-        price_1e9: i64,
-        size: i64,
-        /// Side of the one who took the liquidity: `B`, `A`, or `N` if there is none.
-        #[serde(default)]
-        side: Option<char>,
-        #[serde(default)]
-        sequence: u64,
-    },
+    Trade(Trade),
     #[serde(rename = "statistics")]
     Stat {
         instrument_id: u32,
@@ -66,6 +49,29 @@ pub(crate) enum DbnEvent {
         #[serde(default)]
         open_interest: Option<i64>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Quote {
+    instrument_id: u32,
+    ts_event: u64,
+    bid_px_1e9: i64,
+    bid_sz: i64,
+    ask_px_1e9: i64,
+    ask_sz: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Trade {
+    instrument_id: u32,
+    ts_event: u64,
+    price_1e9: i64,
+    size: i64,
+    /// Side of the one who took the liquidity: `B`, `A`, or `N` if there is none.
+    #[serde(default)]
+    side: Option<char>,
+    #[serde(default)]
+    sequence: u64,
 }
 
 /// What Databento sends where there is no price.
@@ -144,55 +150,8 @@ impl DatabentoMapper {
                 let class = instrument_class;
                 self.register(instrument_id, &dataset, class, &raw_symbol, decimals, step);
             }
-            DbnEvent::Mbp1 {
-                instrument_id,
-                ts_event,
-                bid_px_1e9,
-                bid_sz,
-                ask_px_1e9,
-                ask_sz,
-            } => self.publish(instrument_id, ts_event, |decimals| {
-                // An empty side is 0, as in every other adapter.
-                let side = |px, size| scale_1e9(px, decimals).map_or((0, 0), |px| (px, size));
-                let (bid, bid_size) = side(bid_px_1e9, bid_sz);
-                let (ask, ask_size) = side(ask_px_1e9, ask_sz);
-                [
-                    (KEY_BID, Some(bid)),
-                    (KEY_BIDDEPTH, Some(bid_size)),
-                    (KEY_OFFER, Some(ask)),
-                    (KEY_OFFERDEPTH, Some(ask_size)),
-                ]
-            }),
-            DbnEvent::Trade {
-                instrument_id,
-                ts_event,
-                price_1e9,
-                size,
-                side,
-                sequence,
-            } => {
-                let Some(instrument) = self.by_dbn_id.get(&instrument_id).copied() else {
-                    return;
-                };
-                let Some(price) = scale_1e9(price_1e9, instrument.decimals) else {
-                    return;
-                };
-                let aggressor = match side {
-                    Some('B') => 1,
-                    Some('A') => 2,
-                    _ => 0,
-                };
-                let id = instrument.local_id;
-                self.publisher
-                    .emit_trade(id, ts_event, price, size, sequence, aggressor);
-                self.publish(instrument_id, ts_event, |_| {
-                    [
-                        (KEY_LAST, Some(price)),
-                        (KEY_QTY, Some(size)),
-                        (KEY_TIME, Some(ts_event.cast_signed())),
-                    ]
-                });
-            }
+            DbnEvent::Mbp1(quote) => self.on_quote(&quote),
+            DbnEvent::Trade(trade) => self.on_trade(&trade),
             DbnEvent::Stat {
                 instrument_id,
                 ts_event,
@@ -203,6 +162,45 @@ impl DatabentoMapper {
                 [(KEY_SETTLEPRICE, settle), (KEY_OPENPOSITION, open_interest)]
             }),
         }
+    }
+
+    fn on_quote(&mut self, quote: &Quote) {
+        self.publish(quote.instrument_id, quote.ts_event, |decimals| {
+            // An empty side is 0, as in every other adapter.
+            let side = |px, size| scale_1e9(px, decimals).map_or((0, 0), |px| (px, size));
+            let (bid, bid_size) = side(quote.bid_px_1e9, quote.bid_sz);
+            let (ask, ask_size) = side(quote.ask_px_1e9, quote.ask_sz);
+            [
+                (KEY_BID, Some(bid)),
+                (KEY_BIDDEPTH, Some(bid_size)),
+                (KEY_OFFER, Some(ask)),
+                (KEY_OFFERDEPTH, Some(ask_size)),
+            ]
+        });
+    }
+
+    fn on_trade(&mut self, trade: &Trade) {
+        let Some(instrument) = self.by_dbn_id.get(&trade.instrument_id).copied() else {
+            return;
+        };
+        let Some(price) = scale_1e9(trade.price_1e9, instrument.decimals) else {
+            return;
+        };
+        let aggressor = match trade.side {
+            Some('B') => 1,
+            Some('A') => 2,
+            _ => 0,
+        };
+        let (id, ts, size) = (instrument.local_id, trade.ts_event, trade.size);
+        self.publisher
+            .emit_trade(id, ts, price, size, trade.sequence, aggressor);
+        self.publish(trade.instrument_id, ts, |_| {
+            [
+                (KEY_LAST, Some(price)),
+                (KEY_QTY, Some(size)),
+                (KEY_TIME, Some(ts.cast_signed())),
+            ]
+        });
     }
 
     /// The first definition of an instrument gives it its path and decimal places. Later ones
