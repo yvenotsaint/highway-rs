@@ -127,6 +127,49 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 
 **Units.** Prices have as many places as `DECIMALS` says. `STEPPRICE`, `INITIALMARGIN`, `VALTODAY` and all `CASH_*` values have 2, `POS_VM` too. `SWAPRATE` and `VOLAT` have 4, `POS_AVG_PRICE` has 5. What the exchange sends with more places is rounded. `HIGHLIMIT` and `LOWLIMIT` are prices. The unit of `VOLAT` is not documented; it is passed on as it is. A lot that is not a whole number is not published.
 
+## Crypto Exchange Adapters
+
+`hw-adapter-binance`, `-bybit`, `-okx`, `-bitget`, `-deribit` and `-hyperliquid` read public data without a login. Besides prices, books and trades they publish the following. The names of the instruments are fixed at the start: a new listing is not noticed.
+
+**`LASTTRADEDATE`** is the day on which a dated future or an option expires, as `YYYYMMDD` in UTC. Perpetuals and spot do not have it. Hyperliquid has no dated contracts.
+
+**`TRADINGSTATUS`** has the same meaning on all six exchanges. The numbers are those of the FIX field 326, which `hw-adapter-moex-fast` uses too. (`hw-adapter-moex-asts` and `hw-adapter-moex-plaza2` publish the codes of their own interfaces.)
+
+| Value | Meaning | Binance | Bybit | OKX | Bitget | Deribit |
+|---|---|---|---|---|---|---|
+| 17 | Every kind of order is accepted | `TRADING` | `Trading` | `live` | `online` | `open` |
+| 2 | Halted or restricted for a time | `HALT`, `BREAK`, `END_OF_DAY`, `CANCEL_ONLY`, `TRADING_HALT`, `TRADING_CANCEL_ONLY` | none | `suspend`, `rebase`, `post_only` | `limit_open`, `limit_close`, `restrictedAPI`, `offline` | `settlement`, `locked`, `halted` |
+| 21 | Listed, trading has not begun | `PENDING_TRADING` | `PreLaunch`, `PendingOpen` | `preopen` | `listed` | none |
+| 18 | Over for good, or no longer listed | `PRE_DELIVERING`, `DELIVERING`, `DELIVERED`, `PRE_SETTLE`, `SETTLING`, `CLOSE` | `Delivering`, `Closed` | `expired`, `settling` | in or before delivery | `delivered`, `inactive`, `archivized` |
+| 20 | A state that the adapter does not know | any other | any other | any other | any other | any other |
+
+Hyperliquid only says whether a perpetual is delisted (18). Everything else that it lists is 17.
+
+- **How fast a change arrives.** OKX, Bitget, Deribit and the futures of Binance send changes over the websocket. All adapters also ask for the list of instruments every 60 seconds. For Bybit, Hyperliquid and Binance spot that is the only source, so a halt can be up to a minute old.
+- **After a lost connection** the next list decides, so a change that the websocket missed is not lost.
+- **An instrument that leaves the list** is 18 after it was missing twice in a row.
+- **`SRC_STATUS` is something else.** It says whether the adapter receives data. A halted instrument can be `ONLINE`, and one that is `STALE` keeps its last `TRADINGSTATUS`.
+- **Deribit** can lock a whole currency. That is not evaluated.
+
+**24-hour statistics** are `OPEN24H`, `HIGH24H`, `LOW24H`, `VOL24H` and `VAL24H`. They cover the last 24 hours at every moment. `OPEN`, `HIGH`, `LOW`, `VOLTODAY` and `VALTODAY` belong to a trading day and start over with it, so they are not used here.
+
+- `OPEN24H`, `HIGH24H` and `LOW24H` are prices with `DECIMALS` places. 0 means that there was no trade.
+- `VOL24H` has the unit of the trades and book sizes, with `QTY_DECIMALS` places. For contracts that are counted in pieces it is a number of contracts.
+- `VAL24H` is the turnover in the currency of the price, with 2 places.
+
+| Exchange | Not published, because the exchange does not send it in this form |
+|---|---|
+| Binance | `VAL24H` of COIN-M (sent in the coin) |
+| Bybit | `OPEN24H` and `VAL24H` of options |
+| OKX | `VAL24H` of everything but spot |
+| Bitget | nothing |
+| Deribit | `OPEN24H`; `VAL24H` of options and of some spot pairs |
+| Hyperliquid | `HIGH24H` and `LOW24H` |
+
+A Binance contract without trades can lack all five until the exchange sends its first statistics.
+
+`hw-core`, `hw-tap` and the clients must know the five keys by name. Upgrade them together with the adapters.
+
 ## Databento
 
 `hw-adapter-databento` cannot connect to Databento yet. `--replay <file>` plays events from a file with one JSON object per line, in a format of its own: `definition`, `mbp-1`, `trades` and `statistics` with prices as whole numbers of 10^-9. It publishes CME instruments (`CME.FUT`, `CME.OPT`, `CME.SPREAD`, by `instrument_class`) and US stocks (`US.EQ`). Instruments of other datasets are left out with a warning.

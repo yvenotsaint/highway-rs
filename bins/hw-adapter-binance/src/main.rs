@@ -58,8 +58,8 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    init_stderr_logger, run_managed_ws, CryptoShmPublisher, ManagedWsConfig, Network, PingStrategy,
-    WsEvent, REPLAY_PATIENCE,
+    init_stderr_logger, run_managed_ws, watch_statuses, CryptoShmPublisher, ManagedWsConfig,
+    Network, PingStrategy, Watched, WsEvent, REPLAY_PATIENCE, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 use log::info;
@@ -68,12 +68,16 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::mapper::BinanceMapper;
 use crate::product::{Endpoints, Product};
-use crate::rest::Rest;
+use crate::rest::{Rest, Steps};
 use crate::session::{Ended, Link, Session, GROUP};
 
 const DEPTH: &str = "depth@100ms";
 const TRADES: &str = "aggTrade";
 const MARK_PRICE: &str = "markPrice@1s";
+const STATISTICS: &str = "ticker";
+
+/// The changes of all contracts. Spot has no such stream.
+const CONTRACT_INFO: &str = "!contractInfo";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -137,9 +141,8 @@ async fn run(cli: &Cli) -> Result<Ended> {
     }
     // Only now, because an open ring needs heartbeats.
     let mut mapper = open_mapper(cli, product)?;
-    for (sym, steps) in &listed {
-        steps.register(sym, &mut mapper);
-    }
+    let register = |(sym, steps): &(String, Steps)| steps.register(sym, &mut mapper);
+    let watched: Vec<Watched> = listed.iter().map(register).collect();
     let symbols: Vec<String> = listed.into_iter().map(|(sym, _)| sym).collect();
     info!(
         "[binance] product={:?} network={:?} registered {} symbols",
@@ -150,9 +153,14 @@ async fn run(cli: &Cli) -> Result<Ended> {
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let events = open_streams(product, &product.endpoints(net), &symbols, &shutdown);
-    let ended = Session::new(mapper, rest, product, &symbols)
-        .run(events)
-        .await;
+    let session = Session::new(mapper, rest, product, &symbols);
+    let status_rest = Arc::new(Rest::new(product, product.endpoints(net))?);
+    let ask_again = move || {
+        let (source, names) = (Arc::clone(&status_rest), symbols.clone());
+        async move { source.statuses(&names).await }
+    };
+    let statuses = watch_statuses("binance", STATUS_INTERVAL, watched, ask_again);
+    let ended = session.run(events, statuses).await;
     // ORDERING: a plain stop flag for the websocket tasks; no other data goes with it.
     shutdown.store(true, Ordering::Relaxed);
     Ok(ended)
@@ -184,12 +192,15 @@ fn replay(path: &Path, symbols: &[String], mapper: &mut BinanceMapper) -> Result
 
 /// The request for these streams of all symbols. In the address there is only room for a few
 /// hundred.
-fn subscribe(symbols: &[String], names: &[&str]) -> String {
+fn subscribe(symbols: &[String], names: &[&str], has_contracts: bool) -> String {
     let of = |sym: &String| {
         let lower = sym.to_ascii_lowercase();
         names.iter().map(move |name| format!("{lower}@{name}"))
     };
-    let streams: Vec<String> = symbols.iter().flat_map(of).collect();
+    let mut streams: Vec<String> = symbols.iter().flat_map(of).collect();
+    if has_contracts {
+        streams.push(CONTRACT_INFO.to_owned());
+    }
     json!({"method": "SUBSCRIBE", "params": streams, "id": 1}).to_string()
 }
 
@@ -231,12 +242,16 @@ fn open_streams(
         let link = |is_market| Link { group, is_market };
         let books: &[&str] = match product {
             Product::Usdm => &[DEPTH],
-            Product::Spot => &[DEPTH, TRADES],
-            Product::Coinm => &[DEPTH, TRADES, MARK_PRICE],
+            Product::Spot => &[DEPTH, TRADES, STATISTICS],
+            Product::Coinm => &[DEPTH, TRADES, MARK_PRICE, STATISTICS],
         };
-        open(link(false), endpoints.ws_base, subscribe(members, books));
+        open(
+            link(false),
+            endpoints.ws_base,
+            subscribe(members, books, product == Product::Coinm),
+        );
         if let Some(market) = endpoints.market_ws_base {
-            let streams = subscribe(members, &[TRADES, MARK_PRICE]);
+            let streams = subscribe(members, &[TRADES, MARK_PRICE, STATISTICS], true);
             open(link(true), market, streams);
         }
     }
@@ -252,8 +267,12 @@ mod tests {
     fn the_streams_of_all_symbols_are_in_one_request() {
         let symbols = ["BTCUSDT".to_owned(), "ETHUSDT".to_owned()];
         assert_eq!(
-            subscribe(&symbols, &[DEPTH, TRADES]),
+            subscribe(&symbols, &[DEPTH, TRADES], false),
             r#"{"id":1,"method":"SUBSCRIBE","params":["btcusdt@depth@100ms","btcusdt@aggTrade","ethusdt@depth@100ms","ethusdt@aggTrade"]}"#
+        );
+        assert_eq!(
+            subscribe(&symbols[..1], &[STATISTICS], true),
+            r#"{"id":1,"method":"SUBSCRIBE","params":["btcusdt@ticker","!contractInfo"]}"#
         );
     }
 }

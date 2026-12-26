@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hw_crypto::WsEvent;
+use hw_crypto::{ListedStatuses, WsEvent};
 use hw_types::SourceStatus;
 use log::warn;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -86,7 +86,11 @@ impl Session {
         }
     }
 
-    pub(crate) async fn run(mut self, mut events: UnboundedReceiver<(Link, WsEvent)>) -> Ended {
+    pub(crate) async fn run(
+        mut self,
+        mut events: UnboundedReceiver<(Link, WsEvent)>,
+        mut statuses: UnboundedReceiver<ListedStatuses>,
+    ) -> Ended {
         let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
         loop {
             tokio::select! {
@@ -104,6 +108,7 @@ impl Session {
                         self.on_loaded(id, loaded);
                     }
                 }
+                Some(answer) = statuses.recv() => self.mapper.pub_shm.emit_statuses(&answer),
                 event = events.recv() => match event {
                     Some((link, event)) => self.on_event(link, event),
                     None => return Ended::Finished,

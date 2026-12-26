@@ -4,21 +4,25 @@
 
 use ahash::RandomState;
 use hashbrown::HashMap;
-use hw_crypto::fields::{aggressor, low_word, text, time_ns};
+use hw_crypto::fields::{aggressor, low_word, statistic, text, time_ns};
 use hw_crypto::{
     normalize_trade_id, parse_json_decimal, sanitize_symbol, BookLevelRaw, CryptoShmPublisher,
     Listed, LocalOrderBook,
 };
 use hw_types::keys::{
     KEY_ASK_IV, KEY_BID, KEY_BIDDEPTH, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA,
-    KEY_INDEX_PRICE, KEY_LAST, KEY_MARK_IV, KEY_MARK_PRICE, KEY_OFFER, KEY_OFFERDEPTH,
-    KEY_OPENPOSITION, KEY_THETA, KEY_UNDERLYING_PX, KEY_VEGA,
+    KEY_HIGH24H, KEY_INDEX_PRICE, KEY_LAST, KEY_LOW24H, KEY_MARK_IV, KEY_MARK_PRICE, KEY_OFFER,
+    KEY_OFFERDEPTH, KEY_OPENPOSITION, KEY_THETA, KEY_UNDERLYING_PX, KEY_VAL24H, KEY_VEGA,
+    KEY_VOL24H,
 };
 use hw_types::{InstrumentClass, KeyId, SourceId};
 use log::warn;
 use serde_json::Value;
 
+use crate::listing::trading_status;
+
 const RATE_SCALE: u8 = 8;
+const AMOUNT_SCALE: u8 = 2;
 
 /// Turns the percentages of the exchange into fractions of [`RATE_SCALE`], as other venues
 /// send their volatility.
@@ -121,6 +125,9 @@ impl DeribitMapper {
             "ticker" => {
                 self.handle_ticker(data);
             }
+            "instrument" => {
+                self.handle_state(data);
+            }
             _ => {}
         }
         None
@@ -193,16 +200,44 @@ impl DeribitMapper {
             ("/greeks/vega", KEY_VEGA, RATE_SCALE),
             ("/greeks/theta", KEY_THETA, RATE_SCALE),
         ];
-        let pairs: Vec<(KeyId, i64)> = fields
+        let mut pairs: Vec<(KeyId, i64)> = fields
             .into_iter()
             .filter_map(|(path, key_id, scale)| {
                 Some((key_id, parse_json_decimal(data.pointer(path)?, scale)?))
             })
             .collect();
+        pairs.extend(statistics(&key, data.get("stats"), px, qty));
+        pairs.extend(text(data, "state").map(|state| trading_status(state).pair()));
         self.pub_shm
             .emit_kv_diffed(*local_id, time_ns(data, "timestamp"), &pairs);
         Some(())
     }
+
+    /// A change of the state, for which there may be no ticker any more.
+    fn handle_state(&mut self, data: &Value) -> Option<()> {
+        let key = text(data, "instrument_name")?.to_ascii_uppercase();
+        let local_id = self.by_inst.get(&key)?.local_id;
+        let pair = trading_status(text(data, "state")?).pair();
+        self.pub_shm
+            .emit_kv_diffed(local_id, time_ns(data, "timestamp"), &[pair]);
+        Some(())
+    }
+}
+
+/// The statistics of the last 24 hours. The exchange has no price at their start.
+fn statistics(name: &str, stats: Option<&Value>, px: u8, qty: u8) -> Vec<(KeyId, i64)> {
+    // The size of inverse futures is in dollars, and `volume` always in the coin.
+    let is_inverse = matches!(classify(name).0, "PERP" | "FUT") && !name.contains('_');
+    let volume = if is_inverse { "volume_usd" } else { "volume" };
+    let fields = [
+        ("high", KEY_HIGH24H, px),
+        ("low", KEY_LOW24H, px),
+        (volume, KEY_VOL24H, qty),
+        // In the currency of the price. Options and some spot pairs do not have it.
+        ("volume_notional", KEY_VAL24H, AMOUNT_SCALE),
+    ];
+    let read = |(field, key, scale)| Some((key, statistic(stats?, field, scale)?));
+    fields.into_iter().filter_map(read).collect()
 }
 
 /// Levels are `["new" | "change" | "delete", price, quantity]` or `[price, quantity]`.
@@ -255,6 +290,7 @@ mod tests {
                 qty_decimals,
                 refs,
                 is_dated: false,
+                status: hw_crypto::TradingStatus::Unknown,
             },
         )
     }
@@ -310,6 +346,40 @@ mod tests {
                     .any(|i| kv.key_ids[i] == KEY_MARK_IV && kv.values[i] == 58_250_000)
             })
         }));
+    }
+
+    /// Shortened messages of the exchange.
+    #[test]
+    fn statistics_and_the_state() {
+        use hw_types::keys::KEY_TRADINGSTATUS;
+        let stats = json!({"high": 50.5, "low": null, "volume": 2.5, "volume_usd": 120.0, "volume_notional": 123.456});
+        for (name, volume) in [("BTC-PERPETUAL", 12_000), ("ETH_USDC-PERPETUAL", 250)] {
+            let shm = CryptoShmPublisher::in_memory(SourceId::DeribitDeriv);
+            let mut mapper = DeribitMapper::new(20, shm);
+            register(&mut mapper, name, 1, 2);
+            let mut sent = |channel: &str, data: Value| {
+                mapper.pub_shm.take_mem_slots();
+                let frame =
+                    json!({"method": "subscription", "params": {"channel": channel, "data": data}});
+                assert!(mapper.on_ws_text(&frame.to_string()).is_none());
+                let kv = mapper.pub_shm.take_mem_slots()[0].as_kv_update().unwrap();
+                let pairs = kv.key_ids.into_iter().zip(kv.values);
+                pairs.take(usize::from(kv.count)).collect::<Vec<_>>()
+            };
+            let ticker =
+                json!({"instrument_name": name, "timestamp": 1, "state": "open", "stats": stats});
+            let expected = [
+                (KEY_HIGH24H, 505),
+                (KEY_LOW24H, 0),
+                (KEY_VOL24H, volume),
+                (KEY_VAL24H, 12_346),
+                (KEY_TRADINGSTATUS, 17),
+            ];
+            assert_eq!(sent("ticker.X.100ms", ticker), expected);
+            let change = json!({"instrument_name": name, "timestamp": 2, "state": "locked"});
+            let status = sent("instrument.state.any.any", change);
+            assert_eq!(status, [(KEY_TRADINGSTATUS, 2)]);
+        }
     }
 
     #[test]

@@ -4,21 +4,23 @@ use std::collections::VecDeque;
 
 use ahash::RandomState;
 use hashbrown::HashMap;
+use hw_crypto::fields::statistic;
 use hw_crypto::{
     now_ns, parse_fixed_decimal, sanitize_symbol, BookLevelRaw, CryptoShmPublisher, LocalOrderBook,
 };
 use hw_types::keys::{
-    KEY_FUNDING_RATE, KEY_INDEX_PRICE, KEY_LOTSIZE, KEY_MARK_PRICE, KEY_MINSTEP,
-    KEY_NEXT_FUNDING_TS,
+    KEY_FUNDING_RATE, KEY_HIGH24H, KEY_INDEX_PRICE, KEY_LOTSIZE, KEY_LOW24H, KEY_MARK_PRICE,
+    KEY_MINSTEP, KEY_NEXT_FUNDING_TS, KEY_OPEN24H, KEY_VAL24H, KEY_VOL24H,
 };
 use hw_types::{InstrumentClass, KeyId, SourceStatus};
 use log::{info, warn};
 use serde_json::Value;
 
 use crate::product::Product;
-use crate::rest::SNAPSHOT_LEVELS;
+use crate::rest::{trading_status, SNAPSHOT_LEVELS};
 
 const RATE_SCALE: u8 = 8;
+const AMOUNT_SCALE: u8 = 2;
 const NS_PER_MS: u64 = 1_000_000;
 
 /// Changes kept per symbol until its snapshot arrives: those of about 12 seconds.
@@ -248,6 +250,14 @@ impl BinanceMapper {
                 self.handle_mark_price(&sym, data)?;
                 None
             }
+            "24hrTicker" => {
+                self.handle_statistics(&sym, data)?;
+                None
+            }
+            "contractInfo" => {
+                self.handle_status(&sym, data)?;
+                None
+            }
             _ => None,
         }
     }
@@ -314,6 +324,38 @@ impl BinanceMapper {
             trade_id.and_then(Value::as_u64).unwrap_or(0),
             if is_buyer_maker { 2 } else { 1 },
         );
+        Some(())
+    }
+
+    /// The statistics of the last 24 hours.
+    fn handle_statistics(&mut self, sym: &str, data: &Value) -> Option<()> {
+        let st = self.by_sym.get(sym)?;
+        let (px, qty) = (st.book.px_decimals, st.book.qty_decimals);
+        let fields = [
+            ("o", KEY_OPEN24H, px),
+            ("h", KEY_HIGH24H, px),
+            ("l", KEY_LOW24H, px),
+            ("v", KEY_VOL24H, qty),
+        ];
+        // For futures in coins `v` is in contracts, as their trades, and `q` in the coin.
+        let has_amount = self.product != Product::Coinm;
+        let amount = has_amount.then_some(("q", KEY_VAL24H, AMOUNT_SCALE));
+        let pairs: Vec<(KeyId, i64)> = fields
+            .into_iter()
+            .chain(amount)
+            .filter_map(|(name, key, scale)| Some((key, statistic(data, name, scale)?)))
+            .collect();
+        let ts_ns = ms_to_ns(integer(data, "E").unwrap_or(0));
+        self.pub_shm.emit_kv_diffed(st.local_id, ts_ns, &pairs);
+        Some(())
+    }
+
+    /// The exchange sends this for every contract that is listed, settled or changed.
+    fn handle_status(&mut self, sym: &str, data: &Value) -> Option<()> {
+        let local_id = self.by_sym.get(sym)?.local_id;
+        let pair = trading_status(text(data, "cs")?).pair();
+        let ts_ns = ms_to_ns(integer(data, "E").unwrap_or(0));
+        self.pub_shm.emit_kv_diffed(local_id, ts_ns, &[pair]);
         Some(())
     }
 
@@ -443,6 +485,32 @@ mod tests {
         mapper.register_symbol("BTCUSDT", 2, 3, None, None, false);
         mapper.pub_shm.take_mem_slots();
         mapper
+    }
+
+    /// Shortened messages of the exchange.
+    #[test]
+    fn statistics_and_changes_of_the_status() {
+        let expected = [
+            (KEY_OPEN24H, 4_900),
+            (KEY_HIGH24H, 5_050),
+            (KEY_LOW24H, 4_800),
+            (KEY_VOL24H, 2_500),
+            (KEY_VAL24H, 12_346),
+        ];
+        for (product, count) in [(Product::Spot, 5), (Product::Usdm, 5), (Product::Coinm, 4)] {
+            let mut mapper = mapper(product);
+            let mut sent = |raw: &str| {
+                mapper.pub_shm.take_mem_slots();
+                assert_eq!(mapper.on_ws_text(raw), None);
+                let kv = mapper.pub_shm.take_mem_slots()[0].as_kv_update().unwrap();
+                let pairs = kv.key_ids.into_iter().zip(kv.values);
+                pairs.take(usize::from(kv.count)).collect::<Vec<_>>()
+            };
+            let ticker = r#"{"stream":"btcusdt@ticker","data":{"e":"24hrTicker","E":1,"s":"BTCUSDT","c":"7","o":"49","h":"50.5","l":"48","v":"2.5","q":"123.456"}}"#;
+            assert_eq!(sent(ticker), expected[..count]);
+            let info = r#"{"stream":"!contractInfo","data":{"e":"contractInfo","E":2,"s":"BTCUSDT","ct":"PERPETUAL","dt":4133404800000,"cs":"SETTLING"}}"#;
+            assert_eq!(sent(info), [(hw_types::keys::KEY_TRADINGSTATUS, 18)]);
+        }
     }
 
     #[test]

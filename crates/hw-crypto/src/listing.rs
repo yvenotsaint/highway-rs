@@ -13,6 +13,7 @@ use log::warn;
 use reqwest::StatusCode;
 use serde_json::Value;
 
+use crate::status::{Statuses, TradingStatus, Watched};
 use crate::{decimals_from_step, parse_fixed_decimal};
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -33,6 +34,8 @@ pub struct Listed {
     pub refs: Vec<(KeyId, i64)>,
     /// A future that ends on a date, on a market where most do not.
     pub is_dated: bool,
+    /// Unknown if the exchange says nothing about it.
+    pub status: TradingStatus,
 }
 
 impl Listed {
@@ -57,8 +60,34 @@ impl Listed {
             qty_decimals,
             refs,
             is_dated: false,
+            status: TradingStatus::Unknown,
         })
     }
+
+    /// The same with this status, which is one of the `refs`.
+    #[must_use]
+    pub fn with_status(mut self, status: TradingStatus) -> Self {
+        self.status = status;
+        self.refs.push(status.pair());
+        self
+    }
+
+    /// To watch the status of this instrument, which is published as `local_id`.
+    #[must_use]
+    pub fn watched(&self, name: &str, local_id: u32) -> Watched {
+        Watched {
+            name: name.to_owned(),
+            local_id,
+            status: self.status,
+        }
+    }
+}
+
+/// Only the statuses, for [`crate::watch_statuses`].
+#[must_use]
+pub fn statuses(listing: Listing) -> Statuses {
+    let of = |(name, listed): (String, Listed)| (name, listed.status);
+    listing.into_iter().map(of).collect()
 }
 
 /// The listed ones of `wanted`, in their order. Calls `ask` again until the exchange
@@ -135,6 +164,20 @@ mod tests {
         for (tick, lot) in [("", "1"), ("0", "1"), ("0.1", "0"), ("0.1", "x")] {
             assert_eq!(Listed::new(tick, lot), None, "{tick} {lot}");
         }
+    }
+
+    #[test]
+    fn a_status_is_published_and_watched() {
+        let listed = Listed::new("1", "1").unwrap();
+        assert_eq!(listed.status, TradingStatus::Unknown);
+        let listed = listed.with_status(TradingStatus::Halted);
+        assert_eq!(listed.refs.last(), Some(&TradingStatus::Halted.pair()));
+        assert_eq!(listed.watched("A", 7).status, TradingStatus::Halted);
+        let all = statuses(Listing::from([("A".to_owned(), listed)]));
+        assert_eq!(
+            all,
+            Statuses::from([("A".to_owned(), TradingStatus::Halted)])
+        );
     }
 
     #[test]

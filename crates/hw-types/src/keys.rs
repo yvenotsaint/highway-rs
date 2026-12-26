@@ -188,6 +188,16 @@ pub const KEY_PORTFOLIO_THETA: KeyId = 114;
 // ── Later additions (slots 115..) ────────────────────────────────────────────
 /// Units that one lot is divided into where an exchange trades parts of a lot.
 pub const KEY_LOTDIVIDER: KeyId = 115;
+/// Statistics of the last 24 hours, for markets without a trading day. Unlike `OPEN`, `HIGH`,
+/// `LOW` and `VOLTODAY` they never start over: a high can fall when it is older than a day.
+/// The price 24 hours ago, or that of the first trade since.
+pub const KEY_OPEN24H: KeyId = 116;
+pub const KEY_HIGH24H: KeyId = 117;
+pub const KEY_LOW24H: KeyId = 118;
+/// In the unit of the trades and of the order book.
+pub const KEY_VOL24H: KeyId = 119;
+/// In the currency of the price.
+pub const KEY_VAL24H: KeyId = 120;
 
 /// Static canonical key dictionary.
 pub static KEY_DICT: &[KeyDef] = &[
@@ -314,6 +324,11 @@ pub static KEY_DICT: &[KeyDef] = &[
     KeyDef { id: KEY_PORTFOLIO_THETA, name: "PORTFOLIO_THETA", aliases: &[], class: KeyClass::Live, value_type: ValueType::Rate },
     // Later additions (115..)
     KeyDef { id: KEY_LOTDIVIDER, name: "LOTDIVIDER", aliases: &[], class: KeyClass::Ref, value_type: ValueType::Int },
+    KeyDef { id: KEY_OPEN24H, name: "OPEN24H", aliases: &[], class: KeyClass::Live, value_type: ValueType::Px },
+    KeyDef { id: KEY_HIGH24H, name: "HIGH24H", aliases: &[], class: KeyClass::Live, value_type: ValueType::Px },
+    KeyDef { id: KEY_LOW24H, name: "LOW24H", aliases: &[], class: KeyClass::Live, value_type: ValueType::Px },
+    KeyDef { id: KEY_VOL24H, name: "VOL24H", aliases: &[], class: KeyClass::Live, value_type: ValueType::Qty },
+    KeyDef { id: KEY_VAL24H, name: "VAL24H", aliases: &[], class: KeyClass::Live, value_type: ValueType::Amt },
 ];
 
 /// Look up a canonical `KeyId` by name or alias (case-insensitive).

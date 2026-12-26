@@ -5,7 +5,10 @@
 use std::collections::BTreeSet;
 
 use anyhow::{bail, Context, Result};
-use hw_crypto::{decimals_from_step, get_json, parse_fixed_decimal, Listed, Listing};
+use hw_crypto::fields::expiry;
+use hw_crypto::{
+    decimals_from_step, get_json, parse_fixed_decimal, Listed, Listing, TradingStatus,
+};
 use hw_types::keys::{KEY_OPTIONTYPE, KEY_STRIKE};
 use serde_json::Value;
 
@@ -96,7 +99,23 @@ fn listed_row(row: &Value) -> Option<(String, Listed)> {
             listed.refs.push((KEY_STRIKE, strike));
         }
     }
+    // For a perpetual it would be the time of its delisting.
+    if listed.is_dated || text("/optionsType").is_some() {
+        listed.refs.extend(expiry(row, "deliveryTime"));
+    }
+    if let Some(status) = text("/status") {
+        listed = listed.with_status(trading_status(status));
+    }
     Some((symbol, listed))
+}
+
+fn trading_status(name: &str) -> TradingStatus {
+    match name {
+        "Trading" => TradingStatus::Trading,
+        "PreLaunch" | "PendingOpen" => TradingStatus::PreOpen,
+        "Delivering" | "Closed" => TradingStatus::Closed,
+        _ => TradingStatus::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +195,27 @@ mod tests {
             listed_row(&row).unwrap().1,
             Listed::new("0.000000001", "1").unwrap()
         );
+    }
+
+    #[test]
+    fn futures_and_options_expire_and_all_have_a_status() {
+        use hw_types::keys::{KEY_LASTTRADEDATE, KEY_TRADINGSTATUS};
+        let read = |kind: &str, field: &str, status: &str| {
+            let mut row = json!({
+                "symbol": "X-26MAR27-1-C", "status": status, "deliveryTime": "1806048000000",
+                "priceFilter": {"tickSize": "0.1"}, "lotSizeFilter": {"qtyStep": "1"}
+            });
+            row[field] = kind.into();
+            let refs = listed_row(&row).unwrap().1.refs;
+            let value = |wanted| refs.iter().find(|(key, _)| *key == wanted).map(|(_, v)| *v);
+            (value(KEY_LASTTRADEDATE), value(KEY_TRADINGSTATUS))
+        };
+        let date = Some(20_270_326);
+        let kind = "contractType";
+        assert_eq!(read("LinearFutures", kind, "Trading"), (date, Some(17)));
+        assert_eq!(read("Call", "optionsType", "Delivering"), (date, Some(18)));
+        assert_eq!(read("LinearPerpetual", kind, "PreLaunch"), (None, Some(21)));
+        assert_eq!(read("LinearPerpetual", kind, "Other"), (None, Some(20)));
     }
 
     #[test]

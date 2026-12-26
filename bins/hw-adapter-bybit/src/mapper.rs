@@ -4,12 +4,15 @@
 
 use ahash::RandomState;
 use hashbrown::HashMap;
-use hw_crypto::fields::{aggressor, decimal, levels, low_word, text, time_ns, time_value};
+use hw_crypto::fields::{
+    aggressor, decimal, levels, low_word, statistic, text, time_ns, time_value,
+};
 use hw_crypto::{normalize_trade_id, sanitize_symbol, CryptoShmPublisher, Listed, LocalOrderBook};
 use hw_types::keys::{
     KEY_ASK_IV, KEY_BID, KEY_BIDDEPTH, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA,
-    KEY_INDEX_PRICE, KEY_LAST, KEY_MARK_IV, KEY_MARK_PRICE, KEY_NEXT_FUNDING_TS, KEY_OFFER,
-    KEY_OFFERDEPTH, KEY_OPENPOSITION, KEY_THETA, KEY_UNDERLYING_PX, KEY_VEGA,
+    KEY_HIGH24H, KEY_INDEX_PRICE, KEY_LAST, KEY_LOW24H, KEY_MARK_IV, KEY_MARK_PRICE,
+    KEY_NEXT_FUNDING_TS, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPEN24H, KEY_OPENPOSITION, KEY_THETA,
+    KEY_UNDERLYING_PX, KEY_VAL24H, KEY_VEGA, KEY_VOL24H,
 };
 use hw_types::{InstrumentClass, KeyId};
 use log::warn;
@@ -18,6 +21,7 @@ use serde_json::Value;
 use crate::product::Category;
 
 const RATE_SCALE: u8 = 8;
+const AMOUNT_SCALE: u8 = 2;
 
 struct Instrument {
     local_id: u32,
@@ -168,9 +172,31 @@ impl BybitMapper {
         let mut pairs: Vec<(KeyId, i64)> = fields.into_iter().filter_map(read).collect();
         pairs.extend(time_value(data, "nextFundingTime").map(|at| (KEY_NEXT_FUNDING_TS, at)));
         pairs.extend(greeks.into_iter().filter_map(read));
+        pairs.extend(statistics(self.category, data, px, qty));
         self.pub_shm.emit_kv_diffed(*local_id, ts_ns, &pairs);
         Some(())
     }
+}
+
+/// The statistics of the last 24 hours. An update has only those that changed.
+fn statistics(category: Category, data: &Value, px: u8, qty: u8) -> Vec<(KeyId, i64)> {
+    let amount = match category {
+        Category::Spot | Category::Linear => Some("turnover24h"),
+        // The size of an inverse contract is in dollars, and `turnover24h` in the coin.
+        Category::Inverse => Some("volume24h"),
+        // For options it is the value of the coins, not what was paid.
+        Category::Option => None,
+    };
+    let fields = [
+        ("prevPrice24h", KEY_OPEN24H, px),
+        ("highPrice24h", KEY_HIGH24H, px),
+        ("lowPrice24h", KEY_LOW24H, px),
+        ("volume24h", KEY_VOL24H, qty),
+    ];
+    let amount = amount.map(|name| (name, KEY_VAL24H, AMOUNT_SCALE));
+    let all = fields.into_iter().chain(amount);
+    all.filter_map(|(name, key, scale)| Some((key, statistic(data, name, scale)?)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -187,6 +213,7 @@ mod tests {
                 qty_decimals,
                 refs,
                 is_dated: false,
+                status: hw_crypto::TradingStatus::Unknown,
             },
         )
     }
@@ -226,6 +253,50 @@ mod tests {
         assert_ne!(trades[0].trade_id, 0);
         assert_eq!(trades[0].aggressor_side, 2);
         assert_eq!(trades[0].qty, 250);
+    }
+
+    /// Shortened messages of the exchange.
+    #[test]
+    fn statistics_are_in_the_units_of_trades_and_prices() {
+        let prices = r#""highPrice24h":"50.5","lowPrice24h":"48","prevPrice24h":"49""#;
+        for (category, volumes, volume, amount) in [
+            (
+                Category::Linear,
+                r#""volume24h":"2.5","turnover24h":"123.456""#,
+                25,
+                Some(12_346),
+            ),
+            (
+                Category::Inverse,
+                r#""volume24h":"120","turnover24h":"2.4""#,
+                1_200,
+                Some(12_000),
+            ),
+            (
+                Category::Option,
+                r#""volume24h":"0.1","turnover24h":"4980""#,
+                1,
+                None,
+            ),
+        ] {
+            let shm = CryptoShmPublisher::in_memory(category.source_id());
+            let mut mapper = BybitMapper::new(category, 20, shm);
+            register(&mut mapper, "X", 1, 1);
+            mapper.pub_shm.take_mem_slots();
+            mapper.on_ws_text(&format!(
+                r#"{{"topic":"tickers.X","ts":1,"data":{{"symbol":"X",{prices},{volumes}}}}}"#
+            ));
+            let kv = mapper.pub_shm.take_mem_slots()[0].as_kv_update().unwrap();
+            let sent: Vec<_> = kv.key_ids.into_iter().zip(kv.values).collect();
+            let mut expected = vec![
+                (KEY_OPEN24H, 490),
+                (KEY_HIGH24H, 505),
+                (KEY_LOW24H, 480),
+                (KEY_VOL24H, volume),
+            ];
+            expected.extend(amount.map(|amount| (KEY_VAL24H, amount)));
+            assert_eq!(sent[..usize::from(kv.count)], expected, "{category:?}");
+        }
     }
 
     #[test]
