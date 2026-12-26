@@ -15,13 +15,16 @@ Every TCP frame starts with a 6-byte little-endian header:
 
 **Status of an instrument.** The value `SRC_STATUS` (key 34) says whether the values of an instrument are live: 0 is `ONLINE`, 1 is `STALE`. Subscribe to this key to hear of every change. A `KvBatch` with the flag `STALE` (4) carries values that are stale. A `Status` frame with an instrument goes only to the sessions that subscribe to it. One with instrument 0 is about a whole source and goes to every session.
 
+**Ending a subscription.** `Unsubscribe` names the `req_id` of a `Subscribe` and ends what that request asked for. There is no answer, and frames that were already queued still arrive. What other requests of the session ask for goes on. A client that asks for the same instrument more than 8 times can end only the last 7 requests one by one.
+
 A session must log in before it can subscribe. Until a `Login` is accepted, every `Subscribe` gets a `SubAck` with a resolved count of 0 and the session receives no data or `Status` frames. A client may send `Subscribe` right behind `Login` without waiting for the `LoginAck`. A later `Login` on the same connection replaces the access rights: subscriptions the new login does not cover end, and a rejected one ends them all.
 
 ## Per-Key Filtering & Dirty-Bitset Conflation (`hw-gateway`)
 
-- Each `Subscribe` carries a `u128` `key_mask`, a `class_mask` (`CLASS_KV`, `CLASS_BOOK`, `CLASS_TRADE`), and `throttle_ms`.
+- Each `Subscribe` carries a `u128` `key_mask`, a `class_mask` (`CLASS_KV`, `CLASS_BOOK`, `CLASS_TRADE`), and `throttle_ms`. The last `throttle_ms` holds for the whole session.
 - Live fan-out filters fields in a single bitwise AND (`changed_mask & sub.key_mask`).
 - If `throttle_ms > 0` or a session's output buffer exceeds `HIGH_WATERMARK_BYTES` (768 KB, capped at 1 MB), state updates (`KvUpdate`, `BookDelta`) are folded into per-session dirty bitsets and flushed from the LVC on the next interval.
+- If there is no room for the starting values of a subscription, they follow once there is.
 - A client that does not read is slowed down, then disconnected. While 1 MB of output is queued for a session, the gateway leaves its further requests unread. If the queue grows past 2 MB plus 76 bytes per instrument of capacity, it closes the connection.
 - `CLASS_TRADE` events are **never conflated**; buffer overflow emits explicit `SlowConsumer` + `Gap` status frames.
 

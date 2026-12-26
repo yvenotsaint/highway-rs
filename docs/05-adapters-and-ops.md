@@ -8,7 +8,8 @@ See `bins/hw-adapter-sim/src/main.rs` for a complete zero-`tokio` reference impl
 2. Attach with `ShmSpscProducer::open(&shm_path)` and call `register_adapter(now_ns())`.
 3. Emit `BusSlot::path_reg(...)` for each instrument using an adapter-local ID (`hw-core` remaps it to a canonical global `InstrumentId` in O(1)). IDs start at 1 and must be below 16,777,216. If a path is refused, `hw-core` logs a warning and ignores the records with that ID.
 4. Push `BusSlot::kv_update`, `BusSlot::book_delta`, or `BusSlot::trade` records and call `prod.heartbeat(now_ns())` at least once per second. Set `LAST_IN_TXN` on the last book record of every update.
-5. After each heartbeat, check `prod.ring_replaced()`. It returns `true` once `hw-core` has restarted, because every start makes a new ring file. Then open the path again, call `register_adapter`, register every instrument again and send all current values and complete books. Until you do, `hw-core` does not receive your records. (Unix only: on other systems it always returns `false`.)
+5. If `push` returns `false`, the ring is full and the record was not taken. Keep it and send it again, or the hub's book stays wrong. `has_room()` tells it before.
+6. After each heartbeat, check `prod.ring_replaced()`. It returns `true` once `hw-core` has restarted, because every start makes a new ring file. Then open the path again, call `register_adapter`, register every instrument again and send all current values and complete books. Until you do, `hw-core` does not receive your records. (Unix only: on other systems it always returns `false`.)
 
 ## Using `hw-fast` for FIX/FAST 1.1 Feeds
 
@@ -54,7 +55,7 @@ Known limits:
 
 > **Not run against MOEX.** Both programs were only tested with a stand-in for the exchange's library. Try them with a test login of the exchange first.
 
-`hw-adapter-moex-asts` publishes instruments, statistics, trading status and order books as `MOEX.<BOARD>.<CODE>`. `hw-adapter-moex-asts-priv` publishes cash and positions as `PRIV.<ENTITY>.<ACCOUNT>.CASH_<CURRENCY>_<SETTLE>` and `PRIV.<ENTITY>.<ACCOUNT>.POS_<CODE>_<SETTLE>`. Neither can send orders.
+`hw-adapter-moex-asts` publishes instruments, statistics, trading status and order books as `MOEX.<BOARD>.<CODE>`, and the `STATUS` of each board as `MOEX.BOARDS.<BOARD>`. With `trades = true` it also sends every trade, with `indexes = true` the indices as `MOEX.IDX.<CODE>`. `hw-adapter-moex-asts-priv` publishes cash and positions as `PRIV.<ENTITY>.<ACCOUNT>.CASH_<CURRENCY>_<SETTLE>` and `PRIV.<ENTITY>.<ACCOUNT>.POS_<CODE>_<SETTLE>`. Neither can send orders.
 
 1. Get the client library (`libmtesrl.so`) and a login from the exchange. The library is not part of this repository. It is loaded when the program starts, so you can build without it.
 2. Copy `deploy/hw-adapter-moex-asts.example.toml` or `deploy/hw-adapter-moex-asts-priv.example.toml` and fill in your values. The password comes from an environment variable or a file.
@@ -66,7 +67,11 @@ What to know when you run them:
 - **One session per login.** A second program with the same login can end the session of the first. Give each program a login of its own.
 - **Lost connection.** All instruments become stale. The program connects again after 1 s, then 2 s, up to 60 s, and loads everything again.
 - **Refused login, or a missing table or column.** The program does not try again, because repeated wrong logins can lock the account. It stays up, logs the reason and waits for you to restart it.
-- **Unreadable value.** Only that instrument becomes stale, until the exchange sends it as a whole again.
+- **Unreadable value.** Only that instrument becomes stale and keeps its last good book. The program loads the table again at once, then after `reload_min_ms` (a minute), and doubles the wait up to an hour. The exchange sends some tables only once per session, `POSITIONS` and `ALL_TRADES` among them. For those the program logs in again, which makes everything stale for a moment.
+- **Trades.** The trades of the day from before the start are left out. After a lost connection the missed ones follow. If `hw-core` stops reading, up to 10,000 trades per instrument wait.
+- **Holdings with the same path.** Several rows can lead to one path, for example the same account and code with two dates. Then the path is stale and the log says so. Either name more columns in `settle = { columns = [...] }`, or add the rows up with `sum = true`.
+- **Accounts with a plus.** In a path a `+` is `__` and any other special character `_`, so that accounts which differ only in the sign stay apart.
+- **Positions with decimals of the type `ftFloat`** stay stale: the interface does not say how many places they have.
 - **Status columns.** `STATUS`, `TRADINGSTATUS` and `TRADINGSESSION` are the ASCII code of the exchange's letter, for example 84 for `T`.
 - **Deleted holdings.** Cash or a position that the exchange no longer lists becomes 0 and carries the `DELETED` flag.
 
@@ -84,8 +89,8 @@ What to know when you run them:
 
 | Program | Publishes | Example config |
 |---|---|---|
-| `hw-adapter-moex-plaza2` | `MOEX.RFUD.<CODE>` (futures) and `MOEX.ROPT.<CODE>` (options): contract data, session state, statistics, aggregated books | `deploy/moex-plaza2.example.toml` |
-| `hw-adapter-moex-plaza2-priv` | `PRIV.<ENTITY>.<CLIENT>.CASH_<CCY>` and `PRIV.<ENTITY>.<CLIENT>.POS_<CODE>`: money and positions | `deploy/moex-plaza2-priv.example.toml` |
+| `hw-adapter-moex-plaza2` | `MOEX.RFUD.<CODE>` (futures) and `MOEX.ROPT.<CODE>` (options): contract data, session state, statistics, aggregated books, and if configured trades, volatility and `MOEX.INDEX.<NAME>` | `deploy/moex-plaza2.example.toml` |
+| `hw-adapter-moex-plaza2-priv` | `PRIV.<ENTITY>.<CLIENT>.CASH_<CCY>` and `PRIV.<ENTITY>.<CLIENT>.POS_<CODE>`: money, positions, and if configured variation margin | `deploy/moex-plaza2-priv.example.toml` |
 
 Neither can send orders. `hw-cgate` declares no function that sends a message.
 
@@ -105,16 +110,29 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 - If the connection or one stream is lost, all instruments are marked `STALE` until everything is online again. The waits between tries grow from `retry_min_ms` to `retry_max_ms`.
 - After a lost connection a stream goes on from where it was, if that is safe. After a new life number, a wrong order of messages or a restart of the adapter it is loaded again.
 - Tables are read by the names in the scheme that the library reports, so moved and added fields do no harm. If a needed field is missing or has another type, that stream stops with an error in the log. The others go on, but all instruments stay marked `STALE`. The field names are those of the schemes 9.6, 9.9 and 9.12. The exchange may already use a newer one. Without `settlement_price_open`, which 9.12 no longer has, `PREVSETTLEPRICE` is the settlement price of the last clearing.
+- `SETTLEPRICE_CLR` is the price that the next clearing uses once the exchange has fixed it. Before that it is the price of the last clearing.
+- The price step, step price and lot of an option are those of its series.
+- Trades start with the program. Those made while the connection is lost are missing. Negotiated and technical trades are left out.
+- `CASH_CURRENT` is without pledges, which are in `CASH_COLLATERAL`. `CASH_OPEN` still has them, because the exchange does not say how much of it was pledged.
+- In a code or account every special character becomes `_` in the path, and other letters than A to Z become `U` and their number. If two contracts of a session still have the same path, one is published and the log says so.
 - A value that the exchange no longer sends becomes 0, because `hw-core` cannot forget a value. A closed position is 0. Money whose row is gone is marked `STALE`.
 - If the exchange clears the table of positions, it can send them again later without saying when it is done. `hw-adapter-moex-plaza2-priv` then marks everything `STALE`, keeps the old values and loads the stream of positions again.
 
-**Units.** Prices have as many places as `DECIMALS` says. `STEPPRICE`, `INITIALMARGIN`, `VALTODAY` and all `CASH_*` values have 2, `SWAPRATE` has 4, `POS_AVG_PRICE` has 5. `HIGHLIMIT` and `LOWLIMIT` are passed on as the exchange sends them; whether these are prices or distances from the settlement price has not been confirmed.
+**Units.** Prices have as many places as `DECIMALS` says. `STEPPRICE`, `INITIALMARGIN`, `VALTODAY` and all `CASH_*` values have 2, `POS_VM` too. `SWAPRATE` and `VOLAT` have 4, `POS_AVG_PRICE` has 5. What the exchange sends with more places is rounded. `HIGHLIMIT` and `LOWLIMIT` are prices. The unit of `VOLAT` is not documented; it is passed on as it is. A lot that is not a whole number is not published.
+
+## Databento
+
+`hw-adapter-databento` cannot connect to Databento yet. `--replay <file>` plays events from a file with one JSON object per line, in a format of its own: `definition`, `mbp-1`, `trades` and `statistics` with prices as whole numbers of 10^-9. It publishes CME instruments (`CME.FUT`, `CME.OPT`, `CME.SPREAD`, by `instrument_class`) and US stocks (`US.EQ`). Instruments of other datasets are left out with a warning.
 
 ## Terms of the Exchanges
 
 You need your own agreements with an exchange, and its terms decide what you may do with its software and its data. For example, the Moscow Exchange treats automatic processing for algorithmic trading or risk management as non-display use, which needs an agreement of its own; see [its page on market data](https://www.moex.com/s3503) for the rules in force. See also `DISCLAIMER.md` in the repository.
 
 ## Production Operations
+
+- **Stopping `hw-core`:** `SIGTERM` or Ctrl+C saves a snapshot and ends it. A second signal ends it at once. If it cannot open its port, or if the gateway fails later, it ends with an error. The check for the port comes first, so a second `hw-core` by mistake does not take the rings of the first.
+- **HTTP gateway:** `hw-http-gateway` listens on `127.0.0.1:7490`. To reach it from other computers, set `--http-bind` and always `--api-token`. Other web pages than its own are refused unless you name one with `--allow-origin`. It does not encrypt, so put a TLS proxy in front of it outside a private network.
+- **Full rings:** If `hw-core` does not empty a ring in time, the crypto adapters keep up to 65,536 records and send them later in order. If that is not enough, they start over once `hw-core` reads again, so books and values are right again. The trades that found no room are lost.
 
 - **VM vs. Bare-Metal:** Set `idle_strategy = "spin_then_yield"` on VMs and `"busy_spin"` with isolated CPU cores and `/dev/shm` rings on bare metal.
 - **Atomic Warm-Start Snapshots:** `hw-core` periodically writes `registry.snap` (TOML) and `lvc.snap` (binary + `xxh3_64` checksum). On restart, exact `InstrumentId`s are preserved and live feeds start marked `STALE` until their adapters reconnect.
