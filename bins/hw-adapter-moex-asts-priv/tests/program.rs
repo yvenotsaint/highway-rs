@@ -3,9 +3,7 @@
 #[path = "../../hw-adapter-moex-asts/tests/support/mod.rs"]
 mod support;
 
-use std::time::Duration;
-
-use hw_mtesrl_fake::wire::{char, fixed, int, table, Row, Table};
+use hw_mtesrl_fake::wire::{char, date, decimal, fixed, int, table, Row, Table};
 use hw_mtesrl_fake::{Refresh, Scenario};
 use hw_types::keys as key;
 use hw_types::SourceStatus::{ResyncBegin, ResyncEnd, Stale};
@@ -177,6 +175,12 @@ fn changes_update_the_net_and_a_missing_row_is_deleted() {
 #[test]
 fn a_bad_amount_makes_only_its_own_holding_stale() {
     let mut stage = started("priv-bad");
+    // Loading the table again does not help.
+    let still = [
+        cash_change("RUB", "T0", &[("POS", "12a")]),
+        cash("USD", "T1", "900"),
+    ];
+    stage.exchange.open(&money(), "", &still).unwrap();
     let rows = [
         cash_change("RUB", "T0", &[("POS", "12a")]),
         cash_change("USD", "T1", &[("POS", "900")]),
@@ -220,7 +224,7 @@ fn after_a_lost_connection_what_is_gone_is_deleted() {
 }
 
 #[test]
-fn of_two_rows_with_one_path_only_the_first_is_published() {
+fn two_rows_with_one_path_make_it_stale() {
     let mut stage = started("priv-twice");
     // `ACC 1` and `ACC-1` are both `ACC_1` in a path.
     let twin = money().full(&[
@@ -236,10 +240,163 @@ fn of_two_rows_with_one_path_only_the_first_is_published() {
     hub.wait("the dollars", |h| {
         h.value(DOLLARS, key::KEY_CASH_CURRENT) == Some(5)
     });
-    std::thread::sleep(Duration::from_millis(100));
-    hub.drain();
+    hub.wait("the stale roubles", |h| h.is_stale(ROUBLES));
     assert_eq!(hub.value(ROUBLES, key::KEY_CASH_CURRENT), Some(123_456));
-    assert!(stage.log().contains("two rows have the same path"));
+    assert!(!hub.is_stale(DOLLARS));
+    let log = stage.log();
+    assert!(log.contains("several rows have the same path"), "{log}");
+}
+
+/// Claims and liabilities for every settlement date and type.
+fn dated(name: &str) -> Table {
+    table(name, 1)
+        .field(char("BANKACC", 12).key())
+        .field(char("CURRENCY", 4).key())
+        .field(date("DATE").key())
+        .field(char("TYPE", 1).key())
+        .field(decimal("DEBIT", 16))
+        .field(decimal("CREDIT", 16))
+}
+
+fn dated_row(account: &str, day: &str, kind: &str, values: &[(&str, &str)]) -> Row {
+    let mut all = vec![
+        ("BANKACC", account),
+        ("CURRENCY", "RUB"),
+        ("DATE", day),
+        ("TYPE", kind),
+    ];
+    all.extend(values);
+    dated("OWED").full(&all)
+}
+
+fn dated_config(name: &str, settle: &str) -> String {
+    format!(
+        "[private]
+        entity = 'DESK1'
+        [[private.tables]]
+        name = '{name}'
+        kind = 'cash'
+        account = 'BANKACC'
+        item = 'CURRENCY'
+        {settle}
+        values = {{ oblig_buy = 'DEBIT', oblig_sell = 'CREDIT' }}"
+    )
+}
+
+fn owed(name: &str, settle: &str) -> Stage {
+    let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+    let config = dated_config("OWED", settle);
+    let known = [dated("OWED")];
+    let mut stage = Stage::start(name, program, 100, &config, &known, |exchange| {
+        let sides = [("DEBIT", "10.50"), ("CREDIT", "4.00")];
+        let rows = [
+            dated_row("L01+0001", "20350615", "A", &sides),
+            dated_row("L01+0001", "20350615", "B", &[("DEBIT", "1.00")]),
+            dated_row("L01+0001", "20350616", "A", &[("CREDIT", "7.00")]),
+            dated_row("L01-0001", "20350615", "A", &[("DEBIT", "3.00")]),
+        ];
+        exchange.open(&dated("OWED"), "", &rows).unwrap();
+    });
+    stage.hub.wait("the first load", is_loaded);
+    stage
+}
+
+#[test]
+fn several_columns_and_the_sign_in_an_account_keep_rows_apart() {
+    let stage = owed("priv-columns", "settle = { columns = ['DATE', 'TYPE'] }");
+    let hub = &stage.hub;
+    for (path, key, value) in [
+        (
+            "L01__0001.CASH_RUB_20350615_A",
+            key::KEY_CASH_NET_OBLIG,
+            -650,
+        ),
+        (
+            "L01__0001.CASH_RUB_20350615_B",
+            key::KEY_CASH_OBLIG_BUY,
+            100,
+        ),
+        (
+            "L01__0001.CASH_RUB_20350616_A",
+            key::KEY_CASH_OBLIG_SELL,
+            700,
+        ),
+        ("L01_0001.CASH_RUB_20350615_A", key::KEY_CASH_OBLIG_BUY, 300),
+    ] {
+        let path = format!("PRIV.DESK1.{path}");
+        assert_eq!(hub.value(&path, key), Some(value), "{path}");
+        assert!(!hub.is_stale(&path));
+    }
+    assert_eq!(hub.ids.len(), 4);
+}
+
+#[test]
+fn rows_with_one_path_are_added_up_on_request() {
+    let mut stage = owed("priv-sum", "settle = { label = 'ALL' }\nsum = true");
+    let path = "PRIV.DESK1.L01__0001.CASH_RUB_ALL";
+    let hub = &stage.hub;
+    assert_eq!(hub.ids.len(), 2, "{:?}", hub.ids);
+    for (key, value) in [
+        (key::KEY_CASH_OBLIG_BUY, 1150),
+        (key::KEY_CASH_OBLIG_SELL, 1100),
+        (key::KEY_CASH_NET_OBLIG, -50),
+    ] {
+        assert_eq!(hub.value(path, key), Some(value));
+    }
+    let row = dated("OWED").some(&[
+        ("BANKACC", "L01+0001"),
+        ("CURRENCY", "RUB"),
+        ("DATE", "20350616"),
+        ("TYPE", "A"),
+        ("CREDIT", "0000000000008.00"),
+    ]);
+    let update = Refresh::new().table(&dated("OWED"), "", &[row]);
+    stage.exchange.refresh(&update).unwrap();
+    stage.hub.wait("the new sum", |h| {
+        h.value(path, key::KEY_CASH_NET_OBLIG) == Some(50)
+    });
+}
+
+#[test]
+fn a_damaged_holding_is_loaded_again() {
+    let mut stage = started("priv-reload");
+    let update = |position| {
+        let row = cash_change("RUB", "T0", &[("POS", position)]);
+        Refresh::new().table(&money(), "", &[row])
+    };
+    let rows = [cash("RUB", "T0", "555"), cash("USD", "T1", "-700")];
+    stage.exchange.open(&money(), "", &rows).unwrap();
+    stage.exchange.refresh(&update("12a")).unwrap();
+    let hub = &mut stage.hub;
+    hub.wait("the healed roubles", |h| {
+        h.value(ROUBLES, key::KEY_CASH_CURRENT) == Some(555)
+    });
+    assert!(!hub.is_stale(ROUBLES) && !hub.is_stale(DOLLARS));
+    assert_eq!(stage.count("open MONEY"), 2);
+    assert_eq!(stage.count("connect"), 1);
+}
+
+/// The exchange sends the rows of this table only once per session.
+#[test]
+fn a_damaged_table_that_loads_only_once_needs_a_new_session() {
+    let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+    let config = dated_config("POSITIONS", "settle = { label = 'T0' }");
+    let positions = dated("POSITIONS");
+    let known = [positions.clone()];
+    let row = |debit: &str| dated_row("L01", "20350615", "A", &[("DEBIT", debit)]);
+    let mut stage = Stage::start("priv-once", program, 100, &config, &known, |exchange| {
+        exchange.open(&positions, "", &[row("1.00")]).unwrap();
+    });
+    stage.hub.wait("the first load", is_loaded);
+    stage.exchange.open(&positions, "", &[row("2.00")]).unwrap();
+    let update = Refresh::new().table(&positions, "", &[row("2x")]);
+    stage.exchange.refresh(&update).unwrap();
+    let path = "PRIV.DESK1.L01.CASH_RUB_T0";
+    stage.hub.wait("the new session", |h| {
+        h.value(path, key::KEY_CASH_OBLIG_BUY) == Some(200)
+    });
+    assert_eq!(stage.count("close"), 0);
+    assert_eq!(stage.count("connect"), 2);
 }
 
 #[test]

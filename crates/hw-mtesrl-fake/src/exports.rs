@@ -114,7 +114,7 @@ unsafe extern "system" fn open_table(
     id: i32,
     table: *const c_char,
     params: *const c_char,
-    _complete: c_int,
+    complete: c_int,
     out: *mut *mut u8,
 ) -> i32 {
     // SAFETY: the caller guarantees it.
@@ -125,7 +125,7 @@ unsafe extern "system" fn open_table(
         return BAD_POINTER;
     };
     with_session(id, |session| {
-        let code = session.open(table, params);
+        let code = session.open(table, params, complete != 0);
         // SAFETY: the caller guarantees it.
         unsafe { give(session, out) };
         code

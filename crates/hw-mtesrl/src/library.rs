@@ -185,6 +185,25 @@ impl Connection {
     /// Open a table and get all of its rows, for [`crate::decode_open`]. `params` come from
     /// [`Table::open_params`].
     pub fn open(&mut self, table: &Table, params: &str) -> Result<(TableHandle, &[u8]), Error> {
+        self.open_table(table, params, 1)
+    }
+
+    /// Open a table and get only its first rows, or none. The others come with the refreshes.
+    /// For tables that are too large for one reply.
+    pub fn open_in_parts(
+        &mut self,
+        table: &Table,
+        params: &str,
+    ) -> Result<(TableHandle, &[u8]), Error> {
+        self.open_table(table, params, 0)
+    }
+
+    fn open_table(
+        &mut self,
+        table: &Table,
+        params: &str,
+        complete: c_int,
+    ) -> Result<(TableHandle, &[u8]), Error> {
         self.check_usable()?;
         let as_text = |text: &str| {
             CString::new(text).map_err(|_| Error::Params("a table parameter has a NUL".into()))
@@ -195,7 +214,8 @@ impl Connection {
         // SAFETY: `id` is connected, this is its thread, both texts end with a NUL and are
         // only read, and `reply` is writable.
         let result = unsafe {
-            (self.library.open_table)(self.id, name.as_ptr(), params.as_ptr(), 1, &raw mut reply)
+            let (name, params) = (name.as_ptr(), params.as_ptr());
+            (self.library.open_table)(self.id, name, params, complete, &raw mut reply)
         };
         let data = self.reply("open table", result, reply)?;
         Ok((TableHandle(result), data))
