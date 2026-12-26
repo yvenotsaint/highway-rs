@@ -13,6 +13,8 @@ Every TCP frame starts with a 6-byte little-endian header:
 - **Client frames:** `Login (0x01)`, `Subscribe (0x10)`, `Unsubscribe (0x11)`, `Heartbeat (0x40)`
 - **Server frames:** `LoginAck (0x02)`, `SubAck (0x12)`, `KvBatch (0x20)`, `PathInfo (0x21)`, `BookSnap (0x22)`, `BookDelta (0x23)`, `Trade (0x24)`, `Status (0x30)`, `Heartbeat (0x40)`
 
+**Status of an instrument.** The value `SRC_STATUS` (key 34) says whether the values of an instrument are live: 0 is `ONLINE`, 1 is `STALE`. Subscribe to this key to hear of every change. A `KvBatch` with the flag `STALE` (4) carries values that are stale. A `Status` frame with an instrument goes only to the sessions that subscribe to it. One with instrument 0 is about a whole source and goes to every session.
+
 A session must log in before it can subscribe. Until a `Login` is accepted, every `Subscribe` gets a `SubAck` with a resolved count of 0 and the session receives no data or `Status` frames. A client may send `Subscribe` right behind `Login` without waiting for the `LoginAck`. A later `Login` on the same connection replaces the access rights: subscriptions the new login does not cover end, and a rejected one ends them all.
 
 ## Per-Key Filtering & Dirty-Bitset Conflation (`hw-gateway`)

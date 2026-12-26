@@ -67,6 +67,7 @@ const REPLAYED: Listed = Listed {
     px_decimals: 2,
     qty_decimals: 3,
     refs: Vec::new(),
+    is_dated: false,
 };
 
 #[derive(Parser, Debug)]
@@ -177,15 +178,27 @@ impl Feed for BybitFeed {
 
     fn subscriptions(&mut self) -> Vec<String> {
         let chunks = self.topics.chunks(self.batch);
-        chunks
-            .map(|topics| json!({"op": "subscribe", "args": topics}).to_string())
+        (0..)
+            .zip(chunks)
+            .map(|(number, topics): (usize, _)| request(&number.to_string(), topics))
             .collect()
     }
 
     fn on_text(&mut self, text: &str) -> Vec<String> {
-        self.mapper.on_ws_text(text);
-        Vec::new()
+        let refused = self.mapper.on_ws_text(text);
+        let Some(number) = refused.and_then(|id| id.parse::<usize>().ok()) else {
+            return Vec::new();
+        };
+        // One unknown topic is enough to refuse all of them, so ask for each by itself. These
+        // requests have no number, so a refused one is not repeated.
+        let topics = self.topics.chunks(self.batch).nth(number);
+        let of = |topic: &String| request(topic, std::slice::from_ref(topic));
+        topics.into_iter().flatten().map(of).collect()
     }
+}
+
+fn request(id: &str, topics: &[String]) -> String {
+    json!({"op": "subscribe", "req_id": id, "args": topics}).to_string()
 }
 
 fn topics(category: Category, symbols: &[String]) -> Vec<String> {
@@ -237,5 +250,37 @@ mod tests {
             assert_eq!(asked, sizes);
             assert_eq!(requests[0]["op"], "subscribe");
         }
+    }
+
+    /// A fault in an earlier version: one unknown symbol took up to 15 others with it.
+    #[test]
+    fn a_refused_request_is_repeated_topic_by_topic() {
+        let names = ["GONE".to_owned(), "BTCUSDT".to_owned()];
+        let category = Category::Linear;
+        let mut feed = BybitFeed {
+            mapper: BybitMapper::new(
+                category,
+                20,
+                CryptoShmPublisher::in_memory(category.source_id()),
+            ),
+            topics: topics(category, &names),
+            batch: 4,
+        };
+        let refusal = |id: &str| {
+            json!({"success": false, "ret_msg": "error", "req_id": id, "op": "subscribe"})
+                .to_string()
+        };
+        assert!(feed.subscriptions()[1].contains(r#""req_id":"1""#));
+        let again = feed.on_text(&refusal("1"));
+        assert_eq!(
+            again,
+            [
+                r#"{"args":["publicTrade.BTCUSDT"],"op":"subscribe","req_id":"publicTrade.BTCUSDT"}"#,
+                r#"{"args":["tickers.BTCUSDT"],"op":"subscribe","req_id":"tickers.BTCUSDT"}"#
+            ]
+        );
+        // Not again and again.
+        assert!(feed.on_text(&refusal("tickers.GONE")).is_empty());
+        assert!(feed.on_text(&refusal("7")).is_empty());
     }
 }

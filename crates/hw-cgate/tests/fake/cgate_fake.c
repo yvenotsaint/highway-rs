@@ -16,7 +16,7 @@
  *   fail STREAM                     the listener goes into the error state
  *   drop                            the connection is lost
  *   refuse N                        the next N opens of a connection fail later
- *   mark TEXT                       only written to the log
+ *   mark TEXT                       only written to the log; ends the call
  */
 #define _DEFAULT_SOURCE
 #include <pthread.h>
@@ -317,8 +317,11 @@ uint32_t cg_conn_process(struct connection *connection, uint32_t timeout, void *
             fseek(script, start, SEEK_SET);
             break;
         }
+        /* A mark ends the call, so the next one shows that the program has dealt with it. */
+        int is_mark = !strncmp(line, "mark ", 5);
         play(connection, line);
         played++;
+        if (is_mark) break;
     }
     if (played) return OK;
     usleep((timeout < 2 ? timeout : 2) * 1000);

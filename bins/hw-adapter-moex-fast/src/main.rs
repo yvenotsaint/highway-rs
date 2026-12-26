@@ -129,6 +129,7 @@ fn run(
     mut sockets: Sockets,
 ) -> Result<()> {
     let mut hub = HubLink::new(&config.shm_path);
+    let silence_ns = u64::from(config.silence_timeout_sec).saturating_mul(1_000_000_000);
     let mut last_heartbeat = Instant::now();
     loop {
         // Before the sockets are read, so that a missing packet in one of them is not given up.
@@ -145,6 +146,8 @@ fn run(
             channels.release(now, &mut decoder, &mut mapper);
         }
         sockets.follow_snapshot(&config.feeds, &mut channels, &mut mapper);
+        // After the sockets were read: after a pause of this process they have packets.
+        channels.check_silence(now, silence_ns, &mut mapper);
         if last_heartbeat.elapsed() >= HEARTBEAT_EVERY {
             mapper.ring().heartbeat();
             hub.check(&mut mapper);

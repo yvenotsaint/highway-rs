@@ -115,6 +115,20 @@ impl Channels {
         self.channels.iter().any(Channel::is_waiting)
     }
 
+    /// Mark all instruments stale while a channel is silent. The exchange sends heartbeats on a
+    /// channel that has no data, so a silent one is dead. The snapshot channel does not count,
+    /// because it is joined only when it is needed.
+    pub(crate) fn check_silence(&mut self, now_ns: u64, limit_ns: u64, mapper: &mut Mapper) {
+        let mut is_silent = false;
+        for channel in &mut self.channels {
+            if channel.role() != Role::Snapshot {
+                // Ask every channel, for the log.
+                is_silent |= channel.is_silent(now_ns, limit_ns);
+            }
+        }
+        mapper.ring_mut().set_stale(is_silent);
+    }
+
     /// The snapshot channel was left.
     pub(crate) fn leave_snapshot(&mut self, mapper: &mut Mapper) {
         for channel in &mut self.channels {
