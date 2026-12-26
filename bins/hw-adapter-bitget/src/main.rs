@@ -20,14 +20,15 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hashbrown::HashMap;
 use hw_crypto::{
-    build_rest_client, decimals_from_step, init_stderr_logger, normalize_trade_id,
-    parse_fixed_decimal, run_managed_ws, sanitize_symbol, BookLevelRaw, CryptoShmPublisher,
-    LocalOrderBook, ManagedWsConfig, Network, PingStrategy, WsEvent,
+    build_rest_client, get_json, init_stderr_logger, listed, normalize_trade_id,
+    parse_fixed_decimal, parse_names, run_managed_ws, sanitize_symbol, BookLevelRaw,
+    CryptoShmPublisher, Listed, Listing, LocalOrderBook, ManagedWsConfig, Network, PingStrategy,
+    WsEvent,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::keys::{
-    KEY_BID, KEY_BIDDEPTH, KEY_FUNDING_RATE, KEY_INDEX_PRICE, KEY_LAST, KEY_LOTSIZE,
-    KEY_MARK_PRICE, KEY_MINSTEP, KEY_NEXT_FUNDING_TS, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPENPOSITION,
+    KEY_BID, KEY_BIDDEPTH, KEY_FUNDING_RATE, KEY_INDEX_PRICE, KEY_LAST, KEY_MARK_PRICE,
+    KEY_NEXT_FUNDING_TS, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPENPOSITION,
 };
 use hw_types::{InstrumentClass, KeyId, SourceId, SourceStatus};
 use log::{info, warn};
@@ -35,6 +36,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 const RATE_SCALE: u8 = 8;
+
+const BITGET_REST: &str = "https://api.bitget.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Category {
@@ -106,7 +109,10 @@ enum Ended {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "hw-adapter-bitget", about = "Isolated BitGet UTA v3 Highway market-data adapter")]
+#[command(
+    name = "hw-adapter-bitget",
+    about = "Isolated BitGet UTA v3 Highway market-data adapter"
+)]
 struct Cli {
     #[arg(long, default_value = "/dev/shm/hw-in-bitget.ring")]
     shm_path: PathBuf,
@@ -178,6 +184,7 @@ impl BitgetMapper {
         for st in self.by_sym.values_mut() {
             st.book.reset();
         }
+        self.pub_shm.forget_resyncs();
     }
 
     /// Handle one BitGet UTA v3 JSON frame. Returns `Some(symbol)` if a CRC32 mismatch requires resync.
@@ -207,7 +214,10 @@ impl BitgetMapper {
             .or_else(|| v.pointer("/arg/instId"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let action = v.get("action").and_then(Value::as_str).unwrap_or("snapshot");
+        let action = v
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("snapshot");
         let data = v.get("data").and_then(Value::as_array)?;
 
         match topic {
@@ -249,23 +259,26 @@ impl BitgetMapper {
                     if !st.book.verify_okx_bitget_crc32(cs) {
                         warn!("[bitget] {key} snapshot CRC32 mismatch (expected={cs}) -> resync");
                         st.book.reset();
-                        self.pub_shm.emit_status(SourceStatus::ResyncBegin);
+                        self.pub_shm.begin_resync(st.local_id);
                         return Some(key);
                     }
                 }
-                self.pub_shm.emit_book_ops(st.local_id, ts_ns, seq as u32, &ops);
+                self.pub_shm
+                    .emit_book_ops(st.local_id, ts_ns, seq as u32, &ops);
+                self.pub_shm.book_loaded(st.local_id);
             } else if action == "update" && st.book.synced {
                 let ops = st.book.apply_deltas(seq, &bids, &asks);
                 if let Some(cs) = checksum {
                     if !st.book.verify_okx_bitget_crc32(cs) {
                         warn!("[bitget] {key} delta CRC32 mismatch (expected={cs}) -> resync");
                         st.book.reset();
-                        self.pub_shm.emit_status(SourceStatus::ResyncBegin);
+                        self.pub_shm.begin_resync(st.local_id);
                         return Some(key);
                     }
                 }
                 if !ops.is_empty() {
-                    self.pub_shm.emit_book_ops(st.local_id, ts_ns, seq as u32, &ops);
+                    self.pub_shm
+                        .emit_book_ops(st.local_id, ts_ns, seq as u32, &ops);
                 }
             }
         }
@@ -314,7 +327,8 @@ impl BitgetMapper {
                 _ => 0,
             };
             let ts_ns = parse_ts_ms(item.get("T").or_else(|| item.get("ts"))) * 1_000_000;
-            self.pub_shm.emit_trade(st.local_id, ts_ns, px, qty, tid, side);
+            self.pub_shm
+                .emit_trade(st.local_id, ts_ns, px, qty, tid, side);
         }
     }
 
@@ -335,7 +349,11 @@ impl BitgetMapper {
                 (&["lastPrice", "lastPr"][..], KEY_LAST, px_dec),
                 (&["markPrice"][..], KEY_MARK_PRICE, px_dec),
                 (&["indexPrice"][..], KEY_INDEX_PRICE, px_dec),
-                (&["openInterest", "holdingAmount"][..], KEY_OPENPOSITION, qty_dec),
+                (
+                    &["openInterest", "holdingAmount"][..],
+                    KEY_OPENPOSITION,
+                    qty_dec,
+                ),
                 (&["fundingRate"][..], KEY_FUNDING_RATE, RATE_SCALE),
             ] {
                 for &f in fields {
@@ -372,73 +390,51 @@ fn parse_levels(val: Option<&Value>) -> Vec<BookLevelRaw> {
     arr.iter()
         .filter_map(|row| {
             let pair = row.as_array()?;
-            Some(BookLevelRaw::new(pair.first()?.as_str()?, pair.get(1)?.as_str()?, 0))
+            Some(BookLevelRaw::new(
+                pair.first()?.as_str()?,
+                pair.get(1)?.as_str()?,
+                0,
+            ))
         })
         .collect()
 }
 
-async fn fetch_secdef(
+async fn listing(
     client: &reqwest::Client,
+    rest_base: &str,
     net: Network,
     category: Category,
-    symbols: &[String],
-    mapper: &mut BitgetMapper,
-) {
-    let url = format!(
-        "https://api.bitget.com/api/v3/market/instruments?category={}",
-        category.api_name()
-    );
-    let mut req = client.get(&url);
+) -> Result<Listing> {
+    let mut request = client
+        .get(format!("{rest_base}/api/v3/market/instruments"))
+        .query(&[("category", category.api_name())]);
     if net.is_sandbox() {
-        req = req.header("paptrading", "1");
+        request = request.header("paptrading", "1");
     }
-    let mut meta: HashMap<String, Value, RandomState> = HashMap::with_hasher(RandomState::new());
-    if let Ok(resp) = req.send().await {
-        if let Ok(json) = resp.json::<Value>().await {
-            if let Some(arr) = json.get("data").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(sym) = item.get("symbol").and_then(Value::as_str) {
-                        meta.insert(sym.to_ascii_uppercase(), item.clone());
-                    }
-                }
-            }
-        }
+    let answer = get_json(request)
+        .await?
+        .context("the question was refused")?;
+    if answer.get("code").and_then(Value::as_str) != Some("00000") {
+        bail!("{}", answer.get("msg").unwrap_or(&Value::Null));
     }
-    for sym in symbols {
-        let mut refs: Vec<(KeyId, i64)> = Vec::new();
-        let (px_dec, qty_dec) = if let Some(item) = meta.get(sym) {
-            let pd = item
-                .get("pricePrecision")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                .map(|v| v.min(12) as u8)
-                .unwrap_or_else(|| {
-                    item.get("priceStep")
-                        .and_then(Value::as_str)
-                        .map(decimals_from_step)
-                        .unwrap_or(2)
-                });
-            let qd = item
-                .get("quantityPrecision")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                .map(|v| v.min(12) as u8)
-                .unwrap_or_else(|| {
-                    item.get("quantityStep")
-                        .and_then(Value::as_str)
-                        .map(decimals_from_step)
-                        .unwrap_or(4)
-                });
-            if let Some(ms) = item.get("priceStep").and_then(Value::as_str).and_then(|s| parse_fixed_decimal(s, pd)) {
-                refs.push((KEY_MINSTEP, ms));
-            }
-            if let Some(ls) = item.get("quantityStep").and_then(Value::as_str).and_then(|s| parse_fixed_decimal(s, qd)) {
-                refs.push((KEY_LOTSIZE, ls));
-            }
-            (pd, qd)
-        } else {
-            (2, 4)
-        };
-        mapper.register_symbol(sym, px_dec, qty_dec, &refs);
-    }
+    let rows = answer.get("data").and_then(Value::as_array);
+    Ok(rows
+        .context("no data in the answer")?
+        .iter()
+        .filter_map(listed_row)
+        .collect())
+}
+
+fn listed_row(row: &Value) -> Option<(String, Listed)> {
+    let text = |field| row.get(field).and_then(Value::as_str);
+    let places = |field| -> Option<u8> { text(field)?.parse().ok() };
+    let (px, qty) = (places("pricePrecision")?, places("quantityPrecision")?);
+    // Only futures have a step besides the number of decimal places.
+    let step =
+        |field, digits: u8| text(field).map_or_else(|| format!("1e-{digits}"), str::to_owned);
+    let (tick, lot) = (step("priceMultiplier", px), step("quantityMultiplier", qty));
+    let listed = Listed::with_min_decimals(&tick, &lot, px, qty)?;
+    Some((text("symbol")?.to_ascii_uppercase(), listed))
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -451,26 +447,38 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run(cli: &Cli) -> Result<Ended> {
-    let category = Category::parse(&cli.category)?;
-    let net = Network::parse(&cli.network);
-    let symbols: Vec<String> = cli
-        .symbols
-        .split(',')
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if symbols.is_empty() {
-        bail!("--symbols must contain at least one symbol");
+fn subscription_args(category: Category, symbols: &[String]) -> Vec<Value> {
+    let mut args = Vec::new();
+    for sym in symbols {
+        for topic in ["books50", "publicTrade", "ticker"] {
+            args.push(json!({
+                "instType": category.ws_inst_type(),
+                "topic": topic,
+                "symbol": sym
+            }));
+        }
     }
+    args
+}
 
+fn open_mapper(cli: &Cli, category: Category) -> Result<BitgetMapper> {
     let ring = ShmSpscProducer::open(&cli.shm_path)
         .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
     let pub_shm = CryptoShmPublisher::from_shm(ring, category.source_id());
-    let mut mapper = BitgetMapper::new(category, cli.book_depth, pub_shm);
+    Ok(BitgetMapper::new(category, cli.book_depth, pub_shm))
+}
+
+async fn run(cli: &Cli) -> Result<Ended> {
+    let category = Category::parse(&cli.category)?;
+    let net = Network::parse(&cli.network);
+    let requested = parse_names(&cli.symbols);
+    if requested.is_empty() {
+        bail!("--symbols must contain at least one symbol");
+    }
 
     if let Some(replay_path) = &cli.replay {
-        for s in &symbols {
+        let mut mapper = open_mapper(cli, category)?;
+        for s in &requested {
             mapper.register_symbol(s, 2, 4, &[]);
         }
         let file = File::open(replay_path)?;
@@ -484,7 +492,21 @@ async fn run(cli: &Cli) -> Result<Ended> {
     }
 
     let client = build_rest_client(10)?;
-    fetch_secdef(&client, net, category, &symbols, &mut mapper).await;
+    let found = tokio::select! {
+        // CANCEL-SAFE: nothing has been sent to `hw-core` yet.
+        _ = tokio::signal::ctrl_c() => return Ok(Ended::Finished),
+        found = listed("bitget", &requested, || listing(&client, BITGET_REST, net, category)) => found,
+    };
+    if found.is_empty() {
+        bail!("the exchange lists none of --symbols {}", cli.symbols);
+    }
+    // Only now, because an open ring needs heartbeats.
+    let mut mapper = open_mapper(cli, category)?;
+    let mut symbols = Vec::with_capacity(found.len());
+    for (name, entry) in found {
+        mapper.register_symbol(&name, entry.px_decimals, entry.qty_decimals, &entry.refs);
+        symbols.push(name);
+    }
     info!(
         "[bitget] category={:?} network={:?} registered {} symbols",
         category,
@@ -492,16 +514,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
         symbols.len()
     );
 
-    let mut args = Vec::new();
-    for sym in &symbols {
-        for topic in ["books50", "publicTrade", "ticker"] {
-            args.push(json!({
-                "instType": category.ws_inst_type(),
-                "topic": topic,
-                "symbol": sym
-            }));
-        }
-    }
+    let args = subscription_args(category, &symbols);
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -569,6 +582,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
 mod tests {
     use super::*;
     use hw_crypto::okx_bitget_book_checksum;
+    use hw_types::keys::{KEY_LOTSIZE, KEY_MINSTEP};
 
     #[test]
     fn bitget_books50_crc32_ticker_and_trade() {
@@ -592,10 +606,58 @@ mod tests {
         mapper.on_ws_text(tr);
 
         let slots = mapper.pub_shm.take_mem_slots();
-        assert!(slots.iter().any(|s| s.as_trade().is_some_and(|t| t.aggressor_side == 1 && t.qty == 100)));
+        assert!(slots.iter().any(|s| s
+            .as_trade()
+            .is_some_and(|t| t.aggressor_side == 1 && t.qty == 100)));
         assert!(slots.iter().any(|s| {
-            s.as_kv_update()
-                .is_some_and(|kv| (0..kv.count as usize).any(|i| kv.key_ids[i] == KEY_MARK_PRICE && kv.values[i] == 950_002))
+            s.as_kv_update().is_some_and(|kv| {
+                (0..kv.count as usize)
+                    .any(|i| kv.key_ids[i] == KEY_MARK_PRICE && kv.values[i] == 950_002)
+            })
         }));
+    }
+
+    fn marks(slots: &[hw_types::BusSlot]) -> Vec<SourceStatus> {
+        let status =
+            |slot: &hw_types::BusSlot| slot.as_status().map(|s| SourceStatus::from_u8(s.status));
+        slots.iter().filter_map(status).collect()
+    }
+
+    #[test]
+    fn futures_have_steps_and_spot_only_decimals() {
+        let row = json!({"symbol": "BTCUSDT", "pricePrecision": "1", "quantityPrecision": "4", "priceMultiplier": "0.5", "quantityMultiplier": "0.0001"});
+        let (name, future) = listed_row(&row).unwrap();
+        assert_eq!(
+            (name.as_str(), future.px_decimals, future.qty_decimals),
+            ("BTCUSDT", 1, 4)
+        );
+        assert_eq!(future.refs, [(KEY_MINSTEP, 5), (KEY_LOTSIZE, 1)]);
+        let row = json!({"symbol": "PEPEUSDT", "pricePrecision": "9", "quantityPrecision": "0"});
+        let spot = listed_row(&row).unwrap().1;
+        assert_eq!((spot.px_decimals, spot.qty_decimals), (9, 0));
+        assert_eq!(spot.refs, [(KEY_MINSTEP, 1), (KEY_LOTSIZE, 1)]);
+        assert_eq!(listed_row(&json!({"symbol": "X"})), None);
+    }
+
+    #[test]
+    fn a_resync_ends_with_the_next_snapshot() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::BitgetFut);
+        let mut mapper = BitgetMapper::new(Category::UsdtFutures, 20, shm);
+        mapper.register_symbol("X", 1, 0, &[]);
+        let good = okx_bitget_book_checksum([("1.0", "7")], []);
+        let frame = |action, checksum: i32| {
+            json!({"arg": {"topic": "books50", "symbol": "X"}, "action": action, "data": [
+                {"b": [["1.0", "7"]], "a": [], "ts": "1", "seq": 1, "checksum": checksum}
+            ]})
+            .to_string()
+        };
+        assert_eq!(mapper.on_ws_text(&frame("snapshot", good)), None);
+        assert_eq!(mapper.on_ws_text(&frame("update", 1)).as_deref(), Some("X"));
+        assert_eq!(mapper.on_ws_text(&frame("snapshot", good)), None);
+        use SourceStatus::{Online, ResyncBegin, ResyncEnd};
+        assert_eq!(
+            marks(&mapper.pub_shm.take_mem_slots()),
+            [ResyncBegin, ResyncEnd, Online]
+        );
     }
 }

@@ -2,6 +2,8 @@
 
 //! Diffed SHM SPSC publisher for Highway crypto adapters.
 
+use std::collections::BTreeSet;
+
 use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_ring::ShmSpscProducer;
@@ -134,6 +136,8 @@ pub struct CryptoShmPublisher {
     next_local_id: u32,
     by_local_id: HashMap<u32, InstMeta, RandomState>,
     by_path: HashMap<String, u32, RandomState>,
+    /// Instruments whose book has a gap and is loaded again.
+    resyncing: BTreeSet<u32>,
 }
 
 impl CryptoShmPublisher {
@@ -146,6 +150,7 @@ impl CryptoShmPublisher {
             next_local_id: 1,
             by_local_id: HashMap::with_hasher(RandomState::new()),
             by_path: HashMap::with_hasher(RandomState::new()),
+            resyncing: BTreeSet::new(),
         }
     }
 
@@ -158,6 +163,7 @@ impl CryptoShmPublisher {
             next_local_id: 1,
             by_local_id: HashMap::with_hasher(RandomState::new()),
             by_path: HashMap::with_hasher(RandomState::new()),
+            resyncing: BTreeSet::new(),
         }
     }
 
@@ -187,6 +193,25 @@ impl CryptoShmPublisher {
         let slot = BusSlot::status(self.default_source, 0, status, 0, self.epoch, now_ns());
         // The next status replaces a lost one.
         self.sink.push(slot);
+    }
+
+    /// The book of `local_id` has a gap and is loaded again.
+    pub fn begin_resync(&mut self, local_id: u32) {
+        self.resyncing.insert(local_id);
+        self.emit_status(SourceStatus::ResyncBegin);
+    }
+
+    /// The book of `local_id` is whole. Ends the resync if it was the last one with a gap.
+    pub fn book_loaded(&mut self, local_id: u32) {
+        if self.resyncing.remove(&local_id) && self.resyncing.is_empty() {
+            self.emit_status(SourceStatus::ResyncEnd);
+            self.emit_status(SourceStatus::Online);
+        }
+    }
+
+    /// Every book is loaded again, with status marks of its own.
+    pub fn forget_resyncs(&mut self) {
+        self.resyncing.clear();
     }
 
     pub fn meta(&self, local_id: u32) -> Option<&InstMeta> {
@@ -433,5 +458,29 @@ mod tests {
             publisher.emit_book_ops(id, 1, 1, &[BookLevelOp::default()]);
         }
         assert!(publisher.take_mem_slots().is_empty());
+    }
+
+    #[test]
+    fn a_resync_ends_with_the_last_book() {
+        let mut publisher = CryptoShmPublisher::in_memory(SOURCE);
+        publisher.book_loaded(1);
+        publisher.begin_resync(1);
+        publisher.begin_resync(2);
+        publisher.book_loaded(1);
+        publisher.book_loaded(1);
+        publisher.book_loaded(2);
+        publisher.begin_resync(1);
+        publisher.forget_resyncs();
+        publisher.book_loaded(1);
+        let sent: Vec<_> = publisher
+            .take_mem_slots()
+            .iter()
+            .map(|slot| SourceStatus::from_u8(slot.as_status().unwrap().status))
+            .collect();
+        use SourceStatus::{Online, ResyncBegin, ResyncEnd};
+        assert_eq!(
+            sent,
+            [ResyncBegin, ResyncBegin, ResyncEnd, Online, ResyncBegin]
+        );
     }
 }

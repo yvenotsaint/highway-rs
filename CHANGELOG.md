@@ -6,6 +6,15 @@
 - New `DISCLAIMER.md` and `NOTICE`: what the project does not cover, in particular the software and market data of exchanges. `LICENSE-APACHE` now has the full text of the licence. The licences are still MIT or Apache-2.0.
 - New adapters for the MOEX ASTS Bridge: `hw-adapter-moex-asts` (instruments, statistics, trading status, order books) and `hw-adapter-moex-asts-priv` (cash and positions, read only), with the library wrapper `hw-mtesrl`. They need the exchange's client library and were not run against MOEX.
 - New: `hw-adapter-moex-plaza2` and `hw-adapter-moex-plaza2-priv` read the MOEX derivatives market over Plaza2 (CGate), with the new crates `hw-cgate` and `hw-plaza2`. The CGate library is loaded at run time and is not included. **Not run against MOEX**: all tests use a stand-in library. See `docs/05-adapters-and-ops.md`.
+- Fixes in `hw-adapter-okx`, `hw-adapter-bybit`, `hw-adapter-bitget` and `hw-adapter-deribit`:
+  - **OKX options had wrong prices**: 0.0013 was sent as 0, because the adapter could not get their decimal places and used 2.
+  - If an exchange does not answer, the adapters no longer guess decimal places. They ask again after 1, 2, 4 and up to 30 seconds and publish nothing until then. An instrument that is not listed is left out with a warning. If none is listed, the adapter ends with an error.
+  - Bybit options have `MARK_IV`, `BID_IV` and `ASK_IV`. Options on other coins than BTC have `STRIKE`, `OPTIONTYPE`, `MINSTEP` and `LOTSIZE`, and `DECIMALS` for the finer step of cheap options.
+  - OKX spot and swaps no longer have `OPTIONTYPE`. They were marked as put options.
+  - Bitget instruments have `MINSTEP` and `LOTSIZE`.
+  - After a gap in one order book, OKX, Bitget and Deribit send `RESYNC_END` and `ONLINE` once it is whole again.
+- **Changed values:** `MARK_IV`, `BID_IV` and `ASK_IV` of Deribit are fractions, as from OKX and Bybit: 0.7876 instead of 78.76. Clients that divide them by 100 must stop doing so.
+- **Upgrading** these four adapters: some instruments have other `DECIMALS` and `QTY_DECIMALS` than before, and `hw-core` keeps old values such as `LAST` and `OPTIONTYPE` in its snapshot. Restart `hw-core` without its old snapshot.
 
 ## 0.3.2
 

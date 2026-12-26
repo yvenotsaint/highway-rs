@@ -8,6 +8,7 @@
 //! - Strict Spot subscription batching (<= 10 args/frame per Bybit v5 spec)
 //! - Single multiplexed WS per category (`orderbook`, `publicTrade`, `tickers` incl. Option Greeks/IV)
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -20,16 +21,17 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hashbrown::HashMap;
 use hw_crypto::{
-    build_rest_client, decimals_from_step, init_stderr_logger, normalize_trade_id,
-    parse_fixed_decimal, run_managed_ws, sanitize_symbol, BookLevelRaw, CryptoShmPublisher,
-    LocalOrderBook, ManagedWsConfig, Network, PingStrategy, WsEvent,
+    build_rest_client, decimals_from_step, get_json, init_stderr_logger, listed,
+    normalize_trade_id, parse_fixed_decimal, parse_names, run_managed_ws, sanitize_symbol,
+    BookLevelRaw, CryptoShmPublisher, Listed, Listing, LocalOrderBook, ManagedWsConfig, Network,
+    PingStrategy, WsEvent,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::keys::{
     KEY_ASK_IV, KEY_BID, KEY_BIDDEPTH, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA,
-    KEY_INDEX_PRICE, KEY_LAST, KEY_LOTSIZE, KEY_MARK_IV, KEY_MARK_PRICE, KEY_MINSTEP,
-    KEY_NEXT_FUNDING_TS, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPENPOSITION, KEY_OPTIONTYPE, KEY_STRIKE,
-    KEY_THETA, KEY_UNDERLYING_PX, KEY_VEGA,
+    KEY_INDEX_PRICE, KEY_LAST, KEY_MARK_IV, KEY_MARK_PRICE, KEY_NEXT_FUNDING_TS, KEY_OFFER,
+    KEY_OFFERDEPTH, KEY_OPENPOSITION, KEY_OPTIONTYPE, KEY_STRIKE, KEY_THETA, KEY_UNDERLYING_PX,
+    KEY_VEGA,
 };
 use hw_types::{InstrumentClass, KeyId, SourceId, SourceStatus};
 use log::{info, warn};
@@ -53,7 +55,9 @@ impl Category {
             "linear" | "usdt" | "perp" => Ok(Self::Linear),
             "inverse" => Ok(Self::Inverse),
             "option" | "options" => Ok(Self::Option),
-            other => bail!("unknown Bybit category `{other}` (use spot | linear | inverse | option)"),
+            other => {
+                bail!("unknown Bybit category `{other}` (use spot | linear | inverse | option)")
+            }
         }
     }
 
@@ -134,7 +138,10 @@ enum Ended {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "hw-adapter-bybit", about = "Isolated Bybit v5 Highway market-data adapter")]
+#[command(
+    name = "hw-adapter-bybit",
+    about = "Isolated Bybit v5 Highway market-data adapter"
+)]
 struct Cli {
     #[arg(long, default_value = "/dev/shm/hw-in-bybit.ring")]
     shm_path: PathBuf,
@@ -219,7 +226,10 @@ impl BybitMapper {
         // Ignore pong / subscribe acks, log errors.
         if let Some(op) = v.get("op").and_then(Value::as_str) {
             if v.get("success").and_then(Value::as_bool) == Some(false) {
-                warn!("[bybit] op={op} failed: {}", v.get("ret_msg").and_then(Value::as_str).unwrap_or(""));
+                warn!(
+                    "[bybit] op={op} failed: {}",
+                    v.get("ret_msg").and_then(Value::as_str).unwrap_or("")
+                );
             }
             return;
         }
@@ -257,14 +267,16 @@ impl BybitMapper {
         // Per Bybit v5 spec: `type == "snapshot"` OR `u == 1` is a full snapshot reset.
         if msg_type == "snapshot" || u == 1 {
             let ops = st.book.apply_snapshot(seq, &bids, &asks);
-            self.pub_shm.emit_book_ops(st.local_id, ts_ns, seq as u32, &ops);
+            self.pub_shm
+                .emit_book_ops(st.local_id, ts_ns, seq as u32, &ops);
         } else if msg_type == "delta" && st.book.synced {
             if seq > 0 && seq < st.book.last_seq {
                 return; // stale
             }
             let ops = st.book.apply_deltas(seq, &bids, &asks);
             if !ops.is_empty() {
-                self.pub_shm.emit_book_ops(st.local_id, ts_ns, seq as u32, &ops);
+                self.pub_shm
+                    .emit_book_ops(st.local_id, ts_ns, seq as u32, &ops);
             }
         }
     }
@@ -354,9 +366,9 @@ impl BybitMapper {
         push_scaled(&mut pairs, "gamma", KEY_GAMMA, RATE_SCALE);
         push_scaled(&mut pairs, "vega", KEY_VEGA, RATE_SCALE);
         push_scaled(&mut pairs, "theta", KEY_THETA, RATE_SCALE);
-        push_scaled(&mut pairs, "markIv", KEY_MARK_IV, RATE_SCALE);
-        push_scaled(&mut pairs, "bid1Iv", KEY_BID_IV, RATE_SCALE);
-        push_scaled(&mut pairs, "ask1Iv", KEY_ASK_IV, RATE_SCALE);
+        push_scaled(&mut pairs, "markPriceIv", KEY_MARK_IV, RATE_SCALE);
+        push_scaled(&mut pairs, "bidIv", KEY_BID_IV, RATE_SCALE);
+        push_scaled(&mut pairs, "askIv", KEY_ASK_IV, RATE_SCALE);
 
         self.pub_shm.emit_kv_diffed(local_id, ts_ns, &pairs);
     }
@@ -369,79 +381,99 @@ fn parse_levels(val: Option<&Value>) -> Vec<BookLevelRaw> {
     arr.iter()
         .filter_map(|row| {
             let pair = row.as_array()?;
-            Some(BookLevelRaw::new(pair.first()?.as_str()?, pair.get(1)?.as_str()?, 0))
+            Some(BookLevelRaw::new(
+                pair.first()?.as_str()?,
+                pair.get(1)?.as_str()?,
+                0,
+            ))
         })
         .collect()
 }
 
-async fn fetch_secdef(
+/// The instruments of `category`, for options only those on the coins in `symbols`.
+async fn listing(
     client: &reqwest::Client,
     rest_base: &str,
     category: Category,
     symbols: &[String],
-    mapper: &mut BybitMapper,
-) {
-    let url = format!(
-        "{rest_base}/v5/market/instruments-info?category={}&limit=1000",
-        category.api_name()
-    );
-    let mut meta: HashMap<String, Value, RandomState> = HashMap::with_hasher(RandomState::new());
-    match client.get(&url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(json) = resp.json::<Value>().await {
-                if let Some(list) = json
-                    .get("result")
-                    .and_then(|r| r.get("list"))
-                    .and_then(Value::as_array)
-                {
-                    for item in list {
-                        if let Some(sym) = item.get("symbol").and_then(Value::as_str) {
-                            meta.insert(sym.to_ascii_uppercase(), item.clone());
-                        }
-                    }
-                }
+) -> Result<Listing> {
+    // Without a coin the exchange lists only the options on BTC.
+    let coins: BTreeSet<Option<&str>> = match category {
+        Category::Option => symbols.iter().map(|s| s.split('-').next()).collect(),
+        Category::Spot | Category::Linear | Category::Inverse => BTreeSet::from([None]),
+    };
+    let mut listing = Listing::new();
+    for coin in coins {
+        let mut cursor = String::new();
+        loop {
+            // The exchange sends the cursor in the form that belongs into an address.
+            let mut request = client
+                .get(format!(
+                    "{rest_base}/v5/market/instruments-info?cursor={cursor}"
+                ))
+                .query(&[("category", category.api_name()), ("limit", "1000")]);
+            if let Some(coin) = coin {
+                request = request.query(&[("baseCoin", coin)]);
             }
+            let Some(answer) = get_json(request).await? else {
+                break;
+            };
+            let next = add_page(&answer, &mut listing)?;
+            if next.is_empty() || next == cursor {
+                break;
+            }
+            cursor = next;
         }
-        Ok(resp) => warn!("[bybit] instruments-info HTTP {}", resp.status()),
-        Err(e) => warn!("[bybit] instruments-info failed: {e}"),
     }
+    Ok(listing)
+}
 
-    for sym in symbols {
-        let mut refs: Vec<(KeyId, i64)> = Vec::new();
-        let (px_dec, qty_dec) = if let Some(item) = meta.get(sym) {
-            let tick = item
-                .pointer("/priceFilter/tickSize")
-                .and_then(Value::as_str)
-                .unwrap_or("0.01");
-            let step = item
-                .pointer("/lotSizeFilter/qtyStep")
-                .or_else(|| item.pointer("/lotSizeFilter/basePrecision"))
-                .and_then(Value::as_str)
-                .unwrap_or("0.001");
-            let pd = decimals_from_step(tick);
-            let qd = decimals_from_step(step);
-            if let Some(ms) = parse_fixed_decimal(tick, pd) {
-                refs.push((KEY_MINSTEP, ms));
-            }
-            if let Some(ls) = parse_fixed_decimal(step, qd) {
-                refs.push((KEY_LOTSIZE, ls));
-            }
-            if let Some(ot) = item.get("optionsType").and_then(Value::as_str) {
-                let code = if ot.eq_ignore_ascii_case("Call") { 1 } else { 2 };
-                refs.push((KEY_OPTIONTYPE, code));
-                // Parse strike from symbol `BTC-26DEC26-100000-C` if not directly provided.
-                if let Some(strike_str) = sym.split('-').nth(2) {
-                    if let Some(st) = parse_fixed_decimal(strike_str, pd) {
-                        refs.push((KEY_STRIKE, st));
-                    }
-                }
-            }
-            (pd, qd)
-        } else {
-            (2, 3)
-        };
-        mapper.register_symbol(sym, px_dec, qty_dec, &refs);
+/// Add the instruments of one page. Returns the cursor of the next one, empty after the last.
+fn add_page(answer: &Value, listing: &mut Listing) -> Result<String> {
+    if answer.get("retCode").and_then(Value::as_i64) != Some(0) {
+        bail!("{}", answer.get("retMsg").unwrap_or(&Value::Null));
     }
+    let rows = answer.pointer("/result/list").and_then(Value::as_array);
+    listing.extend(
+        rows.context("no list in the answer")?
+            .iter()
+            .filter_map(listed_row),
+    );
+    let next = answer
+        .pointer("/result/nextPageCursor")
+        .and_then(Value::as_str);
+    Ok(next.unwrap_or_default().to_owned())
+}
+
+fn listed_row(row: &Value) -> Option<(String, Listed)> {
+    let text = |path| row.pointer(path).and_then(Value::as_str);
+    let symbol = text("/symbol")?.to_ascii_uppercase();
+    let lot = text("/lotSizeFilter/qtyStep").or_else(|| text("/lotSizeFilter/basePrecision"))?;
+    // Cheap options have a finer step than `tickSize`.
+    let finer = row
+        .pointer("/priceFilter/tickSizeStep")
+        .and_then(Value::as_array);
+    let finest = finer
+        .into_iter()
+        .flatten()
+        .filter_map(|step| step.get("tickSize")?.as_str())
+        .chain(text("/priceFilter/tickSize"))
+        .max_by_key(|step| decimals_from_step(step))?;
+    let mut listed = Listed::new(finest, lot)?;
+    if let Some(kind) = text("/optionsType") {
+        let code = if kind.eq_ignore_ascii_case("Call") {
+            1
+        } else {
+            2
+        };
+        listed.refs.push((KEY_OPTIONTYPE, code));
+        // `BTC-26DEC26-100000-C`
+        let strike = symbol.split('-').nth(2);
+        if let Some(strike) = strike.and_then(|s| parse_fixed_decimal(s, listed.px_decimals)) {
+            listed.refs.push((KEY_STRIKE, strike));
+        }
+    }
+    Some((symbol, listed))
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -454,26 +486,24 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run(cli: &Cli) -> Result<Ended> {
-    let category = Category::parse(&cli.category)?;
-    let net = Network::parse(&cli.network);
-    let symbols: Vec<String> = cli
-        .symbols
-        .split(',')
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if symbols.is_empty() {
-        bail!("--symbols must contain at least one symbol");
-    }
-
+fn open_mapper(cli: &Cli, category: Category) -> Result<BybitMapper> {
     let ring = ShmSpscProducer::open(&cli.shm_path)
         .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
     let pub_shm = CryptoShmPublisher::from_shm(ring, category.source_id());
-    let mut mapper = BybitMapper::new(category, cli.book_depth, pub_shm);
+    Ok(BybitMapper::new(category, cli.book_depth, pub_shm))
+}
+
+async fn run(cli: &Cli) -> Result<Ended> {
+    let category = Category::parse(&cli.category)?;
+    let net = Network::parse(&cli.network);
+    let requested = parse_names(&cli.symbols);
+    if requested.is_empty() {
+        bail!("--symbols must contain at least one symbol");
+    }
 
     if let Some(replay_path) = &cli.replay {
-        for sym in &symbols {
+        let mut mapper = open_mapper(cli, category)?;
+        for sym in &requested {
             mapper.register_symbol(sym, 2, 3, &[]);
         }
         let file = File::open(replay_path)?;
@@ -488,7 +518,21 @@ async fn run(cli: &Cli) -> Result<Ended> {
 
     let (ws_url, rest_base) = category.endpoints(net);
     let client = build_rest_client(10)?;
-    fetch_secdef(&client, rest_base, category, &symbols, &mut mapper).await;
+    let found = tokio::select! {
+        // CANCEL-SAFE: nothing has been sent to `hw-core` yet.
+        _ = tokio::signal::ctrl_c() => return Ok(Ended::Finished),
+        found = listed("bybit", &requested, || listing(&client, rest_base, category, &requested)) => found,
+    };
+    if found.is_empty() {
+        bail!("the exchange lists none of --symbols {}", cli.symbols);
+    }
+    // Only now, because an open ring needs heartbeats.
+    let mut mapper = open_mapper(cli, category)?;
+    let mut symbols = Vec::with_capacity(found.len());
+    for (name, entry) in found {
+        mapper.register_symbol(&name, entry.px_decimals, entry.qty_decimals, &entry.refs);
+        symbols.push(name);
+    }
     info!(
         "[bybit] category={:?} network={:?} registered {} symbols",
         category,
@@ -561,6 +605,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn bybit_snapshot_delta_delete_and_option_greeks() {
@@ -597,5 +644,88 @@ mod tests {
         assert_ne!(trades[0].trade_id, 0);
         assert_eq!(trades[0].aggressor_side, 2);
         assert_eq!(trades[0].qty, 250);
+    }
+
+    /// An exchange that gives `answers`, one per request, and the first lines it was sent.
+    async fn exchange(answers: Vec<(u16, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            for (status, body) in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                let line = request.lines().next().unwrap().to_owned();
+                log.lock().unwrap().push(line);
+                let length = body.len();
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (base, asked)
+    }
+
+    #[tokio::test]
+    async fn options_are_listed_by_coin_and_page() {
+        let first = r#"{"retCode":0,"result":{"list":[{"symbol":"ETH-26MAR27-2600-P-USDT","optionsType":"Put","priceFilter":{"tickSize":"0.1","tickSizeStep":[{"min":"0","max":"5","tickSize":"0.01"},{"min":"5","max":"","tickSize":"0.1"}]},"lotSizeFilter":{"qtyStep":"0.1"}}],"nextPageCursor":"0%2C1"}}"#;
+        let last = r#"{"retCode":0,"result":{"list":[{"symbol":"ETH-26MAR27-2600-C-USDT","optionsType":"Call","priceFilter":{"tickSize":"0.1"},"lotSizeFilter":{"qtyStep":"0.1"}}],"nextPageCursor":""}}"#;
+        let (base, asked) = exchange(vec![(200, first), (200, last)]).await;
+        let client = build_rest_client(5).unwrap();
+        let wanted = parse_names("ETH-26MAR27-2600-P-USDT,ETH-26MAR27-2600-C-USDT");
+        let listing = listing(&client, &base, Category::Option, &wanted)
+            .await
+            .unwrap();
+        let put = &listing["ETH-26MAR27-2600-P-USDT"];
+        assert_eq!((put.px_decimals, put.qty_decimals), (2, 1));
+        assert!(put.refs.contains(&(KEY_OPTIONTYPE, 2)));
+        assert!(put.refs.contains(&(KEY_STRIKE, 260_000)));
+        let call = &listing["ETH-26MAR27-2600-C-USDT"];
+        assert_eq!(call.px_decimals, 1);
+        assert!(call.refs.contains(&(KEY_OPTIONTYPE, 1)));
+        let line = |cursor| {
+            format!("GET /v5/market/instruments-info?cursor={cursor}&category=option&limit=1000&baseCoin=ETH HTTP/1.1")
+        };
+        assert_eq!(*asked.lock().unwrap(), [line(""), line("0%2C1")]);
+    }
+
+    #[tokio::test]
+    async fn an_error_is_no_list() {
+        let (base, _) = exchange(vec![(
+            200,
+            r#"{"retCode":10006,"retMsg":"Too many visits!"}"#,
+        )])
+        .await;
+        let client = build_rest_client(5).unwrap();
+        let answer = listing(&client, &base, Category::Linear, &[]).await;
+        assert!(answer.unwrap_err().to_string().contains("Too many"));
+    }
+
+    #[test]
+    fn spot_has_another_name_for_the_quantity_step() {
+        let row = json!({"symbol": "PEPEUSDT", "priceFilter": {"tickSize": "0.000000001"}, "lotSizeFilter": {"basePrecision": "1"}});
+        assert_eq!(
+            listed_row(&row).unwrap().1,
+            Listed::new("0.000000001", "1").unwrap()
+        );
+    }
+
+    #[test]
+    fn options_have_their_volatility() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::BybitOpt);
+        let mut mapper = BybitMapper::new(Category::Option, 20, shm);
+        mapper.register_symbol("X", 2, 1, &[]);
+        mapper.pub_shm.take_mem_slots();
+        mapper.on_ws_text(r#"{"topic":"tickers.X","ts":1,"data":{"symbol":"X","markPriceIv":"0.6512","bidIv":"0.64","askIv":"0.66"}}"#);
+        let slots = mapper.pub_shm.take_mem_slots();
+        let values = slots[0].as_kv_update().unwrap();
+        assert_eq!(values.key_ids[..3], [KEY_MARK_IV, KEY_BID_IV, KEY_ASK_IV]);
+        assert_eq!(values.values[..3], [65_120_000, 64_000_000, 66_000_000]);
     }
 }
