@@ -10,6 +10,42 @@
 //! - a clean template for writing custom isolated Highway adapters, and
 //! - a zero-dependency local demo / load generator (no exchange API keys needed).
 
+// CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
+// rather than in Cargo.toml because that table would bind the test targets too.
+#![deny(static_mut_refs, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::await_holding_lock,
+        clippy::cognitive_complexity,
+        clippy::else_if_without_else,
+        clippy::expect_used,
+        clippy::float_cmp,
+        clippy::host_endian_bytes,
+        clippy::indexing_slicing,
+        clippy::iter_over_hash_type,
+        clippy::large_futures,
+        clippy::large_stack_arrays,
+        clippy::let_underscore_future,
+        clippy::let_underscore_must_use,
+        clippy::mem_forget,
+        clippy::panic,
+        clippy::shadow_unrelated,
+        clippy::todo,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+        clippy::wildcard_enum_match_arm,
+        clippy::wildcard_imports,
+    )
+)]
+
+mod market;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,9 +53,11 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use hw_ring::ShmSpscProducer;
 use hw_types::keys::{KEY_DECIMALS, KEY_LOTSIZE, KEY_MINSTEP, KEY_NUMTRADES, KEY_VOLTODAY};
-use hw_types::{
-    book_action, flags, BookLevelOp, BusSlot, InstrumentClass, SourceId,
-};
+use hw_types::{flags, BusSlot, KeyId, SourceId, MAX_BOOK_OPS_PER_SLOT};
+
+use crate::market::{Instrument, Rng, Trade, CLEAR_BOOK};
+
+const HEARTBEAT: Duration = Duration::from_millis(500);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -51,157 +89,50 @@ struct Cli {
     symbols: String,
 }
 
-struct SimInst {
-    local_id: u32,
-    path: String,
-    class: InstrumentClass,
-    mid_px: i64,
-    tick: i64,
-    decimals: u8,
-    vol_today: i64,
-    num_trades: i64,
-}
-
 fn now_ns() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| u64::try_from(now.as_nanos()).unwrap_or(u64::MAX))
 }
 
-/// Fast deterministic xorshift64* PRNG (no external `rand` dependency).
-struct Rng(u64);
-
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    fn next_step(&mut self) -> i64 {
-        match self.next_u64() % 3 {
-            0 => -1,
-            1 => 0,
-            _ => 1,
-        }
-    }
-}
-
-fn push_with_retry(prod: &mut ShmSpscProducer, mut slot: BusSlot, source_id: u16) {
-    slot.hdr.source = source_id;
-    let mut spins: u16 = 0;
-    while !prod.push(slot) {
-        std::hint::spin_loop();
-        spins = spins.wrapping_add(1);
-        // Nobody will empty a ring that was replaced. The main loop attaches to the new one.
-        if spins == 0 && prod.ring_replaced() {
-            return;
-        }
-    }
-}
-
-fn build_instruments(csv: &str) -> Vec<SimInst> {
-    let mut out = Vec::new();
-    for (idx, raw) in csv.split(',').enumerate() {
-        let path = raw.trim().to_ascii_uppercase();
-        if path.is_empty() {
-            continue;
-        }
-        let is_crypto = path.contains("BTC") || path.contains("ETH") || path.contains("SPOT");
-        let (mid_px, tick, decimals, class) = if path.contains("BTC") {
-            (9_500_000, 10, 2, InstrumentClass::Spot)
-        } else if path.contains("ETH") {
-            (340_000, 5, 2, InstrumentClass::Spot)
-        } else if is_crypto {
-            (10_000, 1, 2, InstrumentClass::Spot)
-        } else {
-            (22_500 + (idx as i64) * 1_000, 1, 2, InstrumentClass::Equity)
-        };
-        out.push(SimInst {
-            local_id: (idx as u32) + 1,
-            path,
-            class,
-            mid_px,
-            tick,
-            decimals,
-            vol_today: 0,
-            num_trades: 0,
-        });
-    }
-    out
-}
-
-fn publish_book_snapshot(
-    prod: &mut ShmSpscProducer,
-    inst: &SimInst,
-    depth: usize,
+/// The ring to `hw-core`.
+struct Output {
+    ring: ShmSpscProducer,
+    /// Any number, so also one that `SourceId` does not have.
     source_id: u16,
-    rpt_seq: u32,
-) {
-    let ts = now_ns();
-    // Clear book first.
-    let clear = [BookLevelOp {
-        price: 0,
-        qty: 0,
-        num_orders: 0,
-        side: 0,
-        action: book_action::CLEAR_BOOK,
-        level: 0,
-        _pad: 0,
-    }];
-    push_with_retry(
-        prod,
-        BusSlot::book_delta(
+}
+
+impl Output {
+    /// Waits while the ring is full.
+    fn push(&mut self, mut slot: BusSlot) {
+        slot.hdr.source = self.source_id;
+        let mut spins: u16 = 0;
+        while !self.ring.push(slot) {
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            // Nobody will empty a ring that was replaced. The main loop attaches to the new one.
+            if spins == 0 && self.ring.ring_replaced() {
+                return;
+            }
+        }
+    }
+
+    fn values(&mut self, inst: &Instrument, ts: u64, values: &[(KeyId, i64)]) {
+        self.push(BusSlot::kv_update(
             SourceId::Unknown,
             inst.local_id,
+            inst.class,
             ts,
             ts,
-            flags::SNAPSHOT,
-            inst.decimals,
-            rpt_seq,
-            &clear,
-        ),
-        source_id,
-    );
-
-    let mut ops = Vec::with_capacity(depth * 2);
-    for lvl in 0..depth {
-        let offset = (lvl as i64 + 1) * inst.tick;
-        let qty = 10 + (lvl as i64) * 5;
-        ops.push(BookLevelOp {
-            price: inst.mid_px - offset,
-            qty,
-            num_orders: (lvl as u32) + 1,
-            side: 0,
-            action: book_action::NEW,
-            level: lvl as u8,
-            _pad: 0,
-        });
-        ops.push(BookLevelOp {
-            price: inst.mid_px + offset,
-            qty,
-            num_orders: (lvl as u32) + 1,
-            side: 1,
-            action: book_action::NEW,
-            level: lvl as u8,
-            _pad: 0,
-        });
+            flags::LAST_IN_TXN,
+            values,
+        ));
     }
 
-    for (chunk_idx, chunk) in ops.chunks(hw_types::MAX_BOOK_OPS_PER_SLOT).enumerate() {
-        let is_last = (chunk_idx + 1) * hw_types::MAX_BOOK_OPS_PER_SLOT >= ops.len();
-        let slot_flags = if is_last {
-            flags::SNAPSHOT | flags::LAST_IN_TXN
-        } else {
-            flags::SNAPSHOT
-        };
-        push_with_retry(
-            prod,
-            BusSlot::book_delta(
+    /// A whole book: `CLEAR_BOOK`, then all levels.
+    fn book(&mut self, inst: &Instrument, depth: u8, rpt_seq: u32) {
+        let ts = now_ns();
+        let mut send = |slot_flags, ops: &[_]| {
+            self.push(BusSlot::book_delta(
                 SourceId::Unknown,
                 inst.local_id,
                 ts,
@@ -209,10 +140,51 @@ fn publish_book_snapshot(
                 slot_flags,
                 inst.decimals,
                 rpt_seq,
-                chunk,
-            ),
-            source_id,
-        );
+                ops,
+            ));
+        };
+        send(flags::SNAPSHOT, &[CLEAR_BOOK]);
+        let levels = inst.levels(depth);
+        let mut chunks = levels.chunks(MAX_BOOK_OPS_PER_SLOT).peekable();
+        while let Some(chunk) = chunks.next() {
+            // Clients see the book once its last record is there.
+            let last = if chunks.peek().is_none() {
+                flags::LAST_IN_TXN
+            } else {
+                0
+            };
+            send(flags::SNAPSHOT | last, chunk);
+        }
+    }
+
+    fn trade(&mut self, inst: &Instrument, ts: u64, trade: &Trade, trade_id: u64) {
+        self.push(BusSlot::trade(
+            SourceId::Unknown,
+            inst.local_id,
+            ts,
+            ts,
+            trade.px,
+            trade.qty,
+            trade_id,
+            trade.side,
+            inst.decimals,
+        ));
+    }
+
+    /// The path, the fixed values and the first book of an instrument.
+    fn register(&mut self, inst: &Instrument, depth: u8) -> Result<()> {
+        let ts = now_ns();
+        let path = &inst.path;
+        let record = BusSlot::path_reg(SourceId::Unknown, inst.local_id, path, inst.class, ts);
+        self.push(record.with_context(|| format!("invalid path {path}"))?);
+        let fixed = [
+            (KEY_DECIMALS, i64::from(inst.decimals)),
+            (KEY_MINSTEP, inst.tick),
+            (KEY_LOTSIZE, 1),
+        ];
+        self.values(inst, ts, &fixed);
+        self.book(inst, depth, 1);
+        Ok(())
     }
 }
 
@@ -226,139 +198,124 @@ fn main() -> Result<()> {
 
 /// Register the instruments and publish ticks until `hw-core` makes a new ring.
 fn run_until_hub_restarts(cli: &Cli) -> Result<()> {
-    let depth = cli.depth.clamp(1, 20);
-    let mut instruments = build_instruments(&cli.symbols);
+    let depth = u8::try_from(cli.depth.clamp(1, 20))?;
+    let mut instruments = market::instruments(&cli.symbols);
     anyhow::ensure!(!instruments.is_empty(), "at least one symbol is required");
 
-    // Wait briefly for `hw-core` to create the SHM ring if started concurrently.
-    let mut prod = loop {
+    // Wait for `hw-core` to create the SHM ring if started concurrently.
+    let ring = loop {
         match ShmSpscProducer::open(&cli.shm) {
-            Ok(p) => break p,
+            Ok(ring) => break ring,
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     };
-
-    let epoch = prod.register_adapter(now_ns());
+    let epoch = ring.register_adapter(now_ns());
     eprintln!(
-        "[hw-adapter-sim] attached shm={} source_id={} epoch={} instruments={}",
+        "[hw-adapter-sim] attached shm={} source_id={} epoch={epoch} instruments={}",
         cli.shm.display(),
         cli.source_id,
-        epoch,
         instruments.len()
     );
-
-    // 1. Register paths + static reference fields + initial L2 book snapshots.
+    let mut output = Output {
+        ring,
+        source_id: cli.source_id,
+    };
     for inst in &instruments {
-        let ts = now_ns();
-        let reg = BusSlot::path_reg(
-            SourceId::Unknown,
-            inst.local_id,
-            &inst.path,
-            inst.class,
-            ts,
-        )
-        .with_context(|| format!("invalid path {}", inst.path))?;
-        push_with_retry(&mut prod, reg, cli.source_id);
-
-        let ref_kv = BusSlot::kv_update(
-            SourceId::Unknown,
-            inst.local_id,
-            inst.class,
-            ts,
-            ts,
-            flags::LAST_IN_TXN,
-            &[
-                (KEY_DECIMALS, inst.decimals as i64),
-                (KEY_MINSTEP, inst.tick),
-                (KEY_LOTSIZE, 1),
-            ],
-        );
-        push_with_retry(&mut prod, ref_kv, cli.source_id);
-        publish_book_snapshot(&mut prod, inst, depth, cli.source_id, 1);
+        output.register(inst, depth)?;
     }
 
-    // 2. Continuous deterministic tick loop.
-    let mut rng = Rng(0xC0FF_EE42_9E37_79B9);
+    // Without a rate, as fast as possible.
+    let interval = 1_000_000_000_u64.checked_div(cli.rate_hz);
+    let interval = interval.map_or(Duration::ZERO, Duration::from_nanos);
+    publish_ticks(&mut output, &mut instruments, depth, interval);
+    Ok(())
+}
+
+/// Publish ticks until `hw-core` makes a new ring.
+fn publish_ticks(
+    output: &mut Output,
+    instruments: &mut [Instrument],
+    depth: u8,
+    interval: Duration,
+) {
+    let mut rng = Rng::new();
     let mut trade_id: u64 = 1;
     let mut rpt_seq: u32 = 2;
-    let mut last_hb = Instant::now();
-    let tick_interval = if cli.rate_hz == 0 {
-        Duration::ZERO
-    } else {
-        Duration::from_nanos(1_000_000_000 / cli.rate_hz)
-    };
-
+    let mut last_heartbeat = Instant::now();
     loop {
-        let cycle_start = Instant::now();
+        let started = Instant::now();
         let ts = now_ns();
-
-        for inst in &mut instruments {
-            let delta = rng.next_step() * inst.tick;
-            inst.mid_px = (inst.mid_px + delta).max(inst.tick * (depth as i64 + 2));
-
-            // Update top-of-book levels (automatically syncs L1 BBO into LVC KvRecord).
-            publish_book_snapshot(&mut prod, inst, depth, cli.source_id, rpt_seq);
-
-            // Emit an unconflated Trade every ~3rd tick.
-            if rng.next_u64() % 3 == 0 {
-                let qty = ((rng.next_u64() % 25) + 1) as i64;
-                let side = if rng.next_u64() % 2 == 0 { 1 } else { 2 };
-                let px = if side == 1 {
-                    inst.mid_px + inst.tick
-                } else {
-                    inst.mid_px - inst.tick
-                };
-                push_with_retry(
-                    &mut prod,
-                    BusSlot::trade(
-                        SourceId::Unknown,
-                        inst.local_id,
-                        ts,
-                        ts,
-                        px,
-                        qty,
-                        trade_id,
-                        side,
-                        inst.decimals,
-                    ),
-                    cli.source_id,
-                );
+        for inst in &mut *instruments {
+            inst.move_price(&mut rng, depth);
+            // Also sets the best bid and offer in `hw-core`.
+            output.book(inst, depth, rpt_seq);
+            if let Some(trade) = inst.next_trade(&mut rng) {
+                output.trade(inst, ts, &trade, trade_id);
                 trade_id = trade_id.wrapping_add(1);
-                inst.vol_today += qty;
-                inst.num_trades += 1;
-
-                push_with_retry(
-                    &mut prod,
-                    BusSlot::kv_update(
-                        SourceId::Unknown,
-                        inst.local_id,
-                        inst.class,
-                        ts,
-                        ts,
-                        flags::LAST_IN_TXN,
-                        &[
-                            (KEY_VOLTODAY, inst.vol_today),
-                            (KEY_NUMTRADES, inst.num_trades),
-                        ],
-                    ),
-                    cli.source_id,
-                );
+                let totals = [
+                    (KEY_VOLTODAY, inst.vol_today),
+                    (KEY_NUMTRADES, inst.num_trades),
+                ];
+                output.values(inst, ts, &totals);
             }
         }
         rpt_seq = rpt_seq.wrapping_add(1);
 
-        if last_hb.elapsed() >= Duration::from_millis(500) {
-            prod.heartbeat(now_ns());
-            if prod.ring_replaced() {
-                return Ok(());
+        if last_heartbeat.elapsed() >= HEARTBEAT {
+            output.ring.heartbeat(now_ns());
+            if output.ring.ring_replaced() {
+                return;
             }
-            last_hb = Instant::now();
+            last_heartbeat = Instant::now();
         }
+        std::thread::sleep(interval.saturating_sub(started.elapsed()));
+    }
+}
 
-        if !tick_interval.is_zero() {
-            if let Some(rem) = tick_interval.checked_sub(cycle_start.elapsed()) {
-                std::thread::sleep(rem);
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hw_ring::ShmSpscConsumer;
+    use hw_types::RecordKind;
+
+    #[test]
+    fn registers_an_instrument_with_its_whole_book() {
+        let path = std::env::temp_dir().join(format!("hw-sim-test-{}.ring", std::process::id()));
+        let mut hub = ShmSpscConsumer::create(&path, 64, 99).unwrap();
+        let ring = ShmSpscProducer::open(&path).unwrap();
+        let mut output = Output {
+            ring,
+            source_id: 1234,
+        };
+        let inst = &market::instruments("SIM.SPOT.BTCUSDT")[0];
+        output.register(inst, 2).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let sent: Vec<BusSlot> = std::iter::from_fn(|| hub.pop()).collect();
+        assert!(sent.iter().all(|slot| slot.hdr.source == 1234));
+        assert!(sent.iter().all(|slot| slot.hdr.inst == inst.local_id));
+        let kinds: Vec<RecordKind> = sent.iter().map(BusSlot::kind).collect();
+        use RecordKind::{BookDelta, KvUpdate, PathReg};
+        assert_eq!(kinds, [PathReg, KvUpdate, BookDelta, BookDelta, BookDelta]);
+        let registered = sent[0].as_path_reg().unwrap();
+        assert_eq!(registered.path_str(), Some("SIM.SPOT.BTCUSDT"));
+        // Only the last record ends the update.
+        let ends = |slot: &BusSlot| slot.hdr.flags & flags::LAST_IN_TXN != 0;
+        let ends: Vec<bool> = sent[2..].iter().map(ends).collect();
+        assert_eq!(ends, [false, false, true]);
+    }
+
+    #[test]
+    fn a_path_that_is_too_long_is_an_error() {
+        let path = std::env::temp_dir().join(format!("hw-sim-long-{}.ring", std::process::id()));
+        let _hub = ShmSpscConsumer::create(&path, 64, 99).unwrap();
+        let ring = ShmSpscProducer::open(&path).unwrap();
+        let mut output = Output {
+            ring,
+            source_id: 99,
+        };
+        let result = output.register(&market::instruments(&"X".repeat(500))[0], 1);
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.unwrap_err().to_string().contains("invalid path"));
     }
 }

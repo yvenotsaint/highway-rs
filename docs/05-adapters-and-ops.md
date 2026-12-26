@@ -2,7 +2,7 @@
 
 ## Writing an Isolated Adapter
 
-See `bins/hw-adapter-sim/src/main.rs` for a complete zero-`tokio` reference implementation:
+See `bins/hw-adapter-sim/src/main.rs` for a complete zero-`tokio` reference implementation (`market.rs` next to it only makes up the prices):
 
 1. Declare an `[[adapters]]` ring entry in `hw-core`'s TOML config (pick any custom `source_id` in `100..=65535`).
 2. Attach with `ShmSpscProducer::open(&shm_path)` and call `register_adapter(now_ns())`.
