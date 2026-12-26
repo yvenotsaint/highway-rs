@@ -8,7 +8,7 @@ use hw_types::{is_private_path, stream_class, InstrumentId};
 use log::{debug, info, warn};
 
 use crate::server::GatewayServer;
-use crate::session::{Session, SubEntry};
+use crate::session::{Pattern, Session, Sessions, SubEntry};
 use crate::{parse_ob_prefix, table_index};
 
 /// What a `Subscribe` asks for on each instrument its pattern matches.
@@ -19,6 +19,18 @@ struct Request {
     class_mask: u8,
     /// `0` if the client named no depth.
     book_depth: u8,
+}
+
+impl Request {
+    /// What it asks for on one instrument.
+    fn entry(self) -> SubEntry {
+        let wants_kv = (self.class_mask & stream_class::CLASS_KV) != 0;
+        SubEntry {
+            key_mask: if wants_kv { self.key_mask } else { 0 },
+            class_mask: self.class_mask,
+            book_depth: self.book_depth,
+        }
+    }
 }
 
 impl GatewayServer {
@@ -96,6 +108,9 @@ impl GatewayServer {
             warn!("session={} login rejected client={client_name}", sess.id);
         }
         sess.authenticated = accepted;
+        if !accepted {
+            sess.patterns.clear();
+        }
         self.drop_unauthorized_subs(tok, sess);
         encode_login_ack(&mut sess.out_buf, sess.id, self.cfg.heartbeat_ms, accepted);
     }
@@ -129,6 +144,8 @@ impl GatewayServer {
             // Always fits: a prefix names at most 50 levels.
             request.book_depth = u8::try_from(depth.unwrap_or(0)).unwrap_or(u8::MAX);
         }
+        // Read first: an instrument that is registered meanwhile may be sent twice, but not never.
+        let known = self.registry.len();
         let ids = self.authorized_instruments(sess, path_pattern);
         if is_private_path(path_pattern) || path_pattern == "*" {
             info!(
@@ -144,6 +161,48 @@ impl GatewayServer {
         encode_sub_ack(&mut sess.out_buf, request.id, resolved, snap_seq);
         for inst in ids {
             self.subscribe_instrument(tok, sess, inst, request);
+        }
+        sess.remember_pattern(Pattern {
+            req_id: request.id,
+            text: path_pattern.trim().to_ascii_uppercase(),
+            wanted: request.entry(),
+            known,
+        });
+    }
+
+    /// Add the instruments that were registered since the last call to the subscriptions whose
+    /// pattern matches them.
+    #[cold]
+    pub(crate) fn add_new_instruments(&mut self, sessions: &mut Sessions) {
+        let registered = self.registry.len();
+        while self.known < registered {
+            self.known = self.known.saturating_add(1);
+            // Ids start at 1, so the id is the number of instruments up to it.
+            let Some(meta) = InstrumentId::try_from(self.known)
+                .ok()
+                .and_then(|inst| self.registry.meta_for(inst))
+            else {
+                continue;
+            };
+            // The alias of an instrument is registered together with it.
+            let matches = |pattern: &Pattern| match pattern.text.strip_suffix('*') {
+                Some(prefix) => meta.path.starts_with(prefix),
+                None => self.registry.resolve(&pattern.text) == Some(meta.id),
+            };
+            let mut added = Vec::new();
+            for (&tok, sess) in sessions.iter_mut() {
+                if sess.authenticated && sess.acl.allows_path(&meta.path) {
+                    let wanted = sess.add_new(meta.id, self.known, matches);
+                    if let Some(wanted) = wanted {
+                        added.push(tok);
+                        self.send_start(sess, meta.id, wanted);
+                    }
+                }
+            }
+            if let Some(list) = self.sub_index.get_mut(table_index(meta.id)) {
+                added.retain(|tok| !list.contains(tok));
+                list.extend(added);
+            }
         }
     }
 
@@ -169,27 +228,27 @@ impl GatewayServer {
         inst: InstrumentId,
         request: Request,
     ) {
-        let wants_kv = (request.class_mask & stream_class::CLASS_KV) != 0;
-        let wanted = SubEntry {
-            key_mask: if wants_kv { request.key_mask } else { 0 },
-            class_mask: request.class_mask,
-            book_depth: request.book_depth,
-        };
-        let depth_cap = sess.add_sub(inst, request.id, wanted).book_depth;
+        let mut wanted = request.entry();
+        wanted.book_depth = sess.add_sub(inst, request.id, wanted).book_depth;
 
         if let Some(list) = self.sub_index.get_mut(table_index(inst)) {
             if !list.contains(&tok) {
                 list.push(tok);
             }
         }
+        self.send_start(sess, inst, wanted);
+    }
+
+    /// Send the path of `inst` and its stored state, as far as `wanted`.
+    fn send_start(&self, sess: &mut Session, inst: InstrumentId, wanted: SubEntry) {
         if let Some(meta) = self.registry.meta_for(inst) {
             encode_path_info(&mut sess.out_buf, inst, &meta.path);
         }
-        if wants_kv {
-            sess.send_snapshot_from_lvc(&self.lvc, inst, request.key_mask);
+        if wanted.wants(stream_class::CLASS_KV) {
+            sess.send_snapshot_from_lvc(&self.lvc, inst, wanted.key_mask);
         }
-        if (request.class_mask & stream_class::CLASS_BOOK) != 0 {
-            sess.send_book_snapshot_from_lvc(&self.lvc, inst, depth_cap);
+        if wanted.wants(stream_class::CLASS_BOOK) {
+            sess.send_book_snapshot_from_lvc(&self.lvc, inst, wanted.book_depth);
         }
     }
 }

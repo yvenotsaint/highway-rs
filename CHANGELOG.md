@@ -12,6 +12,10 @@ All from `hw-adapter-binance`, `hw-adapter-bybit`, `hw-adapter-okx`, `hw-adapter
 - `TRADINGSTATUS`: 17 trading, 2 halted or restricted, 21 not yet trading, 18 over or no longer listed, 20 unknown. All six exchanges use these numbers in the same way. Changes come from the websocket where the exchange sends them, and from the list of instruments every 60 seconds.
 - `OPEN24H`, `HIGH24H`, `LOW24H`, `VOL24H`, `VAL24H`: statistics of the last 24 hours. These are new keys (116 to 120), because `OPEN`, `HIGH`, `LOW`, `VOLTODAY` and `VALTODAY` belong to a trading day and start over with it.
 
+### Behaviour changes
+
+- `hw-core`: a subscription also covers instruments that are registered after it. Before, `BYBIT.OPT.*` meant the instruments that existed at that moment, and a name that did not exist yet stayed without data until the client subscribed again. The client gets a `PathInfo` for each new instrument, which can now arrive at any time. The wire format did not change. See "Instruments that come later" in `docs/04-protocol-and-rbac.md`.
+
 ### Fixes
 
 - `hw-adapter-binance`: a perpetual that is being delisted (`PERPETUAL_DELIVERING`) is no longer published as a dated future.
