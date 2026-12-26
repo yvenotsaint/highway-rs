@@ -7,7 +7,7 @@ use hashbrown::HashMap;
 use hw_crypto::fields::{aggressor, low_word, statistic, text, time_ns};
 use hw_crypto::{
     normalize_trade_id, parse_json_decimal, sanitize_symbol, BookLevelRaw, CryptoShmPublisher,
-    Listed, LocalOrderBook,
+    Listed, LocalOrderBook, TradingStatus,
 };
 use hw_types::keys::{
     KEY_ASK_IV, KEY_BID, KEY_BIDDEPTH, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA,
@@ -28,12 +28,14 @@ const AMOUNT_SCALE: u8 = 2;
 /// send their volatility.
 const PERCENT_SCALE: u8 = RATE_SCALE - 2;
 
-/// What the exchange needs from the adapter.
+/// What the message asks of the adapter.
 pub(crate) enum Action {
     /// It checks whether the adapter is still there.
     AnswerTest,
     /// The book of this instrument has a gap.
     ReloadBook(String),
+    /// The exchange names an instrument that is not published.
+    Unknown(String, TradingStatus),
 }
 
 /// The part of the path, and what the instrument is.
@@ -93,6 +95,10 @@ impl DeribitMapper {
         local_id
     }
 
+    pub(crate) fn forget(&mut self, name: &str) {
+        self.by_inst.remove(name);
+    }
+
     pub(crate) fn reset_books(&mut self) {
         for instrument in self.by_inst.values_mut() {
             instrument.book.reset();
@@ -125,9 +131,7 @@ impl DeribitMapper {
             "ticker" => {
                 self.handle_ticker(data);
             }
-            "instrument" => {
-                self.handle_state(data);
-            }
+            "instrument" => return self.handle_state(data),
             _ => {}
         }
         None
@@ -214,13 +218,15 @@ impl DeribitMapper {
     }
 
     /// A change of the state, for which there may be no ticker any more.
-    fn handle_state(&mut self, data: &Value) -> Option<()> {
+    fn handle_state(&mut self, data: &Value) -> Option<Action> {
         let key = text(data, "instrument_name")?.to_ascii_uppercase();
-        let local_id = self.by_inst.get(&key)?.local_id;
-        let pair = trading_status(text(data, "state")?).pair();
+        let status = trading_status(text(data, "state")?);
+        let Some(Instrument { local_id, .. }) = self.by_inst.get(&key) else {
+            return Some(Action::Unknown(key, status));
+        };
         self.pub_shm
-            .emit_kv_diffed(local_id, time_ns(data, "timestamp"), &[pair]);
-        Some(())
+            .emit_kv_diffed(*local_id, time_ns(data, "timestamp"), &[status.pair()]);
+        None
     }
 }
 

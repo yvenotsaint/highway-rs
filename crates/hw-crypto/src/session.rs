@@ -14,7 +14,10 @@ use std::time::Duration;
 use hw_types::SourceStatus;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::{run_managed_ws, CryptoShmPublisher, ListedStatuses, ManagedWsConfig, WsEvent};
+use crate::{
+    run_managed_ws, CryptoShmPublisher, Listed, ListedStatuses, Listing, ManagedWsConfig, Selected,
+    WsEvent,
+};
 
 const HEARTBEAT: Duration = Duration::from_millis(500);
 
@@ -43,6 +46,20 @@ pub trait Feed {
     fn on_text(&mut self, text: &str) -> Vec<String>;
 }
 
+/// A feed whose instruments come and go.
+pub trait SelectingFeed: Feed {
+    fn selected(&mut self) -> &mut Selected;
+
+    /// Returns the number under which the instrument is published.
+    fn register(&mut self, name: &str, listed: &Listed) -> u32;
+
+    /// Its messages are not for anyone any more.
+    fn forget(&mut self, name: &str);
+
+    /// The instruments have changed: what to send, so that the subscriptions follow.
+    fn resubscribe(&mut self) -> Vec<String>;
+}
+
 /// The result of `work`, or `None` if the user stops the program before.
 pub async fn unless_stopped<T>(work: impl Future<Output = T>) -> Option<T> {
     tokio::select! {
@@ -59,6 +76,48 @@ pub async fn run_feed(
     cfg: ManagedWsConfig,
     statuses: UnboundedReceiver<ListedStatuses>,
 ) -> Ended {
+    run(feed, cfg, statuses, apply_statuses).await
+}
+
+fn apply_statuses(feed: &mut impl Feed, answer: ListedStatuses) -> Vec<String> {
+    feed.publisher().emit_statuses(&answer);
+    Vec::new()
+}
+
+/// Like [`run_feed`], with the `listings` of [`Selected::watch_listings`].
+pub async fn run_selecting_feed(
+    feed: &mut impl SelectingFeed,
+    cfg: ManagedWsConfig,
+    listings: UnboundedReceiver<Listing>,
+) -> Ended {
+    run(feed, cfg, listings, apply_listing).await
+}
+
+/// Publish what the list of the exchange changes. Returns what to send to the exchange.
+pub fn apply_listing(feed: &mut impl SelectingFeed, listing: Listing) -> Vec<String> {
+    let update = feed.selected().update(listing);
+    feed.publisher().emit_statuses(&update.statuses);
+    if update.gone.is_empty() && update.added.is_empty() {
+        return Vec::new();
+    }
+    for gone in update.gone {
+        feed.forget(&gone.name);
+        feed.publisher().retire(gone.local_id);
+    }
+    for (name, listed) in update.added {
+        let local_id = feed.register(&name, &listed);
+        feed.selected().watch(listed.watched(&name, local_id));
+    }
+    feed.resubscribe()
+}
+
+/// Publish until the end. `apply` takes the `answers` to what is asked besides the websocket.
+async fn run<F: Feed, T>(
+    feed: &mut F,
+    cfg: ManagedWsConfig,
+    answers: UnboundedReceiver<T>,
+    apply: impl Fn(&mut F, T) -> Vec<String>,
+) -> Ended {
     let shutdown = Arc::new(AtomicBool::new(false));
     let (event_tx, events) = mpsc::unbounded_channel();
     let (outbound, outbound_rx) = mpsc::unbounded_channel();
@@ -68,16 +127,17 @@ pub async fn run_feed(
         event_tx,
         outbound_rx,
     ));
-    let ended = publish(feed, events, statuses, &outbound).await;
+    let ended = publish(feed, events, answers, apply, &outbound).await;
     // ORDERING: a plain stop flag for the websocket task; no other data goes with it.
     shutdown.store(true, Ordering::Relaxed);
     ended
 }
 
-async fn publish(
-    feed: &mut impl Feed,
+async fn publish<F: Feed, T>(
+    feed: &mut F,
     mut events: UnboundedReceiver<WsEvent>,
-    mut statuses: UnboundedReceiver<ListedStatuses>,
+    mut answers: UnboundedReceiver<T>,
+    apply: impl Fn(&mut F, T) -> Vec<String>,
     outbound: &UnboundedSender<String>,
 ) -> Ended {
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
@@ -91,7 +151,7 @@ async fn publish(
                     return Ended::StartOver;
                 }
             }
-            Some(answer) = statuses.recv() => feed.publisher().emit_statuses(&answer),
+            Some(answer) = answers.recv() => send(outbound, apply(feed, answer)),
             event = events.recv() => match event {
                 Some(event) => on_event(feed, event, outbound),
                 None => return Ended::Finished,

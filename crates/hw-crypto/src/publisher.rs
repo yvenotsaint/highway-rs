@@ -15,7 +15,7 @@ use hw_types::{
 };
 use log::warn;
 
-use crate::{now_ns, ListedStatuses};
+use crate::{now_ns, ListedStatuses, TradingStatus};
 
 /// Records that may wait for a hub that is slow for a moment. They take 8 MB.
 const MAX_BACKLOG: usize = 65_536;
@@ -267,6 +267,9 @@ pub struct CryptoShmPublisher {
     resyncing: BTreeSet<u32>,
     /// Whether all connections to the exchange work.
     connected: bool,
+    /// Whether they have worked before. An instrument that comes later is stale until its book
+    /// is there, like the first ones.
+    was_connected: bool,
     /// Some instrument has `mark_unsent`.
     marks_unsent: bool,
 }
@@ -284,6 +287,7 @@ impl CryptoShmPublisher {
             by_path: HashMap::with_hasher(RandomState::new()),
             resyncing: BTreeSet::new(),
             connected: false,
+            was_connected: false,
             marks_unsent: false,
         }
     }
@@ -299,6 +303,7 @@ impl CryptoShmPublisher {
             by_path: HashMap::with_hasher(RandomState::new()),
             resyncing: BTreeSet::new(),
             connected: true,
+            was_connected: false,
             marks_unsent: false,
         }
     }
@@ -321,6 +326,7 @@ impl CryptoShmPublisher {
     /// the book, if that was lost, or else anything.
     pub fn connected(&mut self) {
         self.connected = true;
+        self.was_connected = true;
         self.mark_all(|meta| {
             meta.connected = true;
             meta.mark_unsent
@@ -461,6 +467,7 @@ impl CryptoShmPublisher {
             warn!("the path {path:?} is empty or too long; nothing is sent for it");
         }
         self.by_path.insert(path.to_string(), local_id);
+        let awaits_book = !self.connected || self.was_connected;
         let mut meta = InstMeta {
             local_id,
             path: path.to_string(),
@@ -472,8 +479,8 @@ impl CryptoShmPublisher {
             registered: false,
             unsent: 0,
             connected: self.connected,
-            stale: !self.connected,
-            needs_book: !self.connected,
+            stale: awaits_book,
+            needs_book: awaits_book,
             mark_unsent: false,
             status_unsure: false,
         };
@@ -487,6 +494,21 @@ impl CryptoShmPublisher {
         meta.send_changed(&mut self.sink, ts, &init_pairs);
         self.by_local_id.insert(local_id, meta);
         local_id
+    }
+
+    /// The exchange no longer lists `local_id`: say so, mark it stale and forget it. If the path
+    /// is registered again, it gets a new number.
+    pub fn retire(&mut self, local_id: u32) {
+        self.emit_listed(local_id, &[TradingStatus::Closed.pair()]);
+        let Some(mut meta) = self.by_local_id.remove(&local_id) else {
+            return;
+        };
+        if meta.lose_connection(true) {
+            meta.send_mark(&mut self.sink, self.epoch);
+        }
+        self.by_path.remove(&meta.path);
+        // Its book does not come any more.
+        self.book_loaded(local_id);
     }
 
     /// Emit only changed `(KeyId, i64)` pairs, chunked into 128 B `KvUpdate` slots.
@@ -659,6 +681,35 @@ mod tests {
         let slots = publisher.take_mem_slots();
         let updates = slots.iter().filter_map(BusSlot::as_kv_update);
         updates.map(|kv| kv.values[0]).collect()
+    }
+
+    #[test]
+    fn a_retired_instrument_can_come_back() {
+        use crate::TradingStatus::{Closed, Trading};
+        let mut publisher = CryptoShmPublisher::in_memory(SOURCE);
+        publisher.connected();
+        let first = register(&mut publisher, "OKX.SPOT.A");
+        let is_stale = |slots: &[BusSlot]| slots.last().unwrap().hdr.flags & flags::STALE != 0;
+        // It is stale until its book is there, also if that is empty.
+        assert!(is_stale(&publisher.take_mem_slots()));
+        publisher.emit_kv_diffed(first, 0, &[Trading.pair()]);
+        assert!(is_stale(&publisher.take_mem_slots()));
+        publisher.emit_book_ops(first, 0, 1, &[]);
+        publisher.take_mem_slots();
+
+        publisher.retire(first);
+        assert_eq!(status_sent(&mut publisher), [Closed.code()]);
+        publisher.emit_kv_diffed(first, 0, &[Trading.pair()]);
+        publisher.connection_lost(true);
+        publisher.connected();
+        let about_it = publisher.take_mem_slots();
+        assert!(about_it.iter().all(|slot| slot.hdr.inst != first));
+
+        let second = register(&mut publisher, "OKX.SPOT.A");
+        assert_ne!(first, second);
+        let slots = publisher.take_mem_slots();
+        assert_eq!(slots[0].kind(), RecordKind::PathReg);
+        assert!(is_stale(&slots));
     }
 
     #[test]

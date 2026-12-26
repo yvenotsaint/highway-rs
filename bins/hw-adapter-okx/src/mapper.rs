@@ -9,6 +9,7 @@ use hw_crypto::fields::{
 };
 use hw_crypto::{
     normalize_trade_id, now_ns, sanitize_symbol, CryptoShmPublisher, Listed, LocalOrderBook,
+    TradingStatus,
 };
 use hw_types::keys::{
     KEY_ASK_IV, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA, KEY_HIGH24H, KEY_INDEX_PRICE,
@@ -36,6 +37,8 @@ pub(crate) struct OkxMapper {
     book_depth: usize,
     pub(crate) pub_shm: CryptoShmPublisher,
     by_sym: HashMap<String, Instrument, RandomState>,
+    /// Instruments that the exchange has named and that are not published.
+    unknown: Vec<(String, TradingStatus)>,
 }
 
 impl OkxMapper {
@@ -45,6 +48,7 @@ impl OkxMapper {
             book_depth,
             pub_shm,
             by_sym: HashMap::with_hasher(RandomState::new()),
+            unknown: Vec::new(),
         }
     }
 
@@ -67,6 +71,14 @@ impl OkxMapper {
         let book = LocalOrderBook::new(px_decimals, qty_decimals, self.book_depth);
         self.by_sym.insert(key, Instrument { local_id, book });
         local_id
+    }
+
+    pub(crate) fn take_unknown(&mut self) -> Vec<(String, TradingStatus)> {
+        std::mem::take(&mut self.unknown)
+    }
+
+    pub(crate) fn forget(&mut self, name: &str) {
+        self.by_sym.remove(name);
     }
 
     pub(crate) fn reset_books(&mut self) {
@@ -213,8 +225,13 @@ impl OkxMapper {
 
     /// The exchange sends an instrument again when something about it has changed.
     fn handle_state(&mut self, item: &Value) -> Option<()> {
-        let local_id = self.instrument(item)?.local_id;
         let status = trading_status(text(item, "state")?);
+        let Some(Instrument { local_id, .. }) = self.instrument(item) else {
+            let name = text(item, "instId")?.to_ascii_uppercase();
+            self.unknown.push((name, status));
+            return None;
+        };
+        let local_id = *local_id;
         self.pub_shm
             .emit_kv_diffed(local_id, now_ns(), &[status.pair()]);
         Some(())
