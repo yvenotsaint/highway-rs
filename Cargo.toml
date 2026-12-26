@@ -36,7 +36,7 @@ members = [
 ]
 
 [workspace.package]
-version      = "0.3.2"
+version      = "0.4.0"
 edition      = "2021"
 rust-version = "1.88"
 license      = "MIT OR Apache-2.0"
@@ -47,19 +47,19 @@ keywords     = ["market-data", "trading", "low-latency", "lock-free", "orderbook
 categories   = ["finance", "network-programming", "concurrency"]
 
 [workspace.dependencies]
-hw-types   = { version = "0.3.2", path = "crates/hw-types" }
-hw-ring    = { version = "0.3.2", path = "crates/hw-ring" }
-hw-lvc     = { version = "0.3.2", path = "crates/hw-lvc" }
-hw-proto   = { version = "0.3.2", path = "crates/hw-proto" }
-hw-gateway = { version = "0.3.2", path = "crates/hw-gateway" }
-hw-contrib = { version = "0.3.2", path = "crates/hw-contrib" }
-hw-client  = { version = "0.3.2", path = "crates/hw-client" }
-hw-fast    = { version = "0.3.2", path = "crates/hw-fast" }
-hw-crypto  = { version = "0.3.2", path = "crates/hw-crypto" }
-hw-adapter-moex-asts = { version = "0.3.2", path = "bins/hw-adapter-moex-asts" }
-hw-mtesrl  = { version = "0.3.2", path = "crates/hw-mtesrl" }
-hw-cgate   = { version = "0.3.2", path = "crates/hw-cgate" }
-hw-plaza2  = { version = "0.3.2", path = "crates/hw-plaza2" }
+hw-types   = { version = "0.4.0", path = "crates/hw-types" }
+hw-ring    = { version = "0.4.0", path = "crates/hw-ring" }
+hw-lvc     = { version = "0.4.0", path = "crates/hw-lvc" }
+hw-proto   = { version = "0.4.0", path = "crates/hw-proto" }
+hw-gateway = { version = "0.4.0", path = "crates/hw-gateway" }
+hw-contrib = { version = "0.4.0", path = "crates/hw-contrib" }
+hw-client  = { version = "0.4.0", path = "crates/hw-client" }
+hw-fast    = { version = "0.4.0", path = "crates/hw-fast" }
+hw-crypto  = { version = "0.4.0", path = "crates/hw-crypto" }
+hw-adapter-moex-asts = { version = "0.4.0", path = "bins/hw-adapter-moex-asts" }
+hw-mtesrl  = { version = "0.4.0", path = "crates/hw-mtesrl" }
+hw-cgate   = { version = "0.4.0", path = "crates/hw-cgate" }
+hw-plaza2  = { version = "0.4.0", path = "crates/hw-plaza2" }
 
 ahash              = "0.8"
 anyhow             = "1.0"
