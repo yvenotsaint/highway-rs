@@ -11,6 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use log::{info, warn};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::Mutex;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
@@ -27,6 +28,32 @@ pub enum PingStrategy {
     Disabled,
 }
 
+/// Keeps the attempts to connect apart, for an exchange that takes only a few of them in a second.
+/// All clones share the same clock.
+#[derive(Debug, Clone)]
+pub struct ConnectPace {
+    gap: Duration,
+    next: Arc<Mutex<Instant>>,
+}
+
+impl ConnectPace {
+    /// One attempt in every `gap`.
+    #[must_use]
+    pub fn new(gap: Duration) -> Self {
+        let next = Arc::new(Mutex::new(Instant::now()));
+        Self { gap, next }
+    }
+
+    /// Wait for the turn of this attempt.
+    async fn turn(&self) {
+        let mut next = self.next.lock().await;
+        let at = (*next).max(Instant::now());
+        *next = at.checked_add(self.gap).unwrap_or(at);
+        drop(next);
+        tokio::time::sleep_until(at).await;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedWsConfig {
     pub name: String,
@@ -37,6 +64,8 @@ pub struct ManagedWsConfig {
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub extra_headers: Vec<(String, String)>,
+    /// Shared by all connections with this configuration.
+    pub pace: Option<ConnectPace>,
 }
 
 impl ManagedWsConfig {
@@ -54,6 +83,7 @@ impl ManagedWsConfig {
             initial_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(30),
             extra_headers: Vec::new(),
+            pace: None,
         }
     }
 }
@@ -103,6 +133,9 @@ pub async fn run_managed_ws(
 
     while !is_set(&shutdown) {
         attempt = attempt.saturating_add(1);
+        if let Some(pace) = &cfg.pace {
+            pace.turn().await;
+        }
         match connect(&cfg, attempt).await {
             Ok(Some(socket)) => {
                 backoff = cfg.initial_backoff;
@@ -341,5 +374,21 @@ mod tests {
             tokio::time::timeout(LIMIT, client).await.unwrap().unwrap();
             assert!(events.recv().await.is_none());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attempts_of_all_connections_are_kept_apart() {
+        let pace = ConnectPace::new(Duration::from_millis(400));
+        let start = Instant::now();
+        let turn = |pace: ConnectPace| async move {
+            pace.turn().await;
+            start.elapsed().as_millis()
+        };
+        let (a, b, c) = tokio::join!(turn(pace.clone()), turn(pace.clone()), turn(pace.clone()));
+        assert_eq!([a, b, c], [0, 400, 800]);
+        // A pause does not allow several at once later.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (a, b) = tokio::join!(turn(pace.clone()), turn(pace));
+        assert_eq!(b - a, 400);
     }
 }

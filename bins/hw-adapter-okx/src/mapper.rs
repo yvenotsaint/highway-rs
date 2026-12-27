@@ -2,6 +2,8 @@
 
 //! From the messages of the exchange to records for `hw-core`.
 
+use std::collections::BTreeSet;
+
 use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_crypto::fields::{
@@ -81,14 +83,27 @@ impl OkxMapper {
         self.by_sym.remove(name);
     }
 
+    /// Returns the numbers of the instruments.
+    pub(crate) fn reset_books_of(&mut self, names: &[String]) -> Vec<u32> {
+        let mut local_ids = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(Instrument { local_id, book }) = self.by_sym.get_mut(name) {
+                book.reset();
+                local_ids.push(*local_id);
+            }
+        }
+        local_ids
+    }
+
     pub(crate) fn reset_books(&mut self) {
         for instrument in self.by_sym.values_mut() {
             instrument.book.reset();
         }
     }
 
-    /// Publish a message. Returns the instrument whose book must be loaded again.
-    pub(crate) fn on_ws_text(&mut self, raw: &str) -> Option<String> {
+    /// Publish a message. What the exchange sends for a whole index or family is published for
+    /// `own` only, if that is given. Returns the instrument whose book must be loaded again.
+    pub(crate) fn on_ws_text(&mut self, raw: &str, own: Option<&[String]>) -> Option<String> {
         // Also ends here for "pong".
         let message: Value = serde_json::from_str(raw).ok()?;
         if let Some(event) = text(&message, "event") {
@@ -111,11 +126,15 @@ impl OkxMapper {
             let action = text(&message, "action").unwrap_or("");
             return self.handle_books(text(arg, "instId")?, action, data);
         }
+        if channel == "opt-summary" {
+            self.handle_summaries(data, own);
+            return None;
+        }
         for item in data {
             // An item that lacks something is skipped.
             let _handled = match channel {
                 "trades" => self.handle_trade(item),
-                "index-tickers" => self.handle_index_price(item),
+                "index-tickers" => self.handle_index_price(item, own),
                 "tickers" => self.handle_statistics(item),
                 "instruments" => self.handle_state(item),
                 _ => self.handle_values(channel, item),
@@ -183,13 +202,33 @@ impl OkxMapper {
         Some(())
     }
 
+    /// The Greeks of all options of a family.
+    fn handle_summaries(&mut self, data: &[Value], own: Option<&[String]>) {
+        let own: Option<BTreeSet<&str>> =
+            own.map(|names| names.iter().map(String::as_str).collect());
+        for item in data {
+            let is_own = |name| own.as_ref().is_none_or(|own| own.contains(name));
+            if text(item, "instId").is_some_and(is_own) {
+                // An item that lacks something is skipped.
+                let _handled = self.handle_values("opt-summary", item);
+            }
+        }
+    }
+
     /// The price of an index such as `BTC-USDT` goes to every instrument on it.
-    fn handle_index_price(&mut self, item: &Value) -> Option<()> {
+    fn handle_index_price(&mut self, item: &Value, own: Option<&[String]>) -> Option<()> {
         let index = text(item, "instId")?.to_ascii_uppercase();
-        for (name, Instrument { local_id, book }) in &self.by_sym {
+        let names: Vec<&String> = match own {
+            Some(own) => own.iter().collect(),
+            None => self.by_sym.keys().collect(),
+        };
+        for name in names {
             if index_of(name) != index {
                 continue;
             }
+            let Some(Instrument { local_id, book }) = self.by_sym.get(name) else {
+                continue;
+            };
             if let Some(px) = decimal(item, "idxPx", book.px_decimals) {
                 let pairs = [(KEY_INDEX_PRICE, px)];
                 self.pub_shm
@@ -323,15 +362,18 @@ mod tests {
         let snap = format!(
             r#"{{"arg":{{"channel":"books","instId":"BTC-USDT-SWAP"}},"action":"snapshot","data":[{{"bids":[["3366.1","7","0","1"],["3366","6","0","1"]],"asks":[["3366.8","9","0","1"],["3368","8","0","1"]],"ts":"1700000001000","checksum":{cs},"seqId":100,"prevSeqId":-1}}]}}"#
         );
-        assert!(mapper.on_ws_text(&snap).is_none());
+        assert!(mapper.on_ws_text(&snap, None).is_none());
 
         // Bad CRC32 triggers resync return value.
         let bad = r#"{"arg":{"channel":"books","instId":"BTC-USDT-SWAP"},"action":"update","data":[{"bids":[["3366.1","5","0","1"]],"asks":[],"ts":"1700000001100","checksum":12345,"seqId":101,"prevSeqId":100}]}"#;
-        assert_eq!(mapper.on_ws_text(bad).as_deref(), Some("BTC-USDT-SWAP"));
+        assert_eq!(
+            mapper.on_ws_text(bad, None).as_deref(),
+            Some("BTC-USDT-SWAP")
+        );
 
         // Funding rate uses frame `ts` (not future `fundingTime`).
         let fund = r#"{"arg":{"channel":"funding-rate","instId":"BTC-USDT-SWAP"},"data":[{"instId":"BTC-USDT-SWAP","fundingRate":"0.0001","fundingTime":"1700028800000","nextFundingTime":"1700057600000","ts":"1700000002000"}]}"#;
-        mapper.on_ws_text(fund);
+        mapper.on_ws_text(fund, None);
         let slots = mapper.pub_shm.take_mem_slots();
         let fund_slot = slots
             .iter()
@@ -354,7 +396,7 @@ mod tests {
         mapper.pub_shm.take_mem_slots();
         let price = json!({"arg": {"channel": "index-tickers", "instId": "BTC-USD"},
             "data": [{"instId": "BTC-USD", "idxPx": "5.0", "ts": "1"}]});
-        assert_eq!(mapper.on_ws_text(&price.to_string()), None);
+        assert_eq!(mapper.on_ws_text(&price.to_string(), None), None);
         let slots = mapper.pub_shm.take_mem_slots();
         let mut sent: Vec<u32> = slots.iter().map(|slot| slot.hdr.inst).collect();
         sent.sort_unstable();
@@ -379,7 +421,7 @@ mod tests {
             register(&mut mapper, "X", 1, 1);
             let mut sent = |raw: &str| {
                 mapper.pub_shm.take_mem_slots();
-                assert_eq!(mapper.on_ws_text(raw), None);
+                assert_eq!(mapper.on_ws_text(raw, None), None);
                 let slots = mapper.pub_shm.take_mem_slots();
                 assert_eq!(slots.len(), 1);
                 let kv = slots[0].as_kv_update().unwrap();
@@ -402,13 +444,13 @@ mod tests {
             ]})
             .to_string()
         };
-        assert_eq!(mapper.on_ws_text(&frame("snapshot", 10, -1)), None);
+        assert_eq!(mapper.on_ws_text(&frame("snapshot", 10, -1), None), None);
         assert_eq!(
-            mapper.on_ws_text(&frame("update", 13, 12)).as_deref(),
+            mapper.on_ws_text(&frame("update", 13, 12), None).as_deref(),
             Some("X")
         );
-        assert_eq!(mapper.on_ws_text(&frame("update", 14, 13)), None);
-        assert_eq!(mapper.on_ws_text(&frame("snapshot", 20, -1)), None);
+        assert_eq!(mapper.on_ws_text(&frame("update", 14, 13), None), None);
+        assert_eq!(mapper.on_ws_text(&frame("snapshot", 20, -1), None), None);
         use SourceStatus::{Online, ResyncBegin, ResyncEnd};
         assert_eq!(
             marks(&mapper.pub_shm.take_mem_slots()),
@@ -437,7 +479,7 @@ mod tests {
         ] {
             mapper.on_ws_text(&format!(
                 r#"{{"arg":{{"channel":"{channel}"}},"data":[{{"instId":"BTC-USD-270326-50000-C",{fields},"ts":"1"}}]}}"#
-            ));
+            ), None);
         }
         let mut values = Vec::new();
         for slot in mapper.pub_shm.take_mem_slots() {
