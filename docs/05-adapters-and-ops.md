@@ -138,19 +138,27 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 | Value | Meaning | Binance | Bybit | OKX | Bitget | Deribit |
 |---|---|---|---|---|---|---|
 | 17 | Every kind of order is accepted | `TRADING` | `Trading`, `PreLaunch` in continuous trading | `live` | `online` | `open` |
-| 2 | Halted or restricted for a time | `HALT`, `BREAK`, `END_OF_DAY`, `CANCEL_ONLY`, `TRADING_HALT`, `TRADING_CANCEL_ONLY` | none | `suspend`, `rebase`, `post_only` | `limit_open`, `limit_close`, `restrictedAPI`, `offline` | `settlement`, `locked`, `halted` |
+| 2 | Halted or restricted for a time | `HALT`, `BREAK`, `END_OF_DAY`, `CANCEL_ONLY`, `TRADING_HALT`, `TRADING_CANCEL_ONLY`, `CLOSED_MARKET` | none | `suspend`, `rebase`, `post_only` | `limit_open`, `limit_close`, `restrictedAPI`, `offline` | `settlement`, `locked`, `halted` |
 | 21 | Listed, trading has not begun | `PENDING_TRADING` | `PreLaunch` before or in its opening auction, `PendingOpen` | `preopen` | `listed` | none |
 | 18 | Over for good, or no longer listed | `PRE_DELIVERING`, `DELIVERING`, `DELIVERED`, `PRE_SETTLE`, `SETTLING`, `CLOSE` | `Delivering`, `Closed` | `expired`, `settling` | in or before delivery | `delivered`, `inactive`, `archivized` |
 | 20 | A state that the adapter does not know | any other | any other | any other | any other | any other |
 
 Hyperliquid only says whether a perpetual is delisted (18). Everything else that it lists is 17.
 
-- **How fast a change arrives.** OKX, Bitget, Deribit and the futures of Binance send changes over the websocket. All adapters also ask for the list of instruments every 60 seconds. For Bybit, Hyperliquid and Binance spot that is the only source, so they ask every 10 seconds, and a halt is known after about 11 seconds at most. Hyperliquid has a list for its own perpetuals, one for spot and one for each builder, and with more than two of them the adapter asks less often, up to every 60 seconds.
-- **What the lists cost.** In a minute, Binance spot counts 120 of the 6000 points of an address, or 240 if one of the names is unknown. Hyperliquid counts 120 to 240 of 1200. Bybit takes 600 requests in five seconds, and the adapter sends at most a few. Each adapter behind the address adds as much.
+- **How fast a change arrives.** OKX, Bitget, Deribit and the futures of Binance send changes over the websocket. All adapters also ask for the list of instruments every 60 seconds. For Bybit, Hyperliquid, Binance spot and the options of Binance that is the only source, so they ask every 10 seconds, and a halt is known after about 11 seconds at most. Hyperliquid has a list for its own perpetuals, one for spot and one for each builder, and with more than two of them the adapter asks less often, up to every 60 seconds.
+- **What the lists cost.** In a minute, Binance spot counts 120 of the 6000 points of an address, or 240 if one of the names is unknown, and its options 6 of 400. Hyperliquid counts 120 to 240 of 1200. Bybit takes 600 requests in five seconds, and the adapter sends at most a few. Each adapter behind the address adds as much.
 - **After a lost connection** the next list decides, so a change that the websocket missed is not lost.
 - **An instrument that leaves the list** is 18 after it was missing for a minute.
 - **`SRC_STATUS` is something else.** It says whether the adapter receives data. A halted instrument can be `ONLINE`, and one that is `STALE` keeps its last `TRADINGSTATUS`.
 - **Deribit** can lock a whole currency. That is not evaluated.
+
+**Options of Binance** (`hw-adapter-binance --product option`) are published as `BINANCE.OPT.<symbol>`, for example `BINANCE.OPT.BTC-270326-50000-C`, with `STRIKE`, `OPTIONTYPE`, order book, trades, mark and index price, greeks and volatilities:
+
+- The order book has at most 20 levels. Binance sends a book only when it changes. One that does not change after the start is loaded over REST, at most 160 in a minute, because Binance allows few requests for options. Until then the option is `STALE`, with the best prices that come every second with the mark price.
+- `BID_IV` and `ASK_IV` are 0 without a bid or an offer.
+- Trades, book sizes and `VOL24H` are in contracts. One contract of XRP is 100 coins and one of DOGE 1000.
+- Up to 100 options of a coin share a connection, and the mark prices of each coin come over one more. If that one is lost, only the options of that coin become `STALE`. The mark prices of all options are about 500 KB per second.
+- Options on gold and silver have trading hours, and outside of them the status 2.
 
 **Selecting by pattern** (all six adapters):
 
@@ -158,6 +166,7 @@ Hyperliquid only says whether a perpetual is delisted (18). Everything else that
 hw-adapter-deribit --network mainnet --select 'BTC-*' --instruments ETH-PERPETUAL --max-instruments 1500
 hw-adapter-okx --network mainnet --inst-type OPTION --select 'BTC-USD-*' --max-instruments 1500
 hw-adapter-binance --network mainnet --product usdm --select '*USDT' --max-instruments 300
+hw-adapter-binance --network mainnet --product option --select 'BTC-*' --max-instruments 1000
 hw-adapter-hyperliquid --network mainnet --select '*,xyz:*' --max-instruments 250
 ```
 
@@ -195,7 +204,7 @@ hw-adapter-hyperliquid --network mainnet --select '*,xyz:*' --max-instruments 25
 
 `OPENPOSITION` has the unit of the trades and book sizes, except on the coin futures of Bitget: there it is an amount of the coin, because Bitget sends it so, while the others are in US dollars.
 
-A Binance contract without trades can lack all five until the exchange sends its first statistics.
+A Binance contract without trades can lack all five until the exchange sends its first statistics. For options it sends them only after a trade, so most have none for a while after a start.
 
 `hw-core`, `hw-tap` and the clients must know the five keys by name. Upgrade them together with the adapters.
 

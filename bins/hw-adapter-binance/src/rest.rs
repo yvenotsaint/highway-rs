@@ -11,6 +11,7 @@ use hw_crypto::{
     build_rest_client, decimals_from_step, parse_fixed_decimal, BookLevelRaw, Listed, Statuses,
     TradingStatus, Watched,
 };
+use hw_types::keys::{KEY_OPTIONTYPE, KEY_STRIKE};
 use hw_types::KeyId;
 use log::warn;
 use reqwest::StatusCode;
@@ -44,6 +45,9 @@ pub(crate) const SNAPSHOT_LEVELS: usize = 1000;
 /// as 96 of the others.
 const SMALL_SNAPSHOT_LEVELS: usize = 20;
 const SMALL_SNAPSHOT_PAUSE: Duration = Duration::from_millis(250);
+
+/// For options the exchange allows only 400 points in a minute, and 160 snapshots need 320.
+const OPTION_SNAPSHOT_PAUSE: Duration = Duration::from_millis(1_500);
 
 type Listing = HashMap<String, Steps, RandomState>;
 
@@ -79,6 +83,12 @@ pub(crate) struct Steps {
     /// It ends on a date, unlike a perpetual.
     is_dated: bool,
     expiry: Option<(KeyId, i64)>,
+    /// Prices and quantities are sent with so many decimal places. Only options say so, and
+    /// their mark prices are much finer than a step.
+    min_decimals: (u8, u8),
+    /// The type and the strike of an option.
+    is_call: Option<bool>,
+    strike: Option<String>,
     status: TradingStatus,
 }
 
@@ -97,7 +107,10 @@ impl Rest {
     /// Load only the best levels, for books that are sent whole.
     pub(crate) fn with_small_snapshots(mut self) -> Self {
         self.levels = SMALL_SNAPSHOT_LEVELS;
-        self.snapshot_pause = SMALL_SNAPSHOT_PAUSE;
+        self.snapshot_pause = match self.product {
+            Product::Option => OPTION_SNAPSHOT_PAUSE,
+            Product::Spot | Product::Usdm | Product::Coinm => SMALL_SNAPSHOT_PAUSE,
+        };
         self
     }
 
@@ -213,13 +226,26 @@ impl Steps {
     }
 
     fn listed(&self) -> Option<Listed> {
-        let mut listed = Listed::new(self.tick.as_deref()?, self.lot.as_deref()?)?;
+        let (px, qty) = self.min_decimals;
+        let (tick, lot) = (self.tick.as_deref()?, self.lot.as_deref()?);
+        let mut listed = Listed::with_min_decimals(tick, lot, px, qty)?;
         listed.is_dated = self.is_dated;
         listed.refs.extend(self.expiry);
+        let kind = self.is_call.map(|is_call| if is_call { 1 } else { 2 });
+        listed.refs.extend(kind.map(|kind| (KEY_OPTIONTYPE, kind)));
+        let strike = self.strike.as_deref();
+        let strike = strike.and_then(|strike| parse_fixed_decimal(strike, listed.px_decimals));
+        listed
+            .refs
+            .extend(strike.map(|strike| (KEY_STRIKE, strike)));
         Some(listed.with_status(self.status))
     }
 
     pub(crate) fn register(&self, sym: &str, mapper: &mut BinanceMapper) -> Watched {
+        if let Some(listed) = self.listed().filter(|_| self.is_call.is_some()) {
+            let local_id = mapper.register(sym, &listed);
+            return listed.watched(sym, local_id);
+        }
         let (px_decimals, tick) = scaled_step(self.tick.as_deref(), 2);
         let (qty_decimals, lot) = scaled_step(self.lot.as_deref(), 3);
         let local_id =
@@ -236,9 +262,15 @@ impl Steps {
 }
 
 fn steps_of(info: Option<&Value>) -> Result<Listing> {
-    info.filter(|info| info.get("symbols").is_some_and(Value::is_array))
+    info.filter(|info| rows(info).is_some())
         .map(listed_steps)
         .context("the answer has no list of symbols")
+}
+
+/// The symbols of the list. That of options has another name for them.
+fn rows(info: &Value) -> Option<&Vec<Value>> {
+    let rows = info.get("symbols").or_else(|| info.get("optionSymbols"))?;
+    rows.as_array()
 }
 
 fn levels(rows: Vec<[String; 2]>) -> Vec<BookLevelRaw> {
@@ -257,8 +289,7 @@ fn scaled_step(step: Option<&str>, default_decimals: u8) -> (u8, Option<i64>) {
 }
 
 fn listed_steps(info: &Value) -> Listing {
-    let symbols = info.get("symbols").and_then(Value::as_array);
-    symbols
+    rows(info)
         .into_iter()
         .flatten()
         .filter_map(|item| {
@@ -267,12 +298,22 @@ fn listed_steps(info: &Value) -> Listing {
             // Futures in dollars and spot say `status`, futures in coins `contractStatus`.
             let status = item.get("status").or_else(|| item.get("contractStatus"));
             let status = status.and_then(Value::as_str).unwrap_or_default();
+            let decimals = |name| {
+                let places = item.get(name).and_then(Value::as_u64);
+                places.and_then(|n| u8::try_from(n).ok()).unwrap_or(0)
+            };
+            let side = item.get("side").and_then(Value::as_str);
+            let strike = item.get("strikePrice").and_then(Value::as_str);
+            let ends = expiry(item, "deliveryDate").or_else(|| expiry(item, "expiryDate"));
             let steps = Steps {
                 tick: filter_value(item, "PRICE_FILTER", "tickSize"),
                 lot: filter_value(item, "LOT_SIZE", "stepSize"),
                 is_dated,
                 // A perpetual has a date far in the future, or that of its delisting.
-                expiry: is_dated.then(|| expiry(item, "deliveryDate")).flatten(),
+                expiry: ends.filter(|_| is_dated),
+                min_decimals: (decimals("priceScale"), decimals("quantityScale")),
+                is_call: side.map(|side| side == "CALL"),
+                strike: strike.map(str::to_owned),
                 status: trading_status(status),
             };
             Some((symbol, steps))
@@ -289,6 +330,8 @@ pub(crate) fn trading_status(name: &str) -> TradingStatus {
         | "END_OF_DAY"
         | "CANCEL_ONLY"
         | "TRADING_HALT"
+        // Options on gold and silver have hours.
+        | "CLOSED_MARKET"
         | "TRADING_CANCEL_ONLY" => TradingStatus::Halted,
         "PRE_DELIVERING" | "DELIVERING" | "DELIVERED" | "PRE_SETTLE" | "SETTLING" | "CLOSE" => {
             TradingStatus::Closed
@@ -357,6 +400,32 @@ pub(crate) mod tests {
         assert_eq!(read("C"), (None, TradingStatus::Halted));
         assert_eq!(read("D"), (None, TradingStatus::PreOpen));
         assert_eq!(read("E"), (None, TradingStatus::Unknown));
+    }
+
+    /// Shortened answer of the exchange.
+    #[test]
+    fn options_have_a_type_a_strike_and_finer_prices() {
+        use hw_types::keys::{KEY_LASTTRADEDATE, KEY_LOTSIZE, KEY_MINSTEP, KEY_TRADINGSTATUS};
+        let info = json!({"optionSymbols": [{
+            "symbol": "ETH-270326-5500-P", "contractType": "CRYPTO_OPTIONS", "side": "PUT",
+            "expiryDate": 1_806_048_000_000_u64, "strikePrice": "5500.0000",
+            "priceScale": 4, "quantityScale": 2, "status": "CLOSED_MARKET", "filters": [
+                {"filterType": "PRICE_FILTER", "tickSize": "0.2000"},
+                {"filterType": "LOT_SIZE", "stepSize": "0.01"}
+            ]
+        }]});
+        let listing = steps_of(Some(&info)).unwrap();
+        let listed = listing["ETH-270326-5500-P"].listed().unwrap();
+        assert_eq!((listed.px_decimals, listed.qty_decimals), (4, 2));
+        let expected = [
+            (KEY_MINSTEP, 2000),
+            (KEY_LOTSIZE, 1),
+            (KEY_LASTTRADEDATE, 20_270_326),
+            (KEY_OPTIONTYPE, 2),
+            (KEY_STRIKE, 55_000_000),
+            (KEY_TRADINGSTATUS, 2),
+        ];
+        assert_eq!(listed.refs, expected);
     }
 
     #[tokio::test]

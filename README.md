@@ -57,7 +57,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-eod-marks` | End-of-day LVC closing-mark dumper |
 | `hw-adapter-sim` | Deterministic synthetic market-data & L2 book reference adapter (offline quickstart / load gen) |
 | `hw-adapter-contrib` | HTTP-to-SHM user-contribution reference adapter |
-| `hw-adapter-binance` | Binance Spot / USD-M / COIN-M public market-data adapter |
+| `hw-adapter-binance` | Binance Spot / USD-M / COIN-M / options public market-data adapter |
 | `hw-adapter-bybit` | Bybit Spot / Linear / Inverse / Options public adapter |
 | `hw-adapter-hyperliquid` | Hyperliquid Perp / Spot public adapter |
 | `hw-adapter-okx` | OKX Spot / Swap / Derivatives public adapter |

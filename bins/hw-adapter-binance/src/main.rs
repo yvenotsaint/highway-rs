@@ -2,8 +2,9 @@
 
 //! `hw-adapter-binance` — isolated Binance public market-data adapter for Highway.
 //!
-//! Supports `spot`, `usdm`, and `coinm` across `mainnet` and `testnet`:
-//! - One connection for every 25 symbols, two for `usdm`
+//! Supports `spot`, `usdm`, `coinm` and `option` across `mainnet` and `testnet`:
+//! - One connection for every 25 symbols, two for `usdm`; for options one for every 100, and one
+//!   for all mark prices
 //! - REST `exchangeInfo` SecDef bootstrap (`BINANCE.<BOARD>.<SYM>`)
 //! - L2 OrderBook sync: REST `/depth` snapshot + WS `@depth@100ms` delta buffering with
 //!   strict `U`/`u`/`pu` continuity checking and automatic resync on gap
@@ -62,7 +63,7 @@ use hw_crypto::{
     CryptoShmPublisher, Network, Selected, Selection, Watched, WsEvent, REPLAY_PATIENCE,
 };
 use hw_ring::ShmSpscProducer;
-use log::info;
+use log::{info, warn};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::mapper::BinanceMapper;
@@ -82,6 +83,7 @@ const DEFAULT_SYMBOLS: &str = "BTCUSDT,ETHUSDT";
 struct Cli {
     #[arg(long, default_value = "/dev/shm/hw-in-binance.ring")]
     shm_path: PathBuf,
+    /// `spot`, `usdm`, `coinm` or `option`.
     #[arg(long, default_value = "usdm")]
     product: String,
     #[arg(long, default_value = "testnet")]
@@ -207,6 +209,9 @@ fn open_session(
     let mut rest = Rest::new(product, product.endpoints(net))?;
     let (mut streams, events) = Streams::new(product, product.endpoints(net));
     streams.whole_levels = product.whole_levels(cli.book_depth);
+    if streams.whole_levels < Some(cli.book_depth) && product == Product::Option {
+        warn!("[binance] the order books of options have at most 20 levels");
+    }
     if streams.whole_levels.is_some() {
         mapper.has_whole_books = true;
         rest = rest.with_small_snapshots();

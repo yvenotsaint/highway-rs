@@ -33,9 +33,18 @@ pub(crate) enum Ended {
 /// minutes.
 const GROUP: usize = 25;
 
+/// The same for options, which change much less.
+const OPTION_GROUP: usize = 100;
+
 /// Symbols that share their connections.
 struct Group {
     symbols: Vec<String>,
+    /// See [`crate::product::Product::coin_of`]. All symbols of a group have the same one.
+    coin: Option<String>,
+    /// The group that has the connection for trades and mark prices: this one, or for options
+    /// the first one of the coin. The websocket is not compressed, and one for all coins fell
+    /// behind until the exchange closed it.
+    market: usize,
     books_up: bool,
     market_up: bool,
 }
@@ -47,9 +56,13 @@ impl Group {
 
     /// The connections that work. The second one is not there for every market.
     fn links(&self, group: usize) -> impl Iterator<Item = Link> {
+        let market = self.market;
         let links = [(self.books_up, false), (self.market_up, true)];
         let works = links.into_iter().filter(|(is_up, _)| *is_up);
-        works.map(move |(_, is_market)| Link { group, is_market })
+        works.map(move |(_, is_market)| Link {
+            group: if is_market { market } else { group },
+            is_market,
+        })
     }
 }
 
@@ -105,27 +118,54 @@ impl Session {
         self.add(&added);
     }
 
-    /// Ask for registered symbols: on the connections that have room, and then on new ones.
+    /// Ask for registered symbols.
     fn add(&mut self, symbols: &[String]) {
+        let mut by_coin: BTreeMap<Option<&str>, Vec<String>> = BTreeMap::new();
+        for sym in symbols {
+            let coin = self.streams.coin_of(sym);
+            by_coin.entry(coin).or_default().push(sym.clone());
+        }
+        for (coin, names) in by_coin {
+            self.add_of(coin, &names);
+        }
+    }
+
+    /// Ask for symbols of one coin: on the connections that have room, and then on new ones.
+    fn add_of(&mut self, coin: Option<&str>, symbols: &[String]) {
         let mut rest = symbols;
-        for group in 0.. {
+        let size = coin.map_or(GROUP, |_| OPTION_GROUP);
+        for number in 0.. {
             if rest.is_empty() {
                 return;
             }
-            if group == self.groups.len() {
-                self.streams.open(group);
-                self.groups.push(Group {
-                    symbols: Vec::new(),
-                    books_up: false,
-                    market_up: !self.streams.has_market(),
-                });
+            if number == self.groups.len() {
+                self.open(number, coin);
             }
-            let used = self.groups.get(group).map_or(0, |g| g.symbols.len());
-            let room = GROUP.saturating_sub(used).min(rest.len());
+            let group = self.groups.get(number);
+            let Some(group) = group.filter(|g| g.coin.as_deref() == coin) else {
+                continue;
+            };
+            let room = size.saturating_sub(group.symbols.len()).min(rest.len());
             let (part, later) = rest.split_at(room);
-            self.add_to(group, part);
+            self.add_to(number, part);
             rest = later;
         }
+    }
+
+    /// Connect for the new group `number`.
+    fn open(&mut self, number: usize, coin: Option<&str>) {
+        let is_same = |group: &&Group| coin.is_some() && group.coin.as_deref() == coin;
+        let first = self.groups.iter().find(is_same);
+        let first = first.map(|group| (group.market, group.market_up));
+        self.streams.open(number, first.is_some());
+        let (market, market_up) = first.unwrap_or((number, !self.streams.has_market()));
+        self.groups.push(Group {
+            symbols: Vec::new(),
+            coin: coin.map(str::to_owned),
+            market,
+            books_up: false,
+            market_up,
+        });
     }
 
     fn add_to(&mut self, number: usize, symbols: &[String]) {
@@ -213,38 +253,61 @@ impl Session {
         }
     }
 
+    /// Trades and mark prices come, or their connection is lost. Returns the symbols that need
+    /// it.
+    fn set_market(&mut self, link: Link, is_up: bool) -> Vec<String> {
+        let mut symbols = Vec::new();
+        for group in self.groups.iter_mut().filter(|g| g.market == link.group) {
+            group.market_up = is_up;
+            symbols.extend_from_slice(&group.symbols);
+        }
+        symbols
+    }
+
+    /// Clear the staleness of those groups of `link` that have both connections.
+    fn mark_connected(&mut self, link: Link) {
+        for (number, group) in self.groups.iter().enumerate() {
+            let is_of_link = if link.is_market {
+                group.market == link.group
+            } else {
+                number == link.group
+            };
+            if is_of_link && group.is_up() {
+                let local_ids = self.mapper.local_ids(&group.symbols);
+                self.mapper.pub_shm.connected_for(&local_ids);
+            }
+        }
+    }
+
     fn on_connected(&mut self, link: Link) {
-        let Some(group) = self.groups.get_mut(link.group) else {
-            return;
-        };
-        self.streams.start(link, &group.symbols);
-        if link.is_market {
-            group.market_up = true;
+        let symbols = if link.is_market {
+            self.set_market(link, true)
         } else {
+            let Some(group) = self.groups.get_mut(link.group) else {
+                return;
+            };
             group.books_up = true;
-        }
-        if group.is_up() {
-            let local_ids = self.mapper.local_ids(&group.symbols);
-            self.mapper.pub_shm.connected_for(&local_ids);
-        }
-        if link.is_market || group.symbols.is_empty() {
+            group.symbols.clone()
+        };
+        self.streams.start(link, &symbols);
+        self.mark_connected(link);
+        if link.is_market || symbols.is_empty() {
             self.report_online();
             return;
         }
-        let symbols = group.symbols.clone();
         self.mapper.reset_books(&symbols);
         self.mapper.pub_shm.emit_status(SourceStatus::ResyncBegin);
         self.load_first(symbols);
     }
 
     fn on_disconnected(&mut self, link: Link) {
-        let Some(group) = self.groups.get_mut(link.group) else {
-            return;
-        };
         let local_ids = if link.is_market {
-            group.market_up = false;
-            self.mapper.local_ids(&group.symbols)
+            let symbols = self.set_market(link, false);
+            self.mapper.local_ids(&symbols)
         } else {
+            let Some(group) = self.groups.get_mut(link.group) else {
+                return;
+            };
             group.books_up = false;
             for sym in &group.symbols {
                 if let Some(load) = self.loading.remove(sym) {
@@ -464,6 +527,52 @@ mod tests {
         // No change of a number between two messages is a gap.
         let later = MESSAGE.replace("15", "99").replace("\"1\"", "\"9\"");
         assert_eq!(text(&later), (quiet, vec![RecordKind::BookDelta]));
+    }
+
+    #[tokio::test]
+    async fn options_of_a_coin_share_the_connection_for_mark_prices() {
+        let product = Product::Option;
+        let publisher = CryptoShmPublisher::in_memory(product.source_id());
+        let mut mapper = BinanceMapper::new(product, 20, publisher);
+        mapper.has_whole_books = true;
+        let mut symbols: Vec<String> = (0..=OPTION_GROUP).map(|n| format!("B-{n}")).collect();
+        symbols.insert(1, "A-1".to_owned());
+        for sym in &symbols {
+            mapper.register_symbol(sym, 0, 0, None, None, true);
+        }
+        // The groups 0 for A, 1 and 2 for B.
+        let mut session = session(product, "", mapper, &symbols);
+        let connections = |session: &Session| -> Vec<(usize, usize)> {
+            let groups = session.groups.iter();
+            groups.map(|g| (g.symbols.len(), g.market)).collect()
+        };
+        assert_eq!(connections(&session), [(1, 0), (OPTION_GROUP, 1), (1, 1)]);
+        let link = |group, is_market| Link { group, is_market };
+        let mut after = |link: Link, event: WsEvent| -> Vec<bool> {
+            session.on_event(link, event);
+            session.groups.iter().map(Group::is_up).collect()
+        };
+        let lost = || WsEvent::Disconnected("test".into());
+        after(BOOKS, WsEvent::Connected);
+        let ready = after(MARKET, WsEvent::Connected);
+        assert_eq!(ready, [true, false, false]);
+        let ready = after(link(1, true), WsEvent::Connected);
+        assert_eq!(ready, [true, false, false]);
+        let ready = after(link(2, false), WsEvent::Connected);
+        assert_eq!(ready, [true, false, true]);
+        let ready = after(link(1, false), WsEvent::Connected);
+        assert_eq!(ready, [true, true, true]);
+        assert_eq!(after(link(1, true), lost()), [true, false, false]);
+        assert_eq!(session.loading.len(), OPTION_GROUP + 2);
+
+        // A new option finds the group of its coin, and its marks come already.
+        let mut books = session.streams.listen(BOOKS);
+        session
+            .mapper
+            .register_symbol("A-2", 0, 0, None, None, true);
+        session.add(&["A-2".to_owned()]);
+        assert_eq!(connections(&session)[0], (2, 0));
+        assert!(books.try_recv().unwrap().contains("a-2@depth"));
     }
 
     #[tokio::test]

@@ -10,10 +10,12 @@ use hw_crypto::{
     LocalOrderBook, TradingStatus,
 };
 use hw_types::keys::{
-    KEY_FUNDING_RATE, KEY_HIGH24H, KEY_INDEX_PRICE, KEY_LOTSIZE, KEY_LOW24H, KEY_MARK_PRICE,
-    KEY_MINSTEP, KEY_NEXT_FUNDING_TS, KEY_OPEN24H, KEY_VAL24H, KEY_VOL24H,
+    KEY_ASK_IV, KEY_BID, KEY_BIDDEPTH, KEY_BID_IV, KEY_DELTA, KEY_FUNDING_RATE, KEY_GAMMA,
+    KEY_HIGH24H, KEY_INDEX_PRICE, KEY_LOTSIZE, KEY_LOW24H, KEY_MARK_IV, KEY_MARK_PRICE,
+    KEY_MINSTEP, KEY_NEXT_FUNDING_TS, KEY_OFFER, KEY_OFFERDEPTH, KEY_OPEN24H, KEY_THETA,
+    KEY_VAL24H, KEY_VEGA, KEY_VOL24H,
 };
-use hw_types::{InstrumentClass, KeyId, SourceStatus};
+use hw_types::{KeyId, SourceStatus};
 use log::{info, warn};
 use serde_json::Value;
 
@@ -168,11 +170,7 @@ impl BinanceMapper {
         let local_id = self.pub_shm.register_instrument(
             &path,
             self.product.source_id(),
-            if is_dated {
-                InstrumentClass::Future
-            } else {
-                self.product.class()
-            },
+            self.product.class(is_dated),
             px_decimals,
             qty_decimals,
             &refs,
@@ -281,6 +279,13 @@ impl BinanceMapper {
             return None;
         }
         let data = message.get("data").unwrap_or(&message);
+        if let Some(rows) = data.as_array() {
+            // Every second, all options of an underlying.
+            for row in rows {
+                self.handle_option_mark(row);
+            }
+            return None;
+        }
         let event_type = text(data, "e")?;
         let sym = text(data, "s")?.to_ascii_uppercase();
 
@@ -298,7 +303,7 @@ impl BinanceMapper {
                 self.handle_statistics(&sym, data)?;
                 None
             }
-            "contractInfo" => {
+            "contractInfo" | "optionSymbol" => {
                 self.handle_status(&sym, data)?;
                 None
             }
@@ -311,7 +316,8 @@ impl BinanceMapper {
             first_id: integer(data, "U")?,
             prev_id: match self.product {
                 Product::Usdm | Product::Coinm => integer(data, "pu"),
-                Product::Spot => None,
+                // Its books are whole, so nothing can be missing between two messages.
+                Product::Spot | Product::Option => None,
             },
             final_id: integer(data, "u")?,
             ts_ns: ms_to_ns(integer(data, "E").unwrap_or(0)),
@@ -413,6 +419,40 @@ impl BinanceMapper {
         Some(())
     }
 
+    /// The mark price, the greeks and the volatilities of an option.
+    fn handle_option_mark(&mut self, row: &Value) -> Option<()> {
+        let st = self.by_sym.get(text(row, "s")?)?;
+        let (px, qty) = (st.book.px_decimals, st.book.qty_decimals);
+        let marks = [
+            ("mp", KEY_MARK_PRICE, px),
+            ("i", KEY_INDEX_PRICE, px),
+            ("d", KEY_DELTA, RATE_SCALE),
+            ("g", KEY_GAMMA, RATE_SCALE),
+            ("v", KEY_VEGA, RATE_SCALE),
+            ("t", KEY_THETA, RATE_SCALE),
+        ];
+        // -1 without a bid or an offer. `hw-core` cannot forget a value, so it becomes 0.
+        let volatilities = [("vo", KEY_MARK_IV), ("b", KEY_BID_IV), ("a", KEY_ASK_IV)];
+        let volatilities = volatilities
+            .into_iter()
+            .filter_map(|(name, key)| Some((key, decimal(row, name, RATE_SCALE)?.max(0))));
+        // The order book has them sooner, once it is there.
+        let best = [
+            ("bo", KEY_BID, px),
+            ("bq", KEY_BIDDEPTH, qty),
+            ("ao", KEY_OFFER, px),
+            ("aq", KEY_OFFERDEPTH, qty),
+        ];
+        let best = best.into_iter().filter(|_| !st.book.synced);
+        let read = |(name, key, scale)| Some((key, decimal(row, name, scale)?));
+        let mut pairs: Vec<(KeyId, i64)> = marks.into_iter().filter_map(read).collect();
+        pairs.extend(volatilities);
+        pairs.extend(best.filter_map(read));
+        let ts_ns = ms_to_ns(integer(row, "E").unwrap_or(0));
+        self.pub_shm.emit_kv_diffed(st.local_id, ts_ns, &pairs);
+        Some(())
+    }
+
     fn handle_mark_price(&mut self, sym: &str, data: &Value) -> Option<()> {
         let st = self.by_sym.get(sym)?;
         let px_decimals = st.book.px_decimals;
@@ -475,6 +515,85 @@ fn parse_levels(val: Option<&Value>) -> Vec<BookLevelRaw> {
 mod tests {
     use super::*;
     use hw_types::{RecordKind, SourceId};
+    use serde_json::json;
+
+    /// Shortened messages of the exchange.
+    #[test]
+    fn options_have_marks_books_trades_and_statistics() {
+        const SYM: &str = "BTC-261228-52000-C";
+        let shm = CryptoShmPublisher::in_memory(SourceId::BinanceOpt);
+        let mut mapper = BinanceMapper::new(Product::Option, 20, shm);
+        mapper.has_whole_books = true;
+        mapper.register_symbol(SYM, 3, 2, None, None, true);
+        mapper.pub_shm.take_mem_slots();
+        let mut sent = |data: Value| {
+            assert_eq!(mapper.on_ws_text(&json!({"data": data}).to_string()), None);
+            mapper.pub_shm.take_mem_slots()
+        };
+        let pairs = |slots: &[hw_types::BusSlot]| {
+            let values = slots.iter().filter_map(|slot| slot.as_kv_update());
+            let mut all = Vec::new();
+            for kv in values {
+                let pairs = kv.key_ids.into_iter().zip(kv.values);
+                all.extend(pairs.take(usize::from(kv.count)));
+            }
+            all
+        };
+        let mark = json!([
+            {"s": "BTC-261228-1-C", "mp": "1"},
+            {"s": SYM, "mp": "25.818", "E": 1, "e": "markPrice", "i": "50086.6526087",
+             "bo": "20.000", "ao": "25.000", "bq": "4.45", "aq": "28.23", "b": "0.59396625",
+             "a": "0.62088668", "vo": "0.625", "d": "0.05347302", "t": "-123.10871113",
+             "g": "0.00009709", "v": "2.00683047"}
+        ]);
+        let marks = [
+            (KEY_MARK_PRICE, 25_818),
+            (KEY_INDEX_PRICE, 50_086_653),
+            (KEY_DELTA, 5_347_302),
+            (KEY_GAMMA, 9_709),
+            (KEY_VEGA, 200_683_047),
+            (KEY_THETA, -12_310_871_113),
+            (KEY_MARK_IV, 62_500_000),
+            (KEY_BID_IV, 59_396_625),
+            (KEY_ASK_IV, 62_088_668),
+            (KEY_BID, 20_000),
+            (KEY_BIDDEPTH, 445),
+            (KEY_OFFER, 25_000),
+            (KEY_OFFERDEPTH, 2_823),
+        ];
+        assert_eq!(pairs(&sent(mark)), marks);
+
+        let book = json!({"e": "depthUpdate", "E": 2, "s": SYM, "U": 7, "u": 9, "pu": 3,
+            "b": [["15.000", "1.00"]], "a": [["30.000", "2.00"]]});
+        assert_eq!(sent(book)[0].kind(), RecordKind::BookDelta);
+        // An older best price does not overwrite that of the book.
+        let mark = json!([{"s": SYM, "mp": "25.900", "bo": "20.000", "b": "-1.0"}]);
+        let changed = [(KEY_MARK_PRICE, 25_900), (KEY_BID_IV, 0)];
+        assert_eq!(pairs(&sent(mark)), changed);
+
+        let trade = json!({"e": "trade", "E": 3, "T": 3, "s": SYM, "t": 99, "p": "190.000",
+            "q": "0.60", "X": "MARKET", "S": "SELL", "m": true});
+        let slots = sent(trade);
+        let trade = slots[0].as_trade().unwrap();
+        assert_eq!((trade.price, trade.qty, trade.trade_id), (190_000, 60, 99));
+        assert_eq!(trade.aggressor_side, 2);
+
+        let ticker = json!({"e": "24hrTicker", "E": 4, "s": SYM, "o": "515.000",
+            "h": "635.000", "l": "160.000", "v": "17.15", "q": "6041.250"});
+        let statistics = [
+            (KEY_OPEN24H, 515_000),
+            (KEY_HIGH24H, 635_000),
+            (KEY_LOW24H, 160_000),
+            (KEY_VOL24H, 1_715),
+            (KEY_VAL24H, 604_125),
+        ];
+        assert_eq!(pairs(&sent(ticker)), statistics);
+
+        let new = json!({"e": "optionSymbol", "E": 5, "s": "BTC-261229-1-C", "cs": "TRADING"});
+        assert!(sent(new).is_empty());
+        let unknown = [("BTC-261229-1-C".to_owned(), TradingStatus::Trading)];
+        assert_eq!(mapper.take_unknown(), unknown);
+    }
 
     #[test]
     fn binance_usdm_depth_sync_gap_resync_trade_and_mark() {
