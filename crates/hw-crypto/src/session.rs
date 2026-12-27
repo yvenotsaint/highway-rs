@@ -19,7 +19,7 @@ use crate::{
     WsEvent,
 };
 
-const HEARTBEAT: Duration = Duration::from_millis(500);
+pub(crate) const HEARTBEAT: Duration = Duration::from_millis(500);
 
 /// How long a replay waits for `hw-core` to make room in the ring.
 pub const REPLAY_PATIENCE: Duration = Duration::from_secs(5);

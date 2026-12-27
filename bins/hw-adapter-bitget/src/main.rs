@@ -52,10 +52,10 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    apply_listing, build_rest_client, changed_topics, first_listing, init_stderr_logger, listed,
-    parse_names, replay, run_feed, run_selecting_feed, statuses, unless_stopped, watch_statuses,
-    CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy, Selected,
-    SelectingFeed, Selection, TradingStatus, Watched, STATUS_INTERVAL,
+    build_rest_client, first_listing, init_stderr_logger, listed, parse_names, replay, statuses,
+    unless_stopped, watch_statuses, CryptoShmPublisher, Ended, Feed, GroupedFeed, Groups, Listed,
+    ManagedWsConfig, Network, PingStrategy, Selected, Selection, TradingStatus, Watched,
+    STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 
@@ -67,11 +67,12 @@ use crate::product::Category;
 
 const TOPICS: [&str; 3] = ["books50", "publicTrade", "ticker"];
 
-/// The exchange allows 1000 topics on one connection. One is for the status of all symbols.
-const MAX_SYMBOLS: usize = (1000 - 1) / TOPICS.len();
+/// The exchange advises fewer than 50 topics on a connection. With 999 it closed the connection
+/// every few minutes. The first connection has one more, for the status of all symbols.
+const SYMBOLS_PER_CONNECTION: usize = 48 / TOPICS.len();
 
-/// The exchange refuses a request if too many come at once.
-const ARGS_PER_REQUEST: usize = 100;
+/// The exchange allows 100 connections from one address.
+const MAX_SYMBOLS: usize = 100 * SYMBOLS_PER_CONNECTION;
 
 const BITGET_REST: &str = "https://api.bitget.com";
 
@@ -163,7 +164,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
         names.len()
     );
 
-    let mut feed = BitgetFeed::new(category, mapper, names);
+    let feed = BitgetFeed::new(category, mapper);
+    let config = ws_config(category, net);
+    let groups = Groups::new(feed, config, SYMBOLS_PER_CONNECTION, names);
     let ask_again = move || {
         let client = client.clone();
         async move {
@@ -172,7 +175,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
         }
     };
     let statuses = watch_statuses("bitget", STATUS_INTERVAL, watched, ask_again);
-    Ok(run_feed(&mut feed, ws_config(category, net), statuses).await)
+    Ok(groups.run_with_statuses(statuses).await)
 }
 
 /// Publish what the patterns choose, and follow the changes of the exchange's list.
@@ -194,14 +197,15 @@ async fn run_selecting(
         return Ok(Ended::Finished);
     };
     // Only now, because an open ring needs heartbeats.
-    let mut feed = BitgetFeed::new(category, open_mapper(cli, category)?, Vec::new());
+    let mut feed = BitgetFeed::new(category, open_mapper(cli, category)?);
     feed.selected = Selected::new("bitget", selection);
-    // Everything is subscribed to after the connect.
-    drop(apply_listing(&mut feed, listing));
-    let count = feed.symbols.len();
-    info!("[bitget] category={category:?} network={net:?} selected {count} symbols");
     let listings = feed.selected.watch_listings(STATUS_INTERVAL, ask);
-    Ok(run_selecting_feed(&mut feed, ws_config(category, net), listings).await)
+    let config = ws_config(category, net);
+    let mut groups = Groups::new(feed, config, SYMBOLS_PER_CONNECTION, Vec::new());
+    groups.on_listing(listing);
+    let count = groups.count();
+    info!("[bitget] category={category:?} network={net:?} selected {count} symbols");
+    Ok(groups.run_with_listings(listings).await)
 }
 
 fn replay_file(cli: &Cli, category: Category, names: &[String], path: &Path) -> Result<Ended> {
@@ -209,7 +213,7 @@ fn replay_file(cli: &Cli, category: Category, names: &[String], path: &Path) -> 
     for name in names {
         mapper.register(name, &REPLAYED);
     }
-    replay(&mut BitgetFeed::new(category, mapper, Vec::new()), path)?;
+    replay(&mut BitgetFeed::new(category, mapper), path)?;
     Ok(Ended::Finished)
 }
 
@@ -242,16 +246,14 @@ struct BitgetFeed {
     mapper: BitgetMapper,
     category: Category,
     selected: Selected,
-    symbols: Vec<String>,
 }
 
 impl BitgetFeed {
-    fn new(category: Category, mapper: BitgetMapper, symbols: Vec<String>) -> Self {
+    fn new(category: Category, mapper: BitgetMapper) -> Self {
         Self {
             mapper,
             category,
             selected: Selected::nothing("bitget"),
-            symbols,
         }
     }
 
@@ -276,9 +278,8 @@ impl Feed for BitgetFeed {
     }
 
     fn subscriptions(&mut self) -> Vec<String> {
-        let mut args = self.args(&self.symbols);
-        args.push(json!({"instType": self.category.ws_inst_type(), "topic": "instruments"}));
-        requests("subscribe", &args)
+        let states = json!({"instType": self.category.ws_inst_type(), "topic": "instruments"});
+        vec![request("subscribe", &[states])]
     }
 
     fn on_text(&mut self, text: &str) -> Vec<String> {
@@ -294,7 +295,7 @@ impl Feed for BitgetFeed {
     }
 }
 
-impl SelectingFeed for BitgetFeed {
+impl GroupedFeed for BitgetFeed {
     fn selected(&mut self) -> &mut Selected {
         &mut self.selected
     }
@@ -307,18 +308,17 @@ impl SelectingFeed for BitgetFeed {
         self.mapper.forget(name);
     }
 
-    fn resubscribe(&mut self) -> Vec<String> {
-        let before = std::mem::replace(&mut self.symbols, self.selected.names());
-        let (new, ended) = changed_topics(&before, &self.symbols);
-        let mut changes = requests("unsubscribe", &self.args(&ended));
-        changes.extend(requests("subscribe", &self.args(&new)));
-        changes
+    fn reset_books_of(&mut self, names: &[String]) -> Vec<u32> {
+        self.mapper.reset_books_of(names)
     }
-}
 
-fn requests(op: &str, args: &[Value]) -> Vec<String> {
-    let chunks = args.chunks(ARGS_PER_REQUEST);
-    chunks.map(|chunk| request(op, chunk)).collect()
+    fn subscribe(&self, names: &[String]) -> Vec<String> {
+        vec![request("subscribe", &self.args(names))]
+    }
+
+    fn unsubscribe(&self, names: &[String]) -> Vec<String> {
+        vec![request("unsubscribe", &self.args(names))]
+    }
 }
 
 fn request(op: &str, args: &[Value]) -> String {
@@ -335,13 +335,19 @@ mod tests {
         let shm = CryptoShmPublisher::in_memory(SourceId::BitgetFut);
         let mut mapper = BitgetMapper::new(Category::UsdtFutures, 20, shm);
         mapper.register("X", &REPLAYED);
-        let symbols: Vec<String> = (0..34).map(|n| format!("S{n}")).collect();
-        let mut feed = BitgetFeed::new(Category::UsdtFutures, mapper, symbols);
-        let requests = feed.subscriptions();
-        assert_eq!(requests.len(), 2);
+        let mut feed = BitgetFeed::new(Category::UsdtFutures, mapper);
+        let states =
+            r#"{"args":[{"instType":"usdt-futures","topic":"instruments"}],"op":"subscribe"}"#;
+        assert_eq!(feed.subscriptions(), [states]);
+        let names = ["S0".to_owned(), "S1".to_owned()];
+        let requests = feed.subscribe(&names);
+        assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with(
             r#"{"args":[{"instType":"usdt-futures","symbol":"S0","topic":"books50"},"#
         ));
+        assert_eq!(requests[0].matches("S1").count(), 3);
+        assert!(requests[0].ends_with(r#""op":"subscribe"}"#));
+        assert!(feed.unsubscribe(&names)[0].ends_with(r#""op":"unsubscribe"}"#));
         let wrong = json!({"arg": {"topic": "books50", "symbol": "X"}, "data": [{"checksum": 1}]});
         assert_eq!(
             feed.on_text(&wrong.to_string()),
@@ -349,30 +355,13 @@ mod tests {
                 r#"{{"args":[{{"instType":"usdt-futures","symbol":"X","topic":"books50"}}],"op":"{op}"}}"#
             ))
         );
+        assert_eq!(feed.reset_books_of(&["X".into(), "S0".into()]), [1]);
     }
 
+    /// With the topic for the status of all symbols.
     #[test]
-    fn subscriptions_follow_the_list() {
-        let listing = |names: &[&str]| {
-            let of = |name: &&str| ((*name).to_owned(), REPLAYED);
-            names.iter().map(of).collect::<hw_crypto::Listing>()
-        };
-        let shm = CryptoShmPublisher::in_memory(SourceId::BitgetFut);
-        let mapper = BitgetMapper::new(Category::UsdtFutures, 20, shm);
-        let mut feed = BitgetFeed::new(Category::UsdtFutures, mapper, Vec::new());
-        let selection = Selection::new("", "*USDT", 10).unwrap();
-        feed.selected = Selected::new("bitget", selection);
-        drop(apply_listing(&mut feed, listing(&["AUSDT", "BUSDC"])));
-        assert_eq!(feed.symbols, ["AUSDT"]);
-
-        let sent = apply_listing(&mut feed, listing(&["CUSDT"]));
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].contains(r#""op":"subscribe""#));
-        assert_eq!(sent[0].matches("CUSDT").count(), 3);
-        let sent = apply_listing(&mut feed, listing(&["CUSDT"]));
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].contains(r#""op":"unsubscribe""#));
-        assert_eq!(sent[0].matches("AUSDT").count(), 3);
+    fn a_connection_has_fewer_than_fifty_topics() {
+        assert_eq!(SYMBOLS_PER_CONNECTION * TOPICS.len() + 1, 49);
     }
 
     #[test]
