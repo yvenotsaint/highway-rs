@@ -14,6 +14,10 @@ use serde_json::Value;
 
 use crate::product::Category;
 
+/// Contracts that are traded before their coin exists. The exchange leaves them out of the list
+/// unless it is asked for them.
+const PRE_LAUNCH: &str = "PreLaunch";
+
 /// The instruments of `category`, for options only those on the coins in `symbols`.
 pub(crate) async fn fetch(
     client: &reqwest::Client,
@@ -21,13 +25,8 @@ pub(crate) async fn fetch(
     category: Category,
     symbols: &[String],
 ) -> Result<Listing> {
-    // Without a coin the exchange lists only the options on BTC.
-    let coins: BTreeSet<Option<&str>> = match category {
-        Category::Option => symbols.iter().map(|s| s.split('-').next()).collect(),
-        Category::Spot | Category::Linear | Category::Inverse => BTreeSet::from([None]),
-    };
     let mut listing = Listing::new();
-    for coin in coins {
+    for filter in filters(category, symbols) {
         let mut cursor = String::new();
         loop {
             // The exchange sends the cursor in the form that belongs into an address.
@@ -36,8 +35,8 @@ pub(crate) async fn fetch(
                     "{rest_base}/v5/market/instruments-info?cursor={cursor}"
                 ))
                 .query(&[("category", category.api_name()), ("limit", "1000")]);
-            if let Some(coin) = coin {
-                request = request.query(&[("baseCoin", coin)]);
+            if let Some(filter) = filter {
+                request = request.query(&[filter]);
             }
             let Some(answer) = get_json(request).await? else {
                 break;
@@ -50,6 +49,24 @@ pub(crate) async fn fetch(
         }
     }
     Ok(listing)
+}
+
+/// The lists that make up a category, each by the parameter that asks for it.
+fn filters(category: Category, symbols: &[String]) -> Vec<Option<(&'static str, &str)>> {
+    match category {
+        // Without a coin the exchange lists only the options on BTC.
+        Category::Option => {
+            let coins: BTreeSet<&str> =
+                symbols.iter().filter_map(|s| s.split('-').next()).collect();
+            let of = |coin| Some(("baseCoin", coin));
+            coins.into_iter().map(of).collect()
+        }
+        // First those that wait, so that one which starts meanwhile is in the second list.
+        Category::Linear | Category::Inverse => {
+            vec![Some(("status", PRE_LAUNCH)), None]
+        }
+        Category::Spot => vec![None],
+    }
 }
 
 /// Add the instruments of one page. Returns the cursor of the next one, empty after the last.
@@ -104,15 +121,18 @@ fn listed_row(row: &Value) -> Option<(String, Listed)> {
         listed.refs.extend(expiry(row, "deliveryTime"));
     }
     if let Some(status) = text("/status") {
-        listed = listed.with_status(trading_status(status));
+        let phase = text("/preListingInfo/curAuctionPhase");
+        listed = listed.with_status(trading_status(status, phase));
     }
     Some((symbol, listed))
 }
 
-fn trading_status(name: &str) -> TradingStatus {
+/// `phase` is that of a contract before its launch. After an opening auction it is traded.
+fn trading_status(name: &str, phase: Option<&str>) -> TradingStatus {
     match name {
         "Trading" => TradingStatus::Trading,
-        "PreLaunch" | "PendingOpen" => TradingStatus::PreOpen,
+        PRE_LAUNCH if phase == Some("ContinuousTrading") => TradingStatus::Trading,
+        PRE_LAUNCH | "PendingOpen" => TradingStatus::PreOpen,
         "Delivering" | "Closed" => TradingStatus::Closed,
         _ => TradingStatus::Unknown,
     }
@@ -174,6 +194,26 @@ mod tests {
             format!("GET /v5/market/instruments-info?cursor={cursor}&category=option&limit=1000&baseCoin=ETH HTTP/1.1")
         };
         assert_eq!(*asked.lock().unwrap(), [line(""), line("0%2C1")]);
+    }
+
+    #[tokio::test]
+    async fn contracts_before_their_launch_are_listed_too() {
+        const EARLY: &str = r#"{"retCode":0,"result":{"list":[{"symbol":"NEWUSDT","contractType":"LinearPerpetual","status":"PreLaunch","preListingInfo":{"curAuctionPhase":"ContinuousTrading"},"priceFilter":{"tickSize":"0.1"},"lotSizeFilter":{"qtyStep":"1"}},{"symbol":"SOONUSDT","contractType":"LinearPerpetual","status":"PreLaunch","preListingInfo":{"curAuctionPhase":"CallAuction"},"priceFilter":{"tickSize":"0.1"},"lotSizeFilter":{"qtyStep":"1"}}]}}"#;
+        const USUAL: &str = r#"{"retCode":0,"result":{"list":[{"symbol":"BTCUSDT","contractType":"LinearPerpetual","status":"Trading","priceFilter":{"tickSize":"0.1"},"lotSizeFilter":{"qtyStep":"1"}}]}}"#;
+        let (base, asked) = exchange(vec![(200, EARLY), (200, USUAL)]).await;
+        let client = build_rest_client(5).unwrap();
+        let listing = fetch(&client, &base, Category::Linear, &[]).await.unwrap();
+        let status = |name: &str| listing[name].status;
+        assert_eq!(status("BTCUSDT"), TradingStatus::Trading);
+        assert_eq!(status("NEWUSDT"), TradingStatus::Trading);
+        assert_eq!(status("SOONUSDT"), TradingStatus::PreOpen);
+        let asked = asked.lock().unwrap().clone();
+        assert!(asked[0].contains("category=linear&limit=1000&status=PreLaunch"));
+        assert!(!asked[1].contains("status="));
+
+        // Without one of the two lists, its contracts would look as if they were gone.
+        let (base, _) = exchange(vec![(200, EARLY), (200, r#"{"retCode":10016}"#)]).await;
+        assert!(fetch(&client, &base, Category::Linear, &[]).await.is_err());
     }
 
     #[tokio::test]

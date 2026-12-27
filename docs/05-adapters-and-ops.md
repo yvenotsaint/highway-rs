@@ -137,9 +137,9 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 
 | Value | Meaning | Binance | Bybit | OKX | Bitget | Deribit |
 |---|---|---|---|---|---|---|
-| 17 | Every kind of order is accepted | `TRADING` | `Trading` | `live` | `online` | `open` |
+| 17 | Every kind of order is accepted | `TRADING` | `Trading`, `PreLaunch` in continuous trading | `live` | `online` | `open` |
 | 2 | Halted or restricted for a time | `HALT`, `BREAK`, `END_OF_DAY`, `CANCEL_ONLY`, `TRADING_HALT`, `TRADING_CANCEL_ONLY` | none | `suspend`, `rebase`, `post_only` | `limit_open`, `limit_close`, `restrictedAPI`, `offline` | `settlement`, `locked`, `halted` |
-| 21 | Listed, trading has not begun | `PENDING_TRADING` | `PreLaunch`, `PendingOpen` | `preopen` | `listed` | none |
+| 21 | Listed, trading has not begun | `PENDING_TRADING` | `PreLaunch` before or in its opening auction, `PendingOpen` | `preopen` | `listed` | none |
 | 18 | Over for good, or no longer listed | `PRE_DELIVERING`, `DELIVERING`, `DELIVERED`, `PRE_SETTLE`, `SETTLING`, `CLOSE` | `Delivering`, `Closed` | `expired`, `settling` | in or before delivery | `delivered`, `inactive`, `archivized` |
 | 20 | A state that the adapter does not know | any other | any other | any other | any other | any other |
 
@@ -171,7 +171,7 @@ hw-adapter-hyperliquid --network mainnet --select '*,xyz:*' --max-instruments 25
 | Exchange | What is special |
 |---|---|
 | Binance | Order books load at about 90 a minute. Spot keeps thousands of old pairs on its list as halted, so a pattern chooses a pair only while it is traded. |
-| Bybit | Options must start with the coin, such as `BTC-*`. Every 100 symbols have a connection of their own, because Bybit takes topics of at most 21,000 characters on each. |
+| Bybit | Options must start with the coin, such as `BTC-*`. Every 100 symbols have a connection of their own, because Bybit takes topics of at most 21,000 characters on each. Patterns for linear and inverse contracts also choose those in the state `PreLaunch`, which are traded before their coin exists. |
 | OKX | Options must start with their family, such as `BTC-USD-*`. Every 100 instruments have a connection of their own. OKX takes three new connections in a second from an address, so an adapter opens one every 0.4 seconds, and 1500 options need about 6 seconds. Several adapters behind one address do not wait for each other; if OKX refuses a connection, the adapter tries again. |
 | Bitget | Every 16 symbols have a connection of their own, because Bitget advises fewer than 50 channels on each. It allows 100 connections from one address, so all adapters behind it can have 1600 symbols together. Tokenized shares on the spot market are left out, because the websocket does not have them. |
 | Deribit | A pattern with a `*` before the first `-` asks for the list of all currencies, which takes about 10 seconds. At most 8 connections, of at least 160 instruments each, because Deribit counts the requests of all connections of an address together. With all 4750 instruments that is about 600 on each. Deribit also takes only 32 connections from an address, with other programs and REST requests. |
@@ -191,6 +191,8 @@ hw-adapter-hyperliquid --network mainnet --select '*,xyz:*' --max-instruments 25
 | Bitget | nothing |
 | Deribit | `OPEN24H`; `VAL24H` of options and of some spot pairs |
 | Hyperliquid | `HIGH24H` and `LOW24H` |
+
+`OPENPOSITION` has the unit of the trades and book sizes, except on the coin futures of Bitget: there it is an amount of the coin, because Bitget sends it so, while the others are in US dollars.
 
 A Binance contract without trades can lack all five until the exchange sends its first statistics.
 

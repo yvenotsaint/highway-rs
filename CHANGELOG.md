@@ -19,6 +19,12 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 
 - `hw-core` always ends on SIGINT and SIGTERM. Before, it ignored them if the program that started it had them blocked, because a program inherits that. Only SIGKILL ended it then, without a last snapshot.
 
+### Crypto
+
+- `hw-adapter-bybit --category option` published no best bid and offer with their sizes (`BID`, `OFFER`, `BIDDEPTH`, `OFFERDEPTH`). Bybit names these fields differently for options than for everything else. The order book was not affected.
+- `hw-adapter-bybit` also publishes contracts in the state `PreLaunch`, by name and by pattern. Their `TRADINGSTATUS` is 17 once Bybit trades them continuously, and 21 before. **With `--select` on linear or inverse contracts you may get a few more instruments than before.**
+- `hw-adapter-bitget` gives the values of its tickers the time of the exchange. Before, it was 0.
+
 ## 0.5.0
 
 The six crypto adapters follow new listings and publish expiry dates, the trading status and 24-hour statistics. With many instruments they use several connections, so data no longer stops for all of them at once. Upgrade if you run a crypto adapter. **`hw-adapter-deribit` had no data at all for options with a decimal strike.**

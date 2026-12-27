@@ -138,8 +138,9 @@ impl BitgetMapper {
                 }
             }
             "ticker" => {
+                let sent_ns = time_ns(&message, "ts");
                 for item in data {
-                    self.handle_ticker(&key, item);
+                    self.handle_ticker(&key, sent_ns, item);
                 }
             }
             _ => {}
@@ -216,7 +217,7 @@ impl BitgetMapper {
         Some(())
     }
 
-    fn handle_ticker(&mut self, key: &str, item: &Value) -> Option<()> {
+    fn handle_ticker(&mut self, key: &str, sent_ns: u64, item: &Value) -> Option<()> {
         let Instrument { local_id, book } = self.by_sym.get(key)?;
         let (px, qty) = (book.px_decimals, book.qty_decimals);
         let fields: [(&[&str], KeyId, u8); 9] = [
@@ -240,8 +241,7 @@ impl BitgetMapper {
         if let Some("delivery_before" | "delivery_period") = text(item, "deliveryStatus") {
             pairs.push(TradingStatus::Closed.pair());
         }
-        self.pub_shm
-            .emit_kv_diffed(*local_id, time_ns(item, "ts"), &pairs);
+        self.pub_shm.emit_kv_diffed(*local_id, sent_ns, &pairs);
         Some(())
     }
 }
@@ -343,6 +343,18 @@ mod tests {
                     .any(|i| kv.key_ids[i] == KEY_MARK_PRICE && kv.values[i] == 950_002)
             })
         }));
+    }
+
+    /// The exchange has the time of a ticker next to the data, and not in it.
+    #[test]
+    fn a_ticker_has_the_time_of_its_message() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::BitgetFut);
+        let mut mapper = BitgetMapper::new(Category::UsdtFutures, 20, shm);
+        register(&mut mapper, "X", 1, 1);
+        mapper.pub_shm.take_mem_slots();
+        mapper.on_ws_text(r#"{"arg":{"topic":"ticker","symbol":"X"},"data":[{"lastPrice":"5"}],"ts":1700000002000}"#);
+        let slots = mapper.pub_shm.take_mem_slots();
+        assert_eq!(slots[0].hdr.ts_venue, 1_700_000_002_000_000_000);
     }
 
     /// Shortened messages of the exchange.
