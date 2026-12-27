@@ -405,7 +405,7 @@ fn asts_book_is_correct_after_a_gap() {
 
 impl Adapter {
     /// `hw-core` starts again with a ring of `slots`, and knows nothing.
-    fn restart_hub(&mut self, slots: usize) {
+    pub(crate) fn restart_hub(&mut self, slots: usize) {
         std::fs::remove_file(&self.shm).unwrap();
         self.ring = ShmSpscConsumer::create(&self.shm, slots, 1).unwrap();
         self.mapper

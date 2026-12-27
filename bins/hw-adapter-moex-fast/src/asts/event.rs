@@ -12,7 +12,7 @@ use super::order_log::{OrderChange, OrderState};
 use super::AstsBookMode;
 use crate::book::{Side, BY_PRICE};
 use crate::fields::{asts_clock, identifier, order_count, scaled, text, trade_time, Decimal};
-use crate::hub::{aggressor, Decimals, TradeRecord};
+use crate::hub::{aggressor, Decimals, Trade};
 use crate::published::UpdateKind;
 use crate::stat::{Scale, Stat};
 
@@ -54,31 +54,10 @@ impl Level {
     }
 }
 
-/// A trade before its price and size are scaled.
-pub(super) struct Trade {
-    px: Decimal,
-    qty: Decimal,
-    id: u64,
-    aggressor: u8,
-    ts_venue: u64,
-}
-
-impl Trade {
-    pub(super) fn scaled(&self, decimals: Decimals) -> Option<TradeRecord> {
-        Some(TradeRecord {
-            price: scaled(self.px, decimals.price)?,
-            qty: scaled(self.qty, decimals.qty).unwrap_or(0),
-            id: self.id,
-            aggressor: self.aggressor,
-            ts_venue: self.ts_venue,
-        })
-    }
-}
-
 /// One change of an order.
 pub(super) struct OrderEvent {
     pub(super) id: String,
-    pub(super) change: OrderChange<Decimal>,
+    pub(super) change: OrderChange,
 }
 
 /// One `GroupMDEntries` item that is of interest, before its price is scaled.

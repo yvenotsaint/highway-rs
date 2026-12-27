@@ -8,8 +8,9 @@
 //! Market Data Multicast User Guide 5.1.1.
 //!
 //! The definition of an instrument has its price precision. What arrives before it is held back,
-//! because prices with a guessed precision would be cut off or change their scale later. An
-//! instrument whose definition has no precision is not published until one with it arrives.
+//! because prices with a guessed precision would be cut off. An instrument whose definition has no
+//! precision is not published until one with it arrives. If a later definition has another
+//! precision, everything is sent again in the new scale.
 
 mod connection;
 mod definition;
@@ -26,20 +27,21 @@ use hw_ring::ShmSpscProducer;
 use hw_types::keys::{
     KEY_DECIMALS, KEY_LOTDIVIDER, KEY_LOTSIZE, KEY_MINSTEP, KEY_QTY_DECIMALS, KEY_TRADINGSTATUS,
 };
-use hw_types::{book_action, BookLevelOp, InstrumentClass, KeyId, SourceId, SourceStatus};
+use hw_types::{book_action, BookLevelOp, InstrumentClass, SourceId, SourceStatus};
 
 use self::connection::Connection;
 use self::definition::{Definition, Listing};
-use self::event::{Context, Event, Feed, OrderEvent, Trade, SESSION_STATISTICS};
+use self::event::{Context, Event, Feed, OrderEvent, SESSION_STATISTICS};
 use self::held::{Held, ImageOrder};
 use self::order_log::{Incomplete, OrderLog};
 use crate::book::{BookUpdate, Side, CLEAR};
 use crate::clock::now_ns;
-use crate::fields::{number, scaled, text, venue_time, whole};
+use crate::fields::{number, text, venue_time, whole};
 use crate::hub::{Decimals, HubRing, RingFull};
 use crate::mapper::Content;
-use crate::published::{is_outdated, Published, UpdateKind};
+use crate::published::{is_outdated, Published, Scaling, UpdateKind};
 use crate::recovery::{EmptyBook, Image, ImageHead, Origin, Queued, Recovery, Signal, Step};
+use crate::stat::Stat;
 
 /// What the entries of a book message are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,9 +67,42 @@ impl AstsBookMode {
 /// An instrument whose definition has arrived.
 struct Instrument {
     published: Published,
-    /// The scale that the latest definition asks for.
-    defined_decimals: Decimals,
     orders: OrderLog,
+}
+
+impl Instrument {
+    /// Take the scale of a definition from `ts_venue`. If it is a new one, everything that was
+    /// published before is sent again in it. Returns `false` if the definition is outdated.
+    fn rescale(
+        &mut self,
+        ring: &mut HubRing,
+        depth: usize,
+        decimals: Decimals,
+        ts_venue: u64,
+    ) -> bool {
+        let old = self.published.decimals();
+        match self.published.rescale(ring, decimals, ts_venue) {
+            Scaling::Same => return true,
+            Scaling::Outdated => return false,
+            Scaling::New => {}
+        }
+        let mut ops = vec![CLEAR];
+        if self.orders.is_empty() {
+            // Of an aggregated feed, only the published levels are known.
+            ops = self.published.rescaled_levels(old);
+            self.orders.rescale(decimals);
+        } else {
+            self.orders.rescale(decimals);
+            ops.extend(self.orders.best_levels(depth));
+        }
+        let update = BookUpdate {
+            ts_venue,
+            rpt_seq: 0,
+            ops: &ops,
+        };
+        self.published.send_book(ring, depth, &update);
+        true
+    }
 }
 
 /// The fields of a market data message that hold for entries without their own.
@@ -82,7 +117,7 @@ struct Defaults<'a> {
 struct Batch {
     /// With the last `RptSeq`.
     books: BTreeMap<String, (u32, Vec<BookLevelOp>)>,
-    stats: BTreeMap<String, Vec<(KeyId, i64)>>,
+    stats: BTreeMap<String, Vec<Stat>>,
 }
 
 impl Batch {
@@ -225,11 +260,10 @@ impl AstsFastMapper {
         let rpt_seq = queue.last().map_or(head.rpt_seq, |q| q.rpt_seq);
         let path = head.key;
         let replayed = if let Some(inst) = self.defined.get_mut(&path) {
-            let decimals = inst.published.decimals();
             inst.orders.clear();
-            load(&mut inst.orders, items, decimals);
+            load(&mut inst.orders, items);
             let replayed = replay(queue, |OrderEvent { id, change }| {
-                inst.orders.apply_silently(&id, &change.scaled(decimals))
+                inst.orders.apply_silently(&id, &change)
             });
             if replayed.is_ok() {
                 // Only the result is sent.
@@ -329,8 +363,8 @@ impl AstsFastMapper {
         };
         let path = canonical_path(board, symbol);
         if let Some(inst) = self.defined.get_mut(&path) {
-            let pairs = [(KEY_TRADINGSTATUS, status)];
-            inst.published.send_status(&mut self.ring, ts_venue, &pairs);
+            let stats = [Stat::whole(KEY_TRADINGSTATUS, status)];
+            inst.published.send_status(&mut self.ring, ts_venue, &stats);
         } else if !self.ring.refused(&path) {
             self.undefined.entry(path).or_default().status = Some((status, ts_venue));
         } else {
@@ -349,7 +383,7 @@ impl AstsFastMapper {
                 price,
                 qty: listing.size_decimals(),
             });
-            if self.define(&path, decimals, definition.class) {
+            if self.define(&path, decimals, definition.class, ts_venue) {
                 self.release_status(&path, cycle_ns);
                 self.send_definition(&path, &definition, listing, ts_venue, cycle_ns);
                 self.release_held(&path, ts_venue);
@@ -357,37 +391,34 @@ impl AstsFastMapper {
         }
     }
 
-    /// Register an instrument. If it is already registered, its scale stays as it is, because
-    /// its published prices and book levels have that scale. Returns `false` if the instrument
-    /// cannot be registered. Its data must then be ignored.
+    /// Register an instrument, or take over its new scale. Returns `false` if the instrument
+    /// cannot be registered or the definition is outdated. It must then be ignored.
     ///
-    /// Without `decimals`, a new instrument stays undefined and its data is held on.
-    fn define(&mut self, path: &str, decimals: Option<Decimals>, class: InstrumentClass) -> bool {
+    /// Without `decimals`, a new instrument stays undefined and its data is held on, and a known
+    /// one keeps its scale.
+    fn define(
+        &mut self,
+        path: &str,
+        decimals: Option<Decimals>,
+        class: InstrumentClass,
+        ts_venue: u64,
+    ) -> bool {
         if let Some(inst) = self.defined.get_mut(path) {
-            let decimals = decimals.unwrap_or(inst.defined_decimals);
-            if inst.defined_decimals != decimals {
-                inst.defined_decimals = decimals;
-                let published = inst.published.decimals();
-                eprintln!(
-                    "[hw-adapter-moex-fast] {path} now has {} decimals in prices and {} in sizes; \
-                     it keeps {} and {} until the adapter restarts",
-                    decimals.price, decimals.qty, published.price, published.qty
-                );
-            }
-            return true;
+            let (ring, depth) = (&mut self.ring, self.book_depth);
+            return decimals.is_none_or(|new| inst.rescale(ring, depth, new, ts_venue));
         }
         let Some(decimals) = decimals else {
             self.report_no_precision(path);
             return false;
         };
-        let Some(published) = Published::register(&mut self.ring, path, class, decimals) else {
+        let ring = &mut self.ring;
+        let Some(published) = Published::register(ring, path, class, decimals, ts_venue) else {
             self.undefined.remove(path);
             return false;
         };
         let instrument = Instrument {
             published,
-            defined_decimals: decimals,
-            orders: OrderLog::default(),
+            orders: OrderLog::new(decimals),
         };
         self.defined.insert(path.to_string(), instrument);
         true
@@ -415,8 +446,8 @@ impl AstsFastMapper {
         };
         let held_status = held.status.take();
         if let Some((status, ts)) = held_status.filter(|&(_, ts)| !is_outdated(ts, cycle_ns)) {
-            let pairs = [(KEY_TRADINGSTATUS, status)];
-            inst.published.send_status(&mut self.ring, ts, &pairs);
+            let stats = [Stat::whole(KEY_TRADINGSTATUS, status)];
+            inst.published.send_status(&mut self.ring, ts, &stats);
         }
     }
 
@@ -433,16 +464,16 @@ impl AstsFastMapper {
         };
         let decimals = inst.published.decimals();
         let step = definition.price_step;
-        let step = step.and_then(|v| scaled(v, decimals.price));
-        let has_fractions = decimals.qty > 0;
-        let mut pairs = vec![(KEY_DECIMALS, i64::from(decimals.price))];
-        pairs.extend(has_fractions.then_some((KEY_QTY_DECIMALS, i64::from(decimals.qty))));
-        pairs.extend(step.map(|v| (KEY_MINSTEP, v)));
-        pairs.extend(listing.lot_size.map(|v| (KEY_LOTSIZE, v)));
-        pairs.extend(listing.lot_divider.map(|v| (KEY_LOTDIVIDER, v)));
-        pairs.extend(listing.status.map(|v| (KEY_TRADINGSTATUS, v)));
+        let whole = |key| move |value| Stat::whole(key, value);
+        let fractions = Some(i64::from(decimals.qty)).filter(|places| *places > 0);
+        let mut stats = vec![Stat::whole(KEY_DECIMALS, decimals.price.into())];
+        stats.extend(fractions.map(whole(KEY_QTY_DECIMALS)));
+        stats.extend(step.map(|step| Stat::price(KEY_MINSTEP, step)));
+        stats.extend(listing.lot_size.map(whole(KEY_LOTSIZE)));
+        stats.extend(listing.lot_divider.map(whole(KEY_LOTDIVIDER)));
+        stats.extend(listing.status.map(whole(KEY_TRADINGSTATUS)));
         inst.published
-            .send_definition(&mut self.ring, ts_venue, cycle_ns, pairs);
+            .send_definition(&mut self.ring, ts_venue, cycle_ns, stats);
     }
 
     /// Publish what had arrived before the definition.
@@ -454,8 +485,7 @@ impl AstsFastMapper {
             return;
         };
         let (ring, depth) = (&mut self.ring, self.book_depth);
-        let decimals = inst.published.decimals();
-        load(&mut inst.orders, held.orders, decimals);
+        load(&mut inst.orders, held.orders);
         let update = BookUpdate {
             ts_venue,
             rpt_seq: held.rpt_seq,
@@ -463,13 +493,12 @@ impl AstsFastMapper {
         };
         inst.published
             .send_book_changes(ring, depth, UpdateKind::Change, &update);
-        for trade in &held.trades {
-            send_trade(&mut inst.published, ring, trade);
+        for trade in held.trades {
+            inst.published.send_trade(ring, trade);
         }
-        let stats = held.stats.into_values();
-        let pairs: Vec<_> = stats.filter_map(|stat| stat.scaled(decimals)).collect();
+        let stats: Vec<_> = held.stats.into_values().collect();
         inst.published
-            .send_changed_values(ring, ts_venue, UpdateKind::Change, &pairs);
+            .send_changed_values(ring, ts_venue, UpdateKind::Change, &stats);
     }
 
     /// A message of the snapshot channel.
@@ -630,18 +659,16 @@ impl AstsFastMapper {
         let decimals = inst.published.decimals();
         match event {
             Event::Order(OrderEvent { id, change }) => {
-                let change = change.scaled(decimals);
                 let ops = inst.orders.apply(&id, &change, self.book_depth)?;
                 batch.add_book(path.to_string(), rpt_seq, ops);
             }
             Event::Level(level) => {
                 batch.add_book(path.to_string(), rpt_seq, vec![level.op(decimals)]);
             }
-            Event::Trade(trade) => send_trade(&mut inst.published, &mut self.ring, &trade),
+            Event::Trade(trade) => inst.published.send_trade(&mut self.ring, trade),
             Event::Stats(stats) => {
-                let pairs = stats.into_iter().filter_map(|stat| stat.scaled(decimals));
                 let all = batch.stats.entry(path.to_string()).or_default();
-                all.extend(pairs);
+                all.extend(stats);
             }
         }
         Ok(())
@@ -697,10 +724,10 @@ impl AstsFastMapper {
                     .send_book_changes(ring, depth, ctx.kind, &update);
             }
         }
-        for (path, pairs) in batch.stats {
+        for (path, stats) in batch.stats {
             if let Some(inst) = self.defined.get_mut(&path) {
                 inst.published
-                    .send_changed_values(ring, ctx.ts_venue, ctx.kind, &pairs);
+                    .send_changed_values(ring, ctx.ts_venue, ctx.kind, &stats);
             }
         }
     }
@@ -714,12 +741,6 @@ fn canonical_path(board: &str, symbol: &str) -> String {
     format!("MOEX.{}.{}", upper(board), upper(symbol))
 }
 
-fn send_trade(published: &mut Published, ring: &mut HubRing, trade: &Trade) {
-    if let Some(trade) = trade.scaled(published.decimals()) {
-        published.send_trade(ring, trade);
-    }
-}
-
 /// An order in an image.
 fn image_order(e: &DecodedFastMsg) -> Option<ImageOrder> {
     let side = Side::of_entry(e.get_str("MDEntryType")?)?;
@@ -731,12 +752,9 @@ fn image_order(e: &DecodedFastMsg) -> Option<ImageOrder> {
 }
 
 /// Add orders whose price and size are known.
-fn load(log: &mut OrderLog, orders: impl IntoIterator<Item = ImageOrder>, decimals: Decimals) {
+fn load(log: &mut OrderLog, orders: impl IntoIterator<Item = ImageOrder>) {
     for (id, order) in orders {
-        // An order that does not fit in the scale is left out, as in every other record.
-        if let Some(order) = order.scaled(decimals) {
-            log.insert(&id, order);
-        }
+        log.insert(&id, order);
     }
 }
 

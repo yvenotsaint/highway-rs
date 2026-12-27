@@ -16,6 +16,7 @@ use hw_types::{
 
 use crate::book::BookUpdate;
 use crate::clock::now_ns;
+use crate::fields::{scaled, Decimal};
 use crate::published::Published;
 
 /// How long to wait for `hw-core` to make room in a full ring before giving up. A running
@@ -49,11 +50,11 @@ pub(crate) struct Target {
     pub(crate) decimals: Decimals,
 }
 
-/// One trade, with its price and size in the decimals of the instrument.
+/// One trade as the exchange sent it, before its price and size are scaled.
 #[derive(Clone, Copy)]
-pub(crate) struct TradeRecord {
-    pub(crate) price: i64,
-    pub(crate) qty: i64,
+pub(crate) struct Trade {
+    pub(crate) px: Decimal,
+    pub(crate) qty: Decimal,
     /// 0 if the exchange sent none.
     pub(crate) id: u64,
     /// 1 = buyer, 2 = seller, 0 = not known.
@@ -61,7 +62,15 @@ pub(crate) struct TradeRecord {
     pub(crate) ts_venue: u64,
 }
 
-/// `TradeRecord::aggressor` from `OrderSide`.
+impl Trade {
+    /// Price and size. `None` if the price does not fit in the scale.
+    pub(crate) fn scaled(&self, decimals: Decimals) -> Option<(i64, i64)> {
+        let qty = scaled(self.qty, decimals.qty).unwrap_or(0);
+        Some((scaled(self.px, decimals.price)?, qty))
+    }
+}
+
+/// `Trade::aggressor` from `OrderSide`.
 pub(crate) fn aggressor(order_side: Option<&str>) -> u8 {
     match order_side {
         Some("1" | "B") => 1,
@@ -234,14 +243,17 @@ impl HubRing {
         self.refused.contains(path)
     }
 
-    pub(crate) fn push_trade(&mut self, target: Target, trade: &TradeRecord) {
+    pub(crate) fn push_trade(&mut self, target: Target, trade: &Trade) {
+        let Some((price, qty)) = trade.scaled(target.decimals) else {
+            return;
+        };
         self.push(BusSlot::trade_scaled(
             self.source,
             target.local_id,
             trade.ts_venue,
             now_ns(),
-            trade.price,
-            trade.qty,
+            price,
+            qty,
             trade.id,
             trade.aggressor,
             target.decimals.price,

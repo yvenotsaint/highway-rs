@@ -22,6 +22,23 @@ pub(crate) struct Stat {
 }
 
 impl Stat {
+    /// A number that has the same scale for every instrument.
+    pub(crate) fn whole(key: KeyId, value: i64) -> Self {
+        Self {
+            key,
+            value: (value, 0),
+            scale: Scale::Fixed(0),
+        }
+    }
+
+    pub(crate) fn price(key: KeyId, value: Decimal) -> Self {
+        Self {
+            key,
+            value,
+            scale: Scale::Price,
+        }
+    }
+
     pub(crate) fn scaled(self, decimals: Decimals) -> Option<(KeyId, i64)> {
         let places = match self.scale {
             Scale::Price => decimals.price,

@@ -20,7 +20,8 @@ pub(super) struct Definition {
     pub(super) security_id: u64,
     pub(super) path: String,
     pub(super) class: InstrumentClass,
-    pub(super) decimals: u8,
+    /// `None` if the message has no price step.
+    pub(super) decimals: Option<u8>,
 }
 
 impl Definition {
@@ -38,7 +39,7 @@ impl Definition {
             security_id,
             path: format!("MOEX.{board}.{}", symbol.trim().to_ascii_uppercase()),
             class,
-            decimals: price_step.map_or(0, |(_, exponent)| decimal_places(exponent)),
+            decimals: price_step.map(|(_, exponent)| decimal_places(exponent)),
         })
     }
 }
@@ -70,20 +71,24 @@ pub(super) fn changing_values(msg: &DecodedFastMsg) -> impl Iterator<Item = Stat
 }
 
 /// The values of a definition.
-pub(super) fn values(msg: &DecodedFastMsg, decimals: Decimals) -> Vec<(KeyId, i64)> {
-    let value = |key, name, scale| Some((key, msg.get_scaled_px(name, scale)?));
-    let price = |key, name| value(key, name, decimals.price);
+pub(super) fn values(msg: &DecodedFastMsg, decimals: Decimals) -> Vec<Stat> {
+    let price = |key, name| Some(Stat::price(key, msg.get_decimal(name)?));
+    let step_price = msg.get_decimal("MinPriceIncrementAmount");
     let values = [
-        Some((KEY_DECIMALS, i64::from(decimals.price))),
+        Some(Stat::whole(KEY_DECIMALS, decimals.price.into())),
         price(KEY_MINSTEP, "MinPriceIncrement"),
-        value(KEY_STEPPRICE, "MinPriceIncrementAmount", 2),
+        step_price.map(|value| Stat {
+            key: KEY_STEPPRICE,
+            value,
+            scale: Scale::Fixed(2),
+        }),
         price(KEY_PREVSETTLEPRICE, "SettlPrice"),
-        last_trade_date(msg).map(|date| (KEY_LASTTRADEDATE, date)),
+        last_trade_date(msg).map(|date| Stat::whole(KEY_LASTTRADEDATE, date)),
         price(KEY_STRIKE, "StrikePrice"),
-        option_type(msg).map(|kind| (KEY_OPTIONTYPE, i64::from(kind))),
+        option_type(msg).map(|kind| Stat::whole(KEY_OPTIONTYPE, kind.into())),
     ];
-    let changing = changing_values(msg).filter_map(|stat| stat.scaled(decimals));
-    values.into_iter().flatten().chain(changing).collect()
+    let values = values.into_iter().flatten();
+    values.chain(changing_values(msg)).collect()
 }
 
 /// The last trading day as `YYYYMMDD`. MOEX replaced `MaturityDate` by `EvntGrp`.

@@ -2,9 +2,10 @@
 //! exchange, sessions, and which trades count.
 
 use hw_types::keys::{
-    KEY_ACCRUEDINT, KEY_DECIMALS, KEY_HIGH, KEY_HIGHLIMIT, KEY_INITIALMARGIN, KEY_LAST,
-    KEY_LOTDIVIDER, KEY_LOTSIZE, KEY_LOWLIMIT, KEY_OPEN, KEY_OPENPOSITION, KEY_PREVPRICE, KEY_QTY,
-    KEY_QTY_DECIMALS, KEY_THEORPRICE, KEY_TIME, KEY_TRADINGSTATUS, KEY_VOLAT, KEY_VOLTODAY,
+    KEY_ACCRUEDINT, KEY_BID, KEY_DECIMALS, KEY_HIGH, KEY_HIGHLIMIT, KEY_INITIALMARGIN, KEY_LAST,
+    KEY_LOTDIVIDER, KEY_LOTSIZE, KEY_LOWLIMIT, KEY_MINSTEP, KEY_OPEN, KEY_OPENPOSITION,
+    KEY_PREVPRICE, KEY_QTY, KEY_QTY_DECIMALS, KEY_THEORPRICE, KEY_TIME, KEY_TRADINGSTATUS,
+    KEY_VOLAT, KEY_VOLTODAY,
 };
 use hw_types::{InstrumentClass, KeyId, SourceId, SourceStatus};
 
@@ -193,6 +194,86 @@ fn a_lost_connection_makes_everything_stale() {
     assert!(a.is_stale(SBER));
     a.entries(INC, 21_500, 3, ORDER_LOG, order("2"));
     assert!(!a.is_stale(SBER));
+}
+
+/// A fault in an earlier version: the first precision stayed until a restart, and new prices were
+/// cut off.
+#[test]
+fn asts_data_is_sent_again_when_the_price_precision_changes() {
+    let mut a = asts("precision");
+    let define = |a: &mut Adapter, ms, step| {
+        let definition = asts_definition("SBER", step, &["TQBR"]);
+        a.at(DEFS, ms, 1, DEFINITION, &definition);
+    };
+    define(&mut a, 0, D(1, -2));
+    let bid = |action, id, px| {
+        let mut order = currency_order("SBER", "TQBR", Some(action), id, D(5, 0));
+        order.0.retain(|(name, _)| *name != "MDEntryPx");
+        order.0.push(("MDEntryPx", px));
+        order
+    };
+    // MOEX already uses the new step, but its definition comes later.
+    let early = vec![bid(0, "1", D(277_255, -3)), bid(0, "2", D(277_251, -3))];
+    a.entries(INC, 1, 1, ORDER_LOG, early);
+    let deals = vec![trade("9001", "B", D(277_258, -3))];
+    a.entries(STATS, 1, 1, TRADE_LIST, deals);
+    let high = vec![statistic("SBER", "7", D(278_001, -3))];
+    a.entries(STATS, 2, 2, STATISTICS, high);
+    assert_eq!(a.book(SBER)[0], [(27_725, 10, 2)]);
+    let keys = [KEY_DECIMALS, KEY_LAST, KEY_HIGH, KEY_MINSTEP, KEY_BID];
+    let values = |values: [i64; 5]| values.map(Some);
+    assert_eq!(a.values(SBER, keys), values([2, 27_725, 27_800, 1, 27_725]));
+
+    define(&mut a, 60_000, D(5, -3));
+    let new = values([3, 277_258, 278_001, 5, 277_255]);
+    let bids = vec![(277_255, 5, 1), (277_251, 5, 1)];
+    let is_new = |a: &Adapter| {
+        assert_eq!(a.values(SBER, keys), new);
+        assert_eq!(a.book(SBER), [bids.clone(), vec![]]);
+        let book = a.lvc.read_book(a.paths[SBER].0).unwrap();
+        assert_eq!(book.decimals, 3);
+    };
+    is_new(&a);
+    assert_eq!(a.trades.len(), 1, "the trade is not repeated");
+    // The other line still has the old definition.
+    define(&mut a, 59_000, D(1, -2));
+    is_new(&a);
+    // So has a new hw-core.
+    a.restart_hub(1_024);
+    a.mapper.resend().unwrap();
+    a.read_ring();
+    is_new(&a);
+    a.entries(INC, 60_001, 2, ORDER_LOG, vec![bid(2, "1", D(0, 0))]);
+    assert_eq!(a.book(SBER)[0], [(277_251, 5, 1)]);
+}
+
+/// The feed with price levels is gone, but its books are still understood.
+#[test]
+fn an_aggregated_book_changes_its_scale_too() {
+    let mut a = adapter("precision-levels", &ASTS, false, |s| s);
+    a.mapper = Mapper::Asts(AstsFastMapper::new(
+        SourceId::FastAstsFond,
+        AstsBookMode::Obr,
+        hw_ring::ShmSpscProducer::open(&a.shm).unwrap(),
+    ));
+    a.define(0, 1, 17);
+    let level = |side, px| {
+        row(&[
+            ("MDUpdateAction", U(0)),
+            ("MDEntryType", S(side)),
+            ("Symbol", S("SBER")),
+            ("MDEntryPx", D(px, -2)),
+            ("MDEntrySize", D(5, 0)),
+            ("TradingSessionID", S("TQBR")),
+        ])
+    };
+    let levels = vec![level("0", 27_725), level("1", 27_730)];
+    a.entries(INC, 1, 1, 2704, levels);
+    assert_eq!(a.book(SBER), [[(27_725, 5, 1)], [(27_730, 5, 1)]]);
+    let definition = asts_definition("SBER", D(1, -3), &["TQBR"]);
+    a.at(DEFS, 60_000, 1, DEFINITION, &definition);
+    assert_eq!(a.value(SBER, KEY_DECIMALS), Some(3));
+    assert_eq!(a.book(SBER), [[(277_250, 5, 1)], [(277_300, 5, 1)]]);
 }
 
 fn image_with_status(status: i64) -> Vec<(&'static str, Value)> {
@@ -603,6 +684,45 @@ fn only_trades_of_the_order_book_count() {
     let numbers: Vec<_> = a.trades.iter().map(|t| t.2).collect();
     assert_eq!(numbers, [1, 2]);
     assert_eq!(a.value(SI, KEY_LAST), Some(9_301_000));
+}
+
+#[test]
+fn spectra_data_is_sent_again_when_the_price_step_changes() {
+    let mut a = spectra("spectra-precision");
+    let define = |a: &mut Adapter, ms, seq, step| {
+        let mut definition = definition_with(limits(17, 95_000));
+        definition.retain(|(name, _)| *name != "MinPriceIncrement");
+        definition.extend(step);
+        a.at(DEFS, ms, seq, 47, &definition);
+    };
+    let step = |step| Some(("MinPriceIncrement", step));
+    define(&mut a, 0, 1, step(D(1, 0)));
+    let bid = row(&[
+        ("MDUpdateAction", U(0)),
+        ("MDEntryType", S("0")),
+        ("SecurityID", U(4_001)),
+        ("RptSeq", U(1)),
+        ("MDPriceLevel", U(1)),
+        ("MDEntryPx", D(930_155, -1)),
+        ("MDEntrySize", I(4)),
+        ("MDEntryTime", U(100_000_000_000_000)),
+    ]);
+    a.entries(INC, 1, 1, 31, vec![bid]);
+    let mut last = deal(4_001, 1, 0, None);
+    last.0.retain(|(name, _)| *name != "MDEntryPx");
+    last.0.push(("MDEntryPx", D(930_165, -1)));
+    a.entries(STATS, 1, 1, 31, vec![last]);
+    let keys = [KEY_DECIMALS, KEY_LAST, KEY_HIGHLIMIT, KEY_MINSTEP];
+    let old = [0, 93_016, 95_000, 1].map(Some);
+    assert_eq!(a.values(SI, keys), old);
+    assert_eq!(a.book(SI)[0], [(93_015, 4, 1)]);
+
+    // Without a step it says nothing about the precision.
+    define(&mut a, 50_000, 2, None);
+    assert_eq!(a.value(SI, KEY_DECIMALS), Some(0));
+    define(&mut a, 60_000, 3, step(D(5, -1)));
+    assert_eq!(a.values(SI, keys), [1, 930_165, 950_000, 5].map(Some));
+    assert_eq!(a.book(SI)[0], [(930_155, 4, 1)]);
 }
 
 const STATUS: [KeyId; 4] = [

@@ -48,7 +48,7 @@ cargo run --release -p hw-adapter-moex-fast -- --market asts-fond --config deplo
 
 Known limits:
 
-- An instrument is published once its definition with a price precision has arrived. If a later definition has another precision, the old one stays until a restart.
+- An instrument is published once its definition with a price precision has arrived. If a later definition has another precision, `DECIMALS` changes, and the book and all prices are sent again with it. These are several records, so for a moment some values still have the old precision. Records of books and trades say which precision they have.
 - Whether MOEX sends trades again after a restart of its trading system is not documented. If it does, they are published twice.
 - The seller's margin and the limits for weekend sessions are not published.
 - During a recovery `hw-core` shows the last published book.
