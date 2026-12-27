@@ -15,6 +15,10 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 - SPECTRA: the snapshots of `FO-TRADES` no longer publish the trades of the day again.
 - SPECTRA: `HIGHLIMIT` and `LOWLIMIT` of options are those of the additional weekend session while MOEX sends them.
 
+### Hub
+
+- `hw-core` always ends on SIGINT and SIGTERM. Before, it ignored them if the program that started it had them blocked, because a program inherits that. Only SIGKILL ended it then, without a last snapshot.
+
 ## 0.5.0
 
 The six crypto adapters follow new listings and publish expiry dates, the trading status and 24-hour statistics. With many instruments they use several connections, so data no longer stops for all of them at once. Upgrade if you run a crypto adapter. **`hw-adapter-deribit` had no data at all for options with a decimal strike.**
