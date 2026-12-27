@@ -29,6 +29,7 @@ All six crypto adapters have `--select`, for example `--select 'BTC*' --max-inst
 - `hw-adapter-okx` had all instruments on one connection, which OKX closed again and again on a busy computer. The adapter now opens a connection for every 100 instruments. If one is lost, only its instruments become stale.
 - `hw-adapter-bybit --category option` published no trades. Bybit sends the trades of options by coin, and the adapter asked for them by option.
 - `hw-adapter-binance`: a perpetual that is being delisted (`PERPETUAL_DELIVERING`) is no longer published as a dated future.
+- `hw-adapter-okx` asks again for a subscription that OKX has refused. OKX announces a new option a few seconds before its order books know it, and refused the books and trades of two of six new options in a test. They had no prices until the connection was lost and made again.
 - `hw-adapter-okx` no longer logs hundreds of warnings when options expire. OKX had already ended their subscriptions and answered each request to end them with an error.
 
 ### Upgrading
