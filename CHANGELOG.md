@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased: MOEX
+## Unreleased
+
+### MOEX
 
 Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 
@@ -8,9 +10,13 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 - ASTS: the adapter now notices that MOEX's feed had already lost the trading system before the adapter started, and marks everything as `STALE`. This needs the snapshot lines.
 - SPECTRA: a change of the books that MOEX splits over several messages is published only when its last message has arrived. Before, clients saw books in between that never existed.
 
-## Unreleased
+## 0.5.0
 
-The crypto adapters publish expiry dates, the trading status and 24-hour statistics. See "Crypto Exchange Adapters" in `docs/05-adapters-and-ops.md` for the exact meaning and for what each exchange lacks.
+The six crypto adapters follow new listings and publish expiry dates, the trading status and 24-hour statistics. With many instruments they use several connections, so data no longer stops for all of them at once. Upgrade if you run a crypto adapter. **`hw-adapter-deribit` had no data at all for options with a decimal strike.**
+
+Why 0.5.0: clients can get a `PathInfo` at any time, and public functions of `hw-crypto` changed.
+
+See "Crypto Exchange Adapters" in `docs/05-adapters-and-ops.md` for the exact meaning of the new values and for what each exchange lacks.
 
 ### New values
 
@@ -30,21 +36,28 @@ All six crypto adapters have `--select`, for example `--select 'BTC*' --max-inst
 
 ### Fixes
 
-- `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50.
+- `hw-adapter-deribit` published no prices, books or trades of options and combinations with a decimal strike, such as `XRP_USDC-28DEC26-2d65-C`. That was 631 of 4755 instruments. Deribit writes the point as a small `d`, and the adapter asked for it with a capital, which Deribit ignores without an error.
+- `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50, and spreads the instruments over up to 8 connections. If one is lost, only its instruments become stale.
 - `hw-adapter-bybit` had all symbols on one connection, which with 943 linear symbols was more than Bybit allows, and it was sometimes closed. The adapter now opens a connection for every 100 symbols. If one is lost, only its symbols become stale. There is no limit of 666 options for one adapter any more, so new strikes have room.
 - `hw-adapter-bitget` had all symbols on one connection. Bitget closed it every few minutes with 333 futures, and refused some of the requests, so some symbols stayed without data. The adapter now opens a connection for every 16 symbols, which is what Bitget advises. If one is lost, only its symbols become stale. One adapter takes up to 1600 symbols.
+- `hw-adapter-okx` had all instruments on one connection, which OKX closed again and again on a busy computer. The adapter now opens a connection for every 100 instruments. If one is lost, only its instruments become stale.
 - `hw-adapter-bybit --category option` published no trades. Bybit sends the trades of options by coin, and the adapter asked for them by option.
 - `hw-adapter-binance`: a perpetual that is being delisted (`PERPETUAL_DELIVERING`) is no longer published as a dated future.
+- `hw-adapter-okx` asks again for a subscription that OKX has refused. OKX announces a new option a few seconds before its order books know it, and refused the books and trades of two of six new options in a test. They had no prices until the connection was lost and made again.
 - `hw-adapter-okx` no longer logs hundreds of warnings when options expire. OKX had already ended their subscriptions and answered each request to end them with an error.
 
 ### Upgrading
 
-Upgrade `hw-core`, `hw-tap` and the clients together with the adapters. Older ones do not know the names of the new keys.
+- Upgrade `hw-core`, `hw-tap` and the clients together with the adapters. Older ones do not know the names of the new keys.
+- A client of your own that reads the wire format must accept a `PathInfo` at any time, not only after a `Subscribe`.
+- Before you use `--select`, choose `instrument_capacity` and `max_books` of `hw-core` with room to spare. Every new listing takes a number for good.
+- The adapters open more connections than before. If several run behind one address, compare their number with the limits in `docs/05-adapters-and-ops.md`.
+- The snapshot files did not change.
 
 ### Library changes
 
 - `hw-crypto`: `run_feed` has a third parameter, the receiver of the listed statuses, and `Listed` has the field `status`. New are the module `status`, `CryptoShmPublisher::emit_listed`, `emit_statuses` and `retire`, and the module `selection` with `run_selecting_feed` for instruments that come and go.
-- `hw-crypto`: the module `groups` with `Groups` and `GroupedFeed`, for instruments that are spread over several connections.
+- `hw-crypto`: the module `groups` with `Groups` and `GroupedFeed`, for instruments that are spread over several connections. `ManagedWsConfig` has the field `pace` with the new `ConnectPace`, for an exchange that takes only a few new connections in a second.
 - `reqwest` is built with `gzip`, because the lists of the exchanges have several megabytes.
 - `hw-types`: the five new keys. 7 of the 128 places for keys are left.
 
@@ -52,13 +65,18 @@ Upgrade `hw-core`, `hw-tap` and the clients together with the adapters. Older on
 
 On public feeds of the main networks, with 26 instruments: spot, perpetuals, dated futures and options where the exchange has them. Expiry dates, statistics and the starting status agree with the exchanges.
 
-With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30 on COIN-M, 943 linear symbols, 1520 options and 60 spot symbols on Bybit, 250 coins on Hyperliquid, 31 spot symbols and all 927 USDT futures on Bitget, 400 instruments on Deribit, 300 options and 50 spot pairs on OKX.
+With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30 on COIN-M, 943 linear symbols, 1520 options and 60 spot symbols on Bybit, 250 coins on Hyperliquid, 31 spot symbols and all 927 USDT futures on Bitget, all 4754 instruments on Deribit, 1482 options, all 573 swaps and 50 spot pairs on OKX.
 
-**Not seen live:** a new listing, a delisting or a change of the status while the adapter runs. It is tested with made-up messages only. The documentation of Bitget does not show the symbol in these messages. If it is missing, the change comes with the next list, up to 60 seconds later.
+New listings and expiries, for four hours over the daily expiry at 08:00 UTC, with the BTC instruments of Deribit and the BTC options of OKX and Bybit: 59 new instruments were published and came online. 10 of them were new strikes of expiries that were listed already, on OKX and Bybit. 191 instruments that expired or were removed got the status 18 and became stale. Most new ones were online within 75 seconds. Two options on OKX needed almost ten minutes, because OKX first refused their subscriptions. That is fixed, and the fix has only been tested with the recorded error message. Changes of the status were seen too: status 2 during the daily settlement of Deribit, and the start of trading on OKX and Bybit. This test ran before the instruments were spread over several connections.
+
+**Not seen live:** new listings on Binance, Bitget and Hyperliquid, and a halt other than the daily settlement of Deribit. They are tested with made-up messages only. The documentation of Bitget does not show the symbol in the messages about a change of the status. If it is missing, the change comes with the next list, up to 60 seconds later.
 
 ### Known problems
 
 - Bybit contracts in the state `PreLaunch` cannot be configured, because they are not in the list that the adapter asks for.
+- `hw-adapter-binance` loads about 90 order books a minute, so all 839 USD-M symbols need about 9 minutes after a start.
+- `hw-adapter-hyperliquid` still has all its coins on one connection.
+- `hw-adapter-bitget`: `OPENPOSITION` of coin futures is an amount of the coin, while trades and book sizes are in US dollars.
 
 ## 0.4.0
 
