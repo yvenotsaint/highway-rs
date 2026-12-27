@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### MOEX
+
+Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
+
+- ASTS: when the last packets of a snapshot cycle were lost on both lines, a book in them was published as empty and stayed wrong. A book now counts as empty only after two cycles without it. `RESYNC_END` comes one cycle later than before.
+- ASTS: the adapter now notices that MOEX's feed had already lost the trading system before the adapter started, and marks everything as `STALE`. This needs the snapshot lines.
+
 ## 0.5.0
 
 The six crypto adapters follow new listings and publish expiry dates, the trading status and 24-hour statistics. With many instruments they use several connections, so data no longer stops for all of them at once. Upgrade if you run a crypto adapter. **`hw-adapter-deribit` had no data at all for options with a decimal strike.**

@@ -70,6 +70,7 @@
     <int32 name="RptSeq" id="83"/>
     <uInt32 name="LastFragment" id="893" presence="optional"/>
     <uInt32 name="RouteFirst" id="7944" presence="optional"/>
+    <int32 name="TradSesStatus" id="340" presence="optional"/>
     <string name="TradingSessionID" id="336" presence="optional"/>
     <string name="Symbol" id="55"/>
     <sequence name="GroupMDEntries">

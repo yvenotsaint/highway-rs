@@ -14,6 +14,8 @@ const LATE_DATA_NS: u64 = 1_000_000_000;
 pub(super) struct Connection {
     changed_ns: u64,
     is_lost: bool,
+    /// A status message or data has shown the state. Before that, only images tell it.
+    is_sure: bool,
 }
 
 impl Connection {
@@ -24,16 +26,31 @@ impl Connection {
     /// Take a status message. Returns whether the trading system has started again.
     pub(super) fn on_status(&mut self, status: i64, sent_ns: u64) -> bool {
         if sent_ns >= self.changed_ns {
+            self.is_sure = true;
             self.set(status == LOST, sent_ns);
         }
         status == RESTARTED
     }
 
+    /// Take the status in an image. Status messages come only when the state changes, so after a
+    /// start this is the only sign of a connection that was lost before. An image can be older
+    /// than its message, so it does not count once the state is sure.
+    pub(super) fn on_image(&mut self, status: i64, sent_ns: u64) {
+        if !self.is_sure && sent_ns >= self.changed_ns {
+            self.set(status == LOST, sent_ns);
+        }
+    }
+
     /// Without a connection there is no new data. So data ends the state too, in case the
     /// message that ends it is lost.
     pub(super) fn on_data(&mut self, sent_ns: u64) {
-        if self.is_lost && sent_ns > self.changed_ns.saturating_add(LATE_DATA_NS) {
+        if !self.is_lost {
+            self.is_sure = true;
+        } else if sent_ns > self.changed_ns.saturating_add(LATE_DATA_NS) {
+            self.is_sure = true;
             self.set(false, sent_ns);
+        } else {
+            // It was sent before the connection was lost.
         }
     }
 

@@ -40,7 +40,7 @@ cargo run --release -p hw-adapter-moex-fast -- --market asts-fond --config deplo
 - **Recovery:** with `snapshot_of = "<book channel>"` on the snapshot lines, books are published only once they are correct. After a late start or a loss the adapter joins the snapshot channel, and leaves it when all books are correct. `RESYNC_BEGIN` and `RESYNC_END` tell clients about it. Without snapshot lines, a book lacks everything from before the start.
 - **Silence:** if a channel sends nothing for `silence_timeout_sec` (75 by default), not even a heartbeat, all instruments are `STALE` until it sends again. The log names the channel. The same holds from the start until every channel has sent something, which can take 30 seconds on a quiet SPECTRA channel. Lower the value only if you know how often your channels send heartbeats. A configured channel that never sends keeps everything `STALE`.
 - **`replay = true`** is for the definition feeds, which send the same messages in a loop. A lost status message is then repaired by the next round of definitions.
-- **Connection of the exchange (ASTS):** when MOEX says that its feed has lost the trading system, everything is `STALE` until it says otherwise or data arrives again. When the trading system has started again, books and statistics are cleared and loaded anew.
+- **Connection of the exchange (ASTS):** when MOEX says that its feed has lost the trading system, everything is `STALE` until it says otherwise or data arrives again. After a start, the adapter takes this state from the snapshots, so it needs the snapshot lines to notice a connection that was lost before. When the trading system has started again, books and statistics are cleared and loaded anew.
 - **Fractional lots (ASTS):** if an instrument is traded in parts of a lot, `LOTDIVIDER` says in how many, and sizes and `VOLTODAY` have `QTY_DECIMALS` decimal places.
 - **New trading session:** the statistics of the last session, such as `OPEN`, `HIGH`, `LOW` and on SPECTRA also `SETTLEPRICE` and `OPENPOSITION`, become 0.
 - **SPECTRA trades:** negotiated trades and bookings such as the exercise of options are left out. Trades carry the time at which they were made.
@@ -49,12 +49,11 @@ cargo run --release -p hw-adapter-moex-fast -- --market asts-fond --config deplo
 Known limits:
 
 - An instrument is published once its definition with a price precision has arrived. If a later definition has another precision, the old one stays until a restart.
-- If MOEX's feed had already lost the trading system when the adapter started, the adapter does not notice it.
 - Whether MOEX sends trades again after a restart of its trading system is not documented. If it does, they are published twice.
 - The seller's margin and the limits for weekend sessions are not published.
 - During a recovery `hw-core` shows the last published book.
 - ASTS recovery assumes that the images of the books come one after the other and that none is left out of a cycle. This was not checked on real packets.
-- If the last packets of an ASTS snapshot cycle are lost on both lines, the adapter cannot notice it, and can take a book that was in them for empty.
+- MOEX sends no snapshot for an empty ASTS book, and nothing shows that the last packets of a snapshot cycle are lost. So the adapter takes a book for empty only after two whole cycles without it. Until then the book is not published, and `RESYNC_END` waits for it. If the snapshot of one book is lost on both lines in both cycles, the book is still wrongly empty.
 - A SPECTRA change that is split over several messages is published in parts. The full order log of SPECTRA (`ORDERS-LOG`) is not supported.
 - The 5 ms and the number of changes kept during a recovery are estimates, there was no load test, and how long a full recovery takes is not known.
 

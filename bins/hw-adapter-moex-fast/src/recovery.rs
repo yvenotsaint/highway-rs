@@ -172,6 +172,9 @@ pub(crate) struct Recovery<K, E, I> {
     contiguous: bool,
     /// `LastMsgSeqNumProcessed` counts the packets of the whole channel, not of one book.
     channel_wide: bool,
+    /// A message says that a cycle is over, so images that are missing at its end are noticed.
+    /// Without one, a book must be missing in two cycles to count as empty.
+    end_is_sure: bool,
     books: HashMap<K, Book<E>, RandomState>,
     /// How many of `books` wait.
     waiting: usize,
@@ -183,6 +186,8 @@ pub(crate) struct Recovery<K, E, I> {
     /// Images still have the numbers of the last session.
     old_session: bool,
     cycle: Option<Cycle<K>>,
+    /// The last whole cycle that is newer than everything lost. Not used if the `end_is_sure`.
+    previous: Option<Cycle<K>>,
     assembly: Assembly<K, I>,
     /// The next image is not older than this increment packet, whatever its own number is.
     /// Not used if that number is `channel_wide`.
@@ -206,17 +211,18 @@ impl<K> ImageHead<K> {
 impl<K: Hash + Eq + Clone + Display, E, I> Recovery<K, E, I> {
     /// `RptSeq` also counts changes that are not sent on the order log.
     pub(crate) fn asts() -> Self {
-        Self::new(false, false)
+        Self::new(false, false, false)
     }
 
     pub(crate) fn spectra() -> Self {
-        Self::new(true, true)
+        Self::new(true, true, true)
     }
 
-    fn new(contiguous: bool, channel_wide: bool) -> Self {
+    fn new(contiguous: bool, channel_wide: bool, end_is_sure: bool) -> Self {
         Self {
             contiguous,
             channel_wide,
+            end_is_sure,
             books: HashMap::default(),
             waiting: 0,
             floor: None,
@@ -224,6 +230,7 @@ impl<K: Hash + Eq + Clone + Display, E, I> Recovery<K, E, I> {
             complete: false,
             old_session: false,
             cycle: None,
+            previous: None,
             assembly: Assembly::Lost,
             proven: 0,
             last_start: 0,
@@ -270,6 +277,7 @@ impl<K: Hash + Eq + Clone + Display, E, I> Recovery<K, E, I> {
         self.newest = self.newest.max(seq);
         self.complete = false;
         self.cycle = None;
+        self.previous = None;
         for book in self.books.values_mut() {
             if book.waiting.is_some() || book.image_seq < floor {
                 book.waiting = Some(Waiting::new(floor));
@@ -282,7 +290,7 @@ impl<K: Hash + Eq + Clone + Display, E, I> Recovery<K, E, I> {
     fn new_session(&mut self) {
         *self = Self {
             old_session: true,
-            ..Self::new(self.contiguous, self.channel_wide)
+            ..Self::new(self.contiguous, self.channel_wide, self.end_is_sure)
         };
     }
 
@@ -411,8 +419,8 @@ impl<K: Hash + Eq + Clone + Display, E, I> Recovery<K, E, I> {
         self.cycle = None;
     }
 
-    /// A cycle is over. Returns the books that waited but had no image in it: the exchange
-    /// sends none for an empty book. Their queued increments are to be applied to an empty book.
+    /// A cycle is over. Returns the books that waited but had no image: the exchange sends
+    /// none for an empty book. Their queued increments are to be applied to an empty book.
     fn cycle_end(&mut self) -> Vec<EmptyBook<K, E>> {
         let in_image = matches!(self.assembly, Assembly::Within(..) | Assembly::Unwanted(_));
         self.assembly = Assembly::Between;
@@ -422,16 +430,19 @@ impl<K: Hash + Eq + Clone + Display, E, I> Recovery<K, E, I> {
         if self.floor.is_none_or(|floor| floor > cycle.since) {
             return Vec::new();
         }
+        let Some(proof) = self.proof(cycle) else {
+            return Vec::new();
+        };
         self.complete = true;
         let mut empty = Vec::new();
         for (key, book) in &mut self.books {
             let Some(wait) = &mut book.waiting else {
                 continue;
             };
-            if wait.floor > cycle.since || cycle.keys.contains(key) {
+            if wait.floor > proof.since || proof.keys.contains(key) {
                 continue;
             }
-            wait.queue.retain(|q| q.seq > cycle.since);
+            wait.queue.retain(|q| q.seq > proof.since);
             if self.contiguous && has_hole(&wait.queue, None) {
                 continue;
             }
@@ -447,6 +458,26 @@ impl<K: Hash + Eq + Clone + Display, E, I> Recovery<K, E, I> {
             });
         }
         empty
+    }
+
+    /// What shows which books are empty after this whole cycle. `None` if it needs another one.
+    ///
+    /// The last images of a cycle can be lost without a sign of it, but not every time. So a book
+    /// must be missing in two cycles, and one of them says so rightly. It is not known which one,
+    /// so the increments since the earlier one count: the later ones of them repair the rest.
+    fn proof(&mut self, cycle: Cycle<K>) -> Option<Cycle<K>> {
+        if self.end_is_sure {
+            return Some(cycle);
+        }
+        let keys = cycle.keys.clone();
+        let previous = self.previous.replace(Cycle { keys, ..cycle })?;
+        let mut proof = Cycle {
+            since: previous.since,
+            newest: previous.newest,
+            keys: cycle.keys,
+        };
+        proof.keys.extend(previous.keys);
+        Some(proof)
     }
 
     /// Take a snapshot message. `first` is `None` if the message does not say whether it is

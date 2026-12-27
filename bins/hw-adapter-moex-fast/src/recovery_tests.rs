@@ -109,6 +109,12 @@ impl Adapter {
         );
     }
 
+    /// The ASTS snapshot channel starts again later than `ms`. A book counts as empty only if it
+    /// was missing in two whole cycles.
+    fn next_cycle(&mut self, ms: u64) {
+        self.at(SNAP_A, ms + 1, 1, HEARTBEAT, &[]);
+    }
+
     fn levels(&mut self, feed: usize, ms: u64, seq: u32, entries: Vec<Row>) {
         self.at(feed, ms, seq, 31, &[("MDEntries", Rows(entries))]);
     }
@@ -247,7 +253,11 @@ fn asts_book_is_correct_after_a_late_start() {
     // The cycle ends when the numbers start again.
     a.at(SNAP_A, 6, 3, HEARTBEAT, &[]);
     assert!(a.take_statuses().is_empty());
+    // Its last images can be missing, so one cycle does not show that GAZP is empty.
     a.at(SNAP_A, 7, 1, HEARTBEAT, &[]);
+    assert!(a.take_statuses().is_empty());
+    assert_eq!(a.book_or_empty(GAZP), [vec![], vec![]]);
+    a.next_cycle(7);
     assert_eq!(a.take_statuses(), [END]);
     assert_eq!(a.book(SBER), expected);
     assert_eq!(a.book(GAZP), [vec![], vec![(12_000, 4, 1)]]);
@@ -261,6 +271,30 @@ fn asts_book_is_correct_after_a_late_start() {
         vec![order(15, "SBER", (2, "1", "4", 27_800, 9))],
     );
     assert_eq!(a.book(SBER), [expected[0].clone(), vec![]]);
+}
+
+/// A fault in an earlier version: a book whose image was in the lost end of a cycle was taken for
+/// empty, and published like that until the next loss.
+#[test]
+fn a_lost_end_of_an_asts_cycle_does_not_empty_a_book() {
+    let mut a = asts("lost-end");
+    a.at(INC_A, 0, 100, HEARTBEAT, &[]);
+    let sber = asts_image("SBER", 100, 10, WHOLE, &[("0", "1", 27_700, 7)]);
+    let gazp = asts_image("GAZP", 100, 20, WHOLE, &[("0", "2", 12_000, 3)]);
+    a.at(SNAP_A, 1, 1, ORDER_SNAPSHOT, &sber);
+    // A change of GAZP waits. Then the image of GAZP, packet 2, is lost on both lines.
+    let new = order(21, "GAZP", (0, "0", "3", 12_010, 5));
+    a.orders(INC_A, 2, 101, vec![new]);
+    a.at(SNAP_A, 3, 1, ORDER_SNAPSHOT, &sber);
+    assert_eq!(a.take_statuses(), [BEGIN]);
+    assert!(a.lvc.read_book(a.paths[GAZP].0).is_none());
+    a.at(SNAP_A, 4, 2, ORDER_SNAPSHOT, &gazp);
+    let both = [(12_010, 5, 1), (12_000, 3, 1)];
+    assert_eq!(a.book(GAZP)[0], both);
+    // LKOH was missing twice, so it is empty.
+    a.at(SNAP_A, 5, 1, ORDER_SNAPSHOT, &sber);
+    assert_eq!(a.take_statuses(), [END]);
+    assert_eq!(a.book(GAZP)[0], both);
 }
 
 /// Start with `SBER` and `GAZP` correct, after increment packet 100.
@@ -282,6 +316,7 @@ fn asts_synced(name: &str) -> Adapter {
         &asts_image("GAZP", 100, 20, WHOLE, &[("0", "2", 12_000, 3)]),
     );
     a.at(SNAP_A, 2, 1, HEARTBEAT, &[]);
+    a.next_cycle(2);
     assert_eq!(a.take_statuses(), [BEGIN, END]);
     a.channels.leave_snapshot(&mut a.mapper);
     a
@@ -309,6 +344,7 @@ fn an_instrument_without_a_price_precision_is_recovered_but_not_published() {
         a.at(SNAP_A, 13, seq, ORDER_SNAPSHOT, image);
     }
     a.at(SNAP_A, 14, 1, HEARTBEAT, &[]);
+    a.next_cycle(14);
     assert_eq!(a.take_statuses(), [BEGIN, END]);
     let path = "MOEX.TQBR.VTBR";
     assert!(!a.paths.contains_key(path));
@@ -363,6 +399,7 @@ fn asts_book_is_correct_after_a_gap() {
     a.at(SNAP_A, 14, 2, ORDER_SNAPSHOT, &image);
     assert_eq!(a.book(SBER), [vec![(27_720, 1, 1), (27_690, 2, 1)], vec![]]);
     a.at(SNAP_A, 15, 1, HEARTBEAT, &[]);
+    a.next_cycle(15);
     assert_eq!(a.take_statuses(), [END]);
 }
 
@@ -404,6 +441,7 @@ fn asts_books_are_recovered_while_the_ring_is_stopped() {
     let gazp = asts_image("GAZP", 102, 20, WHOLE, &[("0", "2", 12_000, 3)]);
     a.at(SNAP_A, 13, 2, ORDER_SNAPSHOT, &gazp);
     a.at(SNAP_A, 14, 1, HEARTBEAT, &[]);
+    a.next_cycle(14);
     assert!(!a.mapper.needs_snapshot());
     assert!(a.take_statuses().is_empty() && a.paths.is_empty());
 
@@ -545,6 +583,7 @@ fn asts_starts_again_with_the_daily_reset() {
     a.at(SNAP_A, 600_002, 1, ORDER_SNAPSHOT, &new);
     assert_eq!(a.book(SBER), [vec![(30_000, 1, 1)], vec![]]);
     a.at(SNAP_A, 600_004, 1, HEARTBEAT, &[]);
+    a.next_cycle(600_004);
     assert_eq!(a.take_statuses(), [END]);
     assert_eq!(a.book(GAZP), [vec![], vec![]]);
 }
@@ -641,6 +680,7 @@ fn a_quiet_asts_instrument_is_recovered() {
     a.at(SNAP_A, 12, 2, ORDER_SNAPSHOT, &gazp);
     assert_eq!(a.take_statuses(), [BEGIN]);
     a.at(SNAP_A, 21, 1, HEARTBEAT, &[]);
+    a.next_cycle(21);
     assert_eq!(a.take_statuses(), [END]);
 }
 
@@ -669,6 +709,8 @@ fn a_quiet_asts_market_is_recovered_after_a_loss() {
     assert_eq!(a.book(SBER)[0], []);
     assert!(a.take_statuses().is_empty());
     cycle(&mut a, 40, &[]);
+    assert!(a.take_statuses().is_empty());
+    cycle(&mut a, 50, &[]);
     assert_eq!(a.take_statuses(), [END]);
     assert_eq!(a.book(GAZP)[0], [(12_000, 3, 1)]);
 }
@@ -748,6 +790,7 @@ fn an_inactive_order_of_an_image_keeps_its_price() {
         a.at(SNAP_A, 1, seq, ORDER_SNAPSHOT, &image);
     }
     a.at(SNAP_A, 2, 1, HEARTBEAT, &[]);
+    a.next_cycle(2);
     assert_eq!(a.take_statuses(), [BEGIN, END]);
     assert_eq!(a.book_or_empty(SBER), [vec![], vec![]]);
     let active = |symbol| order_with(11, symbol, (1, "1", "5", 0, 3), "O", PX_AND_SIZE);
