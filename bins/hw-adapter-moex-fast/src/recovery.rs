@@ -15,8 +15,10 @@ use crate::clock::monotonic_ns;
 use crate::errors::ErrorLog;
 
 /// Increments kept for one waiting book. The oldest are given up first, and the book then
-/// needs an image that includes them. The number is an estimate with
-/// room for a busy share.
+/// needs an image that includes them. The number is an estimate with room for a busy share: at
+/// the highest rate that MOEX configures for a book channel (20,480 kbit/s, about 74,000 changes
+/// per second), it lasts for 7 s if all changes are of this one book. `load_tests.rs` measures
+/// how long it takes to apply them.
 pub(crate) const MAX_QUEUED: usize = 524_288;
 
 /// Where a message comes from.
