@@ -18,45 +18,33 @@ pub(super) enum OrderState {
     Inactive,
 }
 
-/// An order of the order log. `N` is the type of its price and size.
+/// An order of the order log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Order<N> {
+pub(super) struct Order {
     side: Side,
-    px: N,
-    qty: N,
+    px: Decimal,
+    qty: Decimal,
     state: OrderState,
 }
 
 /// What an entry of the order log says about one order.
-pub(super) struct OrderChange<N> {
+pub(super) struct OrderChange {
     pub(super) action: u8,
     pub(super) side: Side,
-    pub(super) px: Option<N>,
-    pub(super) qty: Option<N>,
+    pub(super) px: Option<Decimal>,
+    pub(super) qty: Option<Decimal>,
     pub(super) state: OrderState,
 }
 
-impl Order<Decimal> {
-    /// `None` if the price or the size does not fit in the scale.
-    pub(super) fn scaled(self, decimals: Decimals) -> Option<Order<i64>> {
-        Some(Order {
-            side: self.side,
-            px: scaled(self.px, decimals.price)?,
-            qty: scaled(self.qty, decimals.qty)?,
-            state: self.state,
-        })
+impl Order {
+    /// Price and size. `None` if one of them does not fit in the scale.
+    fn scaled(&self, decimals: Decimals) -> Option<(i64, i64)> {
+        let price = scaled(self.px, decimals.price)?;
+        Some((price, scaled(self.qty, decimals.qty)?))
     }
-}
 
-impl OrderChange<Decimal> {
-    pub(super) fn scaled(&self, decimals: Decimals) -> OrderChange<i64> {
-        OrderChange {
-            action: self.action,
-            side: self.side,
-            px: self.px.and_then(|px| scaled(px, decimals.price)),
-            qty: self.qty.and_then(|qty| scaled(qty, decimals.qty)),
-            state: self.state,
-        }
+    pub(super) fn fits(&self, decimals: Decimals) -> bool {
+        self.scaled(decimals).is_some()
     }
 }
 
@@ -64,9 +52,9 @@ impl OrderChange<Decimal> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Incomplete;
 
-impl<N: Copy> OrderChange<N> {
+impl OrderChange {
     /// The order after this change of `known`. `None` if it is gone.
-    pub(super) fn result(&self, known: Option<Order<N>>) -> Result<Option<Order<N>>, Incomplete> {
+    pub(super) fn result(&self, known: Option<Order>) -> Result<Option<Order>, Incomplete> {
         // Only a change can leave out what stays the same.
         let known = known.filter(|_| self.action == book_action::CHANGE);
         // Never invent a price: without one the order cannot be in the book.
@@ -103,14 +91,35 @@ impl Total {
     }
 }
 
-#[derive(Default)]
 pub(super) struct OrderLog {
-    /// By `MDEntryID`.
-    orders: HashMap<String, Order<i64>, RandomState>,
+    decimals: Decimals,
+    /// By `MDEntryID`, with prices and sizes as they were sent. The scale can change.
+    orders: HashMap<String, Order, RandomState>,
+    /// By scaled price.
     levels: BTreeMap<(Side, i64), Total>,
 }
 
 impl OrderLog {
+    pub(super) fn new(decimals: Decimals) -> Self {
+        Self {
+            decimals,
+            orders: HashMap::default(),
+            levels: BTreeMap::new(),
+        }
+    }
+
+    /// Add all orders up again in another scale.
+    pub(super) fn rescale(&mut self, decimals: Decimals) {
+        let orders = std::mem::replace(self, Self::new(decimals)).orders;
+        for (id, order) in orders {
+            self.insert(&id, order);
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.orders.is_empty()
+    }
+
     pub(super) fn clear(&mut self) {
         self.orders.clear();
         self.levels.clear();
@@ -142,7 +151,7 @@ impl OrderLog {
     pub(super) fn apply(
         &mut self,
         order_id: &str,
-        change: &OrderChange<i64>,
+        change: &OrderChange,
         depth: usize,
     ) -> Result<Vec<BookLevelOp>, Incomplete> {
         let touched = self.change_order(order_id, change)?;
@@ -161,7 +170,7 @@ impl OrderLog {
     pub(super) fn apply_silently(
         &mut self,
         order_id: &str,
-        change: &OrderChange<i64>,
+        change: &OrderChange,
     ) -> Result<(), Incomplete> {
         for (side, price) in self.change_order(order_id, change)? {
             self.level_op(side, price);
@@ -169,8 +178,12 @@ impl OrderLog {
         Ok(())
     }
 
-    /// Add an order that is not to be published by itself.
-    pub(super) fn insert(&mut self, order_id: &str, order: Order<i64>) {
+    /// Add an order that is not to be published by itself. An order that does not fit in the scale
+    /// is left out, as in every other record.
+    pub(super) fn insert(&mut self, order_id: &str, order: Order) {
+        if !order.fits(self.decimals) {
+            return;
+        }
         for (side, price) in self.set_order(order_id, Some(order)) {
             self.level_op(side, price);
         }
@@ -179,31 +192,40 @@ impl OrderLog {
     fn change_order(
         &mut self,
         order_id: &str,
-        change: &OrderChange<i64>,
+        change: &OrderChange,
     ) -> Result<Vec<(Side, i64)>, Incomplete> {
         let order = change.result(self.orders.get(order_id).copied())?;
-        Ok(self.set_order(order_id, order))
+        let fits = |o: &Order| o.fits(self.decimals);
+        if order.is_some_and(|o| o.state == OrderState::Active && !fits(&o)) {
+            return Err(Incomplete);
+        }
+        Ok(self.set_order(order_id, order.filter(fits)))
     }
 
     /// Replace an order. Returns the price levels that it has left or joined.
-    fn set_order(&mut self, order_id: &str, order: Option<Order<i64>>) -> Vec<(Side, i64)> {
+    fn set_order(&mut self, order_id: &str, order: Option<Order>) -> Vec<(Side, i64)> {
         let old = match order {
             Some(order) => self.orders.insert(order_id.to_string(), order),
             None => self.orders.remove(order_id),
         };
         let mut touched = Vec::with_capacity(2);
-        let is_active = |o: &Order<i64>| o.state == OrderState::Active;
-        if let Some(old) = old.filter(is_active) {
-            let total = self.levels.entry((old.side, old.px)).or_default();
-            total.qty = total.qty.saturating_sub(i128::from(old.qty));
+        let decimals = self.decimals;
+        let in_book = |any: Option<Order>| {
+            let active = any.filter(|o| o.state == OrderState::Active)?;
+            let (price, qty) = active.scaled(decimals)?;
+            Some(((active.side, price), i128::from(qty)))
+        };
+        if let Some((level, qty)) = in_book(old) {
+            let total = self.levels.entry(level).or_default();
+            total.qty = total.qty.saturating_sub(qty);
             total.num_orders = total.num_orders.saturating_sub(1);
-            touched.push((old.side, old.px));
+            touched.push(level);
         }
-        if let Some(new) = order.filter(is_active) {
-            let total = self.levels.entry((new.side, new.px)).or_default();
-            total.qty = total.qty.saturating_add(i128::from(new.qty));
+        if let Some((level, qty)) = in_book(order) {
+            let total = self.levels.entry(level).or_default();
+            total.qty = total.qty.saturating_add(qty);
             total.num_orders = total.num_orders.saturating_add(1);
-            touched.push((new.side, new.px));
+            touched.push(level);
         }
         touched.dedup();
         touched

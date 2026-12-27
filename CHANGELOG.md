@@ -7,6 +7,7 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 - ASTS: when the last packets of a snapshot cycle were lost on both lines, a book in them was published as empty and stayed wrong. A book now counts as empty only after two cycles without it. `RESYNC_END` comes one cycle later than before.
 - ASTS: the adapter now notices that MOEX's feed had already lost the trading system before the adapter started, and marks everything as `STALE`. This needs the snapshot lines.
 - SPECTRA: a change of the books that MOEX splits over several messages is published only when its last message has arrived. Before, clients saw books in between that never existed.
+- When the definition of an instrument gets another price precision, the adapter now takes it over: `DECIMALS` changes, and the book, the last price, the statistics and the limits are sent again. Before, the old precision stayed until a restart, and further digits were cut off. Clients must not take `DECIMALS` for a constant.
 
 ## Unreleased
 

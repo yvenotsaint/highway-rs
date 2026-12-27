@@ -512,7 +512,7 @@ fn market_data_before_the_definition_waits_for_the_price_precision() {
     adapter.send(ORDER_LOG, &[("GroupMDEntries", delete)]);
     assert_eq!(adapter.book(path), [vec![(51_135, 8, 1)], vec![]]);
 
-    // A repeated definition sends nothing again. One with another step keeps the scale.
+    // A repeated definition sends nothing again. This one is not newer, so it does not count.
     adapter.send(DEFINITION, &asts_definition("SBER", D(1, -4), &["TQBR"]));
     assert_eq!(adapter.trades.len(), 1);
     assert_eq!(adapter.value(path, KEY_DECIMALS), Some(3));

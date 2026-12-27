@@ -23,9 +23,9 @@ use self::definition::Definition;
 use crate::book::{BookUpdate, PriceLevel, Side, CLEAR};
 use crate::clock::now_ns;
 use crate::fields::{number, order_count, scaled, spectra_clock, trade_time, venue_time};
-use crate::hub::{aggressor, Decimals, HubRing, RingFull, TradeRecord};
+use crate::hub::{aggressor, Decimals, HubRing, RingFull, Trade};
 use crate::ladder::{Ladder, LadderEntry};
-use crate::published::{is_outdated, Published, UpdateKind};
+use crate::published::{is_outdated, Published, Scaling, UpdateKind};
 use crate::recovery::{EmptyBook, Image, ImageHead, Origin, Recovery, Signal, Step};
 use crate::stat::Stat;
 
@@ -110,7 +110,7 @@ struct Defaults<'a> {
 }
 
 /// By `SecurityID`.
-type Statistics = BTreeMap<u64, Vec<(KeyId, i64)>>;
+type Statistics = BTreeMap<u64, Vec<Stat>>;
 
 /// What a market data message changes, to send one update for each instrument.
 #[derive(Default)]
@@ -366,10 +366,9 @@ impl SpectraFastMapper {
         };
         let values = definition::changing_values(msg);
         if let Some(security) = self.securities.get_mut(&id) {
-            let decimals = security.published.decimals();
-            let pairs: Vec<_> = values.filter_map(|v| v.scaled(decimals)).collect();
+            let values: Vec<_> = values.collect();
             let ring = &mut self.ring;
-            security.published.send_status(ring, ts_venue, &pairs);
+            security.published.send_status(ring, ts_venue, &values);
         } else {
             let held = self.undefined.entry(id).or_default();
             held.extend(values.map(|value| (value.key, (value, ts_venue))));
@@ -385,9 +384,8 @@ impl SpectraFastMapper {
         };
         let published = &mut security.published;
         for (value, ts_venue) in held.into_values() {
-            let pair = value.scaled(published.decimals());
-            if let Some(pair) = pair.filter(|_| !is_outdated(ts_venue, cycle_ns)) {
-                published.send_status(&mut self.ring, ts_venue, &[pair]);
+            if !is_outdated(ts_venue, cycle_ns) {
+                published.send_status(&mut self.ring, ts_venue, &[value]);
             }
         }
     }
@@ -397,38 +395,52 @@ impl SpectraFastMapper {
             return;
         };
         let id = definition.security_id;
+        let decimals = definition.decimals.map(Decimals::of_price);
         let is_new = !self.securities.contains_key(&id);
-        if is_new && !self.register(definition) {
+        if is_new && !self.register(definition, ts_venue) {
+            return;
+        }
+        let scaling = self.rescale(id, decimals, ts_venue);
+        if scaling == Scaling::Outdated {
             return;
         }
         self.release_status(id, cycle_ns);
         if let Some(security) = self.securities.get_mut(&id) {
             let session = number(msg, "ExchangeTradingSessionID");
             security.enter_session(session, &mut self.ring, ts_venue);
-            // Published prices and book levels keep the scale of the first definition.
-            let pairs = definition::values(msg, security.published.decimals());
+            let stats = definition::values(msg, security.published.decimals());
             let ring = &mut self.ring;
             security
                 .published
-                .send_definition(ring, ts_venue, cycle_ns, pairs);
+                .send_definition(ring, ts_venue, cycle_ns, stats);
         }
         let is_in_series = self.series.books.iter().any(|(book, _)| *book == id);
-        if is_new && !is_in_series {
-            // The book can have started before.
+        if scaling == Scaling::New || (is_new && !is_in_series) {
+            // The book of a new instrument can have started before.
             self.send_whole_book(id, ts_venue, 0);
         }
     }
 
+    /// Take the scale of a definition from `ts_venue`.
+    fn rescale(&mut self, id: u64, decimals: Option<Decimals>, ts_venue: u64) -> Scaling {
+        let (Some(security), Some(decimals)) = (self.securities.get_mut(&id), decimals) else {
+            return Scaling::Same;
+        };
+        let ring = &mut self.ring;
+        security.published.rescale(ring, decimals, ts_venue)
+    }
+
     /// Returns `false` if the instrument cannot be registered.
-    fn register(&mut self, definition: Definition) -> bool {
+    fn register(&mut self, definition: Definition, ts_venue: u64) -> bool {
         let Definition {
             security_id,
             path,
             class,
             decimals,
         } = definition;
-        let decimals = Decimals::of_price(decimals);
-        let Some(published) = Published::register(&mut self.ring, &path, class, decimals) else {
+        let decimals = Decimals::of_price(decimals.unwrap_or(0));
+        let ring = &mut self.ring;
+        let Some(published) = Published::register(ring, &path, class, decimals, ts_venue) else {
             return false;
         };
         let security = Security {
@@ -525,10 +537,10 @@ impl SpectraFastMapper {
 
     fn send_statistics(&mut self, stats: Statistics, ts_venue: u64, kind: UpdateKind) {
         let ring = &mut self.ring;
-        for (id, pairs) in stats {
+        for (id, values) in stats {
             if let Some(security) = self.securities.get_mut(&id) {
                 let published = &mut security.published;
-                published.send_changed_values(ring, ts_venue, kind, &pairs);
+                published.send_changed_values(ring, ts_venue, kind, &values);
             }
         }
     }
@@ -588,12 +600,11 @@ impl SpectraFastMapper {
                 batch.books.push((id, rpt_seq));
             }
         } else if let Some(security) = self.securities.get_mut(&id) {
-            let decimals = security.published.decimals().price;
             if entry_type == "2" {
-                if let Some(trade) = trade(entry, decimals, defaults.ts_venue) {
+                if let Some(trade) = trade(entry, defaults.ts_venue) {
                     security.published.send_trade(&mut self.ring, trade);
                 }
-            } else if let Some(stat) = statistic(entry, entry_type, decimals) {
+            } else if let Some(stat) = statistic(entry, entry_type) {
                 let session = number(entry, "ExchangeTradingSessionID");
                 if security.enter_session(session, &mut self.ring, defaults.ts_venue) {
                     batch.stats.remove(&id);
@@ -611,7 +622,7 @@ impl SpectraFastMapper {
     fn on_index_value(&mut self, entry: &DecodedFastMsg, defaults: &Defaults<'_>) {
         let (Some(symbol), Some(price)) = (
             entry.get_str("Symbol").or(defaults.symbol),
-            entry.get_scaled_px("MDEntryPx", INDEX_DECIMALS),
+            entry.get_decimal("MDEntryPx"),
         ) else {
             return;
         };
@@ -620,13 +631,16 @@ impl SpectraFastMapper {
             let path = format!("MOEX.IDX.{symbol}");
             let class = InstrumentClass::Unknown;
             let decimals = Decimals::of_price(INDEX_DECIMALS);
-            let index = Published::register(&mut self.ring, &path, class, decimals);
+            let index = Published::register(&mut self.ring, &path, class, decimals, 0);
             self.indices
                 .extend(index.map(|index| (symbol.clone(), index)));
         }
         if let Some(index) = self.indices.get_mut(&symbol) {
-            let pairs = [(KEY_DECIMALS, i64::from(INDEX_DECIMALS)), (KEY_LAST, price)];
-            index.send_values(&mut self.ring, defaults.ts_venue, &pairs);
+            let stats = [
+                Stat::whole(KEY_DECIMALS, INDEX_DECIMALS.into()),
+                Stat::price(KEY_LAST, price),
+            ];
+            index.send_values(&mut self.ring, defaults.ts_venue, &stats);
         }
     }
 
@@ -691,30 +705,30 @@ fn book_entry(e: &DecodedFastMsg) -> Option<LadderEntry> {
 const MARKET_TRADE: i64 = 0;
 
 /// A new trade in the order book. `None` for any other kind, whose price is not one of the market.
-fn trade(e: &DecodedFastMsg, decimals: u8, sent_ns: u64) -> Option<TradeRecord> {
+fn trade(e: &DecodedFastMsg, sent_ns: u64) -> Option<Trade> {
     let action = e.get_uint("MDUpdateAction");
     let is_new = action.is_none_or(|action| action == u64::from(book_action::NEW));
     let is_market = e.get_int("TrdType").unwrap_or(MARKET_TRADE) == MARKET_TRADE;
     if !is_new || !is_market {
         return None;
     }
-    Some(TradeRecord {
-        price: e.get_scaled_px("MDEntryPx", decimals)?,
-        qty: e.get_int("MDEntrySize").unwrap_or(0),
+    Some(Trade {
+        px: e.get_decimal("MDEntryPx")?,
+        qty: (e.get_int("MDEntrySize").unwrap_or(0), 0),
         id: e.get_uint("MDEntryID").unwrap_or(0),
         aggressor: aggressor(e.get_str("OrderSide").or_else(|| e.get_str("Side"))),
         ts_venue: trade_time(e, sent_ns, spectra_clock),
     })
 }
 
-fn statistic(e: &DecodedFastMsg, entry_type: &str, decimals: u8) -> Option<(KeyId, i64)> {
+fn statistic(e: &DecodedFastMsg, entry_type: &str) -> Option<Stat> {
     let key = match entry_type {
         "4" => KEY_OPEN,
         "6" => KEY_SETTLEPRICE,
         "7" => KEY_HIGH,
         "8" => KEY_LOW,
-        "C" => return Some((KEY_OPENPOSITION, e.get_int("MDEntrySize")?)),
+        "C" => return Some(Stat::whole(KEY_OPENPOSITION, e.get_int("MDEntrySize")?)),
         _ => return None,
     };
-    Some((key, e.get_scaled_px("MDEntryPx", decimals)?))
+    Some(Stat::price(key, e.get_decimal("MDEntryPx")?))
 }

@@ -6,16 +6,16 @@ use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_types::KeyId;
 
-use super::event::{Event, OrderEvent, Trade};
+use super::event::{Event, OrderEvent};
 use super::order_log::{Incomplete, Order};
-use crate::fields::Decimal;
+use crate::hub::Trade;
 use crate::stat::Stat;
 
 /// Trades held for one instrument. The oldest are given up first.
 const MAX_HELD_TRADES: usize = 10_000;
 
 /// An order in an image, with its id.
-pub(super) type ImageOrder = (String, Order<Decimal>);
+pub(super) type ImageOrder = (String, Order);
 
 /// What arrived for an instrument before its definition. Only the current state is kept, so this
 /// is no larger than the instrument itself, apart from the trades.
@@ -23,7 +23,7 @@ pub(super) type ImageOrder = (String, Order<Decimal>);
 /// Aggregated levels are not held: their feed is gone.
 #[derive(Default)]
 pub(super) struct Held {
-    pub(super) orders: HashMap<String, Order<Decimal>, RandomState>,
+    pub(super) orders: HashMap<String, Order, RandomState>,
     pub(super) rpt_seq: u32,
     pub(super) trades: VecDeque<Trade>,
     pub(super) stats: BTreeMap<KeyId, Stat>,
