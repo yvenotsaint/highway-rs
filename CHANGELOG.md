@@ -47,7 +47,7 @@ With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30
 
 ### Known problems
 
-- `hw-adapter-bitget` with 333 futures lost its connection after about a minute in each test on a busy computer, and connected again within seconds. The cause is not known. Split a large selection over several adapters.
+- `hw-adapter-bitget` with 333 futures loses its connection every few minutes or sooner, and connects again within seconds. Bitget closes it, also when the computer is idle: the adapter has all symbols on one connection. The same symbols on seven connections, with at most 48 on each, stayed connected for the five minutes of the test. Split a large selection over several adapters.
 - Bybit contracts in the state `PreLaunch` cannot be configured, because they are not in the list that the adapter asks for.
 
 ## 0.4.0
