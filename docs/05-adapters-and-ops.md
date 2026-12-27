@@ -54,7 +54,7 @@ Known limits:
 - During a recovery `hw-core` shows the last published book.
 - ASTS recovery assumes that the images of the books come one after the other and that none is left out of a cycle. This was not checked on real packets.
 - MOEX sends no snapshot for an empty ASTS book, and nothing shows that the last packets of a snapshot cycle are lost. So the adapter takes a book for empty only after two whole cycles without it. Until then the book is not published, and `RESYNC_END` waits for it. If the snapshot of one book is lost on both lines in both cycles, the book is still wrongly empty.
-- A SPECTRA change that is split over several messages is published in parts. The full order log of SPECTRA (`ORDERS-LOG`) is not supported.
+- The full order log of SPECTRA (`ORDERS-LOG`) is not supported.
 - The 5 ms and the number of changes kept during a recovery are estimates, there was no load test, and how long a full recovery takes is not known.
 
 ## Running the MOEX ASTS Bridge Adapters

@@ -5,6 +5,7 @@ use hw_types::SourceStatus;
 
 use crate::asts::AstsFastMapper;
 use crate::channel::Role;
+use crate::clock::now_ns;
 use crate::hub::{HubRing, RingFull};
 use crate::recovery::{Origin, Signal};
 use crate::spectra::SpectraFastMapper;
@@ -72,12 +73,16 @@ impl Mapper {
 
     /// Packets are lost on a channel that no snapshot channel completes.
     pub(crate) fn on_other_gap(&mut self) {
-        let status = if self.recovers_books() {
+        let recovers_books = self.recovers_books();
+        let status = if recovers_books {
             SourceStatus::Gap
         } else {
             SourceStatus::ResyncBegin
         };
         self.ring_mut().push_status(status);
+        if let (Self::Spectra(m), false) = (self, recovers_books) {
+            m.end_series(now_ns());
+        }
     }
 
     pub(crate) fn enable_recovery(&mut self) {

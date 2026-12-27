@@ -109,12 +109,24 @@ struct Defaults<'a> {
     ts_venue: u64,
 }
 
+/// By `SecurityID`.
+type Statistics = BTreeMap<u64, Vec<(KeyId, i64)>>;
+
 /// What a market data message changes, to send one update for each instrument.
 #[derive(Default)]
 struct Batch {
     /// Books that changed, with the `RptSeq` of each change.
     books: Vec<(u64, u32)>,
-    stats: BTreeMap<u64, Vec<(KeyId, i64)>>,
+    stats: Statistics,
+}
+
+/// The books that a change over several messages has reached so far. They are consistent only after
+/// the last of these messages, so nothing of them is sent before.
+#[derive(Default)]
+struct Series {
+    is_open: bool,
+    /// With the `RptSeq` of each change.
+    books: Vec<(u64, u32)>,
 }
 
 /// Turns the messages of the derivatives market into records for `hw-core`.
@@ -134,6 +146,7 @@ pub(crate) struct SpectraFastMapper {
     channel_depth: Option<usize>,
     /// If the book channel has a snapshot channel.
     recovery: Option<Recovery<u64, LadderEntry, LadderEntry>>,
+    series: Series,
 }
 
 impl SpectraFastMapper {
@@ -147,6 +160,7 @@ impl SpectraFastMapper {
             books: HashMap::default(),
             channel_depth: None,
             recovery: None,
+            series: Series::default(),
         }
     }
 
@@ -207,8 +221,13 @@ impl SpectraFastMapper {
             return;
         };
         let empty_books = recovery.on_signal(signal);
-        if signal == Signal::NewSession {
-            self.clear_books();
+        match signal {
+            Signal::NewSession => {
+                self.series = Series::default();
+                self.clear_books();
+            }
+            Signal::Loss(_) => self.end_series(now_ns()),
+            Signal::Packet(_) | Signal::CycleStart | Signal::CycleBroken | Signal::CycleEnd => {}
         }
         for EmptyBook { key, queue } in empty_books {
             let image = Image {
@@ -223,7 +242,8 @@ impl SpectraFastMapper {
 
     /// Tell the clients when all books are correct, and when they are no longer.
     fn announce(&mut self) {
-        if self.recovers_books() {
+        // The books of an open series are sent when it ends.
+        if self.recovers_books() && !self.series.is_open {
             self.ring.announce(self.needs_snapshot());
         }
     }
@@ -257,7 +277,10 @@ impl SpectraFastMapper {
             .chain(queue.into_iter().map(|q| q.entry))
             .try_for_each(|entry| book.apply(&entry, depth));
         self.books.insert(head.key, book);
-        if applied.is_ok() {
+        if applied.is_ok() && self.series.is_open {
+            // The queue can have a part of the series.
+            self.series.books.push((head.key, rpt_seq));
+        } else if applied.is_ok() {
             self.send_whole_book(head.key, ts_venue, rpt_seq);
         } else if let Some(recovery) = &mut self.recovery {
             recovery.distrust(&head.key);
@@ -389,7 +412,8 @@ impl SpectraFastMapper {
                 .published
                 .send_definition(ring, ts_venue, cycle_ns, pairs);
         }
-        if is_new {
+        let is_in_series = self.series.books.iter().any(|(book, _)| *book == id);
+        if is_new && !is_in_series {
             // The book can have started before.
             self.send_whole_book(id, ts_venue, 0);
         }
@@ -481,27 +505,46 @@ impl SpectraFastMapper {
             self.on_entry(entry, &defaults, origin, &mut batch);
         }
         match kind {
-            UpdateKind::Change => self.send_changed_books(batch.books, ts_venue),
+            UpdateKind::Change => {
+                // Other channels have series of their own.
+                if has_book {
+                    self.series.is_open = number(msg, "LastFragment") == Some(0);
+                }
+                self.extend_series(batch.books, ts_venue);
+            }
             UpdateKind::Snapshot => {
                 if let Some(id) = replaced {
                     self.send_whole_book(id, ts_venue, defaults.rpt_seq);
                 }
             }
         }
-        for (id, pairs) in batch.stats {
-            if let Some(security) = self.securities.get_mut(&id) {
-                let ring = &mut self.ring;
-                security
-                    .published
-                    .send_changed_values(ring, ts_venue, kind, &pairs);
-            }
-        }
+        self.send_statistics(batch.stats, ts_venue, kind);
         self.announce();
         has_book
     }
 
-    /// Send the last state of each book. A book that waits for an image is not sent.
-    fn send_changed_books(&mut self, changed: Vec<(u64, u32)>, ts_venue: u64) {
+    fn send_statistics(&mut self, stats: Statistics, ts_venue: u64, kind: UpdateKind) {
+        let ring = &mut self.ring;
+        for (id, pairs) in stats {
+            if let Some(security) = self.securities.get_mut(&id) {
+                let published = &mut security.published;
+                published.send_changed_values(ring, ts_venue, kind, &pairs);
+            }
+        }
+    }
+
+    /// Take the books that a message has changed, and send them unless more is to come.
+    fn extend_series(&mut self, changed: Vec<(u64, u32)>, ts_venue: u64) {
+        self.series.books.extend(changed);
+        if !self.series.is_open {
+            self.end_series(ts_venue);
+        }
+    }
+
+    /// Send the last state of each book of a series that is over, or whose other messages are lost.
+    /// A book that waits for an image is not sent.
+    pub(crate) fn end_series(&mut self, ts_venue: u64) {
+        let changed = std::mem::take(&mut self.series).books;
         let mut sent: Vec<u64> = Vec::new();
         for (id, rpt_seq) in changed.into_iter().rev() {
             let is_correct = self.recovery.as_ref().is_none_or(|r| r.is_live(&id));

@@ -1033,6 +1033,63 @@ fn spectra_levels_move_and_no_old_price_stays() {
     );
 }
 
+impl Adapter {
+    /// A part of a SPECTRA change that is split over several messages.
+    fn part(&mut self, ms: u64, seq: u32, is_last: bool, entries: Vec<Row>) {
+        let values = [
+            ("LastFragment", U(is_last.into())),
+            ("MDEntries", Rows(entries)),
+        ];
+        self.at(INC_A, ms, seq, 31, &values);
+    }
+}
+
+/// A fault in an earlier version: each part was published by itself, and the book in between was
+/// one that never existed.
+#[test]
+fn a_spectra_change_in_several_messages_is_published_as_one() {
+    let mut a = spectra_synced("parts");
+    let before = a.book(SI);
+    a.part(10, 101, false, vec![level(11, 1, (2, "0", 1, 0, 0))]);
+    let ri = level(1, 2, (0, "1", 1, 900, 5));
+    let si = level(12, 1, (0, "0", 3, 98, 4));
+    a.part(11, 102, false, vec![ri, si]);
+    assert_eq!(a.book(SI), before);
+    assert_eq!(a.book_or_empty(RI), [vec![], vec![]]);
+    // Trades have their own channel and their own series.
+    a.at(TRADES, 12, 1, 31, &[("MDEntries", Rows(vec![]))]);
+    assert_eq!(a.book(SI), before);
+
+    a.part(13, 103, true, vec![level(13, 1, (0, "1", 1, 102, 7))]);
+    let bids = vec![(10_000, 2, 1), (9_900, 3, 1), (9_800, 4, 1)];
+    assert_eq!(a.book(SI), [bids, vec![(10_200, 7, 1)]]);
+    assert_eq!(a.book(RI), [vec![], vec![(90_000, 5, 1)]]);
+    assert!(a.take_statuses().is_empty());
+}
+
+#[test]
+fn a_spectra_change_whose_end_is_lost_is_not_published() {
+    let mut a = spectra_synced("parts-lost");
+    let before = a.book(SI);
+    a.part(10, 101, false, vec![level(11, 1, (2, "0", 1, 0, 0))]);
+    // Packet 102, the last part, is lost. The next change is split too.
+    a.part(12, 103, false, vec![level(13, 1, (0, "0", 1, 110, 9))]);
+    a.wait_for_other_line();
+    assert_eq!(a.take_statuses(), [BEGIN]);
+    assert_eq!(a.book(SI), before);
+
+    // The image comes before the last part, so the book is complete only after that.
+    let bids = [("0", 1, 100, 2), ("0", 2, 99, 3)];
+    a.at(SNAP_A, 13, 1, 32, &spectra_image(1, 102, 12, None, &bids));
+    a.at(SNAP_A, 14, 2, RESET, &new_seq(1));
+    assert_eq!(a.book(SI), before);
+    assert!(a.take_statuses().is_empty());
+    a.part(15, 104, true, vec![level(14, 1, (1, "0", 2, 100, 8))]);
+    let bids = vec![(11_000, 9, 1), (10_000, 8, 1), (9_900, 3, 1)];
+    assert_eq!(a.book(SI), [bids, vec![]]);
+    assert_eq!(a.take_statuses(), [END]);
+}
+
 /// `book_depth` is smaller than the depth that the entries of the channel have.
 #[test]
 fn a_level_of_a_deeper_channel_moves_up() {
