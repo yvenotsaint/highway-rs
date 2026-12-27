@@ -178,8 +178,12 @@ impl BybitMapper {
             ("openInterest", KEY_OPENPOSITION, qty),
             ("fundingRate", KEY_FUNDING_RATE, RATE_SCALE),
         ];
-        // Only options have these.
-        let greeks = [
+        // Only options have these. Their best prices have other names than those of the rest.
+        let of_options = [
+            ("bidPrice", KEY_BID, px),
+            ("bidSize", KEY_BIDDEPTH, qty),
+            ("askPrice", KEY_OFFER, px),
+            ("askSize", KEY_OFFERDEPTH, qty),
             ("delta", KEY_DELTA, RATE_SCALE),
             ("gamma", KEY_GAMMA, RATE_SCALE),
             ("vega", KEY_VEGA, RATE_SCALE),
@@ -191,7 +195,7 @@ impl BybitMapper {
         let read = |(name, key_id, scale)| Some((key_id, decimal(data, name, scale)?));
         let mut pairs: Vec<(KeyId, i64)> = fields.into_iter().filter_map(read).collect();
         pairs.extend(time_value(data, "nextFundingTime").map(|at| (KEY_NEXT_FUNDING_TS, at)));
-        pairs.extend(greeks.into_iter().filter_map(read));
+        pairs.extend(of_options.into_iter().filter_map(read));
         pairs.extend(statistics(self.category, data, px, qty));
         self.pub_shm.emit_kv_diffed(*local_id, ts_ns, &pairs);
         Some(())
@@ -318,6 +322,21 @@ mod tests {
             expected.extend(amount.map(|amount| (KEY_VAL24H, amount)));
             assert_eq!(sent[..usize::from(kv.count)], expected, "{category:?}");
         }
+    }
+
+    /// They are called `bid1Price` and so on for everything else.
+    #[test]
+    fn options_have_their_best_prices() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::BybitOpt);
+        let mut mapper = BybitMapper::new(Category::Option, 20, shm);
+        register(&mut mapper, "X", 1, 2);
+        mapper.pub_shm.take_mem_slots();
+        mapper.on_ws_text(r#"{"topic":"tickers.X","ts":1,"data":{"symbol":"X","bidPrice":"185","bidSize":"8.38","askPrice":"200.5","askSize":"13.51"}}"#, None);
+        let slots = mapper.pub_shm.take_mem_slots();
+        let values = slots[0].as_kv_update().unwrap();
+        let keys = [KEY_BID, KEY_BIDDEPTH, KEY_OFFER, KEY_OFFERDEPTH];
+        assert_eq!(values.key_ids[..4], keys);
+        assert_eq!(values.values[..4], [1850, 838, 2005, 1351]);
     }
 
     #[test]
