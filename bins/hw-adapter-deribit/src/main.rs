@@ -52,10 +52,10 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    apply_listing, build_rest_client, changed_topics, first_listing, init_stderr_logger, listed,
-    parse_names, replay, run_feed, run_selecting_feed, statuses, unless_stopped, watch_statuses,
-    CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy, Selected,
-    SelectingFeed, Selection, TradingStatus, Watched, STATUS_INTERVAL,
+    build_rest_client, changed_topics, first_listing, init_stderr_logger, listed, parse_names,
+    replay, statuses, unless_stopped, watch_statuses, ConnectPace, CryptoShmPublisher, Ended, Feed,
+    GroupedFeed, Groups, Listed, ManagedWsConfig, Network, PingStrategy, Selected, Selection,
+    TradingStatus, Watched, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::SourceId;
@@ -70,9 +70,22 @@ const STATES: &str = "instrument.state.any.any";
 /// Published if the user names nothing.
 const DEFAULT_INSTRUMENTS: &str = "BTC-PERPETUAL,ETH-PERPETUAL";
 
-/// The exchange takes so many channels in a request, and ends the connection if more than ten
-/// requests come at once.
+/// The exchange takes so many channels in a request.
 const CHANNELS_PER_REQUEST: usize = 500;
+
+/// Its book, trades and ticker.
+const CHANNELS_PER_INSTRUMENT: usize = 3;
+
+/// The exchange takes ten requests to subscribe at once from an address, on all connections
+/// together. New instruments may need one on each connection, and books that are loaded again
+/// need some too. It also takes only 32 connections from an address.
+const MAX_CONNECTIONS: usize = 8;
+
+/// So many have all their channels in one request.
+const MIN_PER_CONNECTION: usize = 160;
+
+/// After ten requests to subscribe, the exchange takes about three in a second.
+const REQUEST_GAP: Duration = Duration::from_millis(400);
 
 /// A recording does not have the list of instruments.
 const REPLAYED: Listed = Listed {
@@ -169,18 +182,21 @@ async fn run(cli: &Cli) -> Result<Ended> {
         names.len()
     );
 
-    let mut feed = DeribitFeed::new(mapper, names.clone());
+    let size = connection_size(names.len());
+    let ws = ws_config(ws_url, size);
+    let groups = Groups::new(DeribitFeed::new(mapper), ws, size, names.clone());
     let ask_again = move || {
         let (client, names) = (client.clone(), names.clone());
         async move { Ok(statuses(listing::fetch(&client, rest_base, &names).await?)) }
     };
     let statuses = watch_statuses("deribit", STATUS_INTERVAL, watched, ask_again);
-    Ok(run_feed(&mut feed, ws_config(ws_url), statuses).await)
+    Ok(groups.run_with_statuses(statuses).await)
 }
 
 /// Publish what the patterns choose, and follow the changes of the exchange's list.
 async fn run_selecting(cli: &Cli, net: Network, selection: Selection) -> Result<Ended> {
     let (ws_url, rest_base) = endpoints(net);
+    let size = connection_size(cli.max_instruments.unwrap_or_default());
     let client = build_rest_client(10)?;
     let terms = selection.terms();
     let ask = move || {
@@ -191,14 +207,14 @@ async fn run_selecting(cli: &Cli, net: Network, selection: Selection) -> Result<
         return Ok(Ended::Finished);
     };
     // Only now, because an open ring needs heartbeats.
-    let mut feed = DeribitFeed::new(open_mapper(cli)?, Vec::new());
+    let mut feed = DeribitFeed::new(open_mapper(cli)?);
     feed.selected = Selected::new("deribit", selection);
-    // Everything is subscribed to after the connect.
-    drop(apply_listing(&mut feed, listing));
-    let count = feed.instruments.len();
-    info!("[deribit] network={net:?} selected {count} instruments");
     let listings = feed.selected.watch_listings(STATUS_INTERVAL, ask);
-    Ok(run_selecting_feed(&mut feed, ws_config(ws_url), listings).await)
+    let mut groups = Groups::new(feed, ws_config(ws_url, size), size, Vec::new());
+    groups.on_listing(listing);
+    let count = groups.count();
+    info!("[deribit] network={net:?} selected {count} instruments");
+    Ok(groups.run_with_listings(listings).await)
 }
 
 fn replay_file(cli: &Cli, names: &[String], path: &Path) -> Result<Ended> {
@@ -206,15 +222,23 @@ fn replay_file(cli: &Cli, names: &[String], path: &Path) -> Result<Ended> {
     for name in names {
         mapper.register(name, &REPLAYED);
     }
-    let mut feed = DeribitFeed::new(mapper, Vec::new());
+    let mut feed = DeribitFeed::new(mapper);
     replay(&mut feed, path)?;
     Ok(Ended::Finished)
 }
 
+/// How many instruments share a connection if there are at most `count`.
+fn connection_size(count: usize) -> usize {
+    count.div_ceil(MAX_CONNECTIONS).max(MIN_PER_CONNECTION)
+}
+
 /// The heartbeats that the adapter asks for every 30 s show that the connection is alive.
-fn ws_config(url: &str) -> ManagedWsConfig {
+fn ws_config(url: &str, size: usize) -> ManagedWsConfig {
     let mut ws = ManagedWsConfig::new("deribit", url, PingStrategy::Disabled);
     ws.read_idle_timeout = Duration::from_secs(65);
+    let channels = size.saturating_mul(CHANNELS_PER_INSTRUMENT);
+    let requests = u32::try_from(channels.div_ceil(CHANNELS_PER_REQUEST)).unwrap_or(u32::MAX);
+    ws.pace = Some(ConnectPace::new(REQUEST_GAP.saturating_mul(requests)));
     ws
 }
 
@@ -227,16 +251,14 @@ fn open_mapper(cli: &Cli) -> Result<DeribitMapper> {
 
 struct DeribitFeed {
     mapper: DeribitMapper,
-    instruments: Vec<String>,
     selected: Selected,
     last_id: u64,
 }
 
 impl DeribitFeed {
-    fn new(mapper: DeribitMapper, instruments: Vec<String>) -> Self {
+    fn new(mapper: DeribitMapper) -> Self {
         Self {
             mapper,
-            instruments,
             selected: Selected::nothing("deribit"),
             last_id: 0,
         }
@@ -248,6 +270,10 @@ impl DeribitFeed {
         chunks
             .map(|chunk| self.request(method, &json!({"channels": chunk})))
             .collect()
+    }
+
+    fn heartbeat(&mut self) -> String {
+        self.request("public/set_heartbeat", &json!({"interval": 30}))
     }
 
     fn request(&mut self, method: &str, params: &Value) -> String {
@@ -267,11 +293,10 @@ impl Feed for DeribitFeed {
     }
 
     fn subscriptions(&mut self) -> Vec<String> {
-        let mut channels = channels(&self.instruments);
-        channels.push(STATES.to_owned());
-        let mut requests = vec![self.request("public/set_heartbeat", &json!({"interval": 30}))];
-        requests.extend(self.requests("public/subscribe", &channels));
-        requests
+        vec![
+            self.heartbeat(),
+            self.request("public/subscribe", &json!({"channels": [STATES]})),
+        ]
     }
 
     fn on_text(&mut self, text: &str) -> Vec<String> {
@@ -292,7 +317,7 @@ impl Feed for DeribitFeed {
     }
 }
 
-impl SelectingFeed for DeribitFeed {
+impl GroupedFeed for DeribitFeed {
     fn selected(&mut self) -> &mut Selected {
         &mut self.selected
     }
@@ -305,10 +330,18 @@ impl SelectingFeed for DeribitFeed {
         self.mapper.forget(name);
     }
 
-    fn resubscribe(&mut self) -> Vec<String> {
-        let before = std::mem::replace(&mut self.instruments, self.selected.names());
-        let (new, ended) = changed_topics(&channels(&before), &channels(&self.instruments));
-        let mut requests = self.requests("public/unsubscribe", &ended);
+    fn reset_books_of(&mut self, names: &[String]) -> Vec<u32> {
+        self.mapper.reset_books_of(names)
+    }
+
+    fn change(&mut self, before: &[String], after: &[String]) -> Vec<String> {
+        let (new, ended) = changed_topics(&channels(before), &channels(after));
+        let mut requests = Vec::new();
+        if before.is_empty() {
+            // Each new connection needs it.
+            requests.push(self.heartbeat());
+        }
+        requests.extend(self.requests("public/unsubscribe", &ended));
         requests.extend(self.requests("public/subscribe", &new));
         requests
     }
@@ -332,8 +365,9 @@ mod tests {
         let shm = CryptoShmPublisher::in_memory(SourceId::DeribitDeriv);
         let mut mapper = DeribitMapper::new(20, shm);
         mapper.register("X", &REPLAYED);
-        let mut feed = DeribitFeed::new(mapper, vec!["X".into()]);
+        let mut feed = DeribitFeed::new(mapper);
         let mut sent = feed.subscriptions();
+        sent.extend(feed.change(&[], &["X".into()]));
         let test = json!({"method": "heartbeat", "params": {"type": "test_request"}});
         sent.extend(feed.on_text(&test.to_string()));
         for (kind, previous) in [("snapshot", 0), ("change", 5)] {
@@ -343,9 +377,11 @@ mod tests {
         }
         let expected = [
             ("public/set_heartbeat", json!({"interval": 30})),
+            ("public/subscribe", json!({"channels": [STATES]})),
+            ("public/set_heartbeat", json!({"interval": 30})),
             (
                 "public/subscribe",
-                json!({"channels": ["book.X.100ms", "trades.X.100ms", "ticker.X.100ms", STATES]}),
+                json!({"channels": ["book.X.100ms", "trades.X.100ms", "ticker.X.100ms"]}),
             ),
             ("public/test", json!({})),
             ("public/unsubscribe", json!({"channels": ["book.X.100ms"]})),
@@ -361,38 +397,36 @@ mod tests {
         }
     }
 
-    fn listing(names: &[&str]) -> hw_crypto::Listing {
-        let of = |name: &&str| ((*name).to_owned(), REPLAYED);
-        names.iter().map(of).collect()
-    }
-
     #[test]
     fn subscriptions_follow_the_list() {
         let shm = CryptoShmPublisher::in_memory(SourceId::DeribitDeriv);
-        let mut feed = DeribitFeed::new(DeribitMapper::new(20, shm), Vec::new());
-        let selection = Selection::new("", "BTC-*", 400).unwrap();
-        feed.selected = Selected::new("deribit", selection);
-        apply_listing(
-            &mut feed,
-            listing(&["BTC-1JAN27", "BTC-2JAN27", "ETH-1JAN27"]),
+        let mut feed = DeribitFeed::new(DeribitMapper::new(20, shm));
+        let (first, both) = (
+            parse_names("BTC-1JAN27"),
+            parse_names("BTC-1JAN27,BTC-3JAN27"),
         );
-        assert_eq!(feed.instruments, ["BTC-1JAN27", "BTC-2JAN27"]);
-
-        let later = ["BTC-2JAN27", "BTC-3JAN27"];
-        let sent = apply_listing(&mut feed, listing(&later));
+        let sent = feed.change(&first, &both);
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains(r#"{"channels":["book.BTC-3JAN27.100ms","trades.BTC-3JAN27.100ms","ticker.BTC-3JAN27.100ms"]}"#));
-        let sent = apply_listing(&mut feed, listing(&later));
+        let sent = feed.change(&both, &both[1..]);
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("public/unsubscribe") && sent[0].contains("book.BTC-1JAN27"));
-        assert!(apply_listing(&mut feed, listing(&later)).is_empty());
+        assert!(feed.change(&both, &both).is_empty());
+    }
 
-        // Not more than the exchange takes in one request: 3 channels each and the states.
-        let many: Vec<String> = (0..400).map(|n| format!("BTC-{n}")).collect();
-        let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        apply_listing(&mut feed, listing(&many));
-        assert_eq!(feed.instruments.len(), 400);
-        assert_eq!(feed.subscriptions().len(), 4);
+    /// New instruments on every connection must not need more requests than the exchange takes.
+    #[test]
+    fn many_instruments_make_connections_larger_and_not_more() {
+        for (count, size, requests) in [(1, 160, 1), (1280, 160, 1), (1281, 161, 1), (4000, 500, 3)]
+        {
+            assert_eq!(connection_size(count), size);
+            assert!(count.div_ceil(size) <= MAX_CONNECTIONS);
+            let shm = CryptoShmPublisher::in_memory(SourceId::DeribitDeriv);
+            let mut feed = DeribitFeed::new(DeribitMapper::new(20, shm));
+            let names: Vec<String> = (0..size).map(|n| format!("BTC-{n}")).collect();
+            // And the one for the heartbeat.
+            assert_eq!(feed.change(&[], &names).len(), requests + 1);
+        }
     }
 
     #[test]

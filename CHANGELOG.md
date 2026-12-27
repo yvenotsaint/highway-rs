@@ -22,7 +22,7 @@ All six crypto adapters have `--select`, for example `--select 'BTC*' --max-inst
 
 ### Fixes
 
-- `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50.
+- `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50, and spreads the instruments over up to 8 connections. If one is lost, only its instruments become stale.
 - `hw-adapter-bybit` had all symbols on one connection, which with 943 linear symbols was more than Bybit allows, and it was sometimes closed. The adapter now opens a connection for every 100 symbols. If one is lost, only its symbols become stale. There is no limit of 666 options for one adapter any more, so new strikes have room.
 - `hw-adapter-bitget` had all symbols on one connection. Bitget closed it every few minutes with 333 futures, and refused some of the requests, so some symbols stayed without data. The adapter now opens a connection for every 16 symbols, which is what Bitget advises. If one is lost, only its symbols become stale. One adapter takes up to 1600 symbols.
 - `hw-adapter-okx` had all instruments on one connection, which OKX closed again and again on a busy computer. The adapter now opens a connection for every 100 instruments. If one is lost, only its instruments become stale.
@@ -45,7 +45,7 @@ Upgrade `hw-core`, `hw-tap` and the clients together with the adapters. Older on
 
 On public feeds of the main networks, with 26 instruments: spot, perpetuals, dated futures and options where the exchange has them. Expiry dates, statistics and the starting status agree with the exchanges.
 
-With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30 on COIN-M, 943 linear symbols, 1520 options and 60 spot symbols on Bybit, 250 coins on Hyperliquid, 31 spot symbols and all 927 USDT futures on Bitget, 400 instruments on Deribit, 1482 options, all 573 swaps and 50 spot pairs on OKX.
+With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30 on COIN-M, 943 linear symbols, 1520 options and 60 spot symbols on Bybit, 250 coins on Hyperliquid, 31 spot symbols and all 927 USDT futures on Bitget, all 4754 instruments on Deribit, 1482 options, all 573 swaps and 50 spot pairs on OKX.
 
 **Not seen live:** a new listing, a delisting or a change of the status while the adapter runs. It is tested with made-up messages only. The documentation of Bitget does not show the symbol in these messages. If it is missing, the change comes with the next list, up to 60 seconds later.
 

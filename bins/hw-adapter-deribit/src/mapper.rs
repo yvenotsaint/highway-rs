@@ -99,6 +99,18 @@ impl DeribitMapper {
         self.by_inst.remove(name);
     }
 
+    /// Returns the numbers of the instruments.
+    pub(crate) fn reset_books_of(&mut self, names: &[String]) -> Vec<u32> {
+        let mut local_ids = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(Instrument { local_id, book }) = self.by_inst.get_mut(name) {
+                book.reset();
+                local_ids.push(*local_id);
+            }
+        }
+        local_ids
+    }
+
     pub(crate) fn reset_books(&mut self) {
         for instrument in self.by_inst.values_mut() {
             instrument.book.reset();
