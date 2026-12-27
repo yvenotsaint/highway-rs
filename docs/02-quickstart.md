@@ -40,6 +40,6 @@ Configure an `[[adapters]]` SHM ring in your TOML config (for example, `source_i
 - `hw-adapter-deribit`
 - `hw-adapter-databento`
 
-**How many symbols one adapter takes.** Binance has no fixed limit, but the exchange allows about 90 order books a minute, so 450 symbols take about five minutes until all are `ONLINE`. They also need about 0.5 MB/s, and Binance closes connections that take their data too slowly. Bitget takes 333 symbols. Hyperliquid takes 250 coins from one IP address.
+**How many symbols one adapter takes.** Binance has no fixed limit, but the exchange allows about 90 order books a minute, so 450 symbols take about five minutes until all are `ONLINE`. They also need about 0.5 MB/s, and Binance closes connections that take their data too slowly. Bitget takes 1600 symbols from one IP address. Hyperliquid takes 250 coins from one IP address.
 
 **Demo markets.** `--network demo` shows the demo market of Bitget. For Bybit it shows the live market data, because the Bybit demo has no prices of its own.
