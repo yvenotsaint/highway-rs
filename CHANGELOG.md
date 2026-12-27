@@ -21,6 +21,7 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 
 ### Crypto
 
+- **`hw-adapter-binance --product option` publishes the options of Binance**: order books, trades, mark prices, greeks, volatilities, strikes, expiry days, the status and 24-hour statistics, by name or by pattern. See "Options of Binance" in `docs/05-adapters-and-ops.md`.
 - `hw-adapter-bybit --category option` published no best bid and offer with their sizes (`BID`, `OFFER`, `BIDDEPTH`, `OFFERDEPTH`). Bybit names these fields differently for options than for everything else. The order book was not affected.
 - `hw-adapter-bybit` also publishes contracts in the state `PreLaunch`, by name and by pattern. Their `TRADINGSTATUS` is 17 once Bybit trades them continuously, and 21 before. **With `--select` on linear or inverse contracts you may get a few more instruments than before.**
 - **A halt is known sooner** on Binance spot and Bybit, and a delisting on Hyperliquid: after about 10 seconds instead of up to 60. These exchanges tell of it only in their list of instruments, which the adapters now ask for every 10 seconds. New listings are found sooner too. See "What the lists cost" in `docs/05-adapters-and-ops.md` if several adapters share an address.

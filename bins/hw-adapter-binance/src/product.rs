@@ -22,6 +22,7 @@ pub(crate) enum Product {
     Spot,
     Usdm,
     Coinm,
+    Option,
 }
 
 impl Product {
@@ -30,7 +31,8 @@ impl Product {
             "spot" => Ok(Self::Spot),
             "usdm" | "um" | "linear" => Ok(Self::Usdm),
             "coinm" | "cm" | "inverse" => Ok(Self::Coinm),
-            other => bail!("unknown Binance product `{other}` (use spot | usdm | coinm)"),
+            "option" | "options" | "opt" => Ok(Self::Option),
+            other => bail!("unknown Binance product `{other}` (use spot | usdm | coinm | option)"),
         }
     }
 
@@ -39,6 +41,7 @@ impl Product {
             Self::Spot => "SPOT",
             Self::Usdm => "USDM",
             Self::Coinm => "COINM",
+            Self::Option => "OPT",
         }
     }
 
@@ -47,11 +50,15 @@ impl Product {
             Self::Spot => SourceId::BinanceSpot,
             Self::Usdm => SourceId::BinanceUsdm,
             Self::Coinm => SourceId::BinanceCoinm,
+            Self::Option => SourceId::BinanceOpt,
         }
     }
 
-    pub(crate) fn class(self) -> InstrumentClass {
+    /// `is_dated` if it ends on a date.
+    pub(crate) fn class(self, is_dated: bool) -> InstrumentClass {
         match self {
+            Self::Option => InstrumentClass::Option,
+            _ if is_dated => InstrumentClass::Future,
             Self::Spot => InstrumentClass::Spot,
             Self::Usdm | Self::Coinm => InstrumentClass::Perpetual,
         }
@@ -64,53 +71,56 @@ impl Product {
         match self {
             Self::Spot => None,
             Self::Usdm | Self::Coinm => [5, 10, 20].into_iter().find(|n| *n >= book_depth),
+            // To load whole books, the exchange allows only 20 requests in a minute.
+            Self::Option => [5, 10].into_iter().find(|n| *n >= book_depth).or(Some(20)),
         }
     }
 
-    /// How often to ask for the list. The spot market tells of a halt nowhere else.
+    /// The coin whose symbols share a connection for the mark prices. Those of options come by
+    /// underlying and not by symbol: `BTC-270326-50000-C`.
+    pub(crate) fn coin_of(self, symbol: &str) -> Option<&str> {
+        let is_option = self == Self::Option;
+        symbol.split('-').next().filter(|_| is_option)
+    }
+
+    /// How often to ask for the list. Spot and options tell of a halt nowhere else.
     pub(crate) fn status_interval(self) -> Duration {
         match self {
-            Self::Spot => FAST_STATUS_INTERVAL,
+            Self::Spot | Self::Option => FAST_STATUS_INTERVAL,
             Self::Usdm | Self::Coinm => STATUS_INTERVAL,
         }
     }
 
     pub(crate) fn endpoints(self, net: Network) -> Endpoints {
-        let (ws_base, rest_base) = match (self, net.is_sandbox()) {
-            (Self::Spot, false) => (
-                "wss://stream.binance.com:9443/stream",
-                "https://api.binance.com",
-            ),
-            (Self::Spot, true) => (
-                "wss://stream.testnet.binance.vision/stream",
-                "https://testnet.binance.vision",
-            ),
-            (Self::Usdm, false) => (
-                "wss://fstream.binance.com/public/stream",
-                "https://fapi.binance.com",
-            ),
-            (Self::Usdm, true) => (
-                "wss://fstream.binancefuture.com/public/stream",
-                "https://testnet.binancefuture.com",
-            ),
-            (Self::Coinm, false) => (
-                "wss://dstream.binance.com/stream",
-                "https://dapi.binance.com",
-            ),
-            (Self::Coinm, true) => (
-                "wss://dstream.binancefuture.com/stream",
-                "https://testnet.binancefuture.com",
-            ),
+        let is_test = net.is_sandbox();
+        let ws_base = match (self, is_test) {
+            (Self::Spot, false) => "wss://stream.binance.com:9443/stream",
+            (Self::Spot, true) => "wss://stream.testnet.binance.vision/stream",
+            (Self::Usdm | Self::Option, false) => "wss://fstream.binance.com/public/stream",
+            (Self::Usdm | Self::Option, true) => "wss://fstream.binancefuture.com/public/stream",
+            (Self::Coinm, false) => "wss://dstream.binance.com/stream",
+            (Self::Coinm, true) => "wss://dstream.binancefuture.com/stream",
+        };
+        let market_ws_base = match (self, is_test) {
+            (Self::Usdm | Self::Option, false) => Some("wss://fstream.binance.com/market/stream"),
+            (Self::Usdm | Self::Option, true) => {
+                Some("wss://fstream.binancefuture.com/market/stream")
+            }
+            (Self::Spot | Self::Coinm, _) => None,
+        };
+        let rest_base = match (self, is_test) {
+            (Self::Spot, false) => "https://api.binance.com",
+            (Self::Spot, true) => "https://testnet.binance.vision",
+            (Self::Usdm, false) => "https://fapi.binance.com",
+            (Self::Coinm, false) => "https://dapi.binance.com",
+            (Self::Option, false) => "https://eapi.binance.com",
+            (Self::Usdm | Self::Coinm | Self::Option, true) => "https://testnet.binancefuture.com",
         };
         let (info_path, depth_path) = match self {
             Self::Spot => ("/api/v3/exchangeInfo", "/api/v3/depth"),
             Self::Usdm => ("/fapi/v1/exchangeInfo", "/fapi/v1/depth"),
             Self::Coinm => ("/dapi/v1/exchangeInfo", "/dapi/v1/depth"),
-        };
-        let market_ws_base = match (self, net.is_sandbox()) {
-            (Self::Usdm, false) => Some("wss://fstream.binance.com/market/stream"),
-            (Self::Usdm, true) => Some("wss://fstream.binancefuture.com/market/stream"),
-            (Self::Spot | Self::Coinm, _) => None,
+            Self::Option => ("/eapi/v1/exchangeInfo", "/eapi/v1/depth"),
         };
         Endpoints {
             ws_base,
