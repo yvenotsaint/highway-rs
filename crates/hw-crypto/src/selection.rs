@@ -14,7 +14,9 @@ use tokio::sync::Notify;
 
 use crate::listing::{Listed, Listing};
 use crate::parse_names;
-use crate::status::{compare, ListedStatuses, Statuses, TradingStatus, Watched};
+use crate::status::{
+    compare, ListedStatuses, Missing, Statuses, TradingStatus, Watched, STATUS_INTERVAL,
+};
 
 /// The least time between two requests for the list.
 const MIN_INTERVAL: Duration = Duration::from_secs(5);
@@ -118,7 +120,7 @@ pub struct Selected {
     venue: &'static str,
     selection: Selection,
     watched: Vec<Watched>,
-    missing: Vec<u32>,
+    missing: Missing,
     left_out: usize,
     ask_now: Arc<Notify>,
 }
@@ -130,7 +132,7 @@ impl Selected {
             venue,
             selection,
             watched: Vec::new(),
-            missing: Vec::new(),
+            missing: Missing::new(STATUS_INTERVAL),
             left_out: 0,
             ask_now: Arc::new(Notify::new()),
         }
@@ -163,10 +165,12 @@ impl Selected {
         let of = |(name, listed): (&String, &Listed)| (name.clone(), listed.status);
         let listed: Statuses = listing.iter().map(of).collect();
         let statuses = compare(self.venue, &mut self.watched, &mut self.missing, &listed);
-        // Also those that were missing twice.
+        // Also those that were missing for too long.
         let ended = |w: &mut Watched| w.status == TradingStatus::Closed;
         let gone: Vec<Watched> = self.watched.extract_if(.., ended).collect();
-        self.missing.retain(|id| !has(&statuses, *id));
+        for watched in &gone {
+            self.missing.forget(watched.local_id);
+        }
         Update {
             added: self.choose(listing),
             statuses,
@@ -220,11 +224,12 @@ impl Selected {
 
     /// Ask the exchange for its list `every` so often, and when it names a new instrument.
     /// Ends with the receiver.
-    pub fn watch_listings<F, A>(&self, every: Duration, ask: F) -> UnboundedReceiver<Listing>
+    pub fn watch_listings<F, A>(&mut self, every: Duration, ask: F) -> UnboundedReceiver<Listing>
     where
         F: Fn() -> A + Send + Sync + 'static,
         A: Future<Output = Result<Listing>> + Send,
     {
+        self.missing = Missing::new(every);
         let (sender, receiver) = mpsc::unbounded_channel();
         let (venue, ask_now) = (self.venue, Arc::clone(&self.ask_now));
         tokio::spawn(async move {
@@ -255,10 +260,6 @@ impl Selected {
         });
         receiver
     }
-}
-
-fn has(statuses: &ListedStatuses, local_id: u32) -> bool {
-    statuses.iter().any(|listed| listed.local_id == local_id)
 }
 
 /// What to subscribe to and what to end, to get from the topics `before` to `after`.

@@ -59,7 +59,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
     first_listing, init_stderr_logger, parse_names, unless_stopped, watch_statuses,
-    CryptoShmPublisher, Network, Selected, Selection, Watched, REPLAY_PATIENCE, STATUS_INTERVAL,
+    CryptoShmPublisher, Network, Selected, Selection, Watched, REPLAY_PATIENCE,
 };
 use hw_ring::ShmSpscProducer;
 use log::info;
@@ -163,7 +163,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
         let (source, names) = (Arc::clone(&status_rest), symbols.clone());
         async move { source.statuses(&names).await }
     };
-    let statuses = watch_statuses("binance", STATUS_INTERVAL, watched, ask_again);
+    let statuses = watch_statuses("binance", product.status_interval(), watched, ask_again);
     let no_listings = mpsc::unbounded_channel().1;
     Ok(session.run(events, statuses, no_listings).await)
 }
@@ -192,7 +192,9 @@ async fn run_selecting(
     session.on_listing(listing);
     let count = session.selected.names().len();
     info!("[binance] product={product:?} network={net:?} selected {count} symbols");
-    let listings = session.selected.watch_listings(STATUS_INTERVAL, ask);
+    let listings = session
+        .selected
+        .watch_listings(product.status_interval(), ask);
     let no_statuses = mpsc::unbounded_channel().1;
     Ok(session.run(events, no_statuses, listings).await)
 }

@@ -16,6 +16,9 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 /// How often an adapter asks for the list of instruments again.
 pub const STATUS_INTERVAL: Duration = Duration::from_secs(60);
 
+/// The same for an exchange that tells of a halt in its list only.
+pub const FAST_STATUS_INTERVAL: Duration = Duration::from_secs(10);
+
 /// The value of `TRADINGSTATUS`. The numbers are those of the FIX field `SecurityTradingStatus`
 /// (326), which `hw-adapter-moex-fast` publishes too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +93,7 @@ where
 {
     let (sender, receiver) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let mut missing = Vec::new();
+        let mut missing = Missing::new(every);
         loop {
             let next = async {
                 tokio::time::sleep(every).await;
@@ -115,23 +118,54 @@ where
     receiver
 }
 
-/// `missing` has the instruments that were not in the last answer. One such answer can be a
-/// fault of the exchange, two in a row mean that an instrument is no longer listed.
+/// The instruments that were not in the last answers. That can be a fault of the exchange, so
+/// they are over only when they stay away for [`STATUS_INTERVAL`].
+#[derive(Debug)]
+pub(crate) struct Missing {
+    /// How many answers in a row were without an instrument, by its number.
+    answers: BTreeMap<u32, u128>,
+    /// So many mean that it is no longer listed.
+    enough: u128,
+}
+
+impl Missing {
+    /// For a list that is asked for `every` so often.
+    pub(crate) fn new(every: Duration) -> Self {
+        let every = every.as_millis().max(1);
+        let intervals = STATUS_INTERVAL.as_millis().div_ceil(every);
+        Self {
+            answers: BTreeMap::new(),
+            enough: intervals.saturating_add(1),
+        }
+    }
+
+    /// Returns whether the instrument has been away for long enough.
+    fn is_over(&mut self, local_id: u32) -> bool {
+        let answers = self.answers.entry(local_id).or_default();
+        *answers = answers.saturating_add(1);
+        *answers >= self.enough
+    }
+
+    pub(crate) fn forget(&mut self, local_id: u32) {
+        self.answers.remove(&local_id);
+    }
+}
+
+/// What the list says about `watched`.
 pub(crate) fn compare(
     venue: &str,
     watched: &mut [Watched],
-    missing: &mut Vec<u32>,
+    missing: &mut Missing,
     statuses: &Statuses,
 ) -> ListedStatuses {
     let mut answer = ListedStatuses::new();
-    let missed_before = std::mem::take(missing);
     for entry in watched {
         let listed = statuses.get(&entry.name).copied();
-        if listed.is_none() {
-            missing.push(entry.local_id);
-            if !missed_before.contains(&entry.local_id) {
-                continue;
-            }
+        if listed.is_some() {
+            missing.forget(entry.local_id);
+        }
+        if listed.is_none() && !missing.is_over(entry.local_id) {
+            continue;
         }
         let status = listed.unwrap_or(TradingStatus::Closed);
         let is_new = status != entry.status;
@@ -180,7 +214,7 @@ mod tests {
     #[test]
     fn an_instrument_is_closed_once_it_is_missing_twice_in_a_row() {
         let mut watched = watched(&["A", "B"]);
-        let mut missing = Vec::new();
+        let mut missing = Missing::new(STATUS_INTERVAL);
         let both = answer(&[("A", Trading), ("B", Trading), ("NEW", Trading)]);
         let only_a = answer(&[("A", Trading)]);
         let mut after = |statuses: &Statuses| {
@@ -196,6 +230,20 @@ mod tests {
         assert_eq!(after(&only_a), [(2, Closed)]);
         assert_eq!(after(&only_a), []);
         assert_eq!(after(&both), [(2, Trading)]);
+    }
+
+    /// A list that comes more often does not make a fault of the exchange a delisting.
+    #[test]
+    fn a_missing_instrument_has_a_minute_to_come_back() {
+        let mut watched = watched(&["A"]);
+        let mut missing = Missing::new(FAST_STATUS_INTERVAL);
+        let nothing = Statuses::new();
+        for _ in 0..6 {
+            let answer = compare("test", &mut watched, &mut missing, &nothing);
+            assert_eq!(answer, []);
+        }
+        let answer = compare("test", &mut watched, &mut missing, &nothing);
+        assert_eq!(answer[0].status, Closed);
     }
 
     #[tokio::test]

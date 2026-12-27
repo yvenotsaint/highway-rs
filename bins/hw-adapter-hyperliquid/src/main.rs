@@ -59,7 +59,7 @@ use hw_crypto::{
     apply_listing, build_rest_client, changed_topics, first_listing, init_stderr_logger, listed,
     replay, run_feed, run_selecting_feed, statuses, unless_stopped, watch_statuses,
     CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy, Selected,
-    SelectingFeed, Selection, Watched, STATUS_INTERVAL,
+    SelectingFeed, Selection, Watched,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::SourceId;
@@ -165,11 +165,12 @@ async fn run(cli: &Cli) -> Result<Ended> {
     info!("[hl] network={net:?} registered {} coins", feed.coins.len());
 
     let names = feed.coins.clone();
+    let every = listing::interval(&names);
     let ask_again = move || {
         let (client, names) = (client.clone(), names.clone());
         async move { Ok(statuses(listing::fetch(&client, rest_base, &names).await?)) }
     };
-    let statuses = watch_statuses("hl", STATUS_INTERVAL, watched, ask_again);
+    let statuses = watch_statuses("hl", every, watched, ask_again);
     Ok(run_feed(&mut feed, ws_config(ws_url), statuses).await)
 }
 
@@ -183,6 +184,7 @@ async fn run_selecting(cli: &Cli, net: Network, selection: Selection) -> Result<
     if terms.iter().any(is_open) {
         bail!("--select must name the builder, such as xyz:*");
     }
+    let every = listing::interval(&terms);
     let (ws_url, rest_base) = endpoints(net);
     let client = build_rest_client(10)?;
     let ask = move || {
@@ -201,7 +203,7 @@ async fn run_selecting(cli: &Cli, net: Network, selection: Selection) -> Result<
     // Everything is subscribed to after the connect.
     drop(apply_listing(&mut feed, listing));
     info!("[hl] network={net:?} selected {} coins", feed.coins.len());
-    let listings = feed.selected.watch_listings(STATUS_INTERVAL, ask);
+    let listings = feed.selected.watch_listings(every, ask);
     Ok(run_selecting_feed(&mut feed, ws_config(ws_url), listings).await)
 }
 

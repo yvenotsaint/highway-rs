@@ -1,7 +1,9 @@
 //! The markets of Binance and where to reach them.
 
+use std::time::Duration;
+
 use anyhow::{bail, Result};
-use hw_crypto::Network;
+use hw_crypto::{Network, FAST_STATUS_INTERVAL, STATUS_INTERVAL};
 use hw_types::{InstrumentClass, SourceId};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,6 +54,14 @@ impl Product {
         match self {
             Self::Spot => InstrumentClass::Spot,
             Self::Usdm | Self::Coinm => InstrumentClass::Perpetual,
+        }
+    }
+
+    /// How often to ask for the list. The spot market tells of a halt nowhere else.
+    pub(crate) fn status_interval(self) -> Duration {
+        match self {
+            Self::Spot => FAST_STATUS_INTERVAL,
+            Self::Usdm | Self::Coinm => STATUS_INTERVAL,
         }
     }
 
