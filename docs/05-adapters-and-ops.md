@@ -145,9 +145,10 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 
 Hyperliquid only says whether a perpetual is delisted (18). Everything else that it lists is 17.
 
-- **How fast a change arrives.** OKX, Bitget, Deribit and the futures of Binance send changes over the websocket. All adapters also ask for the list of instruments every 60 seconds. For Bybit, Hyperliquid and Binance spot that is the only source, so a halt can be up to a minute old.
+- **How fast a change arrives.** OKX, Bitget, Deribit and the futures of Binance send changes over the websocket. All adapters also ask for the list of instruments every 60 seconds. For Bybit, Hyperliquid and Binance spot that is the only source, so they ask every 10 seconds, and a halt is known after about 11 seconds at most. Hyperliquid has a list for its own perpetuals, one for spot and one for each builder, and with more than two of them the adapter asks less often, up to every 60 seconds.
+- **What the lists cost.** In a minute, Binance spot counts 120 of the 6000 points of an address, or 240 if one of the names is unknown. Hyperliquid counts 120 to 240 of 1200. Bybit takes 600 requests in five seconds, and the adapter sends at most a few. Each adapter behind the address adds as much.
 - **After a lost connection** the next list decides, so a change that the websocket missed is not lost.
-- **An instrument that leaves the list** is 18 after it was missing twice in a row.
+- **An instrument that leaves the list** is 18 after it was missing for a minute.
 - **`SRC_STATUS` is something else.** It says whether the adapter receives data. A halted instrument can be `ONLINE`, and one that is `STALE` keeps its last `TRADINGSTATUS`.
 - **Deribit** can lock a whole currency. That is not evaluated.
 
@@ -162,9 +163,9 @@ hw-adapter-hyperliquid --network mainnet --select '*,xyz:*' --max-instruments 25
 
 - `--select` takes comma-separated patterns on the names of the exchange. A `*` stands for any characters. Put them in quotes, or the shell may replace them.
 - `--max-instruments` is required. The fixed names of `--instruments`, `--symbols` or `--coins` come first, then the others in the order of their names. What finds no room is left out, and the log says how many. It moves up when others are delisted.
-- **A new listing** is found with the next list, up to about a minute later. It is found sooner if the exchange announces it over the websocket. It is `STALE` until its order book is there.
+- **A new listing** is found with the next list, up to about a minute later (10 seconds on Bybit and Binance spot). It is found sooner if the exchange announces it over the websocket. It is `STALE` until its order book is there.
 - **New strikes and new expiries of options** are new listings like any other. The exchanges add strikes at any hour of the day when the price moves, also to expiries that have been listed for weeks. Set `--max-instruments` well above the number of today: without room, a new strike is left out until another option expires.
-- **A delisted instrument** gets the status 18, is marked `STALE`, and its subscriptions end once the list says that it is over, or it was missing from the list twice in a row.
+- **A delisted instrument** gets the status 18, is marked `STALE`, and its subscriptions end once the list says that it is over, or it was missing from the list for a minute.
 - Choose `instrument_capacity` and `max_books` of `hw-core` with room to spare. `hw-core` never gives the number of an instrument to another one, so every new listing takes one for good, also over restarts, as long as `registry.snap` is kept. Bitcoin options alone are several hundred instruments, with new ones every day.
 - Clients get a new instrument by themselves if a pattern they subscribed to covers it.
 

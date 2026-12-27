@@ -23,6 +23,9 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 
 - `hw-adapter-bybit --category option` published no best bid and offer with their sizes (`BID`, `OFFER`, `BIDDEPTH`, `OFFERDEPTH`). Bybit names these fields differently for options than for everything else. The order book was not affected.
 - `hw-adapter-bybit` also publishes contracts in the state `PreLaunch`, by name and by pattern. Their `TRADINGSTATUS` is 17 once Bybit trades them continuously, and 21 before. **With `--select` on linear or inverse contracts you may get a few more instruments than before.**
+- **A halt is known sooner** on Binance spot and Bybit, and a delisting on Hyperliquid: after about 10 seconds instead of up to 60. These exchanges tell of it only in their list of instruments, which the adapters now ask for every 10 seconds. New listings are found sooner too. See "What the lists cost" in `docs/05-adapters-and-ops.md` if several adapters share an address.
+- `hw-adapter-binance --product spot` with an unknown or delisted symbol asked for the list of each symbol separately, every minute. It now asks for the whole list instead, with one request.
+- `hw-crypto`: `Selected::watch_listings` takes `&mut self`, and `FAST_STATUS_INTERVAL` is new.
 - `hw-adapter-bitget` gives the values of its tickers the time of the exchange. Before, it was 0.
 
 ## 0.5.0

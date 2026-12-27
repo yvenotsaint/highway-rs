@@ -128,26 +128,15 @@ impl Rest {
     }
 
     async fn listing(&self, symbols: &[String]) -> Result<Listing> {
-        if self.product != Product::Spot {
-            // Futures have one list, with all symbols.
-            let info = self.exchange_info(None).await?;
-            return steps_of(info.as_ref());
-        }
-        // The list of the whole spot market is too large to wait for.
-        let mut listing = Listing::default();
-        for part in symbols.chunks(SYMBOLS_PER_REQUEST) {
-            if let Some(info) = self.exchange_info(Some(part)).await? {
-                listing.extend(steps_of(Some(&info))?);
-                continue;
+        // Every request has the same price, so there are never more than two. Futures have only
+        // one list, with all symbols, and that of the whole spot market has 7 megabytes.
+        if self.product == Product::Spot && symbols.len() <= SYMBOLS_PER_REQUEST {
+            if let Some(info) = self.exchange_info(Some(symbols)).await? {
+                return steps_of(Some(&info));
             }
             // One unknown symbol is enough to refuse all of them.
-            for sym in part {
-                if let Some(info) = self.exchange_info(Some(std::slice::from_ref(sym))).await? {
-                    listing.extend(steps_of(Some(&info))?);
-                }
-            }
         }
-        Ok(listing)
+        steps_of(self.exchange_info(None).await?.as_ref())
     }
 
     /// What the exchange lists, for all symbols or only `symbols`. `None` if it does not
@@ -404,8 +393,8 @@ pub(crate) mod tests {
     const UNKNOWN: (u16, &str) = (400, r#"{"code":-1121,"msg":"Invalid symbol."}"#);
 
     #[tokio::test]
-    async fn spot_asks_only_for_its_symbols_and_leaves_out_unknown_ones() {
-        let (base, asked) = exchange(vec![UNKNOWN, UNKNOWN, (200, BTC)]).await;
+    async fn spot_asks_for_its_symbols_and_with_an_unknown_one_for_all() {
+        let (base, asked) = exchange(vec![UNKNOWN, (200, BTC)]).await;
         let listed = rest(Product::Spot, base)
             .listed_symbols(&["NOPE".into(), "BTC".into()])
             .await;
@@ -415,8 +404,7 @@ pub(crate) mod tests {
             *asked.lock().unwrap(),
             [
                 "GET /info?symbols=%5B%22NOPE%22%2C%22BTC%22%5D HTTP/1.1",
-                "GET /info?symbols=%5B%22NOPE%22%5D HTTP/1.1",
-                "GET /info?symbols=%5B%22BTC%22%5D HTTP/1.1",
+                "GET /info?showPermissionSets=false HTTP/1.1",
             ]
         );
     }

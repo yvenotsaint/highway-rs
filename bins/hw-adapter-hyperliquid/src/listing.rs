@@ -1,14 +1,21 @@
 //! The decimal places of each coin, as the exchange lists them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use hw_crypto::{matches_pattern, Listed, Listing, TradingStatus};
+use hw_crypto::{
+    matches_pattern, Listed, Listing, TradingStatus, FAST_STATUS_INTERVAL, STATUS_INTERVAL,
+};
 use serde_json::{json, Value};
 
 /// A price has at most this many decimal places, less those of the quantity.
 const PERP_DECIMALS: u8 = 6;
 const SPOT_DECIMALS: u8 = 8;
+
+/// The time between two questions if there are many. Each costs 20 of the 1200 points that the
+/// exchange gives an address in a minute, so this is a fifth of them.
+const PER_QUESTION: Duration = Duration::from_secs(5);
 
 /// Which list a coin is on.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,6 +57,18 @@ pub(crate) fn chosen(mut listing: Listing, terms: &[String]) -> Listing {
         terms.iter().any(is_match)
     });
     listing
+}
+
+/// How often to ask for the lists of the markets on which `coins` are. A coin that is delisted
+/// is announced nowhere else.
+pub(crate) fn interval(coins: &[String]) -> Duration {
+    let markets: BTreeSet<Market<'_>> = coins.iter().map(|coin| Market::of(coin)).collect();
+    let has_builders = markets.iter().any(|m| matches!(m, Market::Builder(_)));
+    // The names of the builders are a list too.
+    let questions = markets.len().saturating_add(usize::from(has_builders));
+    let questions = u32::try_from(questions).unwrap_or(u32::MAX);
+    let needed = PER_QUESTION.saturating_mul(questions);
+    needed.clamp(FAST_STATUS_INTERVAL, STATUS_INTERVAL)
 }
 
 /// The lists of the markets on which `coins` are.
@@ -153,6 +172,18 @@ mod tests {
             is_dated: false,
             status,
         }
+    }
+
+    #[test]
+    fn many_lists_are_asked_for_less_often() {
+        let seconds = |coins: &str| {
+            let coins: Vec<String> = coins.split(',').map(str::to_owned).collect();
+            interval(&coins).as_secs()
+        };
+        assert_eq!(seconds("BTC,ETH"), 10);
+        assert_eq!(seconds("BTC,@1"), 10);
+        assert_eq!(seconds("*,@*,a:X,a:Y,b:*"), 25);
+        assert_eq!(seconds("a:,b:,c:,d:,e:,f:,g:,h:,i:,j:,k:,l:,m:"), 60);
     }
 
     #[tokio::test]

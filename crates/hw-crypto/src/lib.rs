@@ -70,7 +70,8 @@ pub use session::{
     SelectingFeed, REPLAY_PATIENCE,
 };
 pub use status::{
-    watch_statuses, ListedStatus, ListedStatuses, Statuses, TradingStatus, Watched, STATUS_INTERVAL,
+    watch_statuses, ListedStatus, ListedStatuses, Statuses, TradingStatus, Watched,
+    FAST_STATUS_INTERVAL, STATUS_INTERVAL,
 };
 pub use ws::{run_managed_ws, ConnectPace, ManagedWsConfig, PingStrategy, WsEvent};
 

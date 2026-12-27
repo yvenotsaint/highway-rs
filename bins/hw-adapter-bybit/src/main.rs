@@ -55,7 +55,7 @@ use hw_crypto::{
     build_rest_client, changed_topics, first_listing, init_stderr_logger, listed, parse_names,
     replay, statuses, unless_stopped, watch_statuses, CryptoShmPublisher, Ended, Feed, GroupedFeed,
     Groups, Listed, ManagedWsConfig, Network, PingStrategy, Selected, Selection, TradingStatus,
-    Watched, STATUS_INTERVAL,
+    Watched, FAST_STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 
@@ -169,7 +169,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
             Ok(statuses(listing))
         }
     };
-    let statuses = watch_statuses("bybit", STATUS_INTERVAL, watched, ask_again);
+    let statuses = watch_statuses("bybit", FAST_STATUS_INTERVAL, watched, ask_again);
     Ok(groups.run_with_statuses(statuses).await)
 }
 
@@ -199,7 +199,7 @@ async fn run_selecting(
     // Only now, because an open ring needs heartbeats.
     let mut feed = BybitFeed::new(category, open_mapper(cli, category)?);
     feed.selected = Selected::new("bybit", selection);
-    let listings = feed.selected.watch_listings(STATUS_INTERVAL, ask);
+    let listings = feed.selected.watch_listings(FAST_STATUS_INTERVAL, ask);
     let ws = ws_config(category, ws_url);
     let mut groups = Groups::new(feed, ws, SYMBOLS_PER_CONNECTION, Vec::new());
     groups.on_listing(listing);
