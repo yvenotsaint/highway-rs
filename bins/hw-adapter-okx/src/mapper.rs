@@ -41,6 +41,8 @@ pub(crate) struct OkxMapper {
     by_sym: HashMap<String, Instrument, RandomState>,
     /// Instruments that the exchange has named and that are not published.
     unknown: Vec<(String, TradingStatus)>,
+    /// Subscriptions that the exchange has refused: the channel and the instrument.
+    refused: Vec<(String, String)>,
 }
 
 impl OkxMapper {
@@ -51,6 +53,7 @@ impl OkxMapper {
             pub_shm,
             by_sym: HashMap::with_hasher(RandomState::new()),
             unknown: Vec::new(),
+            refused: Vec::new(),
         }
     }
 
@@ -77,6 +80,10 @@ impl OkxMapper {
 
     pub(crate) fn take_unknown(&mut self) -> Vec<(String, TradingStatus)> {
         std::mem::take(&mut self.unknown)
+    }
+
+    pub(crate) fn take_refused(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.refused)
     }
 
     pub(crate) fn forget(&mut self, name: &str) {
@@ -113,6 +120,7 @@ impl OkxMapper {
                     text(&message, "code").unwrap_or(""),
                     text(&message, "msg").unwrap_or("")
                 );
+                self.refused.extend(refused_subscription(&message));
             }
             return None;
         }
@@ -309,6 +317,18 @@ impl OkxMapper {
             .emit_kv_diffed(local_id, time_ns(item, "ts"), &pairs);
         Some(())
     }
+}
+
+/// The channel and the instrument of a subscription that the exchange does not know. It names them
+/// in the text only.
+fn refused_subscription(error: &Value) -> Option<(String, String)> {
+    if text(error, "code") != Some("60018") {
+        return None;
+    }
+    let (_, subject) = text(error, "msg")?.split_once("channel:")?;
+    let (channel, rest) = subject.split_once(",instId:")?;
+    let (name, _) = rest.split_once(" doesn't exist")?;
+    Some((channel.to_owned(), name.to_owned()))
 }
 
 /// The exchange has removed an expired instrument, and so its subscriptions, before the adapter

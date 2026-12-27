@@ -48,9 +48,9 @@ mod listing;
 mod mapper;
 mod product;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -82,6 +82,10 @@ const SYMBOLS_PER_CONNECTION: usize = 100;
 
 /// The exchange takes three new connections in a second from an address.
 const CONNECT_GAP: Duration = Duration::from_millis(400);
+
+/// Wait before a refused subscription is asked for again. The exchange announces an instrument
+/// some seconds before its order books know it.
+const ASK_AGAIN: Duration = Duration::from_secs(15);
 
 /// A recording does not have the list of instruments.
 const REPLAYED: Listed = Listed {
@@ -280,6 +284,9 @@ struct OkxFeed {
     inst_type: InstType,
     mapper: OkxMapper,
     selected: Selected,
+    /// Refused subscriptions, by channel and instrument, and when to ask again.
+    refused: BTreeMap<(String, String), Instant>,
+    ask_again: Duration,
 }
 
 impl OkxFeed {
@@ -288,6 +295,8 @@ impl OkxFeed {
             inst_type,
             mapper,
             selected: Selected::nothing("okx"),
+            refused: BTreeMap::new(),
+            ask_again: ASK_AGAIN,
         }
     }
 
@@ -298,11 +307,36 @@ impl OkxFeed {
         for (name, status) in self.mapper.take_unknown() {
             self.selected.heard_of(&name, status);
         }
-        let Some(name) = reload else {
+        let mut requests = self.refused_before(own.unwrap_or_default());
+        for subscription in self.mapper.take_refused() {
+            if let Some(at) = Instant::now().checked_add(self.ask_again) {
+                self.refused.insert(subscription, at);
+            }
+        }
+        if let Some(name) = reload {
+            let args = [json!({"channel": "books", "instId": name})];
+            requests.extend(["unsubscribe", "subscribe"].map(|op| request(op, &args)));
+        }
+        requests
+    }
+
+    /// What to ask for again on the connection of `own`, because it is time.
+    fn refused_before(&mut self, own: &[String]) -> Vec<String> {
+        if self.refused.is_empty() {
             return Vec::new();
-        };
-        let args = [json!({"channel": "books", "instId": name})];
-        vec![request("unsubscribe", &args), request("subscribe", &args)]
+        }
+        let now = Instant::now();
+        let is_due = |(_, name): &(String, String), at: &Instant| *at <= now && own.contains(name);
+        let mut args = Vec::new();
+        self.refused.retain(|subscription, at| {
+            let is_due = is_due(subscription, at);
+            if is_due {
+                let (channel, name) = subscription;
+                args.push(json!({"channel": channel, "instId": name}));
+            }
+            !is_due
+        });
+        requests("subscribe", &args)
     }
 }
 
@@ -337,6 +371,7 @@ impl GroupedFeed for OkxFeed {
 
     fn forget(&mut self, name: &str) {
         self.mapper.forget(name);
+        self.refused.retain(|(_, refused), _| refused != name);
     }
 
     fn reset_books_of(&mut self, names: &[String]) -> Vec<u32> {
@@ -494,5 +529,32 @@ mod tests {
         }
         let expected = [("NEW".to_owned(), TradingStatus::PreOpen)];
         assert_eq!(feed.mapper.take_unknown(), expected);
+    }
+
+    /// A fault in an earlier version: a new option had no data until the connection was lost,
+    /// because the exchange had announced it before its order books knew it.
+    #[test]
+    fn a_refused_subscription_is_asked_for_again() {
+        let names = parse_names("BTC-USD-261229-49750-C,BTC-USD-261229-49750-P");
+        let mut feed = feed(InstType::Option, &names);
+        let (own, other) = names.split_at(1);
+        let refusal = json!({"event": "error", "code": "60018", "msg": "Subscribe failed, wrong URL or channel:books,instId:BTC-USD-261229-49750-C doesn't exist. Please use the correct URL, channel and parameters referring to API document."}).to_string();
+        // Not at once.
+        assert!(feed.on_text_of(own, &refusal).is_empty());
+        assert!(feed.on_text_of(own, "pong").is_empty());
+
+        feed.ask_again = Duration::ZERO;
+        assert!(feed.on_text_of(own, &refusal).is_empty());
+        // The connection of another instrument does not ask for it.
+        assert!(feed.on_text_of(other, "pong").is_empty());
+        let again =
+            r#"{"args":[{"channel":"books","instId":"BTC-USD-261229-49750-C"}],"op":"subscribe"}"#;
+        assert_eq!(feed.on_text_of(own, "pong"), [again]);
+        assert!(feed.on_text_of(own, "pong").is_empty());
+
+        // Refused again, and then delisted.
+        assert!(feed.on_text_of(own, &refusal).is_empty());
+        feed.forget(&names[0]);
+        assert!(feed.on_text_of(own, "pong").is_empty());
     }
 }
