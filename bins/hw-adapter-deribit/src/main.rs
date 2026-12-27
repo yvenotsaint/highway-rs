@@ -353,7 +353,22 @@ fn channels(instruments: &[String]) -> Vec<String> {
 }
 
 fn channel(kind: &str, instrument: &str) -> String {
-    format!("{kind}.{instrument}.100ms")
+    format!("{kind}.{}.100ms", spelled(instrument))
+}
+
+/// The name as the exchange writes it: a strike of 5.2 is `5d2`, and all other letters are
+/// capitals. The exchange ignores a request for `5D2` without an error.
+fn spelled(name: &str) -> String {
+    let mut spelled = String::with_capacity(name.len());
+    let mut follows_digit = false;
+    let mut letters = name.chars().peekable();
+    while let Some(letter) = letters.next() {
+        let is_point =
+            letter == 'D' && follows_digit && letters.peek().is_some_and(char::is_ascii_digit);
+        spelled.push(if is_point { 'd' } else { letter });
+        follows_digit = letter.is_ascii_digit();
+    }
+    spelled
 }
 
 #[cfg(test)]
@@ -412,6 +427,19 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("public/unsubscribe") && sent[0].contains("book.BTC-1JAN27"));
         assert!(feed.change(&both, &both).is_empty());
+    }
+
+    /// A fault in earlier versions: options with a decimal strike had no data.
+    #[test]
+    fn a_decimal_strike_is_spelled_as_the_exchange_does() {
+        for name in [
+            "XRP_USDC-28DEC26-2d65-C",
+            "XRP_USDC-CS-1JAN27-0d82_0d9",
+            "DOGE-1DEC26-D",
+        ] {
+            assert_eq!(spelled(&name.to_ascii_uppercase()), name);
+            assert_eq!(channel("book", name), format!("book.{name}.100ms"));
+        }
     }
 
     /// New instruments on every connection must not need more requests than the exchange takes.

@@ -22,6 +22,7 @@ All six crypto adapters have `--select`, for example `--select 'BTC*' --max-inst
 
 ### Fixes
 
+- `hw-adapter-deribit` published no prices, books or trades of options and combinations with a decimal strike, such as `XRP_USDC-28DEC26-2d65-C`. That was 631 of 4755 instruments. Deribit writes the point as a small `d`, and the adapter asked for it with a capital, which Deribit ignores without an error.
 - `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50, and spreads the instruments over up to 8 connections. If one is lost, only its instruments become stale.
 - `hw-adapter-bybit` had all symbols on one connection, which with 943 linear symbols was more than Bybit allows, and it was sometimes closed. The adapter now opens a connection for every 100 symbols. If one is lost, only its symbols become stale. There is no limit of 666 options for one adapter any more, so new strikes have room.
 - `hw-adapter-bitget` had all symbols on one connection. Bitget closed it every few minutes with 333 futures, and refused some of the requests, so some symbols stayed without data. The adapter now opens a connection for every 16 symbols, which is what Bitget advises. If one is lost, only its symbols become stale. One adapter takes up to 1600 symbols.
