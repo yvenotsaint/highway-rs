@@ -68,6 +68,8 @@ mod deploy_tests;
 #[cfg(test)]
 mod garbage_tests;
 #[cfg(test)]
+mod load_tests;
+#[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
 mod restart_tests;
