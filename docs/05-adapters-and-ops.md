@@ -171,7 +171,7 @@ hw-adapter-hyperliquid --network mainnet --select '*,xyz:*' --max-instruments 25
 | Exchange | What is special |
 |---|---|
 | Binance | Order books load at about 90 a minute. Spot keeps thousands of old pairs on its list as halted, so a pattern chooses a pair only while it is traded. |
-| Bybit | Options must start with the coin, such as `BTC-*`, and one adapter takes at most 990 of them. All options of Bitcoin are about 700. For the other categories, Bybit documents at most 21,000 characters of topics on a connection, which is about 300 linear symbols. More worked in tests, but the connection was sometimes closed while the adapter subscribed. |
+| Bybit | Options must start with the coin, such as `BTC-*`. Every 100 symbols have a connection of their own, because Bybit takes topics of at most 21,000 characters on each. |
 | OKX | Options must start with their family, such as `BTC-USD-*` |
 | Bitget | Every 16 symbols have a connection of their own, because Bitget advises fewer than 50 channels on each. It allows 100 connections from one address, so all adapters behind it can have 1600 symbols together. Tokenized shares on the spot market are left out, because the websocket does not have them. |
 | Deribit | A pattern with a `*` before the first `-` asks for the list of all currencies, which takes about 10 seconds |

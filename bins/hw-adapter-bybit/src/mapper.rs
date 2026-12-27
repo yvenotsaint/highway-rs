@@ -75,14 +75,27 @@ impl BybitMapper {
         self.by_sym.remove(name);
     }
 
+    /// Returns the numbers of the instruments.
+    pub(crate) fn reset_books_of(&mut self, names: &[String]) -> Vec<u32> {
+        let mut local_ids = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(Instrument { local_id, book }) = self.by_sym.get_mut(name) {
+                book.reset();
+                local_ids.push(*local_id);
+            }
+        }
+        local_ids
+    }
+
     pub(crate) fn reset_books(&mut self) {
         for instrument in self.by_sym.values_mut() {
             instrument.book.reset();
         }
     }
 
-    /// Returns the `req_id` of a request that was refused.
-    pub(crate) fn on_ws_text(&mut self, raw: &str) -> Option<String> {
+    /// Publish a message, but only the trades of `traded` if that is given. Returns the `req_id`
+    /// of a request that was refused.
+    pub(crate) fn on_ws_text(&mut self, raw: &str, traded: Option<&[String]>) -> Option<String> {
         let message: Value = serde_json::from_str(raw).ok()?;
         if let Some(op) = text(&message, "op") {
             if message.get("success").and_then(Value::as_bool) == Some(false) {
@@ -99,7 +112,7 @@ impl BybitMapper {
             Some("orderbook") => {
                 self.handle_book(text(&message, "type").unwrap_or(""), ts_ns, data)
             }
-            Some("publicTrade") => self.handle_trades(data),
+            Some("publicTrade") => self.handle_trades(data, traded),
             Some("tickers") => self.handle_ticker(ts_ns, data),
             _ => None,
         };
@@ -127,15 +140,18 @@ impl BybitMapper {
         Some(())
     }
 
-    fn handle_trades(&mut self, data: &Value) -> Option<()> {
+    fn handle_trades(&mut self, data: &Value, traded: Option<&[String]>) -> Option<()> {
         for row in data.as_array()? {
-            self.handle_trade(row);
+            self.handle_trade(row, traded);
         }
         Some(())
     }
 
-    fn handle_trade(&mut self, row: &Value) -> Option<()> {
+    fn handle_trade(&mut self, row: &Value, traded: Option<&[String]>) -> Option<()> {
         let key = text(row, "s")?.to_ascii_uppercase();
+        if traded.is_some_and(|names| !names.contains(&key)) {
+            return None;
+        }
         let Instrument { local_id, book } = self.by_sym.get(&key)?;
         let px = decimal(row, "p", book.px_decimals)?;
         let qty = decimal(row, "v", book.qty_decimals)?;
@@ -233,11 +249,11 @@ mod tests {
 
         // Snapshot
         let snap = r#"{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1700000001000,"data":{"s":"BTCUSDT","b":[["95000.0","1.500"],["94999.5","2.000"]],"a":[["95000.5","1.000"]],"u":10,"seq":100}}"#;
-        mapper.on_ws_text(snap);
+        mapper.on_ws_text(snap, None);
 
         // Delta deletes top bid (size=0) and updates ask
         let delta = r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1700000001100,"data":{"s":"BTCUSDT","b":[["95000.0","0"]],"a":[["95000.5","2.250"]],"u":11,"seq":101}}"#;
-        mapper.on_ws_text(delta);
+        mapper.on_ws_text(delta, None);
 
         let st = mapper.by_sym.get("BTCUSDT").unwrap();
         assert_eq!(st.book.best_bid(), Some((950_000 - 5, 2_000))); // 94999.5 survived!
@@ -245,11 +261,11 @@ mod tests {
 
         // Trade with UUID trade_id
         let tr = r#"{"topic":"publicTrade.BTCUSDT","type":"snapshot","ts":1700000002000,"data":[{"T":1700000002000,"s":"BTCUSDT","S":"Sell","v":"0.250","p":"94999.5","i":"uuid-trade-1"}]}"#;
-        mapper.on_ws_text(tr);
+        mapper.on_ws_text(tr, None);
 
         // Ticker with funding & mark/index
         let tk = r#"{"topic":"tickers.BTCUSDT","type":"delta","ts":1700000003000,"data":{"symbol":"BTCUSDT","markPrice":"95000.2","indexPrice":"94999.9","fundingRate":"0.0001","openInterest":"1234.500"}}"#;
-        mapper.on_ws_text(tk);
+        mapper.on_ws_text(tk, None);
 
         let slots = mapper.pub_shm.take_mem_slots();
         let trades: Vec<_> = slots.iter().filter_map(|s| s.as_trade()).collect();
@@ -287,9 +303,10 @@ mod tests {
             let mut mapper = BybitMapper::new(category, 20, shm);
             register(&mut mapper, "X", 1, 1);
             mapper.pub_shm.take_mem_slots();
-            mapper.on_ws_text(&format!(
+            let message = format!(
                 r#"{{"topic":"tickers.X","ts":1,"data":{{"symbol":"X",{prices},{volumes}}}}}"#
-            ));
+            );
+            mapper.on_ws_text(&message, None);
             let kv = mapper.pub_shm.take_mem_slots()[0].as_kv_update().unwrap();
             let sent: Vec<_> = kv.key_ids.into_iter().zip(kv.values).collect();
             let mut expected = vec![
@@ -309,7 +326,7 @@ mod tests {
         let mut mapper = BybitMapper::new(Category::Option, 20, shm);
         register(&mut mapper, "X", 2, 1);
         mapper.pub_shm.take_mem_slots();
-        mapper.on_ws_text(r#"{"topic":"tickers.X","ts":1,"data":{"symbol":"X","markPriceIv":"0.6512","bidIv":"0.64","askIv":"0.66"}}"#);
+        mapper.on_ws_text(r#"{"topic":"tickers.X","ts":1,"data":{"symbol":"X","markPriceIv":"0.6512","bidIv":"0.64","askIv":"0.66"}}"#, None);
         let slots = mapper.pub_shm.take_mem_slots();
         let values = slots[0].as_kv_update().unwrap();
         assert_eq!(values.key_ids[..3], [KEY_MARK_IV, KEY_BID_IV, KEY_ASK_IV]);

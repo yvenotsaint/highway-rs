@@ -30,11 +30,15 @@ pub trait GroupedFeed: Feed {
     /// Forget the order books of these instruments. Returns their numbers.
     fn reset_books_of(&mut self, names: &[String]) -> Vec<u32>;
 
-    /// What to send for the data of these instruments.
-    fn subscribe(&self, names: &[String]) -> Vec<String>;
+    /// The instruments of a connection change: what to send on it. After a connect, `before` is
+    /// empty.
+    fn change(&mut self, before: &[String], after: &[String]) -> Vec<String>;
 
-    /// What to send to end it.
-    fn unsubscribe(&self, names: &[String]) -> Vec<String>;
+    /// Like [`Feed::on_text`], for a message on the connection of these instruments. An exchange
+    /// may send data of others there too.
+    fn on_text_of(&mut self, _names: &[String], text: &str) -> Vec<String> {
+        self.on_text(text)
+    }
 }
 
 /// The instruments of one connection.
@@ -176,22 +180,26 @@ impl<F: GroupedFeed> Groups<F> {
         };
         let room = self.size.saturating_sub(group.names.len());
         let rest = names.split_off(room.min(names.len()));
-        if group.is_up && !names.is_empty() {
+        if names.is_empty() {
+            return rest;
+        }
+        let before = group.names.clone();
+        group.names.extend_from_slice(&names);
+        if group.is_up {
             let local_ids = self.feed.reset_books_of(&names);
             self.feed.publisher().connected_for(&local_ids);
-            group.send(self.feed.subscribe(&names));
+            group.send(self.feed.change(&before, &group.names));
         }
-        group.names.append(&mut names);
         rest
     }
 
     /// End the subscriptions of `names`.
     fn remove(&mut self, names: &[String]) {
         for group in self.groups.values_mut() {
-            let is_gone = |name: &mut String| names.contains(name);
-            let gone: Vec<String> = group.names.extract_if(.., is_gone).collect();
-            if group.is_up && !gone.is_empty() {
-                group.send(self.feed.unsubscribe(&gone));
+            let before = group.names.clone();
+            group.names.retain(|name| !names.contains(name));
+            if group.is_up && group.names.len() != before.len() {
+                group.send(self.feed.change(&before, &group.names));
             }
         }
     }
@@ -238,9 +246,9 @@ impl<F: GroupedFeed> Groups<F> {
         match event {
             WsEvent::Connected => self.on_connected(number),
             WsEvent::Text(text) => {
-                let answers = self.feed.on_text(&text);
+                // Without a group, the connection has just been given up.
                 if let Some(group) = self.groups.get(&number) {
-                    group.send(answers);
+                    group.send(self.feed.on_text_of(&group.names, &text));
                 }
             }
             WsEvent::Binary(_) => {}
@@ -260,7 +268,7 @@ impl<F: GroupedFeed> Groups<F> {
             group.send(self.feed.subscriptions());
         }
         if !group.names.is_empty() {
-            group.send(self.feed.subscribe(&group.names));
+            group.send(self.feed.change(&[], &group.names));
         }
         self.feed.publisher().emit_status(SourceStatus::ResyncEnd);
         self.report_online();
@@ -292,7 +300,7 @@ impl<F: GroupedFeed> Groups<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CryptoShmPublisher, PingStrategy, Selection, TradingStatus};
+    use crate::{changed_topics, CryptoShmPublisher, PingStrategy, Selection, TradingStatus};
     use hw_types::{BookLevelOp, InstrumentClass, RecordKind, SourceId};
 
     const PLAIN: Listed = Listed {
@@ -349,12 +357,14 @@ mod tests {
             names.iter().map(|name| self.ids[name]).collect()
         }
 
-        fn subscribe(&self, names: &[String]) -> Vec<String> {
-            vec![format!("+{}", names.join(","))]
-        }
-
-        fn unsubscribe(&self, names: &[String]) -> Vec<String> {
-            vec![format!("-{}", names.join(","))]
+        fn change(&mut self, before: &[String], after: &[String]) -> Vec<String> {
+            let (new, ended) = changed_topics(before, after);
+            let of = |(sign, names): (&str, Vec<String>)| format!("{sign}{}", names.join(","));
+            let changes = [("-", ended), ("+", new)].into_iter();
+            changes
+                .filter(|(_, names)| !names.is_empty())
+                .map(of)
+                .collect()
         }
     }
 
