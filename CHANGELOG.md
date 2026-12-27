@@ -27,6 +27,7 @@ All six crypto adapters have `--select`, for example `--select 'BTC*' --max-inst
 - `hw-adapter-bitget` had all symbols on one connection. Bitget closed it every few minutes with 333 futures, and refused some of the requests, so some symbols stayed without data. The adapter now opens a connection for every 16 symbols, which is what Bitget advises. If one is lost, only its symbols become stale. One adapter takes up to 1600 symbols.
 - `hw-adapter-bybit --category option` published no trades. Bybit sends the trades of options by coin, and the adapter asked for them by option.
 - `hw-adapter-binance`: a perpetual that is being delisted (`PERPETUAL_DELIVERING`) is no longer published as a dated future.
+- `hw-adapter-okx` no longer logs hundreds of warnings when options expire. OKX had already ended their subscriptions and answered each request to end them with an error.
 
 ### Upgrading
 
