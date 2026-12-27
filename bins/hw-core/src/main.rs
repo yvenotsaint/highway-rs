@@ -83,5 +83,20 @@ fn stop_on_signal() -> Result<Arc<AtomicBool>> {
         flag::register_conditional_shutdown(signal, 1, Arc::clone(&stop))?;
         flag::register(signal, Arc::clone(&stop))?;
     }
+    unblock_stop_signals()?;
     Ok(stop)
+}
+
+/// A program inherits the blocked signals of the one that starts it. With these blocked, only
+/// SIGKILL would end the hub, without a snapshot. The threads that start later inherit this too.
+#[cfg(unix)]
+fn unblock_stop_signals() -> Result<()> {
+    use nix::sys::signal::{SigSet, Signal};
+    SigSet::from_iter([Signal::SIGINT, Signal::SIGTERM]).thread_unblock()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn unblock_stop_signals() -> Result<()> {
+    Ok(())
 }
