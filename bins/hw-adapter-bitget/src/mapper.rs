@@ -20,7 +20,7 @@ use hw_types::{InstrumentClass, KeyId};
 use log::warn;
 use serde_json::Value;
 
-use crate::listing::trading_status;
+use crate::listing::{is_streamed, trading_status};
 use crate::product::Category;
 
 const RATE_SCALE: u8 = 8;
@@ -37,6 +37,8 @@ pub(crate) struct BitgetMapper {
     book_depth: usize,
     pub(crate) pub_shm: CryptoShmPublisher,
     by_sym: HashMap<String, Instrument, RandomState>,
+    /// Instruments that the exchange has named and that are not published.
+    unknown: Vec<(String, TradingStatus)>,
 }
 
 impl BitgetMapper {
@@ -46,6 +48,7 @@ impl BitgetMapper {
             book_depth,
             pub_shm,
             by_sym: HashMap::with_hasher(RandomState::new()),
+            unknown: Vec::new(),
         }
     }
 
@@ -72,6 +75,14 @@ impl BitgetMapper {
         let book = LocalOrderBook::new(px_decimals, qty_decimals, self.book_depth);
         self.by_sym.insert(key, Instrument { local_id, book });
         local_id
+    }
+
+    pub(crate) fn take_unknown(&mut self) -> Vec<(String, TradingStatus)> {
+        std::mem::take(&mut self.unknown)
+    }
+
+    pub(crate) fn forget(&mut self, name: &str) {
+        self.by_sym.remove(name);
     }
 
     pub(crate) fn reset_books(&mut self) {
@@ -178,9 +189,16 @@ impl BitgetMapper {
 
     /// The exchange subscribes to all instruments of a market at once, so `item` names its own.
     fn handle_status(&mut self, arg: &Value, item: &Value) -> Option<()> {
-        let key = text(item, "symbol").or_else(|| text(arg, "symbol"))?;
-        let local_id = self.by_sym.get(&key.to_ascii_uppercase())?.local_id;
+        let symbol = text(item, "symbol").or_else(|| text(arg, "symbol"))?;
+        let key = symbol.to_ascii_uppercase();
         let status = trading_status(text(item, "status")?);
+        let Some(Instrument { local_id, .. }) = self.by_sym.get(&key) else {
+            if is_streamed(item) {
+                self.unknown.push((key, status));
+            }
+            return None;
+        };
+        let local_id = *local_id;
         self.pub_shm
             .emit_kv_diffed(local_id, now_ns(), &[status.pair()]);
         Some(())

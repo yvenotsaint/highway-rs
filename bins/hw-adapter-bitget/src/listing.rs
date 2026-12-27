@@ -16,24 +16,49 @@ pub(crate) async fn fetch(
     net: Network,
     category: Category,
 ) -> Result<Listing> {
+    let rows = fetch_rows(client, rest_base, net, category).await?;
+    Ok(rows.iter().filter_map(listed_row).collect())
+}
+
+/// Only the instruments whose prices come over the public websocket.
+pub(crate) async fn fetch_streamed(
+    client: &reqwest::Client,
+    rest_base: &str,
+    net: Network,
+    category: Category,
+) -> Result<Listing> {
+    let rows = fetch_rows(client, rest_base, net, category).await?;
+    let streamed = rows.iter().filter(|row| is_streamed(row));
+    Ok(streamed.filter_map(listed_row).collect())
+}
+
+/// Thousands of shares are in the list of the spot market, and the websocket does not know them.
+pub(crate) fn is_streamed(row: &Value) -> bool {
+    row.get("isReality").and_then(Value::as_str) != Some("yes")
+}
+
+async fn fetch_rows(
+    client: &reqwest::Client,
+    rest_base: &str,
+    net: Network,
+    category: Category,
+) -> Result<Vec<Value>> {
     let mut request = client
         .get(format!("{rest_base}/api/v3/market/instruments"))
         .query(&[("category", category.api_name())]);
     if net.is_sandbox() {
         request = request.header("paptrading", "1");
     }
-    let answer = get_json(request)
+    let mut answer = get_json(request)
         .await?
         .context("the question was refused")?;
     if answer.get("code").and_then(Value::as_str) != Some("00000") {
         bail!("{}", answer.get("msg").unwrap_or(&Value::Null));
     }
-    let rows = answer.get("data").and_then(Value::as_array);
-    Ok(rows
-        .context("no data in the answer")?
-        .iter()
-        .filter_map(listed_row)
-        .collect())
+    match answer.get_mut("data").map(Value::take) {
+        Some(Value::Array(rows)) => Ok(rows),
+        _ => bail!("no data in the answer"),
+    }
 }
 
 fn listed_row(row: &Value) -> Option<(String, Listed)> {
@@ -91,6 +116,17 @@ mod tests {
             ("new", 20),
         ] {
             assert_eq!(read("perpetual", "", status), [(KEY_TRADINGSTATUS, code)]);
+        }
+    }
+
+    #[test]
+    fn shares_are_not_streamed() {
+        for (row, expected) in [
+            (json!({"symbol": "RXUSDT", "isReality": "yes"}), false),
+            (json!({"symbol": "BTCUSDT", "isReality": "no"}), true),
+            (json!({"symbol": "BTCUSDT"}), true),
+        ] {
+            assert_eq!(is_streamed(&row), expected);
         }
     }
 

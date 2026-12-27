@@ -50,39 +50,32 @@
 mod listing;
 mod mapper;
 
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    build_rest_client, init_stderr_logger, run_managed_ws, watch_statuses, CryptoShmPublisher,
-    ListedStatuses, ManagedWsConfig, Network, PingStrategy, Watched, WsEvent, REPLAY_PATIENCE,
-    STATUS_INTERVAL,
+    apply_listing, build_rest_client, changed_topics, first_listing, init_stderr_logger, listed,
+    replay, run_feed, run_selecting_feed, statuses, unless_stopped, watch_statuses,
+    CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy, Selected,
+    SelectingFeed, Selection, Watched, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
-use hw_types::{SourceId, SourceStatus};
+use hw_types::SourceId;
 use log::info;
 use serde_json::json;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+use crate::listing::Market;
 use crate::mapper::HyperliquidMapper;
+
+/// Published if the user names nothing.
+const DEFAULT_COINS: &str = "BTC,ETH,SOL";
 
 const CHANNELS: [&str; 4] = ["l2Book", "trades", "bbo", "activeAssetCtx"];
 
 /// The exchange allows 1000 subscriptions for all connections of an IP address.
 const MAX_COINS: usize = 1000 / CHANNELS.len();
-
-/// Why a session with `hw-core` ended.
-#[derive(PartialEq, Eq)]
-enum Ended {
-    Finished,
-    StartOver,
-}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -95,8 +88,16 @@ struct Cli {
     #[arg(long, default_value = "testnet")]
     network: String,
     /// Comma-separated Hyperliquid coins (e.g. `BTC,ETH,SOL` or `PURR/USDC` or `xyz:BRENTOIL`).
-    #[arg(long, default_value = "BTC,ETH,SOL")]
-    coins: String,
+    /// Without them and without `--select`: `BTC,ETH,SOL`.
+    #[arg(long)]
+    coins: Option<String>,
+    /// Comma-separated patterns, also for coins that are listed later: `*` for perpetuals,
+    /// `@*` and `*/USDC` for spot, `xyz:*` for those of a builder.
+    #[arg(long, requires = "max_instruments")]
+    select: Option<String>,
+    /// The most coins to publish with `--select`.
+    #[arg(long)]
+    max_instruments: Option<usize>,
     #[arg(long, default_value_t = 20)]
     book_depth: usize,
     #[arg(long)]
@@ -129,82 +130,92 @@ async fn main() -> Result<()> {
 
 async fn run(cli: &Cli) -> Result<Ended> {
     let net = Network::parse(&cli.network);
-    let requested: Vec<String> = cli
-        .coins
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    if let (Some(patterns), Some(max), None) = (&cli.select, cli.max_instruments, &cli.replay) {
+        let names = coin_names(cli.coins.as_deref().unwrap_or_default());
+        let selection = Selection::from_lists(names, coin_names(patterns), max)?;
+        return run_selecting(cli, net, selection).await;
+    }
+    let coins = cli.coins.as_deref().unwrap_or(DEFAULT_COINS);
+    let requested = coin_names(coins);
     if requested.is_empty() {
         bail!("--coins must contain at least one coin");
     }
-
     if let Some(path) = &cli.replay {
-        replay(path, &requested, &mut open_mapper(cli)?)?;
-        return Ok(Ended::Finished);
+        return replay_file(cli, &requested, path);
     }
 
     let (ws_url, rest_base) = endpoints(net);
     let client = build_rest_client(10)?;
-    let listed = tokio::select! {
-        // CANCEL-SAFE: nothing has been sent to `hw-core` yet.
-        _ = tokio::signal::ctrl_c() => return Ok(Ended::Finished),
-        listed = listing::fetch(&client, rest_base, &requested) => listed,
+    let ask = || listing::fetch(&client, rest_base, &requested);
+    let Some(found) = unless_stopped(listed("hl", &requested, ask)).await else {
+        return Ok(Ended::Finished);
     };
-    if listed.is_empty() {
-        bail!("the exchange lists none of --coins {}", cli.coins);
+    if found.is_empty() {
+        bail!("the exchange lists none of --coins {coins}");
     }
-    if listed.len() > MAX_COINS {
+    if found.len() > MAX_COINS {
         bail!("Hyperliquid allows subscriptions for at most {MAX_COINS} coins from one address");
     }
     // Only now, because an open ring needs heartbeats.
-    let mut mapper = open_mapper(cli)?;
-    let mut coins = Vec::with_capacity(listed.len());
-    let mut watched = Vec::with_capacity(listed.len());
-    for (coin, decimals) in listed {
-        let local_id = mapper.register_coin(&coin, decimals.px, decimals.qty);
-        let status = decimals.status;
-        mapper.pub_shm.emit_listed(local_id, &[status.pair()]);
-        coins.push(coin.clone());
-        watched.push(Watched {
-            name: coin,
-            local_id,
-            status,
-        });
-    }
-    info!("[hl] network={:?} registered {} coins", net, coins.len());
+    let mut feed = HyperliquidFeed::new(open_mapper(cli)?);
+    let register =
+        |(name, entry): &(String, Listed)| entry.watched(name, feed.register(name, entry));
+    let watched: Vec<Watched> = found.iter().map(register).collect();
+    feed.coins = found.into_iter().map(|(name, _)| name).collect();
+    info!("[hl] network={net:?} registered {} coins", feed.coins.len());
 
-    let names = coins.clone();
+    let names = feed.coins.clone();
     let ask_again = move || {
         let (client, names) = (client.clone(), names.clone());
-        async move { listing::fetch_statuses(&client, rest_base, &names).await }
+        async move { Ok(statuses(listing::fetch(&client, rest_base, &names).await?)) }
     };
     let statuses = watch_statuses("hl", STATUS_INTERVAL, watched, ask_again);
-    Ok(stream(ws_url, &coins, &mut mapper, statuses).await)
+    Ok(run_feed(&mut feed, ws_config(ws_url), statuses).await)
 }
 
-/// Connect to the exchange and publish what it sends.
-async fn stream(
-    ws_url: &str,
-    coins: &[String],
-    mapper: &mut HyperliquidMapper,
-    statuses: UnboundedReceiver<ListedStatuses>,
-) -> Ended {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let (out_tx, out_rx) = mpsc::unbounded_channel();
-    let mut ws_cfg = ManagedWsConfig::new(
-        "hyperliquid",
-        ws_url,
-        PingStrategy::TextFrame(r#"{"method":"ping"}"#.into()),
-    );
-    ws_cfg.ping_interval = Duration::from_secs(25);
-    tokio::spawn(run_managed_ws(ws_cfg, Arc::clone(&shutdown), ev_tx, out_rx));
+/// Publish what the patterns choose, and follow the changes of the exchange's list.
+async fn run_selecting(cli: &Cli, net: Network, selection: Selection) -> Result<Ended> {
+    if cli.max_instruments > Some(MAX_COINS) {
+        bail!("Hyperliquid allows subscriptions for at most {MAX_COINS} coins from one address");
+    }
+    let terms = selection.terms();
+    let is_open = |term: &String| matches!(Market::of(term), Market::Builder(b) if b.contains('*'));
+    if terms.iter().any(is_open) {
+        bail!("--select must name the builder, such as xyz:*");
+    }
+    let (ws_url, rest_base) = endpoints(net);
+    let client = build_rest_client(10)?;
+    let ask = move || {
+        let (client, terms) = (client.clone(), terms.clone());
+        async move {
+            let listing = listing::fetch(&client, rest_base, &terms).await?;
+            Ok(listing::chosen(listing, &terms))
+        }
+    };
+    let Some(listing) = unless_stopped(first_listing("hl", &ask)).await else {
+        return Ok(Ended::Finished);
+    };
+    // Only now, because an open ring needs heartbeats.
+    let mut feed = HyperliquidFeed::new(open_mapper(cli)?);
+    feed.selected = Selected::new("hl", selection);
+    // Everything is subscribed to after the connect.
+    drop(apply_listing(&mut feed, listing));
+    info!("[hl] network={net:?} selected {} coins", feed.coins.len());
+    let listings = feed.selected.watch_listings(STATUS_INTERVAL, ask);
+    Ok(run_selecting_feed(&mut feed, ws_config(ws_url), listings).await)
+}
 
-    let ended = publish(coins, mapper, ev_rx, statuses, &out_tx).await;
-    // ORDERING: a plain stop flag for the websocket task; no other data goes with it.
-    shutdown.store(true, Ordering::Relaxed);
-    ended
+/// Comma-separated names. Unlike other exchanges this one has names with lower-case letters.
+fn coin_names(names: &str) -> Vec<String> {
+    let names = names.split(',').map(str::trim);
+    names.filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
+fn ws_config(url: &str) -> ManagedWsConfig {
+    let ping = PingStrategy::TextFrame(r#"{"method":"ping"}"#.into());
+    let mut ws = ManagedWsConfig::new("hyperliquid", url, ping);
+    ws.ping_interval = Duration::from_secs(25);
+    ws
 }
 
 fn open_mapper(cli: &Cli) -> Result<HyperliquidMapper> {
@@ -214,80 +225,113 @@ fn open_mapper(cli: &Cli) -> Result<HyperliquidMapper> {
     Ok(HyperliquidMapper::new(cli.book_depth, pub_shm))
 }
 
-/// Publish the recorded messages of a file, one per line.
-fn replay(path: &Path, coins: &[String], mapper: &mut HyperliquidMapper) -> Result<()> {
+fn replay_file(cli: &Cli, coins: &[String], path: &Path) -> Result<Ended> {
+    let mut mapper = open_mapper(cli)?;
     for coin in coins {
         mapper.register_coin(coin, 2, 5);
     }
-    let file = File::open(path)?;
-    mapper.pub_shm.offline();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if !line.trim().is_empty() {
-            mapper.on_ws_text(&line);
-            mapper.pub_shm.flush(REPLAY_PATIENCE);
-        }
-    }
-    mapper.pub_shm.heartbeat();
-    Ok(())
+    replay(&mut HyperliquidFeed::new(mapper), path)?;
+    Ok(Ended::Finished)
 }
 
-/// Publish what the websocket delivers until `hw-core` restarts or the user stops it.
-async fn publish(
-    coins: &[String],
-    mapper: &mut HyperliquidMapper,
-    mut events: UnboundedReceiver<WsEvent>,
-    mut statuses: UnboundedReceiver<ListedStatuses>,
-    outbound: &UnboundedSender<String>,
-) -> Ended {
-    let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
-    loop {
-        tokio::select! {
-            // CANCEL-SAFE: `ctrl_c`, `tick` and `recv` lose nothing when another branch wins.
-            _ = tokio::signal::ctrl_c() => return Ended::Finished,
-            _ = heartbeat.tick() => {
-                mapper.pub_shm.heartbeat();
-                if mapper.pub_shm.must_start_over() {
-                    return Ended::StartOver;
-                }
-            }
-            Some(answer) = statuses.recv() => mapper.pub_shm.emit_statuses(&answer),
-            event = events.recv() => match event {
-                Some(event) => on_event(event, coins, mapper, outbound),
-                None => return Ended::Finished,
-            },
+struct HyperliquidFeed {
+    mapper: HyperliquidMapper,
+    selected: Selected,
+    coins: Vec<String>,
+}
+
+impl HyperliquidFeed {
+    fn new(mapper: HyperliquidMapper) -> Self {
+        Self {
+            mapper,
+            selected: Selected::nothing("hl"),
+            coins: Vec::new(),
         }
     }
 }
 
-fn on_event(
-    event: WsEvent,
-    coins: &[String],
-    mapper: &mut HyperliquidMapper,
-    outbound: &UnboundedSender<String>,
-) {
-    match event {
-        WsEvent::Connected => {
-            mapper.pub_shm.connected();
-            mapper.pub_shm.emit_status(SourceStatus::ResyncBegin);
-            subscribe(coins, outbound);
-            mapper.pub_shm.emit_status(SourceStatus::ResyncEnd);
-            mapper.pub_shm.emit_status(SourceStatus::Online);
-        }
-        WsEvent::Text(text) => mapper.on_ws_text(&text),
-        WsEvent::Binary(_) => {}
-        WsEvent::Disconnected(_) => mapper.pub_shm.connection_lost(true),
+impl Feed for HyperliquidFeed {
+    fn publisher(&mut self) -> &mut CryptoShmPublisher {
+        &mut self.mapper.pub_shm
+    }
+
+    /// Nothing to forget: every message has the whole book.
+    fn reset_books(&mut self) {}
+
+    fn subscriptions(&mut self) -> Vec<String> {
+        requests("subscribe", &self.coins)
+    }
+
+    fn on_text(&mut self, text: &str) -> Vec<String> {
+        self.mapper.on_ws_text(text);
+        Vec::new()
     }
 }
 
-fn subscribe(coins: &[String], outbound: &UnboundedSender<String>) {
-    for coin in coins {
-        for sub_type in CHANNELS {
-            let request = json!({
-                "method": "subscribe",
-                "subscription": { "type": sub_type, "coin": coin }
-            });
-            // Fails only once the websocket task has ended, which ends the session too.
-            drop(outbound.send(request.to_string()));
-        }
+impl SelectingFeed for HyperliquidFeed {
+    fn selected(&mut self) -> &mut Selected {
+        &mut self.selected
+    }
+
+    fn register(&mut self, name: &str, listed: &Listed) -> u32 {
+        let (px, qty) = (listed.px_decimals, listed.qty_decimals);
+        let local_id = self.mapper.register_coin(name, px, qty);
+        self.mapper.pub_shm.emit_listed(local_id, &listed.refs);
+        local_id
+    }
+
+    fn forget(&mut self, name: &str) {
+        self.mapper.forget(name);
+    }
+
+    fn resubscribe(&mut self) -> Vec<String> {
+        let before = std::mem::replace(&mut self.coins, self.selected.names());
+        let (new, ended) = changed_topics(&before, &self.coins);
+        let mut changes = requests("unsubscribe", &ended);
+        changes.extend(requests("subscribe", &new));
+        changes
+    }
+}
+
+/// The exchange takes one channel of one coin at a time.
+fn requests(method: &str, coins: &[String]) -> Vec<String> {
+    let of = |coin| {
+        CHANNELS.map(|channel| {
+            let subscription = json!({"type": channel, "coin": coin});
+            json!({"method": method, "subscription": subscription}).to_string()
+        })
+    };
+    coins.iter().flat_map(of).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hw_crypto::TradingStatus;
+
+    #[test]
+    fn subscriptions_follow_the_list() {
+        let listing = |names: &[&str]| {
+            let status = TradingStatus::Trading;
+            let listed = Listed::new("0.1", "1").unwrap().with_status(status);
+            let of = |name: &&str| ((*name).to_owned(), listed.clone());
+            names.iter().map(of).collect::<hw_crypto::Listing>()
+        };
+        let shm = CryptoShmPublisher::in_memory(SourceId::HyperliquidPerp);
+        let mut feed = HyperliquidFeed::new(HyperliquidMapper::new(20, shm));
+        let selection = Selection::from_lists(Vec::new(), coin_names(" k*,"), 10).unwrap();
+        feed.selected = Selected::new("hl", selection);
+        drop(apply_listing(&mut feed, listing(&["BTC", "kPEPE"])));
+        assert_eq!(feed.subscriptions().len(), 4);
+
+        let sent = apply_listing(&mut feed, listing(&["kBONK"]));
+        assert_eq!(sent.len(), 4);
+        let first = r#"{"method":"subscribe","subscription":{"coin":"kBONK","type":"l2Book"}}"#;
+        assert_eq!(sent[0], first);
+        let sent = apply_listing(&mut feed, listing(&["kBONK"]));
+        assert_eq!(sent.len(), 4);
+        let first = r#"{"method":"unsubscribe","subscription":{"coin":"kPEPE","type":"l2Book"}}"#;
+        assert_eq!(sent[0], first);
+        assert_eq!(feed.coins, ["kBONK"]);
     }
 }

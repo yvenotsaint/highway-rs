@@ -14,7 +14,7 @@ All from `hw-adapter-binance`, `hw-adapter-bybit`, `hw-adapter-okx`, `hw-adapter
 
 ### Instruments selected by pattern
 
-`hw-adapter-deribit` and `hw-adapter-okx` have `--select`, for example `--select 'BTC-*' --max-instruments 1500`. They publish instruments that are listed while they run, and end the subscriptions of those that are delisted. Without `--select` nothing changes. See "Selecting by pattern" in `docs/05-adapters-and-ops.md`.
+All six crypto adapters have `--select`, for example `--select 'BTC*' --max-instruments 300`. They publish instruments that are listed while they run, and end the subscriptions of those that are delisted. Without `--select` nothing changes. See "Selecting by pattern" in `docs/05-adapters-and-ops.md`.
 
 ### Behaviour changes
 
@@ -23,6 +23,7 @@ All from `hw-adapter-binance`, `hw-adapter-bybit`, `hw-adapter-okx`, `hw-adapter
 ### Fixes
 
 - `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50.
+- `hw-adapter-bitget` with more than about 330 symbols sent more requests at once than Bitget allows, and some symbols stayed without data. It now puts 100 channels into a request instead of 20.
 - `hw-adapter-binance`: a perpetual that is being delisted (`PERPETUAL_DELIVERING`) is no longer published as a dated future.
 
 ### Upgrading
@@ -32,17 +33,20 @@ Upgrade `hw-core`, `hw-tap` and the clients together with the adapters. Older on
 ### Library changes
 
 - `hw-crypto`: `run_feed` has a third parameter, the receiver of the listed statuses, and `Listed` has the field `status`. New are the module `status`, `CryptoShmPublisher::emit_listed`, `emit_statuses` and `retire`, and the module `selection` with `run_selecting_feed` for instruments that come and go.
+- `reqwest` is built with `gzip`, because the lists of the exchanges have several megabytes.
 - `hw-types`: the five new keys. 7 of the 128 places for keys are left.
 
 ### Tested
 
 On public feeds of the main networks, with 26 instruments: spot, perpetuals, dated futures and options where the exchange has them. Expiry dates, statistics and the starting status agree with the exchanges.
 
+With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30 on COIN-M, 943 linear, 300 option and 60 spot symbols on Bybit, 250 coins on Hyperliquid, 31 spot and 333 futures symbols on Bitget, 400 instruments on Deribit, 300 options and 50 spot pairs on OKX.
+
 **Not seen live:** a new listing, a delisting or a change of the status while the adapter runs. It is tested with made-up messages only. The documentation of Bitget does not show the symbol in these messages. If it is missing, the change comes with the next list, up to 60 seconds later.
 
 ### Known problems
 
-- `hw-adapter-binance`, `hw-adapter-bybit`, `hw-adapter-bitget` and `hw-adapter-hyperliquid` still do not notice instruments that are listed while they run.
+- `hw-adapter-bitget` with 333 futures lost its connection after about a minute in each test on a busy computer, and connected again within seconds. The cause is not known. Split a large selection over several adapters.
 - Bybit contracts in the state `PreLaunch` cannot be configured, because they are not in the list that the adapter asks for.
 
 ## 0.4.0

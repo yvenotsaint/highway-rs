@@ -75,6 +75,10 @@ impl HyperliquidMapper {
         local_id
     }
 
+    pub(crate) fn forget(&mut self, coin: &str) {
+        self.by_coin.remove(coin);
+    }
+
     pub(crate) fn on_ws_text(&mut self, raw: &str) {
         let Ok(message) = serde_json::from_str::<Value>(raw) else {
             return;

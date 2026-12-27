@@ -25,6 +25,7 @@ pub struct Selection {
     names: Vec<String>,
     patterns: Vec<String>,
     max: usize,
+    with_halted: bool,
 }
 
 impl Selection {
@@ -35,7 +36,15 @@ impl Selection {
     ///
     /// Without a pattern, or if `max` has no room for the names and one instrument more.
     pub fn new(names: &str, patterns: &str, max: usize) -> Result<Self> {
-        let (names, patterns) = (parse_names(names), parse_names(patterns));
+        Self::from_lists(parse_names(names), parse_names(patterns), max)
+    }
+
+    /// Like [`Selection::new`], for an exchange whose names also have lower-case letters.
+    ///
+    /// # Errors
+    ///
+    /// The same as those of [`Selection::new`].
+    pub fn from_lists(names: Vec<String>, patterns: Vec<String>, max: usize) -> Result<Self> {
         if patterns.is_empty() {
             bail!("--select must contain at least one pattern");
         }
@@ -46,7 +55,16 @@ impl Selection {
             names,
             patterns,
             max,
+            with_halted: true,
         })
+    }
+
+    /// The patterns choose a halted instrument only once it is traded, for an exchange that
+    /// never takes ended instruments off its list. Those chosen before stay.
+    #[must_use]
+    pub fn without_halted(mut self) -> Self {
+        self.with_halted = false;
+        self
     }
 
     /// Names and patterns, to find out which lists to ask for.
@@ -55,14 +73,18 @@ impl Selection {
         self.names.iter().chain(&self.patterns).cloned().collect()
     }
 
-    fn matches(&self, name: &str) -> bool {
+    fn chooses(&self, name: &str, status: TradingStatus) -> bool {
         let is_match = |pattern: &String| matches_pattern(pattern, name);
-        self.names.iter().any(|fixed| fixed == name) || self.patterns.iter().any(is_match)
+        let by_pattern = self.with_halted || status != TradingStatus::Halted;
+        status != TradingStatus::Closed
+            && (self.names.iter().any(|fixed| fixed == name)
+                || (by_pattern && self.patterns.iter().any(is_match)))
     }
 }
 
 /// Whether `name` is `pattern`, in which every `*` stands for any characters.
-fn matches_pattern(pattern: &str, name: &str) -> bool {
+#[must_use]
+pub fn matches_pattern(pattern: &str, name: &str) -> bool {
     let Some((start, rest)) = pattern.split_once('*') else {
         return pattern == name;
     };
@@ -84,7 +106,7 @@ fn matches_pattern(pattern: &str, name: &str) -> bool {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Update {
     pub statuses: ListedStatuses,
-    /// No longer listed. They are not watched any more.
+    /// Over, or no longer listed. They are not watched any more.
     pub gone: Vec<Watched>,
     /// To register, and then to [`Selected::watch`].
     pub added: Vec<(String, Listed)>,
@@ -121,6 +143,7 @@ impl Selected {
             names: Vec::new(),
             patterns: Vec::new(),
             max: 0,
+            with_halted: true,
         };
         Self::new(venue, selection)
     }
@@ -140,8 +163,8 @@ impl Selected {
         let of = |(name, listed): (&String, &Listed)| (name.clone(), listed.status);
         let listed: Statuses = listing.iter().map(of).collect();
         let statuses = compare(self.venue, &mut self.watched, &mut self.missing, &listed);
-        // Those that were missing before have a status now, and all others are listed.
-        let ended = |w: &mut Watched| !listed.contains_key(&w.name) && has(&statuses, w.local_id);
+        // Also those that were missing twice.
+        let ended = |w: &mut Watched| w.status == TradingStatus::Closed;
         let gone: Vec<Watched> = self.watched.extract_if(.., ended).collect();
         self.missing.retain(|id| !has(&statuses, *id));
         Update {
@@ -155,8 +178,7 @@ impl Selected {
     fn choose(&mut self, listing: Listing) -> Vec<(String, Listed)> {
         let known: BTreeSet<&str> = self.watched.iter().map(|w| w.name.as_str()).collect();
         let is_new = |(name, listed): &(String, Listed)| {
-            let is_over = listed.status == TradingStatus::Closed;
-            !is_over && !known.contains(name.as_str()) && self.selection.matches(name)
+            !known.contains(name.as_str()) && self.selection.chooses(name, listed.status)
         };
         let mut found: Vec<_> = listing.into_iter().filter(is_new).collect();
         // Stable, so the others stay in the order of their names.
@@ -187,11 +209,9 @@ impl Selected {
     /// The exchange has named an instrument over the websocket. If it is a new one, the list is
     /// asked for at once.
     pub fn heard_of(&self, name: &str, status: TradingStatus) {
-        let is_over = status == TradingStatus::Closed;
         let is_full = self.watched.len() >= self.selection.max;
-        if !is_over
-            && !is_full
-            && self.selection.matches(name)
+        if !is_full
+            && self.selection.chooses(name, status)
             && !self.watched.iter().any(|w| w.name == name)
         {
             self.ask_now.notify_one();
@@ -338,6 +358,36 @@ mod tests {
             added.iter().map(|(name, _)| name).collect::<Vec<_>>(),
             ["B"]
         );
+    }
+
+    #[test]
+    fn what_ends_makes_room_at_once() {
+        let mut selected = Selected::new("test", Selection::new("", "*", 1).unwrap());
+        follow(&mut selected, &["A", "BB"]);
+        let mut listing = listing(&["A", "BB"]);
+        listing.get_mut("A").unwrap().status = TradingStatus::Closed;
+        let update = selected.update(listing);
+        assert_eq!(update.statuses[0].status, TradingStatus::Closed);
+        assert_eq!(update.gone[0].name, "A");
+        assert_eq!(update.added[0].0, "BB");
+    }
+
+    #[test]
+    fn halted_instruments_can_be_left_out_until_they_are_traded() {
+        let selection = Selection::new("A", "*", 3).unwrap().without_halted();
+        let mut selected = Selected::new("test", selection);
+        let mut halted = listing(&["A", "BB"]);
+        for listed in halted.values_mut() {
+            listed.status = TradingStatus::Halted;
+        }
+        // The user has named A.
+        let added = selected.update(halted.clone()).added;
+        assert_eq!((added.len(), added[0].0.as_str()), (1, "A"));
+        let traded = follow(&mut selected, &["A", "BB"]).0;
+        assert_eq!(traded, ["A", "BB"]);
+        // A halt does not end it.
+        let update = selected.update(halted);
+        assert_eq!((update.gone.len(), update.added.len()), (0, 0));
     }
 
     #[tokio::test]

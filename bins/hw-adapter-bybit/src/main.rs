@@ -51,9 +51,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    build_rest_client, init_stderr_logger, listed, parse_names, replay, run_feed, statuses,
-    unless_stopped, watch_statuses, CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig,
-    Network, PingStrategy, TradingStatus, Watched, STATUS_INTERVAL,
+    apply_listing, build_rest_client, changed_topics, first_listing, init_stderr_logger, listed,
+    parse_names, replay, run_feed, run_selecting_feed, statuses, unless_stopped, watch_statuses,
+    CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy, Selected,
+    SelectingFeed, Selection, TradingStatus, Watched, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 
@@ -63,6 +64,9 @@ use serde_json::json;
 use crate::mapper::BybitMapper;
 use crate::product::Category;
 
+/// Published if the user names nothing.
+const DEFAULT_SYMBOLS: &str = "BTCUSDT,ETHUSDT";
+
 /// A recording does not have the list of instruments.
 const REPLAYED: Listed = Listed {
     px_decimals: 2,
@@ -71,6 +75,9 @@ const REPLAYED: Listed = Listed {
     is_dated: false,
     status: TradingStatus::Unknown,
 };
+
+/// The exchange takes 2000 topics of options on a connection, and names no number for others.
+const MAX_OPTIONS: usize = 2000 / 3;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -84,8 +91,16 @@ struct Cli {
     category: String,
     #[arg(long, default_value = "testnet")]
     network: String,
-    #[arg(long, default_value = "BTCUSDT,ETHUSDT")]
-    symbols: String,
+    /// Comma-separated symbols. Without them and without `--select`: `BTCUSDT,ETHUSDT`.
+    #[arg(long)]
+    symbols: Option<String>,
+    /// Comma-separated patterns such as `ETH*`, also for symbols that are listed later.
+    /// Those of options start with the coin, such as `BTC-*`.
+    #[arg(long, requires = "max_instruments")]
+    select: Option<String>,
+    /// The most symbols to publish with `--select`.
+    #[arg(long)]
+    max_instruments: Option<usize>,
     #[arg(long, default_value_t = 20)]
     book_depth: usize,
     #[arg(long)]
@@ -105,7 +120,13 @@ async fn main() -> Result<()> {
 async fn run(cli: &Cli) -> Result<Ended> {
     let category = Category::parse(&cli.category)?;
     let net = Network::parse(&cli.network);
-    let requested = parse_names(&cli.symbols);
+    if let (Some(patterns), Some(max), None) = (&cli.select, cli.max_instruments, &cli.replay) {
+        let names = cli.symbols.as_deref().unwrap_or_default();
+        let selection = Selection::new(names, patterns, max)?;
+        return run_selecting(cli, category, net, selection).await;
+    }
+    let symbols = cli.symbols.as_deref().unwrap_or(DEFAULT_SYMBOLS);
+    let requested = parse_names(symbols);
     if requested.is_empty() {
         bail!("--symbols must contain at least one symbol");
     }
@@ -120,7 +141,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
         return Ok(Ended::Finished);
     };
     if found.is_empty() {
-        bail!("the exchange lists none of --symbols {}", cli.symbols);
+        bail!("the exchange lists none of --symbols {symbols}");
     }
     // Only now, because an open ring needs heartbeats.
     let mut mapper = open_mapper(cli, category)?;
@@ -133,13 +154,8 @@ async fn run(cli: &Cli) -> Result<Ended> {
         names.len()
     );
 
-    let ping = PingStrategy::TextFrame(r#"{"op":"ping"}"#.into());
-    let ws = ManagedWsConfig::new(format!("bybit-{category:?}"), ws_url, ping);
-    let mut feed = BybitFeed {
-        mapper,
-        topics: topics(category, &names),
-        batch: category.subscribe_batch_limit(),
-    };
+    let ws = ws_config(category, ws_url);
+    let mut feed = BybitFeed::new(category, mapper, topics(category, &names));
     let ask_again = move || {
         let (client, names) = (client.clone(), names.clone());
         async move {
@@ -151,17 +167,54 @@ async fn run(cli: &Cli) -> Result<Ended> {
     Ok(run_feed(&mut feed, ws, statuses).await)
 }
 
+/// Publish what the patterns choose, and follow the changes of the exchange's list.
+async fn run_selecting(
+    cli: &Cli,
+    category: Category,
+    net: Network,
+    selection: Selection,
+) -> Result<Ended> {
+    let terms = selection.terms();
+    if category == Category::Option {
+        let has_coin = |term: &String| term.split_once('-').is_some_and(|(c, _)| !c.contains('*'));
+        if !terms.iter().all(has_coin) {
+            bail!("--select for options must start with the coin, such as BTC-*");
+        }
+        if cli.max_instruments > Some(MAX_OPTIONS) {
+            bail!("at most {MAX_OPTIONS} options; start more adapters for the rest");
+        }
+    }
+    let (ws_url, rest_base) = category.endpoints(net);
+    let client = build_rest_client(10)?;
+    let ask = move || {
+        let (client, terms) = (client.clone(), terms.clone());
+        async move { listing::fetch(&client, rest_base, category, &terms).await }
+    };
+    let Some(listing) = unless_stopped(first_listing("bybit", &ask)).await else {
+        return Ok(Ended::Finished);
+    };
+    // Only now, because an open ring needs heartbeats.
+    let mut feed = BybitFeed::new(category, open_mapper(cli, category)?, Vec::new());
+    feed.selected = Selected::new("bybit", selection);
+    // Everything is subscribed to after the connect.
+    drop(apply_listing(&mut feed, listing));
+    let count = feed.selected.names().len();
+    info!("[bybit] category={category:?} network={net:?} selected {count} symbols");
+    let listings = feed.selected.watch_listings(STATUS_INTERVAL, ask);
+    Ok(run_selecting_feed(&mut feed, ws_config(category, ws_url), listings).await)
+}
+
+fn ws_config(category: Category, url: String) -> ManagedWsConfig {
+    let ping = PingStrategy::TextFrame(r#"{"op":"ping"}"#.into());
+    ManagedWsConfig::new(format!("bybit-{category:?}"), url, ping)
+}
+
 fn replay_file(cli: &Cli, category: Category, names: &[String], path: &Path) -> Result<Ended> {
     let mut mapper = open_mapper(cli, category)?;
     for name in names {
         mapper.register(name, &REPLAYED);
     }
-    let mut feed = BybitFeed {
-        mapper,
-        topics: Vec::new(),
-        batch: 1,
-    };
-    replay(&mut feed, path)?;
+    replay(&mut BybitFeed::new(category, mapper, Vec::new()), path)?;
     Ok(Ended::Finished)
 }
 
@@ -173,10 +226,37 @@ fn open_mapper(cli: &Cli, category: Category) -> Result<BybitMapper> {
 }
 
 struct BybitFeed {
+    category: Category,
     mapper: BybitMapper,
+    selected: Selected,
     topics: Vec<String>,
     /// How many topics a request may have.
     batch: usize,
+    /// The topics of each numbered request on this connection.
+    requested: Vec<Vec<String>>,
+}
+
+impl BybitFeed {
+    fn new(category: Category, mapper: BybitMapper, topics: Vec<String>) -> Self {
+        Self {
+            category,
+            mapper,
+            selected: Selected::nothing("bybit"),
+            topics,
+            batch: category.subscribe_batch_limit(),
+            requested: Vec::new(),
+        }
+    }
+
+    fn subscribe(&mut self, topics: &[String]) -> Vec<String> {
+        let mut requests = Vec::new();
+        for part in topics.chunks(self.batch) {
+            let number = self.requested.len().to_string();
+            requests.push(request("subscribe", &number, part));
+            self.requested.push(part.to_vec());
+        }
+        requests
+    }
 }
 
 impl Feed for BybitFeed {
@@ -189,11 +269,9 @@ impl Feed for BybitFeed {
     }
 
     fn subscriptions(&mut self) -> Vec<String> {
-        let chunks = self.topics.chunks(self.batch);
-        (0..)
-            .zip(chunks)
-            .map(|(number, topics): (usize, _)| request(&number.to_string(), topics))
-            .collect()
+        self.requested.clear();
+        let topics = self.topics.clone();
+        self.subscribe(&topics)
     }
 
     fn on_text(&mut self, text: &str) -> Vec<String> {
@@ -203,14 +281,39 @@ impl Feed for BybitFeed {
         };
         // One unknown topic is enough to refuse all of them, so ask for each by itself. These
         // requests have no number, so a refused one is not repeated.
-        let topics = self.topics.chunks(self.batch).nth(number);
-        let of = |topic: &String| request(topic, std::slice::from_ref(topic));
+        let topics = self.requested.get(number);
+        let of = |topic: &String| request("subscribe", topic, std::slice::from_ref(topic));
         topics.into_iter().flatten().map(of).collect()
     }
 }
 
-fn request(id: &str, topics: &[String]) -> String {
-    json!({"op": "subscribe", "req_id": id, "args": topics}).to_string()
+impl SelectingFeed for BybitFeed {
+    fn selected(&mut self) -> &mut Selected {
+        &mut self.selected
+    }
+
+    fn register(&mut self, name: &str, listed: &Listed) -> u32 {
+        self.mapper.register(name, listed)
+    }
+
+    fn forget(&mut self, name: &str) {
+        self.mapper.forget(name);
+    }
+
+    fn resubscribe(&mut self) -> Vec<String> {
+        let topics = topics(self.category, &self.selected.names());
+        let before = std::mem::replace(&mut self.topics, topics);
+        let (new, ended) = changed_topics(&before, &self.topics);
+        // Without a number: if it is refused, there is nothing to repeat.
+        let end = |part| request("unsubscribe", "end", part);
+        let mut changes: Vec<String> = ended.chunks(self.batch).map(end).collect();
+        changes.extend(self.subscribe(&new));
+        changes
+    }
+}
+
+fn request(op: &str, id: &str, topics: &[String]) -> String {
+    json!({"op": op, "req_id": id, "args": topics}).to_string()
 }
 
 fn topics(category: Category, symbols: &[String]) -> Vec<String> {
@@ -239,11 +342,8 @@ mod tests {
             (Category::Option, 25, vec![12]),
         ] {
             let shm = CryptoShmPublisher::in_memory(category.source_id());
-            let mut feed = BybitFeed {
-                mapper: BybitMapper::new(category, 20, shm),
-                topics: topics(category, &names),
-                batch: category.subscribe_batch_limit(),
-            };
+            let mapper = BybitMapper::new(category, 20, shm);
+            let mut feed = BybitFeed::new(category, mapper, topics(category, &names));
             let topics = [
                 format!("orderbook.{depth}.S0"),
                 "publicTrade.S0".into(),
@@ -269,15 +369,10 @@ mod tests {
     fn a_refused_request_is_repeated_topic_by_topic() {
         let names = ["GONE".to_owned(), "BTCUSDT".to_owned()];
         let category = Category::Linear;
-        let mut feed = BybitFeed {
-            mapper: BybitMapper::new(
-                category,
-                20,
-                CryptoShmPublisher::in_memory(category.source_id()),
-            ),
-            topics: topics(category, &names),
-            batch: 4,
-        };
+        let shm = CryptoShmPublisher::in_memory(category.source_id());
+        let mapper = BybitMapper::new(category, 20, shm);
+        let mut feed = BybitFeed::new(category, mapper, topics(category, &names));
+        feed.batch = 4;
         let refusal = |id: &str| {
             json!({"success": false, "ret_msg": "error", "req_id": id, "op": "subscribe"})
                 .to_string()
@@ -294,5 +389,31 @@ mod tests {
         // Not again and again.
         assert!(feed.on_text(&refusal("tickers.GONE")).is_empty());
         assert!(feed.on_text(&refusal("7")).is_empty());
+    }
+
+    #[test]
+    fn subscriptions_follow_the_list() {
+        let listing = |names: &[&str]| {
+            let of = |name: &&str| ((*name).to_owned(), REPLAYED);
+            names.iter().map(of).collect::<hw_crypto::Listing>()
+        };
+        let category = Category::Linear;
+        let shm = CryptoShmPublisher::in_memory(category.source_id());
+        let mapper = BybitMapper::new(category, 20, shm);
+        let mut feed = BybitFeed::new(category, mapper, Vec::new());
+        let selection = Selection::new("", "*USDT", 10).unwrap();
+        feed.selected = Selected::new("bybit", selection);
+        drop(apply_listing(&mut feed, listing(&["AUSDT", "BUSDC"])));
+        assert_eq!(feed.subscriptions().len(), 1);
+
+        let sent = apply_listing(&mut feed, listing(&["CUSDT"]));
+        let new = r#"{"args":["orderbook.50.CUSDT","publicTrade.CUSDT","tickers.CUSDT"],"op":"subscribe","req_id":"1"}"#;
+        assert_eq!(sent, [new]);
+        // The number is that of the later request.
+        let refusal = r#"{"success":false,"op":"subscribe","req_id":"1"}"#;
+        assert_eq!(feed.on_text(refusal).len(), 3);
+        let sent = apply_listing(&mut feed, listing(&["CUSDT"]));
+        let end = r#"{"args":["orderbook.50.AUSDT","publicTrade.AUSDT","tickers.AUSDT"],"op":"unsubscribe","req_id":"end"}"#;
+        assert_eq!(sent, [end]);
     }
 }

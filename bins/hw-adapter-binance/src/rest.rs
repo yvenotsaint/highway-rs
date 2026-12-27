@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use hashbrown::HashMap;
 use hw_crypto::fields::expiry;
 use hw_crypto::{
-    build_rest_client, decimals_from_step, parse_fixed_decimal, BookLevelRaw, Statuses,
+    build_rest_client, decimals_from_step, parse_fixed_decimal, BookLevelRaw, Listed, Statuses,
     TradingStatus, Watched,
 };
 use hw_types::KeyId;
@@ -120,6 +120,13 @@ impl Rest {
         Ok(listing.map(|(name, steps)| (name, steps.status)).collect())
     }
 
+    /// Every symbol that has steps.
+    pub(crate) async fn all_listed(&self) -> Result<hw_crypto::Listing> {
+        let listing = steps_of(self.exchange_info(None).await?.as_ref())?;
+        let of = |(name, steps): (String, Steps)| Some((name, steps.listed()?));
+        Ok(listing.into_iter().filter_map(of).collect())
+    }
+
     async fn listing(&self, symbols: &[String]) -> Result<Listing> {
         if self.product != Product::Spot {
             // Futures have one list, with all symbols.
@@ -149,9 +156,14 @@ impl Rest {
         let url = format!("{}{}", self.endpoints.rest_base, self.endpoints.info_path);
         let mut request = self.client.get(&url).timeout(LISTING_TIMEOUT);
         // CANCEL-SAFE: after a timeout the unfinished answer is dropped, and asked for again.
-        if let Some(symbols) = symbols {
-            request = request.query(&[("symbols", json!(symbols).to_string())]);
-        }
+        request = match symbols {
+            Some(symbols) => request.query(&[("symbols", json!(symbols).to_string())]),
+            // Without them the list has 7 megabytes instead of 18.
+            None if self.product == Product::Spot => {
+                request.query(&[("showPermissionSets", "false")])
+            }
+            None => request,
+        };
         let answer = request.send().await?;
         if symbols.is_some() && answer.status() == StatusCode::BAD_REQUEST {
             return Ok(None);
@@ -188,6 +200,13 @@ impl Steps {
             let (_, value) = scaled_step(step.as_deref(), 0);
             value.is_some_and(|value| value > 0)
         })
+    }
+
+    fn listed(&self) -> Option<Listed> {
+        let mut listed = Listed::new(self.tick.as_deref()?, self.lot.as_deref()?)?;
+        listed.is_dated = self.is_dated;
+        listed.refs.extend(self.expiry);
+        Some(listed.with_status(self.status))
     }
 
     pub(crate) fn register(&self, sym: &str, mapper: &mut BinanceMapper) -> Watched {
@@ -328,6 +347,17 @@ pub(crate) mod tests {
         assert_eq!(read("C"), (None, TradingStatus::Halted));
         assert_eq!(read("D"), (None, TradingStatus::PreOpen));
         assert_eq!(read("E"), (None, TradingStatus::Unknown));
+    }
+
+    #[tokio::test]
+    async fn a_selection_gets_the_whole_list() {
+        let (base, asked) = exchange(vec![(200, BTC)]).await;
+        let listing = rest(Product::Spot, base).all_listed().await.unwrap();
+        let status = TradingStatus::Unknown;
+        let btc = Listed::new("0.01", "0.1").unwrap().with_status(status);
+        assert_eq!(listing, [("BTC".to_owned(), btc)].into());
+        let question = "GET /info?showPermissionSets=false HTTP/1.1";
+        assert_eq!(*asked.lock().unwrap(), [question]);
     }
 
     /// An exchange that gives `answers`, one per request, and the first lines it was sent.

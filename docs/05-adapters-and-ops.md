@@ -129,7 +129,7 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 
 ## Crypto Exchange Adapters
 
-`hw-adapter-binance`, `-bybit`, `-okx`, `-bitget`, `-deribit` and `-hyperliquid` read public data without a login. Besides prices, books and trades they publish the following. `hw-adapter-deribit` and `hw-adapter-okx` can also select instruments by pattern and follow new listings, see below. In the other four the names are fixed at the start.
+`hw-adapter-binance`, `-bybit`, `-okx`, `-bitget`, `-deribit` and `-hyperliquid` read public data without a login. Besides prices, books and trades they publish the following. All six can also select instruments by pattern and follow new listings, see below.
 
 **`LASTTRADEDATE`** is the day on which a dated future or an option expires, as `YYYYMMDD` in UTC. Perpetuals and spot do not have it. Hyperliquid has no dated contracts.
 
@@ -151,19 +151,30 @@ Hyperliquid only says whether a perpetual is delisted (18). Everything else that
 - **`SRC_STATUS` is something else.** It says whether the adapter receives data. A halted instrument can be `ONLINE`, and one that is `STALE` keeps its last `TRADINGSTATUS`.
 - **Deribit** can lock a whole currency. That is not evaluated.
 
-**Selecting by pattern** (`hw-adapter-deribit`, `hw-adapter-okx`):
+**Selecting by pattern** (all six adapters):
 
 ```bash
 hw-adapter-deribit --network mainnet --select 'BTC-*' --instruments ETH-PERPETUAL --max-instruments 1500
 hw-adapter-okx --network mainnet --inst-type OPTION --select 'BTC-USD-*' --max-instruments 1500
+hw-adapter-binance --network mainnet --product usdm --select '*USDT' --max-instruments 300
+hw-adapter-hyperliquid --network mainnet --select '*,xyz:*' --max-instruments 250
 ```
 
-- `--select` takes comma-separated patterns on the names of the exchange. A `*` stands for any characters. Put them in quotes, or the shell may replace them. OKX options must start with their family, such as `BTC-USD-*`. On Deribit, a pattern with a `*` before the first `-` asks for the list of all currencies, which takes about 10 seconds.
-- `--max-instruments` is required. The fixed names of `--instruments` or `--symbols` come first, then the others in the order of their names. What finds no room is left out, and the log says how many. It moves up when others are delisted.
+- `--select` takes comma-separated patterns on the names of the exchange. A `*` stands for any characters. Put them in quotes, or the shell may replace them.
+- `--max-instruments` is required. The fixed names of `--instruments`, `--symbols` or `--coins` come first, then the others in the order of their names. What finds no room is left out, and the log says how many. It moves up when others are delisted.
 - **A new listing** is found with the next list, up to about a minute later. It is found sooner if the exchange announces it over the websocket. It is `STALE` until its order book is there.
-- **A delisted instrument** gets the status 18, is marked `STALE`, and its subscriptions end once it was missing from the list twice in a row.
+- **A delisted instrument** gets the status 18, is marked `STALE`, and its subscriptions end once the list says that it is over, or it was missing from the list twice in a row.
 - Choose `instrument_capacity` and `max_books` of `hw-core` with room to spare. `hw-core` never gives the number of an instrument to another one, so every new listing takes one for good, also over restarts, as long as `registry.snap` is kept. Bitcoin options alone are several hundred instruments, with new ones every day.
 - Clients get a new instrument by themselves if a pattern they subscribed to covers it.
+
+| Exchange | What is special |
+|---|---|
+| Binance | Order books load at about 90 a minute. Spot keeps thousands of old pairs on its list as halted, so a pattern chooses a pair only while it is traded. |
+| Bybit | Options must start with the coin, such as `BTC-*`, and one adapter takes at most 666 of them |
+| OKX | Options must start with their family, such as `BTC-USD-*` |
+| Bitget | At most 333 symbols for one adapter. Bitget advises fewer than 50 channels on a connection, which is 16 symbols, so split a large selection over several adapters. Tokenized shares on the spot market are left out, because the websocket does not have them. |
+| Deribit | A pattern with a `*` before the first `-` asks for the list of all currencies, which takes about 10 seconds |
+| Hyperliquid | At most 250 coins for all adapters behind one address. `*` means the perpetuals of the exchange itself, `xyz:*` those of the builder `xyz`, and `@*` and `*/USDC` the spot pairs. Upper and lower case matter. |
 
 **24-hour statistics** are `OPEN24H`, `HIGH24H`, `LOW24H`, `VOL24H` and `VAL24H`. They cover the last 24 hours at every moment. `OPEN`, `HIGH`, `LOW`, `VOLTODAY` and `VALTODAY` belong to a trading day and start over with it, so they are not used here.
 
