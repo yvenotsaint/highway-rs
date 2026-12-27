@@ -57,6 +57,16 @@ impl Product {
         }
     }
 
+    /// How many levels to ask for, if the exchange sends the best ones again after every change
+    /// and `book_depth` needs no more. Otherwise it sends the changes of a book that must be
+    /// loaded first. For spot it leaves out the time, so that is not used.
+    pub(crate) fn whole_levels(self, book_depth: usize) -> Option<usize> {
+        match self {
+            Self::Spot => None,
+            Self::Usdm | Self::Coinm => [5, 10, 20].into_iter().find(|n| *n >= book_depth),
+        }
+    }
+
     /// How often to ask for the list. The spot market tells of a halt nowhere else.
     pub(crate) fn status_interval(self) -> Duration {
         match self {

@@ -34,6 +34,8 @@ pub(crate) struct Streams {
     shutdown: Arc<AtomicBool>,
     events: UnboundedSender<(Link, WsEvent)>,
     links: BTreeMap<Link, UnboundedSender<String>>,
+    /// The levels of [`Product::whole_levels`].
+    pub(crate) whole_levels: Option<usize>,
 }
 
 impl Drop for Streams {
@@ -56,6 +58,7 @@ impl Streams {
             shutdown: Arc::new(AtomicBool::new(false)),
             events,
             links: BTreeMap::new(),
+            whole_levels: None,
         };
         (streams, received)
     }
@@ -100,13 +103,13 @@ impl Streams {
         let has_contracts = link.is_market || self.product == Product::Coinm;
         if has_contracts || !symbols.is_empty() {
             let names = self.names(link);
-            self.send(link, request("SUBSCRIBE", symbols, names, has_contracts));
+            self.send(link, request("SUBSCRIBE", symbols, &names, has_contracts));
         }
     }
 
     /// Ask for more symbols on a connection that works, or for fewer.
     pub(crate) fn change(&self, link: Link, method: &str, symbols: &[String]) {
-        self.send(link, request(method, symbols, self.names(link), false));
+        self.send(link, request(method, symbols, &self.names(link), false));
     }
 
     fn send(&self, link: Link, request: String) {
@@ -116,12 +119,18 @@ impl Streams {
         }
     }
 
-    fn names(&self, link: Link) -> &'static [&'static str] {
+    fn names(&self, link: Link) -> Vec<&'static str> {
+        let depth = match self.whole_levels {
+            None => DEPTH,
+            Some(5) => "depth5@100ms",
+            Some(10) => "depth10@100ms",
+            Some(_) => "depth20@100ms",
+        };
         match self.product {
-            _ if link.is_market => &[TRADES, MARK_PRICE, STATISTICS],
-            Product::Usdm => &[DEPTH],
-            Product::Spot => &[DEPTH, TRADES, STATISTICS],
-            Product::Coinm => &[DEPTH, TRADES, MARK_PRICE, STATISTICS],
+            _ if link.is_market => vec![TRADES, MARK_PRICE, STATISTICS],
+            Product::Usdm => vec![depth],
+            Product::Spot => vec![depth, TRADES, STATISTICS],
+            Product::Coinm => vec![depth, TRADES, MARK_PRICE, STATISTICS],
         }
     }
 
