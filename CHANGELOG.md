@@ -22,7 +22,8 @@ All six crypto adapters have `--select`, for example `--select 'BTC*' --max-inst
 
 ### Fixes
 
-- `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50.
+- `hw-adapter-deribit` published no prices, books or trades of options and combinations with a decimal strike, such as `XRP_USDC-28DEC26-2d65-C`. That was 631 of 4755 instruments. Deribit writes the point as a small `d`, and the adapter asked for it with a capital, which Deribit ignores without an error.
+- `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50, and spreads the instruments over up to 8 connections. If one is lost, only its instruments become stale.
 - `hw-adapter-bybit` had all symbols on one connection, which with 943 linear symbols was more than Bybit allows, and it was sometimes closed. The adapter now opens a connection for every 100 symbols. If one is lost, only its symbols become stale. There is no limit of 666 options for one adapter any more, so new strikes have room.
 - `hw-adapter-bitget` had all symbols on one connection. Bitget closed it every few minutes with 333 futures, and refused some of the requests, so some symbols stayed without data. The adapter now opens a connection for every 16 symbols, which is what Bitget advises. If one is lost, only its symbols become stale. One adapter takes up to 1600 symbols.
 - `hw-adapter-okx` had all instruments on one connection, which OKX closed again and again on a busy computer. The adapter now opens a connection for every 100 instruments. If one is lost, only its instruments become stale.
@@ -45,7 +46,7 @@ Upgrade `hw-core`, `hw-tap` and the clients together with the adapters. Older on
 
 On public feeds of the main networks, with 26 instruments: spot, perpetuals, dated futures and options where the exchange has them. Expiry dates, statistics and the starting status agree with the exchanges.
 
-With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30 on COIN-M, 943 linear symbols, 1520 options and 60 spot symbols on Bybit, 250 coins on Hyperliquid, 31 spot symbols and all 927 USDT futures on Bitget, 400 instruments on Deribit, 1482 options, all 573 swaps and 50 spot pairs on OKX.
+With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30 on COIN-M, 943 linear symbols, 1520 options and 60 spot symbols on Bybit, 250 coins on Hyperliquid, 31 spot symbols and all 927 USDT futures on Bitget, all 4754 instruments on Deribit, 1482 options, all 573 swaps and 50 spot pairs on OKX.
 
 New listings and expiries, for four hours over the daily expiry at 08:00 UTC, with the BTC instruments of Deribit and the BTC options of OKX and Bybit: 59 new instruments were published and came online. 10 of them were new strikes of expiries that were listed already, on OKX and Bybit. 191 instruments that expired or were removed got the status 18 and became stale. Most new ones were online within 75 seconds. Two options on OKX needed almost ten minutes, because OKX first refused their subscriptions. Changes of the status were seen too: status 2 during the daily settlement of Deribit, and the start of trading on OKX and Bybit. This test ran before the instruments were spread over several connections.
 
