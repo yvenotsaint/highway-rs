@@ -72,7 +72,7 @@ pub use session::{
 pub use status::{
     watch_statuses, ListedStatus, ListedStatuses, Statuses, TradingStatus, Watched, STATUS_INTERVAL,
 };
-pub use ws::{run_managed_ws, ManagedWsConfig, PingStrategy, WsEvent};
+pub use ws::{run_managed_ws, ConnectPace, ManagedWsConfig, PingStrategy, WsEvent};
 
 /// Target exchange network profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
