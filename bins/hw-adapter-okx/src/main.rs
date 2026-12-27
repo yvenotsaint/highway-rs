@@ -48,16 +48,17 @@ mod listing;
 mod mapper;
 mod product;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    apply_listing, build_rest_client, changed_topics, first_listing, init_stderr_logger, listed,
-    parse_names, replay, run_feed, run_selecting_feed, statuses, unless_stopped, watch_statuses,
-    CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy, Selected,
-    SelectingFeed, Selection, TradingStatus, Watched, STATUS_INTERVAL,
+    build_rest_client, changed_topics, first_listing, init_stderr_logger, listed, parse_names,
+    replay, statuses, unless_stopped, watch_statuses, ConnectPace, CryptoShmPublisher, Ended, Feed,
+    GroupedFeed, Groups, Listed, ManagedWsConfig, Network, PingStrategy, Selected, Selection,
+    TradingStatus, Watched, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 
@@ -74,6 +75,17 @@ const DEFAULT_SYMBOLS: &str = "BTC-USDT-SWAP,ETH-USDT-SWAP";
 
 /// The exchange takes 480 requests in an hour on a connection, of 64 KB each.
 const ARGS_PER_REQUEST: usize = 100;
+
+/// The exchange closes connections that read too slowly, and names no number. The channels of
+/// this many instruments have less than the 64 KB that it allows.
+const SYMBOLS_PER_CONNECTION: usize = 100;
+
+/// The exchange takes three new connections in a second from an address.
+const CONNECT_GAP: Duration = Duration::from_millis(400);
+
+/// Wait before a refused subscription is asked for again. The exchange announces an instrument
+/// some seconds before its order books know it.
+const ASK_AGAIN: Duration = Duration::from_secs(15);
 
 /// A recording does not have the list of instruments.
 const REPLAYED: Listed = Listed {
@@ -167,7 +179,9 @@ async fn run(cli: &Cli) -> Result<Ended> {
         names.len()
     );
 
-    let args = subscription_args(inst_type, &names);
+    let feed = OkxFeed::new(inst_type, mapper);
+    let ws = ws_config(inst_type, net);
+    let groups = Groups::new(feed, ws, SYMBOLS_PER_CONNECTION, names.clone());
     let ask_again = move || {
         let (client, names) = (client.clone(), names.clone());
         async move {
@@ -176,8 +190,7 @@ async fn run(cli: &Cli) -> Result<Ended> {
         }
     };
     let statuses = watch_statuses("okx", STATUS_INTERVAL, watched, ask_again);
-    let mut feed = OkxFeed::new(inst_type, mapper, args);
-    Ok(run_feed(&mut feed, ws_config(inst_type, net), statuses).await)
+    Ok(groups.run_with_statuses(statuses).await)
 }
 
 /// Publish what the patterns choose, and follow the changes of the exchange's list.
@@ -203,21 +216,23 @@ async fn run_selecting(
         return Ok(Ended::Finished);
     };
     // Only now, because an open ring needs heartbeats.
-    let args = subscription_args(inst_type, &[]);
-    let mut feed = OkxFeed::new(inst_type, open_mapper(cli, inst_type)?, args);
+    let mut feed = OkxFeed::new(inst_type, open_mapper(cli, inst_type)?);
     feed.selected = Selected::new("okx", selection);
-    // Everything is subscribed to after the connect.
-    drop(apply_listing(&mut feed, listing));
-    let count = feed.selected.names().len();
-    info!("[okx] inst_type={inst_type:?} network={net:?} selected {count} symbols");
     let listings = feed.selected.watch_listings(STATUS_INTERVAL, ask);
-    Ok(run_selecting_feed(&mut feed, ws_config(inst_type, net), listings).await)
+    let ws = ws_config(inst_type, net);
+    let mut groups = Groups::new(feed, ws, SYMBOLS_PER_CONNECTION, Vec::new());
+    groups.on_listing(listing);
+    let count = groups.count();
+    info!("[okx] inst_type={inst_type:?} network={net:?} selected {count} symbols");
+    Ok(groups.run_with_listings(listings).await)
 }
 
 /// OKX wants the bare word "ping".
 fn ws_config(inst_type: InstType, net: Network) -> ManagedWsConfig {
     let ping = PingStrategy::TextFrame("ping".into());
-    ManagedWsConfig::new(format!("okx-{inst_type:?}"), ws_url(net), ping)
+    let mut config = ManagedWsConfig::new(format!("okx-{inst_type:?}"), ws_url(net), ping);
+    config.pace = Some(ConnectPace::new(CONNECT_GAP));
+    config
 }
 
 fn replay_file(cli: &Cli, inst_type: InstType, names: &[String], path: &Path) -> Result<Ended> {
@@ -225,7 +240,7 @@ fn replay_file(cli: &Cli, inst_type: InstType, names: &[String], path: &Path) ->
     for name in names {
         mapper.register(name, &REPLAYED);
     }
-    replay(&mut OkxFeed::new(inst_type, mapper, Vec::new()), path)?;
+    replay(&mut OkxFeed::new(inst_type, mapper), path)?;
     Ok(Ended::Finished)
 }
 
@@ -236,6 +251,8 @@ fn open_mapper(cli: &Cli, inst_type: InstType) -> Result<OkxMapper> {
     Ok(OkxMapper::new(inst_type, cli.book_depth, pub_shm))
 }
 
+/// What the data of these instruments needs. Connections with the same index or family each ask
+/// for it.
 fn subscription_args(inst_type: InstType, symbols: &[String]) -> Vec<Value> {
     let mut args = Vec::new();
     for sym in symbols {
@@ -260,8 +277,6 @@ fn subscription_args(inst_type: InstType, symbols: &[String]) -> Vec<Value> {
             args.push(json!({"channel": "opt-summary", "instFamily": family}));
         }
     }
-    // Changes of the state. The exchange sends them for the whole market.
-    args.push(json!({"channel": "instruments", "instType": inst_type.api_name()}));
     args
 }
 
@@ -269,17 +284,59 @@ struct OkxFeed {
     inst_type: InstType,
     mapper: OkxMapper,
     selected: Selected,
-    args: Vec<Value>,
+    /// Refused subscriptions, by channel and instrument, and when to ask again.
+    refused: BTreeMap<(String, String), Instant>,
+    ask_again: Duration,
 }
 
 impl OkxFeed {
-    fn new(inst_type: InstType, mapper: OkxMapper, args: Vec<Value>) -> Self {
+    fn new(inst_type: InstType, mapper: OkxMapper) -> Self {
         Self {
             inst_type,
             mapper,
             selected: Selected::nothing("okx"),
-            args,
+            refused: BTreeMap::new(),
+            ask_again: ASK_AGAIN,
         }
+    }
+
+    /// Publish a message, with the index prices and Greeks of `own` only. Returns what to ask for
+    /// again.
+    fn publish(&mut self, text: &str, own: Option<&[String]>) -> Vec<String> {
+        let reload = self.mapper.on_ws_text(text, own);
+        for (name, status) in self.mapper.take_unknown() {
+            self.selected.heard_of(&name, status);
+        }
+        let mut requests = self.refused_before(own.unwrap_or_default());
+        for subscription in self.mapper.take_refused() {
+            if let Some(at) = Instant::now().checked_add(self.ask_again) {
+                self.refused.insert(subscription, at);
+            }
+        }
+        if let Some(name) = reload {
+            let args = [json!({"channel": "books", "instId": name})];
+            requests.extend(["unsubscribe", "subscribe"].map(|op| request(op, &args)));
+        }
+        requests
+    }
+
+    /// What to ask for again on the connection of `own`, because it is time.
+    fn refused_before(&mut self, own: &[String]) -> Vec<String> {
+        if self.refused.is_empty() {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let is_due = |(_, name): &(String, String), at: &Instant| *at <= now && own.contains(name);
+        let mut args = Vec::new();
+        self.refused.retain(|subscription, at| {
+            let is_due = is_due(subscription, at);
+            if is_due {
+                let (channel, name) = subscription;
+                args.push(json!({"channel": channel, "instId": name}));
+            }
+            !is_due
+        });
+        requests("subscribe", &args)
     }
 }
 
@@ -292,24 +349,18 @@ impl Feed for OkxFeed {
         self.mapper.reset_books();
     }
 
+    /// Changes of the state. The exchange sends them for the whole market.
     fn subscriptions(&mut self) -> Vec<String> {
-        requests("subscribe", &self.args)
+        let states = json!({"channel": "instruments", "instType": self.inst_type.api_name()});
+        vec![request("subscribe", &[states])]
     }
 
     fn on_text(&mut self, text: &str) -> Vec<String> {
-        let reload = self.mapper.on_ws_text(text);
-        for (name, status) in self.mapper.take_unknown() {
-            self.selected.heard_of(&name, status);
-        }
-        let Some(name) = reload else {
-            return Vec::new();
-        };
-        let args = [json!({"channel": "books", "instId": name})];
-        vec![request("unsubscribe", &args), request("subscribe", &args)]
+        self.publish(text, None)
     }
 }
 
-impl SelectingFeed for OkxFeed {
+impl GroupedFeed for OkxFeed {
     fn selected(&mut self) -> &mut Selected {
         &mut self.selected
     }
@@ -320,15 +371,23 @@ impl SelectingFeed for OkxFeed {
 
     fn forget(&mut self, name: &str) {
         self.mapper.forget(name);
+        self.refused.retain(|(_, refused), _| refused != name);
     }
 
-    fn resubscribe(&mut self) -> Vec<String> {
-        let args = subscription_args(self.inst_type, &self.selected.names());
-        let before = std::mem::replace(&mut self.args, args);
-        let (new, ended) = changed_topics(&before, &self.args);
+    fn reset_books_of(&mut self, names: &[String]) -> Vec<u32> {
+        self.mapper.reset_books_of(names)
+    }
+
+    fn change(&mut self, before: &[String], after: &[String]) -> Vec<String> {
+        let args = |names| subscription_args(self.inst_type, names);
+        let (new, ended) = changed_topics(&args(before), &args(after));
         let mut changes = requests("unsubscribe", &ended);
         changes.extend(requests("subscribe", &new));
         changes
+    }
+
+    fn on_text_of(&mut self, names: &[String], text: &str) -> Vec<String> {
+        self.publish(text, Some(names))
     }
 }
 
@@ -346,22 +405,33 @@ mod tests {
     use super::*;
     use hw_types::SourceId;
 
+    fn feed(inst_type: InstType, symbols: &[String]) -> OkxFeed {
+        let shm = CryptoShmPublisher::in_memory(SourceId::OkxDeriv);
+        let mut mapper = OkxMapper::new(inst_type, 20, shm);
+        for symbol in symbols {
+            mapper.register(symbol, &REPLAYED);
+        }
+        OkxFeed::new(inst_type, mapper)
+    }
+
     #[test]
     fn asks_for_every_channel_and_for_a_book_with_a_gap() {
         let symbols = parse_names("BTC-USDT-SWAP,ETH-USDT-SWAP");
         let mut feed = feed(InstType::Swap, &symbols);
-        // Six channels each, two indices and the states.
-        assert_eq!(feed.args.len(), 15);
-        assert_eq!(feed.subscriptions().len(), 1);
-        assert!(feed.subscriptions()[0]
-            .starts_with(r#"{"args":[{"channel":"books","instId":"BTC-USDT-SWAP"},"#));
+        // Six channels each and two indices.
+        assert_eq!(subscription_args(InstType::Swap, &symbols).len(), 14);
+        let sent = feed.change(&[], &symbols);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with(r#"{"args":[{"channel":"books","instId":"BTC-USDT-SWAP"},"#));
+        let states = r#"{"args":[{"channel":"instruments","instType":"SWAP"}],"op":"subscribe"}"#;
+        assert_eq!(feed.subscriptions(), [states]);
         let book = |action: &str, previous: i64| {
             let data = json!([{"bids": [], "asks": [], "seqId": 10, "prevSeqId": previous}]);
             json!({"arg": {"channel": "books", "instId": symbols[0]}, "action": action, "data": data}).to_string()
         };
         assert!(feed.on_text(&book("snapshot", -1)).is_empty());
         assert_eq!(
-            feed.on_text(&book("update", 5)),
+            feed.on_text_of(&symbols, &book("update", 5)),
             ["unsubscribe", "subscribe"].map(|op| format!(
                 r#"{{"args":[{{"channel":"books","instId":"BTC-USDT-SWAP"}}],"op":"{op}"}}"#
             ))
@@ -370,25 +440,21 @@ mod tests {
 
     #[test]
     fn options_have_a_summary_of_their_family() {
-        let feed = feed(InstType::Option, &parse_names("BTC-USD-261225-50000-C"));
-        assert_eq!(feed.args.len(), 8);
+        let args = subscription_args(InstType::Option, &parse_names("BTC-USD-261225-50000-C"));
+        assert_eq!(args.len(), 7);
         assert_eq!(
-            feed.args[6..],
-            [
-                json!({"channel": "opt-summary", "instFamily": "BTC-USD"}),
-                json!({"channel": "instruments", "instType": "OPTION"})
-            ]
+            args[6],
+            json!({"channel": "opt-summary", "instFamily": "BTC-USD"})
         );
     }
 
     #[test]
     fn futures_of_two_families_ask_for_their_index_once() {
-        let feed = feed(
+        let args = subscription_args(
             InstType::Futures,
             &parse_names("BTC-USD-270129,BTC-USD_UM-270129"),
         );
-        let indices: Vec<_> = feed
-            .args
+        let indices: Vec<_> = args
             .iter()
             .filter(|arg| arg["channel"] == "index-tickers")
             .collect();
@@ -398,48 +464,97 @@ mod tests {
         );
     }
 
-    fn feed(inst_type: InstType, symbols: &[String]) -> OkxFeed {
-        let shm = CryptoShmPublisher::in_memory(SourceId::OkxDeriv);
-        let mut mapper = OkxMapper::new(inst_type, 20, shm);
-        for symbol in symbols {
-            mapper.register(symbol, &REPLAYED);
+    /// Two connections get the data of the family, and each publishes that of its own options. If
+    /// one is lost, the other must not write to its instruments.
+    #[test]
+    fn data_of_a_family_is_published_for_the_own_options() {
+        let both = parse_names("BTC-USD-270101-50000-C,BTC-USD-270101-50500-C");
+        let mut feed = feed(InstType::Option, &both);
+        feed.publisher().take_mem_slots();
+        let greeks = |name: &String| json!({"instId": name, "deltaBS": "0.5", "ts": "1"});
+        let summary = json!({
+            "arg": {"channel": "opt-summary", "instFamily": "BTC-USD"},
+            "data": both.iter().map(greeks).collect::<Vec<_>>()});
+        let price = json!({"arg": {"channel": "index-tickers", "instId": "BTC-USD"},
+            "data": [{"instId": "BTC-USD", "idxPx": "50000", "ts": "1"}]});
+        for name in &both {
+            let own = std::slice::from_ref(name);
+            let local_id = feed.reset_books_of(own)[0];
+            for message in [&summary, &price] {
+                feed.on_text_of(own, &message.to_string());
+                let slots = feed.publisher().take_mem_slots();
+                assert!(!slots.is_empty());
+                assert!(slots.iter().all(|slot| slot.hdr.inst == local_id));
+            }
         }
-        OkxFeed::new(inst_type, mapper, subscription_args(inst_type, symbols))
+    }
+
+    #[test]
+    fn a_connection_stays_below_the_limit() {
+        for (inst_type, name) in [
+            (InstType::Option, "BTC-USD-271231-1000000-C"),
+            (InstType::Futures, "1000000BABYDOGE-USDT_UM-271231"),
+        ] {
+            let names = vec![name.to_owned(); SYMBOLS_PER_CONNECTION];
+            let args = subscription_args(inst_type, &names);
+            let length: usize = args.iter().map(|arg| arg.to_string().len() + 1).sum();
+            assert!(length < 64_000, "{length}");
+        }
     }
 
     #[test]
     fn subscriptions_follow_the_list() {
-        let listing = |names: &[&str]| {
-            let of = |name: &&str| ((*name).to_owned(), REPLAYED);
-            names.iter().map(of).collect::<hw_crypto::Listing>()
-        };
         let mut feed = feed(InstType::Futures, &[]);
-        let selection = Selection::new("", "BTC-*", 10).unwrap();
-        feed.selected = Selected::new("okx", selection);
-        apply_listing(&mut feed, listing(&["BTC-USD-1", "ETH-USD-1"]));
-        // Six channels, the index and the states.
-        assert_eq!(feed.args.len(), 8);
-
-        // The index and the states are there already.
-        let later = ["BTC-USD-2"];
-        let sent = apply_listing(&mut feed, listing(&later));
+        let (first, both) = (parse_names("BTC-USD-1"), parse_names("BTC-USD-1,BTC-USD-2"));
+        // The index is there already.
+        let sent = feed.change(&first, &both);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].matches("BTC-USD-2").count(), 6);
-        assert!(!sent[0].contains("index-tickers") && !sent[0].contains("instType"));
-        let sent = apply_listing(&mut feed, listing(&later));
+        assert!(!sent[0].contains("index-tickers"));
+        // It stays for the other one.
+        let sent = feed.change(&both, &both[1..]);
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("unsubscribe") && sent[0].matches("BTC-USD-1").count() == 6);
+        assert!(!sent[0].contains("index-tickers"));
     }
 
     #[test]
     fn a_new_name_is_told_apart() {
-        let mut feed = feed(InstType::Swap, &parse_names("X"));
+        let own = parse_names("X");
+        let mut feed = feed(InstType::Swap, &own);
         for name in ["X", "NEW"] {
             let data = json!([{"instId": name, "state": "preopen"}]);
             let message = json!({"arg": {"channel": "instruments"}, "data": data}).to_string();
-            assert_eq!(feed.mapper.on_ws_text(&message), None);
+            assert_eq!(feed.mapper.on_ws_text(&message, Some(&own)), None);
         }
         let expected = [("NEW".to_owned(), TradingStatus::PreOpen)];
         assert_eq!(feed.mapper.take_unknown(), expected);
+    }
+
+    /// A fault in an earlier version: a new option had no data until the connection was lost,
+    /// because the exchange had announced it before its order books knew it.
+    #[test]
+    fn a_refused_subscription_is_asked_for_again() {
+        let names = parse_names("BTC-USD-261229-49750-C,BTC-USD-261229-49750-P");
+        let mut feed = feed(InstType::Option, &names);
+        let (own, other) = names.split_at(1);
+        let refusal = json!({"event": "error", "code": "60018", "msg": "Subscribe failed, wrong URL or channel:books,instId:BTC-USD-261229-49750-C doesn't exist. Please use the correct URL, channel and parameters referring to API document."}).to_string();
+        // Not at once.
+        assert!(feed.on_text_of(own, &refusal).is_empty());
+        assert!(feed.on_text_of(own, "pong").is_empty());
+
+        feed.ask_again = Duration::ZERO;
+        assert!(feed.on_text_of(own, &refusal).is_empty());
+        // The connection of another instrument does not ask for it.
+        assert!(feed.on_text_of(other, "pong").is_empty());
+        let again =
+            r#"{"args":[{"channel":"books","instId":"BTC-USD-261229-49750-C"}],"op":"subscribe"}"#;
+        assert_eq!(feed.on_text_of(own, "pong"), [again]);
+        assert!(feed.on_text_of(own, "pong").is_empty());
+
+        // Refused again, and then delisted.
+        assert!(feed.on_text_of(own, &refusal).is_empty());
+        feed.forget(&names[0]);
+        assert!(feed.on_text_of(own, "pong").is_empty());
     }
 }
