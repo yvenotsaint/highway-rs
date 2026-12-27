@@ -264,6 +264,9 @@ impl AstsFastMapper {
         if msg_type == "h" {
             return self.on_connection_status(msg, ts_venue);
         }
+        if msg_type == "W" {
+            self.on_image_status(msg, ts_venue);
+        }
         if origin == Origin::Snapshot {
             if msg_type == "W" {
                 self.on_image(msg, ts_venue);
@@ -304,6 +307,14 @@ impl AstsFastMapper {
         Content {
             restart,
             ..Content::default()
+        }
+    }
+
+    /// Every image says too whether the feed is connected to the trading system.
+    fn on_image_status(&mut self, msg: &DecodedFastMsg, ts_venue: u64) {
+        if let Some(status) = msg.get_int("TradSesStatus") {
+            self.connection.on_image(status, ts_venue);
+            self.ring.set_disconnected(self.connection.is_lost());
         }
     }
 

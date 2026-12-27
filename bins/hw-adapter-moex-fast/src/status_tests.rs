@@ -195,6 +195,49 @@ fn a_lost_connection_makes_everything_stale() {
     assert!(!a.is_stale(SBER));
 }
 
+fn image_with_status(status: i64) -> Vec<(&'static str, Value)> {
+    vec![
+        ("LastMsgSeqNumProcessed", U(10)),
+        ("RptSeq", I(4)),
+        ("LastFragment", U(1)),
+        ("RouteFirst", U(1)),
+        ("TradSesStatus", I(status)),
+        ("TradingSessionID", S("TQBR")),
+        ("Symbol", S("SBER")),
+        ("GroupMDEntries", Rows(vec![])),
+    ]
+}
+
+/// A fault in an earlier version: the message about it comes only when the connection is lost, so
+/// an adapter that started later did not notice.
+#[test]
+fn a_connection_that_was_lost_before_the_start_is_noticed() {
+    let mut a = adapter("lost-before", &ASTS, true, |s| s);
+    a.define(0, 1, 17);
+    assert!(!a.is_stale(SBER));
+    a.at(SNAP, 1_000, 5, 2910, &image_with_status(101));
+    assert!(a.is_stale(SBER));
+    a.at(SNAP, 2_000, 6, 2910, &image_with_status(100));
+    assert!(!a.is_stale(SBER));
+    a.at(SNAP, 3_000, 7, 2910, &image_with_status(101));
+    assert!(a.is_stale(SBER));
+    a.connection(STATS, 4_000, 1, 102);
+    assert!(!a.is_stale(SBER));
+    // Made before that message, but sent after it.
+    a.at(SNAP, 4_500, 8, 2910, &image_with_status(101));
+    assert!(!a.is_stale(SBER));
+}
+
+/// The trading system has not restarted once more with every image that says so.
+#[test]
+fn the_status_of_an_image_removes_nothing() {
+    let mut a = adapter("image-103", &ASTS, true, |s| s);
+    a.define(0, 1, 17);
+    a.entries(STATS, 0, 1, STATISTICS, day_statistics());
+    a.at(SNAP, 1_000, 5, 2910, &image_with_status(103));
+    assert_eq!(a.value(SBER, KEY_HIGH), Some(27_800));
+}
+
 fn statistic(symbol: &'static str, kind: &'static str, px: Value) -> Row {
     row(&[
         ("MDEntryType", S(kind)),

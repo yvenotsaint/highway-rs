@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased: MOEX
+
+Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
+
+- ASTS: when the last packets of a snapshot cycle were lost on both lines, a book in them was published as empty and stayed wrong. A book now counts as empty only after two cycles without it. `RESYNC_END` comes one cycle later than before.
+- ASTS: the adapter now notices that MOEX's feed had already lost the trading system before the adapter started, and marks everything as `STALE`. This needs the snapshot lines.
+
 ## Unreleased
 
 The crypto adapters publish expiry dates, the trading status and 24-hour statistics. See "Crypto Exchange Adapters" in `docs/05-adapters-and-ops.md` for the exact meaning and for what each exchange lacks.
