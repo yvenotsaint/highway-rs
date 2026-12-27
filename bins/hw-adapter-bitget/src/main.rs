@@ -52,10 +52,10 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    build_rest_client, first_listing, init_stderr_logger, listed, parse_names, replay, statuses,
-    unless_stopped, watch_statuses, CryptoShmPublisher, Ended, Feed, GroupedFeed, Groups, Listed,
-    ManagedWsConfig, Network, PingStrategy, Selected, Selection, TradingStatus, Watched,
-    STATUS_INTERVAL,
+    build_rest_client, changed_topics, first_listing, init_stderr_logger, listed, parse_names,
+    replay, statuses, unless_stopped, watch_statuses, CryptoShmPublisher, Ended, Feed, GroupedFeed,
+    Groups, Listed, ManagedWsConfig, Network, PingStrategy, Selected, Selection, TradingStatus,
+    Watched, STATUS_INTERVAL,
 };
 use hw_ring::ShmSpscProducer;
 
@@ -312,12 +312,13 @@ impl GroupedFeed for BitgetFeed {
         self.mapper.reset_books_of(names)
     }
 
-    fn subscribe(&self, names: &[String]) -> Vec<String> {
-        vec![request("subscribe", &self.args(names))]
-    }
-
-    fn unsubscribe(&self, names: &[String]) -> Vec<String> {
-        vec![request("unsubscribe", &self.args(names))]
+    fn change(&mut self, before: &[String], after: &[String]) -> Vec<String> {
+        let (new, ended) = changed_topics(before, after);
+        let changes = [("unsubscribe", ended), ("subscribe", new)].into_iter();
+        changes
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(op, names)| request(op, &self.args(&names)))
+            .collect()
     }
 }
 
@@ -340,14 +341,14 @@ mod tests {
             r#"{"args":[{"instType":"usdt-futures","topic":"instruments"}],"op":"subscribe"}"#;
         assert_eq!(feed.subscriptions(), [states]);
         let names = ["S0".to_owned(), "S1".to_owned()];
-        let requests = feed.subscribe(&names);
+        let requests = feed.change(&[], &names);
         assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with(
             r#"{"args":[{"instType":"usdt-futures","symbol":"S0","topic":"books50"},"#
         ));
         assert_eq!(requests[0].matches("S1").count(), 3);
         assert!(requests[0].ends_with(r#""op":"subscribe"}"#));
-        assert!(feed.unsubscribe(&names)[0].ends_with(r#""op":"unsubscribe"}"#));
+        assert!(feed.change(&names, &[])[0].ends_with(r#""op":"unsubscribe"}"#));
         let wrong = json!({"arg": {"topic": "books50", "symbol": "X"}, "data": [{"checksum": 1}]});
         assert_eq!(
             feed.on_text(&wrong.to_string()),
