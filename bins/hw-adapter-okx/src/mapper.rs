@@ -92,7 +92,7 @@ impl OkxMapper {
         // Also ends here for "pong".
         let message: Value = serde_json::from_str(raw).ok()?;
         if let Some(event) = text(&message, "event") {
-            if event == "error" {
+            if event == "error" && !has_ended_already(&message) {
                 warn!(
                     "[okx] ws error code={} msg={}",
                     text(&message, "code").unwrap_or(""),
@@ -272,6 +272,13 @@ impl OkxMapper {
     }
 }
 
+/// The exchange has removed an expired instrument, and so its subscriptions, before the adapter
+/// ended them. There is one such answer for each channel of each instrument.
+fn has_ended_already(error: &Value) -> bool {
+    text(error, "code") == Some("60035")
+        && text(error, "msg").is_some_and(|msg| msg.starts_with("Unsubscribe failed"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +452,21 @@ mod tests {
         ] {
             assert!(values.contains(&expected), "{expected:?} in {values:?}");
         }
+    }
+
+    /// Shortened messages of the exchange.
+    #[test]
+    fn only_the_end_of_an_expired_instrument_is_no_fault() {
+        let error = |code: &str, msg: &str| {
+            has_ended_already(&serde_json::json!({"event": "error", "code": code, "msg": msg}))
+        };
+        let gone = "channel:books,instId:BTC-USD-261227-38000-C doesn't exist.";
+        assert!(error(
+            "60035",
+            &format!("Unsubscribe failed, wrong URL or {gone}")
+        ));
+        assert!(!error("60018", &format!("Wrong URL or {gone}")));
+        assert!(!error("60035", "Something else"));
+        assert!(!error("60012", "Invalid request"));
     }
 }
