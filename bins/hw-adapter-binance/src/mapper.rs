@@ -78,6 +78,19 @@ impl SymState {
             && (highest == i64::MAX || ask.is_some_and(|px| px <= highest))
     }
 
+    /// Take over a message with the whole book. Returns whether it is the first one.
+    fn replace(&mut self, update: &DepthUpdate, pub_shm: &mut CryptoShmPublisher) -> bool {
+        let is_first = !self.book.synced;
+        // A snapshot can be newer than a message that was on its way.
+        if is_first || update.final_id > self.book.last_seq {
+            let ops = self
+                .book
+                .replace(update.final_id, &update.bids, &update.asks);
+            pub_shm.emit_book_ops(self.local_id, update.ts_ns, low_word(update.final_id), &ops);
+        }
+        is_first
+    }
+
     fn apply(&mut self, update: &DepthUpdate, pub_shm: &mut CryptoShmPublisher) {
         self.after_snapshot = false;
         let ops = self
@@ -108,6 +121,10 @@ pub(crate) struct BinanceMapper {
     by_sym: HashMap<String, SymState, RandomState>,
     /// Contracts that the exchange has named and that are not published.
     unknown: Vec<(String, TradingStatus)>,
+    /// Every message about a book has all its levels, see [`Product::whole_levels`].
+    pub(crate) has_whole_books: bool,
+    /// Symbols whose first book has come over the websocket.
+    received: Vec<String>,
 }
 
 impl BinanceMapper {
@@ -118,6 +135,8 @@ impl BinanceMapper {
             pub_shm,
             by_sym: HashMap::with_hasher(RandomState::new()),
             unknown: Vec::new(),
+            has_whole_books: false,
+            received: Vec::new(),
         }
     }
 
@@ -185,6 +204,11 @@ impl BinanceMapper {
 
     pub(crate) fn take_unknown(&mut self) -> Vec<(String, TradingStatus)> {
         std::mem::take(&mut self.unknown)
+    }
+
+    /// The symbols whose books need not be loaded any more.
+    pub(crate) fn take_received(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.received)
     }
 
     /// Forget the books of `symbols`. Returns the ids of these instruments.
@@ -296,6 +320,12 @@ impl BinanceMapper {
         };
 
         let st = self.by_sym.get_mut(sym)?;
+        if self.has_whole_books {
+            if st.replace(&update, &mut self.pub_shm) {
+                self.received.push(sym.to_owned());
+            }
+            return None;
+        }
         if !st.book.synced {
             if st.buffer.len() >= MAX_BUFFERED {
                 // The snapshot is still to come, so it has the oldest change already.

@@ -59,17 +59,17 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
     first_listing, init_stderr_logger, parse_names, unless_stopped, watch_statuses,
-    CryptoShmPublisher, Network, Selected, Selection, Watched, REPLAY_PATIENCE,
+    CryptoShmPublisher, Network, Selected, Selection, Watched, WsEvent, REPLAY_PATIENCE,
 };
 use hw_ring::ShmSpscProducer;
 use log::info;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::mapper::BinanceMapper;
 use crate::product::Product;
 use crate::rest::{Rest, Steps};
 use crate::session::{Ended, Session};
-use crate::streams::Streams;
+use crate::streams::{Link, Streams};
 
 /// Published if the user names nothing.
 const DEFAULT_SYMBOLS: &str = "BTCUSDT,ETHUSDT";
@@ -156,11 +156,10 @@ async fn run(cli: &Cli) -> Result<Ended> {
         symbols.len()
     );
 
-    let (streams, events) = Streams::new(product, product.endpoints(net));
-    let session = Session::new(mapper, rest, streams, &symbols);
-    let status_rest = Arc::new(Rest::new(product, product.endpoints(net))?);
+    let (session, events) = open_session(cli, product, net, mapper, &symbols)?;
+    let rest = Arc::new(rest);
     let ask_again = move || {
-        let (source, names) = (Arc::clone(&status_rest), symbols.clone());
+        let (source, names) = (Arc::clone(&rest), symbols.clone());
         async move { source.statuses(&names).await }
     };
     let statuses = watch_statuses("binance", product.status_interval(), watched, ask_again);
@@ -185,9 +184,7 @@ async fn run_selecting(
     };
     // Only now, because an open ring needs heartbeats.
     let mapper = open_mapper(cli, product)?;
-    let rest = Rest::new(product, product.endpoints(net))?;
-    let (streams, events) = Streams::new(product, product.endpoints(net));
-    let mut session = Session::new(mapper, rest, streams, &[]);
+    let (mut session, events) = open_session(cli, product, net, mapper, &[])?;
     session.selected = Selected::new("binance", selection);
     session.on_listing(listing);
     let count = session.selected.names().len();
@@ -197,6 +194,24 @@ async fn run_selecting(
         .watch_listings(product.status_interval(), ask);
     let no_statuses = mpsc::unbounded_channel().1;
     Ok(session.run(events, no_statuses, listings).await)
+}
+
+/// Connect for the registered `symbols`. Also returns what the connections deliver.
+fn open_session(
+    cli: &Cli,
+    product: Product,
+    net: Network,
+    mut mapper: BinanceMapper,
+    symbols: &[String],
+) -> Result<(Session, UnboundedReceiver<(Link, WsEvent)>)> {
+    let mut rest = Rest::new(product, product.endpoints(net))?;
+    let (mut streams, events) = Streams::new(product, product.endpoints(net));
+    streams.whole_levels = product.whole_levels(cli.book_depth);
+    if streams.whole_levels.is_some() {
+        mapper.has_whole_books = true;
+        rest = rest.with_small_snapshots();
+    }
+    Ok((Session::new(mapper, rest, streams, symbols), events))
 }
 
 fn open_mapper(cli: &Cli, product: Product) -> Result<BinanceMapper> {

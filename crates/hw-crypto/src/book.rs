@@ -156,6 +156,31 @@ impl LocalOrderBook {
         self.build_full_snapshot_ops()
     }
 
+    /// Take over the best levels of an exchange that sends them all again after every change.
+    /// Returns the whole book the first time, and later only what has changed.
+    pub fn replace(
+        &mut self,
+        seq: u64,
+        bids: &[BookLevelRaw],
+        asks: &[BookLevelRaw],
+    ) -> Vec<BookLevelOp> {
+        let visible = |side: &[BookLevelRaw]| {
+            let best = side.iter().take(self.max_depth);
+            best.cloned().collect::<Vec<_>>()
+        };
+        let (bids, asks) = (visible(bids), visible(asks));
+        if !self.synced {
+            return self.apply_snapshot(seq, &bids, &asks);
+        }
+        let (new_bids, new_asks) = (self.parse_side(&bids), self.parse_side(&asks));
+        let mut ops = changed_levels(&self.bids, &new_bids, BID);
+        ops.extend(changed_levels(&self.asks, &new_asks, ASK));
+        self.bids = new_bids;
+        self.asks = new_asks;
+        self.last_seq = seq;
+        ops
+    }
+
     /// Price and quantity of a level. `None` if either is not a number.
     fn parse_level(&self, raw: &BookLevelRaw) -> Option<(i64, i64)> {
         let price = parse_fixed_decimal(&raw.px_str, self.px_decimals)?;
@@ -242,6 +267,34 @@ impl LocalOrderBook {
     }
 }
 
+/// The operations that turn the side `before` into `after`. The deletes come first, because
+/// Highway has no room for more than the best levels.
+fn changed_levels(before: &Levels, after: &Levels, side: u8) -> Vec<BookLevelOp> {
+    let gone = before.keys().filter(|&price| !after.contains_key(price));
+    let mut ops: Vec<BookLevelOp> = gone.map(|&price| delete(price, side)).collect();
+    for (&price, level) in after {
+        let action = match before.get(&price) {
+            None => book_action::NEW,
+            Some(old) if (old.qty, old.num_orders) != (level.qty, level.num_orders) => {
+                book_action::CHANGE
+            }
+            Some(_) => continue,
+        };
+        ops.push(level.op(price, side, action, BY_PRICE));
+    }
+    ops
+}
+
+fn delete(price: i64, side: u8) -> BookLevelOp {
+    BookLevelOp {
+        price,
+        side,
+        action: book_action::DELETE,
+        level: BY_PRICE,
+        ..BookLevelOp::default()
+    }
+}
+
 /// Set or delete one level. `None` if there was nothing to delete.
 fn apply_level(
     levels: &mut Levels,
@@ -252,13 +305,7 @@ fn apply_level(
 ) -> Option<BookLevelOp> {
     if qty <= 0 {
         levels.remove(&price)?;
-        return Some(BookLevelOp {
-            price,
-            side,
-            action: book_action::DELETE,
-            level: BY_PRICE,
-            ..BookLevelOp::default()
-        });
+        return Some(delete(price, side));
     }
     let level = StoredLevel::new(qty, raw);
     let mut op = level.op(price, side, book_action::NEW, BY_PRICE);
@@ -303,6 +350,39 @@ fn exposed<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_book_that_is_sent_again_gives_only_its_changes() {
+        let raw = |levels: &[(&str, &str)]| -> Vec<BookLevelRaw> {
+            let of = |(px, qty): &(&str, &str)| BookLevelRaw::new(*px, *qty, 0);
+            levels.iter().map(of).collect()
+        };
+        let mut book = LocalOrderBook::new(0, 0, 2);
+        // The third level is not visible.
+        let bids = raw(&[("10", "1"), ("9", "2"), ("8", "3")]);
+        let asks = raw(&[("11", "1")]);
+        let ops = book.replace(5, &bids, &asks);
+        assert_eq!((ops.len(), ops[0].action), (4, book_action::CLEAR_BOOK));
+        assert!(book.replace(6, &bids, &asks).is_empty());
+
+        // The best bid is gone, one quantity is new, and one level has moved up.
+        let ops = book.replace(7, &raw(&[("9", "4"), ("8", "3")]), &asks);
+        let told: Vec<_> = ops.iter().map(|op| (op.action, op.price, op.qty)).collect();
+        let expected = [
+            (book_action::DELETE, 10, 0),
+            (book_action::NEW, 8, 3),
+            (book_action::CHANGE, 9, 4),
+        ];
+        assert_eq!(told, expected);
+        assert_eq!((book.last_seq, book.best_bid()), (7, Some((9, 4))));
+
+        // A side can become empty.
+        let ops = book.replace(8, &raw(&[("9", "4"), ("8", "3")]), &[]);
+        assert_eq!(
+            (ops.len(), ops[0].action, ops[0].side),
+            (1, book_action::DELETE, ASK)
+        );
+    }
 
     #[test]
     fn snapshot_delta_delete_and_crc32_verification() {

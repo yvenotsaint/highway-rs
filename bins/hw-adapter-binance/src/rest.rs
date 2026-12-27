@@ -40,6 +40,11 @@ const SNAPSHOT_PAUSE: Duration = Duration::from_millis(2_500);
 /// the 2400 (futures) or 6000 (spot) for a minute.
 pub(crate) const SNAPSHOT_LEVELS: usize = 1000;
 
+/// A snapshot with so few levels costs 2 points instead of 20, so 960 in a minute cost as much
+/// as 96 of the others.
+const SMALL_SNAPSHOT_LEVELS: usize = 20;
+const SMALL_SNAPSHOT_PAUSE: Duration = Duration::from_millis(250);
+
 type Listing = HashMap<String, Steps, RandomState>;
 
 pub(crate) struct Rest {
@@ -47,6 +52,9 @@ pub(crate) struct Rest {
     product: Product,
     endpoints: Endpoints,
     snapshots: Arc<Semaphore>,
+    /// How many levels a snapshot has.
+    levels: usize,
+    snapshot_pause: Duration,
 }
 
 pub(crate) struct DepthSnapshot {
@@ -81,7 +89,16 @@ impl Rest {
             product,
             endpoints,
             snapshots: Arc::new(Semaphore::new(MAX_SNAPSHOTS)),
+            levels: SNAPSHOT_LEVELS,
+            snapshot_pause: SNAPSHOT_PAUSE,
         })
+    }
+
+    /// Load only the best levels, for books that are sent whole.
+    pub(crate) fn with_small_snapshots(mut self) -> Self {
+        self.levels = SMALL_SNAPSHOT_LEVELS;
+        self.snapshot_pause = SMALL_SNAPSHOT_PAUSE;
+        self
     }
 
     /// The steps of each symbol. Asks until the exchange answers, and leaves out symbols
@@ -166,11 +183,15 @@ impl Rest {
             depth_path,
             ..
         } = self.endpoints;
-        let url = format!("{rest_base}{depth_path}?symbol={symbol}&limit={SNAPSHOT_LEVELS}");
+        let url = format!(
+            "{rest_base}{depth_path}?symbol={symbol}&limit={}",
+            self.levels
+        );
         // It is never closed. Without a permit there would only be more requests at once.
         let permit = Arc::clone(&self.snapshots).acquire_owned().await;
+        let pause = self.snapshot_pause;
         tokio::spawn(async move {
-            tokio::time::sleep(SNAPSHOT_PAUSE).await;
+            tokio::time::sleep(pause).await;
             drop(permit);
         });
         let answer = self.client.get(&url).send().await?.error_for_status()?;

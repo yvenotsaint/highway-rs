@@ -26,6 +26,8 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 - **A halt is known sooner** on Binance spot and Bybit, and a delisting on Hyperliquid: after about 10 seconds instead of up to 60. These exchanges tell of it only in their list of instruments, which the adapters now ask for every 10 seconds. New listings are found sooner too. See "What the lists cost" in `docs/05-adapters-and-ops.md` if several adapters share an address.
 - `hw-adapter-binance --product spot` with an unknown or delisted symbol asked for the list of each symbol separately, every minute. It now asks for the whole list instead, with one request.
 - `hw-crypto`: `Selected::watch_listings` takes `&mut self`, and `FAST_STATUS_INTERVAL` is new.
+- **`hw-adapter-binance` has the order books of all USD-M and COIN-M futures soon after a start.** Before, it loaded about 90 a minute, so all 838 USD-M symbols took about 9 minutes. With `--book-depth` up to 20, which is the default, it now takes the best levels from the websocket, where every message has all of them. A lost message or a large move of the price no longer interrupts a book. With more than 20 levels, and on spot, nothing changes.
+- `hw-crypto`: `LocalOrderBook::replace` is new.
 - `hw-adapter-bitget` gives the values of its tickers the time of the exchange. Before, it was 0.
 
 ## 0.5.0

@@ -18,6 +18,9 @@ use crate::streams::{Link, Streams};
 const RETRY_ERROR: Duration = Duration::from_secs(2);
 const RETRY_OLD: Duration = Duration::from_millis(250);
 
+/// Books that are sent whole need a snapshot only if nothing changes for so long.
+const WAIT_FOR_CHANGE: Duration = Duration::from_secs(5);
+
 /// Why a session with `hw-core` ended.
 #[derive(PartialEq, Eq)]
 pub(crate) enum Ended {
@@ -138,9 +141,7 @@ impl Session {
             self.mapper.pub_shm.connected_for(&local_ids);
         }
         if group.books_up {
-            for sym in symbols {
-                self.load(sym.clone(), Duration::ZERO);
-            }
+            self.load_first(symbols.to_vec());
         }
     }
 
@@ -155,17 +156,10 @@ impl Session {
                 }
             }
         }
-        let mut was_loading = false;
         for sym in symbols {
             self.mapper.forget(sym);
-            if let Some(load) = self.loading.remove(sym) {
-                load.abort();
-                was_loading = true;
-            }
         }
-        if was_loading {
-            self.finish_loads();
-        }
+        self.end_loads_of(symbols);
     }
 
     pub(crate) async fn run(
@@ -208,6 +202,8 @@ impl Session {
                 if let Some(sym) = self.mapper.on_ws_text(&text) {
                     self.load(sym, Duration::ZERO);
                 }
+                let received = self.mapper.take_received();
+                self.end_loads_of(&received);
                 for (name, status) in self.mapper.take_unknown() {
                     self.selected.heard_of(&name, status);
                 }
@@ -238,9 +234,7 @@ impl Session {
         let symbols = group.symbols.clone();
         self.mapper.reset_books(&symbols);
         self.mapper.pub_shm.emit_status(SourceStatus::ResyncBegin);
-        for sym in symbols {
-            self.load(sym, Duration::ZERO);
-        }
+        self.load_first(symbols);
     }
 
     fn on_disconnected(&mut self, link: Link) {
@@ -265,6 +259,27 @@ impl Session {
         let books_lost = !link.is_market;
         let publisher = &mut self.mapper.pub_shm;
         publisher.connection_lost_for(&local_ids, books_lost);
+    }
+
+    /// Fetch the order books of `symbols` for the first time.
+    fn load_first(&mut self, symbols: Vec<String>) {
+        let wait = if self.mapper.has_whole_books {
+            WAIT_FOR_CHANGE
+        } else {
+            Duration::ZERO
+        };
+        for sym in symbols {
+            self.load(sym, wait);
+        }
+    }
+
+    /// The books of `symbols` are not needed any more.
+    fn end_loads_of(&mut self, symbols: &[String]) {
+        let loads = symbols.iter().filter_map(|sym| self.loading.remove(sym));
+        let ended = loads.map(|load| load.abort()).count();
+        if ended > 0 {
+            self.finish_loads();
+        }
     }
 
     /// Fetch the order book of `sym` in the background.
@@ -413,6 +428,42 @@ mod tests {
         assert!(!session.loading.contains_key(&gone));
         assert_eq!(session.groups[0].symbols.last().unwrap(), "S52");
         assert_eq!((session.groups.len(), session.loading.len()), (2, GROUP));
+    }
+
+    /// Only the symbol that nobody trades needs a snapshot.
+    #[tokio::test]
+    async fn a_whole_book_needs_no_snapshot() {
+        const MESSAGE: &str = r#"{"e":"depthUpdate","s":"BTCUSDT","U":11,"u":15,"pu":10,"b":[["5","1"]],"a":[["6","2"]]}"#;
+        let product = Product::Usdm;
+        let publisher = CryptoShmPublisher::in_memory(product.source_id());
+        let mut mapper = BinanceMapper::new(product, 20, publisher);
+        mapper.has_whole_books = true;
+        let symbols = ["BTCUSDT".to_owned(), "QUIET".to_owned()];
+        for sym in &symbols {
+            mapper.register_symbol(sym, 0, 0, None, None, false);
+        }
+        let mut session = session(product, "", mapper, &symbols);
+        session.on_event(MARKET, WsEvent::Connected);
+        session.on_event(BOOKS, WsEvent::Connected);
+        assert_eq!(session.loading.len(), 2);
+        kinds(&mut session);
+        let mut text = |message: &str| {
+            session.on_event(BOOKS, WsEvent::Text(message.to_owned()));
+            let loading: Vec<String> = session.loading.keys().cloned().collect();
+            (loading, kinds(&mut session))
+        };
+        let quiet = vec!["QUIET".to_owned()];
+        assert_eq!(text(MESSAGE), (quiet.clone(), vec![RecordKind::BookDelta]));
+        // Nothing has changed, or the message is older than the book.
+        let same = MESSAGE.replace("15", "16");
+        assert_eq!(text(&same), (quiet.clone(), vec![]));
+        assert_eq!(
+            text(&MESSAGE.replace("\"1\"", "\"9\"")),
+            (quiet.clone(), vec![])
+        );
+        // No change of a number between two messages is a gap.
+        let later = MESSAGE.replace("15", "99").replace("\"1\"", "\"9\"");
+        assert_eq!(text(&later), (quiet, vec![RecordKind::BookDelta]));
     }
 
     #[tokio::test]
