@@ -51,6 +51,7 @@ mod clock;
 mod config;
 mod errors;
 mod fields;
+mod freshness;
 mod header;
 mod hub;
 mod hub_link;

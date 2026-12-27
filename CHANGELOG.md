@@ -8,6 +8,10 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 - ASTS: the adapter now notices that MOEX's feed had already lost the trading system before the adapter started, and marks everything as `STALE`. This needs the snapshot lines.
 - SPECTRA: a change of the books that MOEX splits over several messages is published only when its last message has arrived. Before, clients saw books in between that never existed.
 - When the definition of an instrument gets another price precision, the adapter now takes it over: `DECIMALS` changes, and the book, the last price, the statistics and the limits are sent again. Before, the old precision stayed until a restart, and further digits were cut off. Clients must not take `DECIMALS` for a constant.
+- The example configs have the feeds with statistics and indices: `MSR` and `MSS` for ASTS, `INDEX` and the snapshots of `FO-TRADES` for SPECTRA. They also have the `FUT-INFO` and `OPT-INFO` increments, without which changes of the trading status, limits and margins of derivatives arrived only with the next round of definitions. **Add these feeds to your own config** to get the data. `replay = true` is now also for channels that repeat statistics.
+- ASTS: indices of the equities market are published, with their value as `LAST`.
+- SPECTRA: the snapshots of `FO-TRADES` no longer publish the trades of the day again.
+- SPECTRA: `HIGHLIMIT` and `LOWLIMIT` of options are those of the additional weekend session while MOEX sends them.
 
 ## Unreleased
 

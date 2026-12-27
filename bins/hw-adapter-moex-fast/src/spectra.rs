@@ -5,6 +5,7 @@
 //! - `SecurityStatus`, `SecurityMassStatus` and `SecurityDefinitionUpdateReport` change the
 //!   trading status, the limits, the margin and the theoretical values of a definition.
 //! - Statistics become values of the instrument, and index values become `MOEX.IDX.<SYMBOL>`.
+//!   Their snapshots come in a loop, and trades in them are not repeated.
 
 mod definition;
 
@@ -23,8 +24,10 @@ use self::definition::Definition;
 use crate::book::{BookUpdate, PriceLevel, Side, CLEAR};
 use crate::clock::now_ns;
 use crate::fields::{number, order_count, scaled, spectra_clock, trade_time, venue_time};
+use crate::freshness::{Freshness, NumberingStart};
 use crate::hub::{aggressor, Decimals, HubRing, RingFull, Trade};
 use crate::ladder::{Ladder, LadderEntry};
+use crate::mapper::Content;
 use crate::published::{is_outdated, Published, Scaling, UpdateKind};
 use crate::recovery::{EmptyBook, Image, ImageHead, Origin, Recovery, Signal, Step};
 use crate::stat::Stat;
@@ -34,6 +37,9 @@ const INDEX_DECIMALS: u8 = 2;
 /// Messages of the order log and its snapshots. Their entries are single orders, not price
 /// levels.
 const ORDER_TEMPLATES: [&str; 2] = ["OrdersLogMessage", "BookMessage"];
+
+/// Entries with statistics and index values.
+const STATISTICS: [&str; 6] = ["3", "4", "6", "7", "8", "C"];
 
 /// Statistics of one trading session. MOEX never sends that they are 0 again: the client has to
 /// set them to 0 when a new session starts (specification 9.12, section 4.4).
@@ -49,6 +55,7 @@ struct Security {
     published: Published,
     /// `ExchangeTradingSessionID` of the statistics.
     session: Option<u32>,
+    statistics: Freshness,
     /// The levels that `hw-core` has.
     shown: [Vec<PriceLevel>; 2],
 }
@@ -101,8 +108,15 @@ impl Security {
     }
 }
 
-/// The fields of a market data message that hold for entries without their own.
-struct Defaults<'a> {
+struct Index {
+    published: Published,
+    values: Freshness,
+}
+
+/// The head of a market data message. Its fields hold for entries without their own.
+struct Head<'a> {
+    kind: UpdateKind,
+    origin: Origin,
     symbol: Option<&'a str>,
     security_id: Option<u64>,
     rpt_seq: u32,
@@ -137,7 +151,7 @@ pub(crate) struct SpectraFastMapper {
     /// Values of status messages for instruments without a definition, with their times.
     undefined: HashMap<u64, BTreeMap<KeyId, (Stat, u64)>, RandomState>,
     /// By symbol.
-    indices: HashMap<String, Published, RandomState>,
+    indices: HashMap<String, Index, RandomState>,
     /// Price levels per side of the channel and of `hw-core`.
     book_depth: usize,
     /// By `SecurityID`, also before the definition with the price decimals arrives.
@@ -147,6 +161,7 @@ pub(crate) struct SpectraFastMapper {
     /// If the book channel has a snapshot channel.
     recovery: Option<Recovery<u64, LadderEntry, LadderEntry>>,
     series: Series,
+    numbering: NumberingStart,
 }
 
 impl SpectraFastMapper {
@@ -161,6 +176,7 @@ impl SpectraFastMapper {
             channel_depth: None,
             recovery: None,
             series: Series::default(),
+            numbering: NumberingStart::default(),
         }
     }
 
@@ -191,8 +207,8 @@ impl SpectraFastMapper {
     /// Register every instrument again and send all current values and complete books.
     pub(crate) fn resend(&mut self) -> Result<(), RingFull> {
         let securities = self.securities.values().map(|s| &s.published);
-        self.ring
-            .resend_all(securities.chain(self.indices.values()))
+        let indices = self.indices.values().map(|i| &i.published);
+        self.ring.resend_all(securities.chain(indices))
     }
 
     /// The book channel has a snapshot channel. Books are not published before they are correct.
@@ -208,7 +224,11 @@ impl SpectraFastMapper {
     /// `J` and a snapshot without entries can also mean that there are no trades. A recovered
     /// book is emptied only by its own channels.
     fn can_empty_books(&self, origin: Origin) -> bool {
-        matches!(origin, Origin::Increments(_) | Origin::Snapshot) || !self.recovers_books()
+        match origin {
+            Origin::Increments(_) | Origin::Snapshot => true,
+            Origin::Direct => !self.recovers_books(),
+            Origin::Replay(_) => false,
+        }
     }
 
     /// Whether books wait for the snapshot channel.
@@ -245,6 +265,27 @@ impl SpectraFastMapper {
         // The books of an open series are sent when it ends.
         if self.recovers_books() && !self.series.is_open {
             self.ring.announce(self.needs_snapshot());
+        }
+    }
+
+    pub(crate) fn changes_statistics(msg: &DecodedFastMsg) -> bool {
+        let is_statistic = |e: &DecodedFastMsg| {
+            let entry_type = e.get_str("MDEntryType");
+            entry_type.is_some_and(|entry_type| STATISTICS.contains(&entry_type))
+        };
+        let entries = msg.get_sequence("MDEntries").unwrap_or_default();
+        msg.get_str("MessageType") == Some("X") && entries.iter().any(is_statistic)
+    }
+
+    /// `RptSeq` starts again with a message from `sent_ns`. The values stay, because each of them
+    /// says which session it belongs to.
+    pub(crate) fn restart_statistics(&mut self, sent_ns: u64) {
+        self.numbering.restarted(sent_ns);
+        for security in self.securities.values_mut() {
+            security.statistics = Freshness::default();
+        }
+        for index in self.indices.values_mut() {
+            index.values = Freshness::default();
         }
     }
 
@@ -326,15 +367,18 @@ impl SpectraFastMapper {
         );
     }
 
-    /// Handle a decoded message. Returns whether it was one about books.
-    pub(crate) fn on_message(&mut self, msg: &DecodedFastMsg, origin: Origin) -> bool {
+    /// Handle a decoded message.
+    pub(crate) fn on_message(&mut self, msg: &DecodedFastMsg, origin: Origin) -> Content {
         let msg_type = msg.get_str("MessageType").unwrap_or_default();
         let ts_venue = venue_time(msg);
         if origin == Origin::Snapshot {
             if msg_type == "W" && msg.template_name != "BookMessage" {
                 self.on_image(msg, ts_venue);
             }
-            return true;
+            return Content {
+                books: true,
+                ..Content::default()
+            };
         }
         match msg_type {
             "d" => {
@@ -356,7 +400,7 @@ impl SpectraFastMapper {
             "X" => return self.on_market_data(msg, ts_venue, UpdateKind::Change, origin),
             _ => {}
         }
-        false
+        Content::default()
     }
 
     /// Values that have changed since the definition.
@@ -446,6 +490,7 @@ impl SpectraFastMapper {
         let security = Security {
             published,
             session: None,
+            statistics: Freshness::default(),
             shown: Default::default(),
         };
         self.securities.insert(security_id, security);
@@ -479,21 +524,23 @@ impl SpectraFastMapper {
         }
     }
 
-    /// Books, trades, statistics and index values. Returns whether it was a message about books.
+    /// Books, trades, statistics and index values.
     fn on_market_data(
         &mut self,
         msg: &DecodedFastMsg,
         ts_venue: u64,
         kind: UpdateKind,
         origin: Origin,
-    ) -> bool {
+    ) -> Content {
         if ORDER_TEMPLATES.contains(&msg.template_name.as_str()) {
-            return false;
+            return Content::default();
         }
         let Some(entries) = msg.get_sequence("MDEntries") else {
-            return false;
+            return Content::default();
         };
-        let defaults = Defaults {
+        let head = Head {
+            kind,
+            origin,
             symbol: msg.get_str("Symbol"),
             security_id: security_id(msg),
             rpt_seq: number(msg, "RptSeq").unwrap_or(0),
@@ -506,7 +553,7 @@ impl SpectraFastMapper {
         };
         let is_empty_book = entries.is_empty() || has(&["J"]);
         let has_book = has(&["0", "1"]) || (is_empty_book && self.can_empty_books(origin));
-        let replaced = defaults
+        let replaced = head
             .security_id
             .filter(|_| kind == UpdateKind::Snapshot && has_book);
         if let Some(id) = replaced {
@@ -514,7 +561,7 @@ impl SpectraFastMapper {
         }
         let mut batch = Batch::default();
         for entry in entries {
-            self.on_entry(entry, &defaults, origin, &mut batch);
+            self.on_entry(entry, &head, &mut batch);
         }
         match kind {
             UpdateKind::Change => {
@@ -526,13 +573,16 @@ impl SpectraFastMapper {
             }
             UpdateKind::Snapshot => {
                 if let Some(id) = replaced {
-                    self.send_whole_book(id, ts_venue, defaults.rpt_seq);
+                    self.send_whole_book(id, ts_venue, head.rpt_seq);
                 }
             }
         }
         self.send_statistics(batch.stats, ts_venue, kind);
         self.announce();
-        has_book
+        Content {
+            books: has_book,
+            restart: false,
+        }
     }
 
     fn send_statistics(&mut self, stats: Statistics, ts_venue: u64, kind: UpdateKind) {
@@ -567,24 +617,18 @@ impl SpectraFastMapper {
         }
     }
 
-    fn on_entry(
-        &mut self,
-        entry: &DecodedFastMsg,
-        defaults: &Defaults<'_>,
-        origin: Origin,
-        batch: &mut Batch,
-    ) {
+    fn on_entry(&mut self, entry: &DecodedFastMsg, head: &Head<'_>, batch: &mut Batch) {
         let entry_type = entry.get_str("MDEntryType").unwrap_or_default();
         if entry_type == "3" {
-            self.on_index_value(entry, defaults);
+            self.on_index_value(entry, head);
             return;
         }
-        let id = entry.get_uint("SecurityID").or(defaults.security_id);
+        let id = entry.get_uint("SecurityID").or(head.security_id);
         let id = id.filter(|&id| id > 0);
-        let rpt_seq = number(entry, "RptSeq").unwrap_or(defaults.rpt_seq);
+        let rpt_seq = number(entry, "RptSeq").unwrap_or(head.rpt_seq);
         if entry_type == "J" {
-            if self.can_empty_books(origin) {
-                let emptied = self.on_empty_book(id, origin, rpt_seq);
+            if self.can_empty_books(head.origin) {
+                let emptied = self.on_empty_book(id, head.origin, rpt_seq);
                 batch
                     .books
                     .extend(emptied.into_iter().map(|book| (book, rpt_seq)));
@@ -596,20 +640,27 @@ impl SpectraFastMapper {
         };
         if let Some(level) = book_entry(entry) {
             self.learn_depth(entry.get_uint("MarketDepth"));
-            if self.on_book_entry(id, level, origin, rpt_seq) {
+            if self.on_book_entry(id, level, head.origin, rpt_seq) {
                 batch.books.push((id, rpt_seq));
             }
         } else if let Some(security) = self.securities.get_mut(&id) {
             if entry_type == "2" {
-                if let Some(trade) = trade(entry, defaults.ts_venue) {
+                // A snapshot repeats the trades of the day again and again.
+                let new = trade(entry, head.ts_venue).filter(|_| head.kind == UpdateKind::Change);
+                if let Some(trade) = new {
                     security.published.send_trade(&mut self.ring, trade);
                 }
             } else if let Some(stat) = statistic(entry, entry_type) {
                 let session = number(entry, "ExchangeTradingSessionID");
-                if security.enter_session(session, &mut self.ring, defaults.ts_venue) {
+                if security.enter_session(session, &mut self.ring, head.ts_venue) {
                     batch.stats.remove(&id);
                 }
-                batch.stats.entry(id).or_default().push(stat);
+                let is_over = session.is_some() && session < security.session;
+                let is_old = !self.numbering.covers(head.origin)
+                    || !security.statistics.take(head.kind, rpt_seq);
+                if !is_over && !is_old {
+                    batch.stats.entry(id).or_default().push(stat);
+                }
             } else {
                 // Nothing that is published.
             }
@@ -618,10 +669,10 @@ impl SpectraFastMapper {
         }
     }
 
-    /// Every index value is sent, also an unchanged one.
-    fn on_index_value(&mut self, entry: &DecodedFastMsg, defaults: &Defaults<'_>) {
+    /// Every new index value is sent, also an unchanged one.
+    fn on_index_value(&mut self, entry: &DecodedFastMsg, head: &Head<'_>) {
         let (Some(symbol), Some(price)) = (
-            entry.get_str("Symbol").or(defaults.symbol),
+            entry.get_str("Symbol").or(head.symbol),
             entry.get_decimal("MDEntryPx"),
         ) else {
             return;
@@ -632,15 +683,29 @@ impl SpectraFastMapper {
             let class = InstrumentClass::Unknown;
             let decimals = Decimals::of_price(INDEX_DECIMALS);
             let index = Published::register(&mut self.ring, &path, class, decimals, 0);
-            self.indices
-                .extend(index.map(|index| (symbol.clone(), index)));
+            self.indices.extend(index.map(|published| {
+                let values = Freshness::default();
+                (symbol.clone(), Index { published, values })
+            }));
         }
-        if let Some(index) = self.indices.get_mut(&symbol) {
-            let stats = [
-                Stat::whole(KEY_DECIMALS, INDEX_DECIMALS.into()),
-                Stat::price(KEY_LAST, price),
-            ];
-            index.send_values(&mut self.ring, defaults.ts_venue, &stats);
+        let Some(index) = self.indices.get_mut(&symbol) else {
+            return;
+        };
+        let rpt_seq = number(entry, "RptSeq").unwrap_or(head.rpt_seq);
+        if !self.numbering.covers(head.origin) || !index.values.take(head.kind, rpt_seq) {
+            return;
+        }
+        let stats = [
+            Stat::whole(KEY_DECIMALS, INDEX_DECIMALS.into()),
+            Stat::price(KEY_LAST, price),
+        ];
+        let (ring, ts_venue) = (&mut self.ring, head.ts_venue);
+        match head.kind {
+            UpdateKind::Change => index.published.send_values(ring, ts_venue, &stats),
+            UpdateKind::Snapshot => {
+                let published = &mut index.published;
+                published.send_changed_values(ring, ts_venue, head.kind, &stats);
+            }
         }
     }
 

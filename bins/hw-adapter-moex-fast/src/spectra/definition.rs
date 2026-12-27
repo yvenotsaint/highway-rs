@@ -62,10 +62,20 @@ const CHANGING: [(KeyId, &str, Scale); 6] = [
     (KEY_THEORPRICE, "TheorPrice", Scale::Price),
 ];
 
+/// Limits of option prices that are only there during the additional weekend session, and hold
+/// instead of the others then.
+const WEEKEND_LIMITS: [(KeyId, &str); 2] = [
+    (KEY_HIGHLIMIT, "HighLimitPxWeekend"),
+    (KEY_LOWLIMIT, "LowLimitPxWeekend"),
+];
+
 /// Those of the [`CHANGING`] values that the message has.
 pub(super) fn changing_values(msg: &DecodedFastMsg) -> impl Iterator<Item = Stat> + '_ {
     CHANGING.into_iter().filter_map(|(key, name, scale)| {
-        let value = msg.get_decimal(name)?;
+        let weekend = WEEKEND_LIMITS.iter().find(|(limit, _)| *limit == key);
+        let value = weekend
+            .and_then(|(_, weekend_name)| msg.get_decimal(weekend_name))
+            .or_else(|| msg.get_decimal(name))?;
         Some(Stat { key, value, scale })
     })
 }

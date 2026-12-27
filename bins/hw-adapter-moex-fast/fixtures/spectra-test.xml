@@ -130,6 +130,8 @@
       <uInt64 name="EventTime" id="1145"/>
     </sequence>
     <decimal name="SettlPrice" id="730" presence="optional"/>
+    <decimal name="HighLimitPxWeekend" id="20071" presence="optional"/>
+    <decimal name="LowLimitPxWeekend" id="20072" presence="optional"/>
   </template>
   <template name="SecurityDefinitionUpdateReport" id="4">
     <string name="MessageType" id="35"><constant value="BP"/></string>
@@ -169,5 +171,7 @@
     <decimal name="HighLimitPx" id="1149" presence="optional"/>
     <decimal name="LowLimitPx" id="1148" presence="optional"/>
     <decimal name="InitialMarginOnBuy" id="20002" presence="optional"/>
+    <decimal name="HighLimitPxWeekend" id="20071" presence="optional"/>
+    <decimal name="LowLimitPxWeekend" id="20072" presence="optional"/>
   </template>
 </templates>
