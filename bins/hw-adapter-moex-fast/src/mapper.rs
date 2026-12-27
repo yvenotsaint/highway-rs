@@ -12,15 +12,13 @@ use crate::spectra::SpectraFastMapper;
 
 /// SPECTRA templates that nearly all packets of a channel have.
 const INCREMENTS: u32 = 31;
-const SNAPSHOTS: u32 = 32;
+pub(crate) const SNAPSHOTS: u32 = 32;
 const DEFINITIONS: u32 = 47;
 
 /// What a message was about, as far as it matters for its channel.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Content {
     pub(crate) books: bool,
-    /// Statistics that hold until the channel starts a new numbering.
-    pub(crate) statistics: bool,
     /// The trading system has started again. Nothing from this channel is valid any more.
     pub(crate) restart: bool,
 }
@@ -48,19 +46,23 @@ impl Mapper {
     pub(crate) fn on_message(&mut self, msg: &DecodedFastMsg, origin: Origin) -> Content {
         match self {
             Self::Asts(m) => m.on_message(msg, origin),
-            Self::Spectra(m) => Content {
-                books: m.on_message(msg, origin),
-                ..Content::default()
-            },
+            Self::Spectra(m) => m.on_message(msg, origin),
         }
     }
 
-    /// The channel of the statistics has started a new numbering.
-    pub(crate) fn clear_statistics(&mut self) {
+    /// Whether a message changes statistics, which hold until its channel starts a new numbering.
+    pub(crate) fn changes_statistics(&self, msg: &DecodedFastMsg) -> bool {
         match self {
-            Self::Asts(m) => m.clear_statistics(),
-            // Every value says which session it belongs to.
-            Self::Spectra(_) => {}
+            Self::Asts(_) => AstsFastMapper::changes_statistics(msg),
+            Self::Spectra(_) => SpectraFastMapper::changes_statistics(msg),
+        }
+    }
+
+    /// The channel of the statistics has started a new numbering with a message from `sent_ns`.
+    pub(crate) fn restart_statistics(&mut self, sent_ns: u64) {
+        match self {
+            Self::Asts(m) => m.restart_statistics(sent_ns),
+            Self::Spectra(m) => m.restart_statistics(sent_ns),
         }
     }
 

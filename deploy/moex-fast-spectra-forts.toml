@@ -57,6 +57,32 @@ group = "239.195.133.27" # source 91.203.255.232
 port = 37027
 iface = "0.0.0.0"
 
+# Changes of the trading status, the limits, the margin and the theoretical values of futures.
+[[feeds]]
+name = "SPECTRA_FUT_INFO_INC_A"
+group = "239.195.5.12" # source 91.203.253.232
+port = 36012
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_FUT_INFO_INC_B"
+group = "239.195.133.12" # source 91.203.255.232
+port = 37012
+iface = "0.0.0.0"
+
+# The same of options.
+[[feeds]]
+name = "SPECTRA_OPT_INFO_INC_A"
+group = "239.195.5.28" # source 91.203.253.232
+port = 36028
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_OPT_INFO_INC_B"
+group = "239.195.133.28" # source 91.203.255.232
+port = 37028
+iface = "0.0.0.0"
+
 # Books with 20 levels per side.
 [[feeds]]
 name = "SPECTRA_FO_BOOK_20_INC_A"
@@ -70,7 +96,7 @@ group = "239.195.133.71" # source 91.203.255.232
 port = 37071
 iface = "0.0.0.0"
 
-# Trades.
+# Trades and statistics.
 [[feeds]]
 name = "SPECTRA_FO_TRADES_INC_A"
 group = "239.195.5.65" # source 91.203.253.232
@@ -81,6 +107,49 @@ iface = "0.0.0.0"
 name = "SPECTRA_FO_TRADES_INC_B"
 group = "239.195.133.65" # source 91.203.255.232
 port = 37065
+iface = "0.0.0.0"
+
+# All current statistics, in a loop. After a late start or a loss, the values come from here. The
+# trades in them are not published again.
+[[feeds]]
+name = "SPECTRA_FO_TRADES_SNAP_A"
+replay = true
+group = "239.195.5.66" # source 91.203.253.232
+port = 36066
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_FO_TRADES_SNAP_B"
+replay = true
+group = "239.195.133.66" # source 91.203.255.232
+port = 37066
+iface = "0.0.0.0"
+
+# Indices, and all current values of them in a loop.
+[[feeds]]
+name = "SPECTRA_INDEX_INC_A"
+group = "239.195.5.13" # source 91.203.253.232
+port = 36013
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_INDEX_INC_B"
+group = "239.195.133.13" # source 91.203.255.232
+port = 37013
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_INDEX_SNAP_A"
+replay = true
+group = "239.195.5.14" # source 91.203.253.232
+port = 36014
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "SPECTRA_INDEX_SNAP_B"
+replay = true
+group = "239.195.133.14" # source 91.203.255.232
+port = 37014
 iface = "0.0.0.0"
 
 # Snapshots of the books. Joined only while books have to be recovered.

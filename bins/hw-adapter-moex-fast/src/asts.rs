@@ -37,6 +37,7 @@ use self::order_log::{Incomplete, OrderLog};
 use crate::book::{BookUpdate, Side, CLEAR};
 use crate::clock::now_ns;
 use crate::fields::{number, text, venue_time, whole};
+use crate::freshness::{Freshness, NumberingStart};
 use crate::hub::{Decimals, HubRing, RingFull};
 use crate::mapper::Content;
 use crate::published::{is_outdated, Published, Scaling, UpdateKind};
@@ -68,6 +69,7 @@ impl AstsBookMode {
 struct Instrument {
     published: Published,
     orders: OrderLog,
+    statistics: Freshness,
 }
 
 impl Instrument {
@@ -142,6 +144,7 @@ pub(crate) struct AstsFastMapper {
     /// If the order log has a snapshot channel. By path.
     recovery: Option<Recovery<String, OrderEvent, ImageOrder>>,
     connection: Connection,
+    numbering: NumberingStart,
 }
 
 impl AstsFastMapper {
@@ -154,6 +157,7 @@ impl AstsFastMapper {
             book_depth: hw_lvc::DEFAULT_BOOK_DEPTH,
             recovery: None,
             connection: Connection::default(),
+            numbering: NumberingStart::default(),
         }
     }
 
@@ -243,12 +247,21 @@ impl AstsFastMapper {
         }
     }
 
-    /// Set the statistics of the last trading day to 0, because a new one starts.
-    pub(crate) fn clear_statistics(&mut self) {
+    pub(crate) fn changes_statistics(msg: &DecodedFastMsg) -> bool {
+        let is_change = msg.get_str("MessageType") == Some("X");
+        is_change && Feed::of_template(&msg.template_name) == Feed::Statistics
+    }
+
+    /// Set the statistics of the last trading day to 0, because a new one starts with a message
+    /// from `sent_ns`.
+    pub(crate) fn restart_statistics(&mut self, sent_ns: u64) {
+        self.numbering.restarted(sent_ns);
         for held in self.undefined.values_mut() {
             held.stats.clear();
+            held.freshness = Freshness::default();
         }
         for inst in self.defined.values_mut() {
+            inst.statistics = Freshness::default();
             let published = &mut inst.published;
             published.clear_values(&mut self.ring, now_ns(), &SESSION_STATISTICS);
         }
@@ -419,6 +432,7 @@ impl AstsFastMapper {
         let instrument = Instrument {
             published,
             orders: OrderLog::new(decimals),
+            statistics: Freshness::default(),
         };
         self.defined.insert(path.to_string(), instrument);
         true
@@ -496,6 +510,7 @@ impl AstsFastMapper {
         for trade in held.trades {
             inst.published.send_trade(ring, trade);
         }
+        inst.statistics = held.freshness;
         let stats: Vec<_> = held.stats.into_values().collect();
         inst.published
             .send_changed_values(ring, ts_venue, UpdateKind::Change, &stats);
@@ -547,7 +562,11 @@ impl AstsFastMapper {
             kind,
             feed: Feed::of_template(&msg.template_name),
             book_mode: self.book_mode_of(&msg.template_name),
+            has_indices: self.ring.source() == SourceId::FastAstsFond,
         };
+        if ctx.feed == Feed::Statistics && !self.numbering.covers(origin) {
+            return Content::default();
+        }
         let defaults = Defaults {
             symbol: text(msg, "Symbol"),
             board: text(msg, "TradingSessionID"),
@@ -570,8 +589,6 @@ impl AstsFastMapper {
         self.announce();
         Content {
             books: has_book,
-            // A snapshot channel starts a new numbering with every cycle.
-            statistics: ctx.feed == Feed::Statistics && kind == UpdateKind::Change,
             restart: false,
         }
     }
@@ -637,7 +654,7 @@ impl AstsFastMapper {
             }
             (event, ..) => event,
         };
-        if self.on_event(&path, event, rpt_seq, batch) == Err(Incomplete) {
+        if self.on_event(&path, event, (ctx.kind, rpt_seq), batch) == Err(Incomplete) {
             self.distrust(&path);
         }
     }
@@ -646,7 +663,7 @@ impl AstsFastMapper {
         &mut self,
         path: &str,
         event: Event,
-        rpt_seq: u32,
+        (kind, rpt_seq): (UpdateKind, u32),
         batch: &mut Batch,
     ) -> Result<(), Incomplete> {
         let Some(inst) = self.defined.get_mut(path) else {
@@ -654,7 +671,7 @@ impl AstsFastMapper {
                 return Ok(());
             }
             let held = self.undefined.entry(path.to_string()).or_default();
-            return held.hold(event, rpt_seq);
+            return held.hold(event, kind, rpt_seq);
         };
         let decimals = inst.published.decimals();
         match event {
@@ -667,8 +684,10 @@ impl AstsFastMapper {
             }
             Event::Trade(trade) => inst.published.send_trade(&mut self.ring, trade),
             Event::Stats(stats) => {
-                let all = batch.stats.entry(path.to_string()).or_default();
-                all.extend(stats);
+                if inst.statistics.take(kind, rpt_seq) {
+                    let all = batch.stats.entry(path.to_string()).or_default();
+                    all.extend(stats);
+                }
             }
         }
         Ok(())

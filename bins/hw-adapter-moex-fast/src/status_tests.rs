@@ -22,7 +22,9 @@ use crate::test_support::{
 const INC: usize = 0;
 const DEFS: usize = 1;
 const STATS: usize = 2;
-const SNAP: usize = 3;
+/// Images of the statistics.
+const IMAGES: usize = 3;
+const SNAP: usize = 4;
 
 const RESET: u32 = 7;
 const TRADING_STATUS: u32 = 2106;
@@ -38,8 +40,9 @@ fn adapter(
     recovers: bool,
     mapper: impl Fn(SourceId) -> SourceId,
 ) -> Adapter {
-    let mut feeds = vec![feed("INC"), feed("DEFS"), feed("STATS")];
+    let mut feeds = vec![feed("INC"), feed("DEFS"), feed("STATS"), feed("IMAGES")];
     feeds[DEFS].replay = true;
+    feeds[IMAGES].replay = true;
     if recovers {
         feeds.push(feed("SNAP"));
         feeds[SNAP].snapshot_of = Some("INC".into());
@@ -178,6 +181,7 @@ fn a_lost_connection_makes_everything_stale() {
     // repeated without a connection too.
     let order = |id| vec![currency_order("SBER", "TQBR", Some(0), id, D(5, 0))];
     a.entries(INC, 2_500, 1, ORDER_LOG, order("1"));
+    a.at(IMAGES, 2_500, 1, 2108, &[]);
     let now = a.now_ns;
     a.channels.check_silence(now, u64::MAX, &mut a.mapper);
     a.define(9_000, 2, 17);
@@ -362,6 +366,89 @@ fn statistics_end_with_the_numbering_of_their_channel() {
     let empty = [Some(0), Some(0), Some(1_250), Some(27_600)];
     assert_eq!(a.values(SBER, DAY), empty);
     assert_eq!(a.value(SBER, KEY_OPEN), Some(27_700));
+}
+
+/// One image of the statistics of `SBER`, on the channel that repeats them.
+fn statistics_image(a: &mut Adapter, ms: u64, seq: u32, rpt_seq: i64, high: i64) {
+    let high = row(&[("MDEntryType", S("7")), ("MDEntryPx", D(high, -2))]);
+    let values = [
+        ("RptSeq", I(rpt_seq)),
+        ("LastFragment", U(1)),
+        ("RouteFirst", U(1)),
+        ("TradSesStatus", I(100)),
+        ("TradingSessionID", S("TQBR")),
+        ("Symbol", S("SBER")),
+        ("GroupMDEntries", Rows(vec![high])),
+    ];
+    a.at(IMAGES, ms, seq, 2803, &values);
+}
+
+#[test]
+fn images_of_the_statistics_repair_but_never_go_back() {
+    for is_early in [false, true] {
+        let mut a = asts(&format!("images-{is_early}"));
+        let high = |a: &Adapter| a.value(SBER, KEY_HIGH);
+        let change = |a: &mut Adapter, ms, seq, rpt_seq, px| {
+            let mut entry = statistic("SBER", "7", D(px, -2));
+            entry.0.push(("RptSeq", I(rpt_seq)));
+            a.entries(STATS, ms, seq, STATISTICS, vec![entry]);
+        };
+        if !is_early {
+            a.define(0, 1, 17);
+        }
+        // A late start. The first images are from the middle of a cycle.
+        statistics_image(&mut a, 0, 7, 5, 27_800);
+        change(&mut a, 1, 60, 6, 27_810);
+        // This image was made before the change.
+        statistics_image(&mut a, 2, 8, 5, 27_800);
+        if is_early {
+            a.define(3, 1, 17);
+        }
+        assert_eq!(high(&a), Some(27_810));
+        // Packet 61 is lost on both lines.
+        statistics_image(&mut a, 5_000, 1, 7, 27_820);
+        assert_eq!(high(&a), Some(27_820));
+
+        // A new day. The images are still those of the last one.
+        change(&mut a, 600_000, 1, 1, 27_100);
+        assert_eq!(high(&a), Some(27_100));
+        statistics_image(&mut a, 600_001, 2, 7, 27_820);
+        assert_eq!(high(&a), Some(27_100));
+        statistics_image(&mut a, 605_000, 1, 2, 27_110);
+        assert_eq!(high(&a), Some(27_110));
+    }
+}
+
+/// Only images had come before the new day.
+#[test]
+fn the_values_of_an_image_end_with_the_day_too() {
+    let mut a = asts("images-day");
+    a.define(0, 1, 17);
+    statistics_image(&mut a, 0, 1, 5, 27_800);
+    a.at(STATS, 1, 60, 2108, &[]);
+    a.at(STATS, 600_000, 1, 2108, &[]);
+    let open = statistic("SBER", "4", D(27_100, -2));
+    a.entries(STATS, 600_100, 2, STATISTICS, vec![open]);
+    assert_eq!(a.value(SBER, KEY_HIGH), Some(0));
+    assert_eq!(a.value(SBER, KEY_OPEN), Some(27_100));
+}
+
+/// Entry type 3 is an index on the equities market and a fixing on the currency market.
+#[test]
+fn asts_indices_are_published_on_the_equities_market() {
+    for (source, want) in [
+        (SourceId::FastAstsFond, Some(278_512)),
+        (SourceId::FastAstsCurr, None),
+    ] {
+        let mut a = adapter(&format!("index-{want:?}"), &ASTS, false, |_| source);
+        let definition = asts_definition("TESTINDEX", D(1, -2), &["TEST"]);
+        a.at(DEFS, 0, 1, DEFINITION, &definition);
+        let mut value = statistic("TESTINDEX", "3", D(278_512, -2));
+        value.0.retain(|(name, _)| *name != "TradingSessionID");
+        value.0.push(("TradingSessionID", S("TEST")));
+        a.entries(STATS, 1, 1, STATISTICS, vec![value]);
+        assert_eq!(a.value("MOEX.TEST.TESTINDEX", KEY_LAST), want);
+    }
 }
 
 #[test]
@@ -814,6 +901,119 @@ fn theoretical_values_can_come_before_the_definition() {
     assert_eq!(a.values(option, keys), [Some(152_500), Some(207_150)]);
     a.at(STATS, 3_000, 2, 4, &update(20_725));
     assert_eq!(a.values(option, keys), [Some(152_500), Some(207_250)]);
+}
+
+fn spectra_image(
+    head: (&'static str, Value),
+    rpt_seq: u64,
+    entries: Vec<Row>,
+) -> Vec<(&'static str, Value)> {
+    vec![
+        ("RptSeq", U(rpt_seq)),
+        ("TotNumReports", U(1)),
+        ("LastMsgSeqNumProcessed", U(1)),
+        head,
+        ("MDEntries", Rows(entries)),
+    ]
+}
+
+/// The snapshots of `FO-TRADES` have all trades of the day too, and `J` if there are none.
+#[test]
+fn spectra_images_of_the_statistics_do_not_repeat_trades() {
+    let mut a = adapter("spectra-images", &SPECTRA, true, |_| {
+        SourceId::FastSpectraFut
+    });
+    let session = |id| definition_with(vec![("ExchangeTradingSessionID", U(id))]);
+    a.at(DEFS, 0, 1, 47, &session(700));
+    let entry = |kind, session, px| {
+        row(&[
+            ("MDEntryType", S(kind)),
+            ("MDEntryPx", D(px, 0)),
+            ("MDEntrySize", I(2)),
+            ("MDEntryTime", U(100_000_000_000_000)),
+            ("ExchangeTradingSessionID", U(session)),
+        ])
+    };
+    let of_si = || ("SecurityID", U(4_001));
+    let day = |px| vec![entry("2", 700, px), entry("7", 700, px), entry("C", 700, 0)];
+    let keys = [KEY_HIGH, KEY_OPENPOSITION];
+    a.at(IMAGES, 1, 5, 32, &spectra_image(of_si(), 9, day(93_500)));
+    assert_eq!(a.values(SI, keys), [Some(9_350_000), Some(2)]);
+    assert!(a.trades.is_empty());
+
+    let change = |px, rpt_seq| {
+        let mut change = entry("7", 700, px);
+        change.0.extend([
+            ("MDUpdateAction", U(0)),
+            ("SecurityID", U(4_001)),
+            ("RptSeq", U(rpt_seq)),
+        ]);
+        vec![change]
+    };
+    a.entries(STATS, 2, 50, 31, change(93_600, 10));
+    a.at(IMAGES, 3, 6, 32, &spectra_image(of_si(), 9, day(93_500)));
+    assert_eq!(a.value(SI, KEY_HIGH), Some(9_360_000));
+    // The images of the last session go on for a while.
+    a.at(DEFS, 4, 2, 47, &session(701));
+    a.at(IMAGES, 5, 7, 32, &spectra_image(of_si(), 11, day(93_700)));
+    assert_eq!(a.values(SI, keys), [Some(0), Some(0)]);
+    let none = vec![entry("J", 701, 0)];
+    a.at(IMAGES, 6, 8, 32, &spectra_image(of_si(), 12, none));
+    assert_eq!(a.take_statuses(), [SourceStatus::ResyncBegin as u8]);
+}
+
+#[test]
+fn an_index_comes_from_an_image_until_it_changes() {
+    let mut a = spectra("index-image");
+    let entry = |px| {
+        row(&[
+            ("MDEntryType", S("3")),
+            ("MDEntryPx", D(px, -2)),
+            ("MDEntryTime", U(100_000_000_000_000)),
+        ])
+    };
+    let path = "MOEX.IDX.TESTINDEX";
+    let of_index = || ("Symbol", S("TESTINDEX"));
+    let image = |px, rpt_seq| spectra_image(of_index(), rpt_seq, vec![entry(px)]);
+    a.at(IMAGES, 0, 5, 32, &image(278_500, 7));
+    assert_eq!(a.value(path, KEY_LAST), Some(278_500));
+    let mut change = entry(278_600);
+    change
+        .0
+        .extend([("MDUpdateAction", U(0)), ("RptSeq", U(8)), of_index()]);
+    a.entries(STATS, 1, 9, 31, vec![change]);
+    a.at(IMAGES, 2, 6, 32, &image(278_500, 7));
+    assert_eq!(a.value(path, KEY_LAST), Some(278_600));
+    a.at(IMAGES, 3, 7, RESET, &[("NewSeqNo", U(1))]);
+    a.at(IMAGES, 4, 1, 32, &image(278_700, 9));
+    assert_eq!(a.value(path, KEY_LAST), Some(278_700));
+}
+
+/// During the additional weekend session, options have limits of their own.
+#[test]
+fn weekend_limits_hold_while_they_are_there() {
+    let mut a = spectra("weekend");
+    let weekend = |high| {
+        [
+            ("HighLimitPxWeekend", D(high, 0)),
+            ("LowLimitPxWeekend", D(91_000, 0)),
+        ]
+    };
+    let mut definition = definition_with(limits(17, 95_000));
+    definition.extend(weekend(94_000));
+    a.at(DEFS, 0, 1, 47, &definition);
+    let keys = [KEY_HIGHLIMIT, KEY_LOWLIMIT];
+    assert_eq!(a.values(SI, keys), [Some(9_400_000), Some(9_100_000)]);
+    let change = |more: &[(&'static str, Value)]| {
+        let mut status = limits(17, 96_000);
+        status.extend([("SecurityID", U(4_001)), ("Symbol", S("SiH7"))]);
+        status.extend_from_slice(more);
+        status
+    };
+    a.at(STATS, 1_000, 1, 48, &change(&weekend(93_900)));
+    assert_eq!(a.values(SI, keys), [Some(9_390_000), Some(9_100_000)]);
+    a.at(STATS, 2_000, 2, 48, &change(&[]));
+    assert_eq!(a.values(SI, keys), [Some(9_600_000), Some(9_000_000)]);
 }
 
 /// MOEX never sends a 0, so the client sets the statistics of a new session to 0 by itself.

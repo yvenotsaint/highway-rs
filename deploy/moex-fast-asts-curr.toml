@@ -83,6 +83,34 @@ group = "239.195.1.133" # source 91.203.255.225
 port = 17005
 iface = "0.0.0.0"
 
+# Statistics.
+[[feeds]]
+name = "ASTS_CURR_MSR_A"
+group = "239.195.1.7" # source 91.203.253.225
+port = 16007
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "ASTS_CURR_MSR_B"
+group = "239.195.1.135" # source 91.203.255.225
+port = 17007
+iface = "0.0.0.0"
+
+# All current statistics, in a loop. After a late start or a loss, the values come from here.
+[[feeds]]
+name = "ASTS_CURR_MSS_A"
+replay = true
+group = "239.195.1.8" # source 91.203.253.225
+port = 16008
+iface = "0.0.0.0"
+
+[[feeds]]
+name = "ASTS_CURR_MSS_B"
+replay = true
+group = "239.195.1.136" # source 91.203.255.225
+port = 17008
+iface = "0.0.0.0"
+
 # Snapshots of the order log. Joined only while books have to be recovered.
 [[feeds]]
 name = "ASTS_CURR_OLS_A"

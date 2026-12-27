@@ -3,8 +3,8 @@
 
 use hw_fast::DecodedFastMsg;
 use hw_types::keys::{
-    KEY_ACCRUEDINT, KEY_CLOSEPRICE, KEY_DURATION, KEY_HIGH, KEY_LOW, KEY_MARKETPRICE, KEY_OPEN,
-    KEY_PREVPRICE, KEY_VALTODAY, KEY_VOLTODAY, KEY_WAPRICE, KEY_YIELD,
+    KEY_ACCRUEDINT, KEY_CLOSEPRICE, KEY_DURATION, KEY_HIGH, KEY_LAST, KEY_LOW, KEY_MARKETPRICE,
+    KEY_OPEN, KEY_PREVPRICE, KEY_VALTODAY, KEY_VOLTODAY, KEY_WAPRICE, KEY_YIELD,
 };
 use hw_types::{BookLevelOp, KeyId};
 
@@ -95,6 +95,8 @@ pub(super) struct Context {
     pub(super) kind: UpdateKind,
     pub(super) feed: Feed,
     pub(super) book_mode: AstsBookMode,
+    /// Of the equities market. Entries of type 3 are indices there, and fixings elsewhere.
+    pub(super) has_indices: bool,
 }
 
 impl Event {
@@ -112,6 +114,10 @@ impl Event {
             // Trades are 'z' in the trade list. '2' is the last trade in the statistics: it is
             // in the trade list too, and must not be counted twice.
             "z" | "2" if ctx.feed != Feed::Statistics => parse_trade(e, ctx).map(Self::Trade),
+            "3" if ctx.has_indices => {
+                let value = e.get_decimal("MDEntryPx")?;
+                Some(Self::Stats(vec![Stat::price(KEY_LAST, value)]))
+            }
             _ => parse_statistics(e, entry_type).map(Self::Stats),
         }
     }

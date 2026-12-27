@@ -19,10 +19,10 @@ pub(crate) struct FeedEndpoint {
     /// The channel of this line. By default the name without its `_A` or `_B` at the end.
     #[serde(default)]
     pub(crate) channel: Option<String>,
-    /// The channel sends the same instrument definitions in a loop and starts again at packet 1
-    /// each time (`IDF`, `FUT-INFO` and `OPT-INFO` replay). Every packet is processed: a packet
-    /// number says nothing about whether the packet is new, and a repeated definition changes
-    /// nothing.
+    /// The channel sends the same instrument definitions or statistics in a loop and starts again
+    /// at packet 1 each time (`IDF`, `MSS`, `FUT-INFO` and `OPT-INFO` replay, `INDEX` and
+    /// `FO-TRADES` snapshot). Every packet is processed: a packet number says nothing about whether
+    /// the packet is new, and what is repeated changes nothing.
     #[serde(default)]
     pub(crate) replay: bool,
     /// This is the snapshot channel (`OLS`, `FO-BOOK-N` snapshot) of the book channel with this

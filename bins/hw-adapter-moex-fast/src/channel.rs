@@ -11,7 +11,7 @@ use hw_fast::{
 use crate::errors::ErrorLog;
 use crate::fields::{number, sending_time_ns};
 use crate::header::{has_template_id, Header, SEQUENCE_RESET};
-use crate::mapper::Mapper;
+use crate::mapper::{Mapper, SNAPSHOTS};
 use crate::recovery::{Origin, Signal};
 
 /// How long the other line has to deliver a missing packet.
@@ -25,7 +25,7 @@ const MAX_RESETS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
-    /// The same definitions in a loop.
+    /// The same definitions or statistics in a loop.
     Replay,
     /// Book increments that the snapshot channel completes.
     Book,
@@ -49,6 +49,8 @@ pub(crate) struct Channel {
     fed_books: bool,
     /// A new numbering ends the statistics that came from this channel.
     fed_statistics: bool,
+    /// When the last new numbering started.
+    restarted_ns: Option<u64>,
     /// When the running cycle of a replay channel started.
     cycle_ns: Option<u64>,
     /// When the last packet came from one of the lines.
@@ -79,6 +81,7 @@ impl Channel {
             resets: VecDeque::new(),
             fed_books: false,
             fed_statistics: false,
+            restarted_ns: None,
             cycle_ns: None,
             heard_ns: None,
             silence_logged: false,
@@ -139,7 +142,7 @@ impl Channel {
             Offered::Held => {}
             Offered::Process => self.process(seq, body, now_ns, decoder, mapper),
             Offered::Restart => {
-                self.restarted(seq, !was_waiting, mapper);
+                self.restarted(seq, sent_ns, !was_waiting, mapper);
                 self.process(seq, body, now_ns, decoder, mapper);
             }
         }
@@ -173,7 +176,7 @@ impl Channel {
     }
 
     /// The numbers started again without a message, now with packet `seq`.
-    fn restarted(&mut self, seq: u32, is_complete: bool, mapper: &mut Mapper) {
+    fn restarted(&mut self, seq: u32, sent_ns: u64, is_complete: bool, mapper: &mut Mapper) {
         self.template_is_sure = false;
         match self.role {
             // ASTS starts every cycle at 1. SPECTRA sends a reset message before that, so there
@@ -183,7 +186,7 @@ impl Channel {
             }
             Role::Snapshot => mapper.on_signal(Signal::CycleBroken),
             Role::Book | Role::Other | Role::Replay => {
-                self.new_session(mapper);
+                self.new_session(sent_ns, mapper);
                 if seq != 1 {
                     self.lost(seq.wrapping_sub(1), mapper);
                 }
@@ -191,9 +194,10 @@ impl Channel {
         }
     }
 
-    fn new_session(&mut self, mapper: &mut Mapper) {
+    fn new_session(&mut self, sent_ns: u64, mapper: &mut Mapper) {
+        self.restarted_ns = Some(sent_ns);
         if self.fed_statistics {
-            mapper.clear_statistics();
+            mapper.restart_statistics(sent_ns);
         }
         if self.role == Role::Book {
             mapper.on_signal(Signal::NewSession);
@@ -218,7 +222,7 @@ impl Channel {
         self.sequencer.restart_at(new_seq, sent_ns);
         match self.role {
             Role::Snapshot => mapper.on_signal(Signal::CycleEnd),
-            Role::Book | Role::Other | Role::Replay => self.new_session(mapper),
+            Role::Book | Role::Other | Role::Replay => self.new_session(sent_ns, mapper),
         }
         true
     }
@@ -272,11 +276,17 @@ impl Channel {
             self.cycle_ns = self.cycle_ns.max(sent_ns);
         }
         if !is_reset {
+            if !self.fed_statistics && mapper.changes_statistics(msg) {
+                self.fed_statistics = true;
+                // Those of the images can be from the numbering before.
+                if let Some(restarted_ns) = self.restarted_ns {
+                    mapper.restart_statistics(restarted_ns);
+                }
+            }
             let content = mapper.on_message(msg, self.origin(seq, sent_ns));
             self.fed_books |= content.books;
-            self.fed_statistics |= content.statistics;
             if content.restart {
-                self.new_session(mapper);
+                self.new_session(sent_ns.unwrap_or(0), mapper);
             }
             return;
         }
@@ -294,6 +304,8 @@ impl Channel {
         let known = [
             self.template,
             Some(usual),
+            // Statistics in a loop.
+            Some(SNAPSHOTS),
             Some(HEARTBEAT),
             Some(SEQUENCE_RESET),
         ];

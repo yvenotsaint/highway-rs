@@ -8,7 +8,9 @@ use hw_types::KeyId;
 
 use super::event::{Event, OrderEvent};
 use super::order_log::{Incomplete, Order};
+use crate::freshness::Freshness;
 use crate::hub::Trade;
+use crate::published::UpdateKind;
 use crate::stat::Stat;
 
 /// Trades held for one instrument. The oldest are given up first.
@@ -27,6 +29,7 @@ pub(super) struct Held {
     pub(super) rpt_seq: u32,
     pub(super) trades: VecDeque<Trade>,
     pub(super) stats: BTreeMap<KeyId, Stat>,
+    pub(super) freshness: Freshness,
     /// The last trading status, and when it was sent.
     pub(super) status: Option<(i64, u64)>,
     /// The log has a line about the definition without a price precision.
@@ -34,7 +37,12 @@ pub(super) struct Held {
 }
 
 impl Held {
-    pub(super) fn hold(&mut self, event: Event, rpt_seq: u32) -> Result<(), Incomplete> {
+    pub(super) fn hold(
+        &mut self,
+        event: Event,
+        kind: UpdateKind,
+        rpt_seq: u32,
+    ) -> Result<(), Incomplete> {
         match event {
             Event::Order(order) => return self.hold_order(order, rpt_seq),
             Event::Trade(trade) => {
@@ -43,7 +51,11 @@ impl Held {
                 }
                 self.trades.push_back(trade);
             }
-            Event::Stats(stats) => self.stats.extend(stats.into_iter().map(|s| (s.key, s))),
+            Event::Stats(stats) => {
+                if self.freshness.take(kind, rpt_seq) {
+                    self.stats.extend(stats.into_iter().map(|s| (s.key, s)));
+                }
+            }
             Event::Level(_) => {}
         }
         Ok(())
