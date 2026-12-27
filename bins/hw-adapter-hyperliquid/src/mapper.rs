@@ -79,6 +79,12 @@ impl HyperliquidMapper {
         self.by_coin.remove(coin);
     }
 
+    /// The numbers of these coins.
+    pub(crate) fn local_ids(&self, coins: &[String]) -> Vec<u32> {
+        let known = coins.iter().filter_map(|coin| self.by_coin.get(coin));
+        known.map(|coin| coin.local_id).collect()
+    }
+
     pub(crate) fn on_ws_text(&mut self, raw: &str) {
         let Ok(message) = serde_json::from_str::<Value>(raw) else {
             return;

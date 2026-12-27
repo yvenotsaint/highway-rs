@@ -56,10 +56,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hw_crypto::{
-    apply_listing, build_rest_client, changed_topics, first_listing, init_stderr_logger, listed,
-    replay, run_feed, run_selecting_feed, statuses, unless_stopped, watch_statuses,
-    CryptoShmPublisher, Ended, Feed, Listed, ManagedWsConfig, Network, PingStrategy, Selected,
-    SelectingFeed, Selection, Watched,
+    build_rest_client, changed_topics, first_listing, init_stderr_logger, listed, replay, statuses,
+    unless_stopped, watch_statuses, ConnectPace, CryptoShmPublisher, Ended, Feed, GroupedFeed,
+    Groups, Listed, ManagedWsConfig, Network, PingStrategy, Selected, Selection, Watched,
 };
 use hw_ring::ShmSpscProducer;
 use hw_types::SourceId;
@@ -76,6 +75,13 @@ const CHANNELS: [&str; 4] = ["l2Book", "trades", "bbo", "activeAssetCtx"];
 
 /// The exchange allows 1000 subscriptions for all connections of an IP address.
 const MAX_COINS: usize = 1000 / CHANNELS.len();
+
+/// It also allows 10 connections for an address. With so many coins on each, the most coins need
+/// half of them.
+const COINS_PER_CONNECTION: usize = 50;
+
+/// The exchange takes 30 new connections in a minute.
+const CONNECT_GAP: Duration = Duration::from_secs(2);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -161,17 +167,18 @@ async fn run(cli: &Cli) -> Result<Ended> {
     let register =
         |(name, entry): &(String, Listed)| entry.watched(name, feed.register(name, entry));
     let watched: Vec<Watched> = found.iter().map(register).collect();
-    feed.coins = found.into_iter().map(|(name, _)| name).collect();
-    info!("[hl] network={net:?} registered {} coins", feed.coins.len());
+    let names: Vec<String> = found.into_iter().map(|(name, _)| name).collect();
+    info!("[hl] network={net:?} registered {} coins", names.len());
 
-    let names = feed.coins.clone();
+    let ws = ws_config(ws_url);
+    let groups = Groups::new(feed, ws, COINS_PER_CONNECTION, names.clone());
     let every = listing::interval(&names);
     let ask_again = move || {
         let (client, names) = (client.clone(), names.clone());
         async move { Ok(statuses(listing::fetch(&client, rest_base, &names).await?)) }
     };
     let statuses = watch_statuses("hl", every, watched, ask_again);
-    Ok(run_feed(&mut feed, ws_config(ws_url), statuses).await)
+    Ok(groups.run_with_statuses(statuses).await)
 }
 
 /// Publish what the patterns choose, and follow the changes of the exchange's list.
@@ -200,11 +207,11 @@ async fn run_selecting(cli: &Cli, net: Network, selection: Selection) -> Result<
     // Only now, because an open ring needs heartbeats.
     let mut feed = HyperliquidFeed::new(open_mapper(cli)?);
     feed.selected = Selected::new("hl", selection);
-    // Everything is subscribed to after the connect.
-    drop(apply_listing(&mut feed, listing));
-    info!("[hl] network={net:?} selected {} coins", feed.coins.len());
     let listings = feed.selected.watch_listings(every, ask);
-    Ok(run_selecting_feed(&mut feed, ws_config(ws_url), listings).await)
+    let mut groups = Groups::new(feed, ws_config(ws_url), COINS_PER_CONNECTION, Vec::new());
+    groups.on_listing(listing);
+    info!("[hl] network={net:?} selected {} coins", groups.count());
+    Ok(groups.run_with_listings(listings).await)
 }
 
 /// Comma-separated names. Unlike other exchanges this one has names with lower-case letters.
@@ -217,6 +224,7 @@ fn ws_config(url: &str) -> ManagedWsConfig {
     let ping = PingStrategy::TextFrame(r#"{"method":"ping"}"#.into());
     let mut ws = ManagedWsConfig::new("hyperliquid", url, ping);
     ws.ping_interval = Duration::from_secs(25);
+    ws.pace = Some(ConnectPace::new(CONNECT_GAP));
     ws
 }
 
@@ -239,7 +247,6 @@ fn replay_file(cli: &Cli, coins: &[String], path: &Path) -> Result<Ended> {
 struct HyperliquidFeed {
     mapper: HyperliquidMapper,
     selected: Selected,
-    coins: Vec<String>,
 }
 
 impl HyperliquidFeed {
@@ -247,7 +254,6 @@ impl HyperliquidFeed {
         Self {
             mapper,
             selected: Selected::nothing("hl"),
-            coins: Vec::new(),
         }
     }
 }
@@ -261,7 +267,8 @@ impl Feed for HyperliquidFeed {
     fn reset_books(&mut self) {}
 
     fn subscriptions(&mut self) -> Vec<String> {
-        requests("subscribe", &self.coins)
+        // Those of the coins are asked for on the connection of each.
+        Vec::new()
     }
 
     fn on_text(&mut self, text: &str) -> Vec<String> {
@@ -270,7 +277,7 @@ impl Feed for HyperliquidFeed {
     }
 }
 
-impl SelectingFeed for HyperliquidFeed {
+impl GroupedFeed for HyperliquidFeed {
     fn selected(&mut self) -> &mut Selected {
         &mut self.selected
     }
@@ -286,9 +293,13 @@ impl SelectingFeed for HyperliquidFeed {
         self.mapper.forget(name);
     }
 
-    fn resubscribe(&mut self) -> Vec<String> {
-        let before = std::mem::replace(&mut self.coins, self.selected.names());
-        let (new, ended) = changed_topics(&before, &self.coins);
+    /// There is nothing to forget, see [`Feed::reset_books`].
+    fn reset_books_of(&mut self, names: &[String]) -> Vec<u32> {
+        self.mapper.local_ids(names)
+    }
+
+    fn change(&mut self, before: &[String], after: &[String]) -> Vec<String> {
+        let (new, ended) = changed_topics(before, after);
         let mut changes = requests("unsubscribe", &ended);
         changes.extend(requests("subscribe", &new));
         changes
@@ -309,31 +320,29 @@ fn requests(method: &str, coins: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hw_crypto::TradingStatus;
 
     #[test]
-    fn subscriptions_follow_the_list() {
-        let listing = |names: &[&str]| {
-            let status = TradingStatus::Trading;
-            let listed = Listed::new("0.1", "1").unwrap().with_status(status);
-            let of = |name: &&str| ((*name).to_owned(), listed.clone());
-            names.iter().map(of).collect::<hw_crypto::Listing>()
-        };
+    fn subscriptions_follow_the_coins_of_a_connection() {
         let shm = CryptoShmPublisher::in_memory(SourceId::HyperliquidPerp);
         let mut feed = HyperliquidFeed::new(HyperliquidMapper::new(20, shm));
-        let selection = Selection::from_lists(Vec::new(), coin_names(" k*,"), 10).unwrap();
-        feed.selected = Selected::new("hl", selection);
-        drop(apply_listing(&mut feed, listing(&["BTC", "kPEPE"])));
-        assert_eq!(feed.subscriptions().len(), 4);
+        let coins = |names: &str| coin_names(names);
+        assert_eq!(feed.change(&[], &coins("BTC,kPEPE")).len(), 8);
+        assert_eq!(feed.change(&coins("BTC"), &coins("BTC")).len(), 0);
 
-        let sent = apply_listing(&mut feed, listing(&["kBONK"]));
-        assert_eq!(sent.len(), 4);
-        let first = r#"{"method":"subscribe","subscription":{"coin":"kBONK","type":"l2Book"}}"#;
-        assert_eq!(sent[0], first);
-        let sent = apply_listing(&mut feed, listing(&["kBONK"]));
-        assert_eq!(sent.len(), 4);
-        let first = r#"{"method":"unsubscribe","subscription":{"coin":"kPEPE","type":"l2Book"}}"#;
-        assert_eq!(sent[0], first);
-        assert_eq!(feed.coins, ["kBONK"]);
+        let sent = feed.change(&coins("BTC,kPEPE"), &coins("BTC,kBONK"));
+        assert_eq!(sent.len(), 8);
+        let end = r#"{"method":"unsubscribe","subscription":{"coin":"kPEPE","type":"l2Book"}}"#;
+        assert_eq!(sent[0], end);
+        let new = r#"{"method":"subscribe","subscription":{"coin":"kBONK","type":"l2Book"}}"#;
+        assert_eq!(sent[4], new);
+    }
+
+    #[test]
+    fn a_lost_connection_concerns_only_its_coins() {
+        let shm = CryptoShmPublisher::in_memory(SourceId::HyperliquidPerp);
+        let mut feed = HyperliquidFeed::new(HyperliquidMapper::new(20, shm));
+        let listed = Listed::new("0.1", "1").unwrap();
+        let ids = ["BTC", "xyz:GOLD"].map(|name| feed.register(name, &listed));
+        assert_eq!(feed.reset_books_of(&coin_names("xyz:GOLD")), [ids[1]]);
     }
 }
