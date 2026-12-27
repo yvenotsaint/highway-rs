@@ -47,6 +47,7 @@ With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30
 
 ### Known problems
 
+- `hw-adapter-bybit` with 943 linear symbols can lose its connection while it subscribes, and then connects again. In two tests the third attempt held. Bybit documents at most 21,000 characters of topics on a connection, which is about 300 symbols.
 - `hw-adapter-bitget` with 333 futures loses its connection every few minutes or sooner, and connects again within seconds. Bitget closes it, also when the computer is idle: the adapter has all symbols on one connection. The same symbols on seven connections, with at most 48 on each, stayed connected for the five minutes of the test. Split a large selection over several adapters.
 - Bybit contracts in the state `PreLaunch` cannot be configured, because they are not in the list that the adapter asks for.
 
