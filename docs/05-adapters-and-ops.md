@@ -78,7 +78,7 @@ What to know when you run them:
 - **Trades.** The trades of the day from before the start are left out. After a lost connection the missed ones follow. If `hw-core` stops reading, up to 10,000 trades per instrument wait.
 - **Holdings with the same path.** Several rows can lead to one path, for example the same account and code with two dates. Then the path is stale and the log says so. Either name more columns in `settle = { columns = [...] }`, or add the rows up with `sum = true`.
 - **Accounts with a plus.** In a path a `+` is `__` and any other special character `_`, so that accounts which differ only in the sign stay apart.
-- **Positions with decimals of the type `ftFloat`** stay stale: the interface does not say how many places they have.
+- **Positions with decimals of the type `ftFloat`** stay stale. The places of this type are those of the security (`DECIMALS` of `SECURITIES`). The interface does not say that this also holds for a balance, and money has no security at all. The adapter does not guess.
 - **Status columns.** `STATUS`, `TRADINGSTATUS` and `TRADINGSESSION` are the ASCII code of the exchange's letter, for example 84 for `T`.
 - **Deleted holdings.** Cash or a position that the exchange no longer lists becomes 0 and carries the `DELETED` flag.
 
