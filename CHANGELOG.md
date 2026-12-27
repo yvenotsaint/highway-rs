@@ -24,6 +24,7 @@ All six crypto adapters have `--select`, for example `--select 'BTC*' --max-inst
 
 - `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50.
 - `hw-adapter-bitget` with more than about 330 symbols sent more requests at once than Bitget allows, and some symbols stayed without data. It now puts 100 channels into a request instead of 20.
+- `hw-adapter-bybit --category option` published no trades. Bybit sends the trades of options by coin, and the adapter asked for them by option. This also leaves room for 990 options in one adapter instead of 666, so all options of Bitcoin fit, with new strikes.
 - `hw-adapter-binance`: a perpetual that is being delisted (`PERPETUAL_DELIVERING`) is no longer published as a dated future.
 
 ### Upgrading

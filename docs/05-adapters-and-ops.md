@@ -163,6 +163,7 @@ hw-adapter-hyperliquid --network mainnet --select '*,xyz:*' --max-instruments 25
 - `--select` takes comma-separated patterns on the names of the exchange. A `*` stands for any characters. Put them in quotes, or the shell may replace them.
 - `--max-instruments` is required. The fixed names of `--instruments`, `--symbols` or `--coins` come first, then the others in the order of their names. What finds no room is left out, and the log says how many. It moves up when others are delisted.
 - **A new listing** is found with the next list, up to about a minute later. It is found sooner if the exchange announces it over the websocket. It is `STALE` until its order book is there.
+- **New strikes and new expiries of options** are new listings like any other. The exchanges add strikes at any hour of the day when the price moves, also to expiries that have been listed for weeks. Set `--max-instruments` well above the number of today: without room, a new strike is left out until another option expires.
 - **A delisted instrument** gets the status 18, is marked `STALE`, and its subscriptions end once the list says that it is over, or it was missing from the list twice in a row.
 - Choose `instrument_capacity` and `max_books` of `hw-core` with room to spare. `hw-core` never gives the number of an instrument to another one, so every new listing takes one for good, also over restarts, as long as `registry.snap` is kept. Bitcoin options alone are several hundred instruments, with new ones every day.
 - Clients get a new instrument by themselves if a pattern they subscribed to covers it.
@@ -170,7 +171,7 @@ hw-adapter-hyperliquid --network mainnet --select '*,xyz:*' --max-instruments 25
 | Exchange | What is special |
 |---|---|
 | Binance | Order books load at about 90 a minute. Spot keeps thousands of old pairs on its list as halted, so a pattern chooses a pair only while it is traded. |
-| Bybit | Options must start with the coin, such as `BTC-*`, and one adapter takes at most 666 of them |
+| Bybit | Options must start with the coin, such as `BTC-*`, and one adapter takes at most 990 of them. All options of Bitcoin are about 700. |
 | OKX | Options must start with their family, such as `BTC-USD-*` |
 | Bitget | At most 333 symbols for one adapter. Bitget advises fewer than 50 channels on a connection, which is 16 symbols, so split a large selection over several adapters. Tokenized shares on the spot market are left out, because the websocket does not have them. |
 | Deribit | A pattern with a `*` before the first `-` asks for the list of all currencies, which takes about 10 seconds |
