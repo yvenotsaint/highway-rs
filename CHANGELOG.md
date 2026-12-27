@@ -47,7 +47,9 @@ On public feeds of the main networks, with 26 instruments: spot, perpetuals, dat
 
 With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30 on COIN-M, 943 linear symbols, 1520 options and 60 spot symbols on Bybit, 250 coins on Hyperliquid, 31 spot symbols and all 927 USDT futures on Bitget, 400 instruments on Deribit, 1482 options, all 573 swaps and 50 spot pairs on OKX.
 
-**Not seen live:** a new listing, a delisting or a change of the status while the adapter runs. It is tested with made-up messages only. The documentation of Bitget does not show the symbol in these messages. If it is missing, the change comes with the next list, up to 60 seconds later.
+New listings and expiries, for four hours over the daily expiry at 08:00 UTC, with the BTC instruments of Deribit and the BTC options of OKX and Bybit: 59 new instruments were published and came online. 10 of them were new strikes of expiries that were listed already, on OKX and Bybit. 191 instruments that expired or were removed got the status 18 and became stale. Most new ones were online within 75 seconds. Two options on OKX needed almost ten minutes, because OKX first refused their subscriptions. This test ran before the instruments were spread over several connections.
+
+**Not seen live:** new listings on Binance, Bitget and Hyperliquid, and a halt on any exchange. They are tested with made-up messages only. The documentation of Bitget does not show the symbol in the messages about a change of the status. If it is missing, the change comes with the next list, up to 60 seconds later.
 
 ### Known problems
 
