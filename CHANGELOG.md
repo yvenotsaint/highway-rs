@@ -24,6 +24,7 @@ All six crypto adapters have `--select`, for example `--select 'BTC*' --max-inst
 
 - `hw-adapter-deribit` with more than about 160 instruments could send more subscriptions at once than Deribit allows. It now puts 500 channels into a request instead of 50.
 - `hw-adapter-bitget` with more than about 330 symbols sent more requests at once than Bitget allows, and some symbols stayed without data. It now puts 100 channels into a request instead of 20.
+- `hw-adapter-bybit --category option` published no trades. Bybit sends the trades of options by coin, and the adapter asked for them by option. This also leaves room for 990 options in one adapter instead of 666, so all options of Bitcoin fit, with new strikes.
 - `hw-adapter-binance`: a perpetual that is being delisted (`PERPETUAL_DELIVERING`) is no longer published as a dated future.
 
 ### Upgrading
@@ -46,7 +47,8 @@ With `--select`: 60 symbols each on the spot and USD-M markets of Binance and 30
 
 ### Known problems
 
-- `hw-adapter-bitget` with 333 futures lost its connection after about a minute in each test on a busy computer, and connected again within seconds. The cause is not known. Split a large selection over several adapters.
+- `hw-adapter-bybit` with 943 linear symbols can lose its connection while it subscribes, and then connects again. In two tests the third attempt held. Bybit documents at most 21,000 characters of topics on a connection, which is about 300 symbols.
+- `hw-adapter-bitget` with 333 futures loses its connection every few minutes or sooner, and connects again within seconds. Bitget closes it, also when the computer is idle: the adapter has all symbols on one connection. The same symbols on seven connections, with at most 48 on each, stayed connected for the five minutes of the test. Split a large selection over several adapters.
 - Bybit contracts in the state `PreLaunch` cannot be configured, because they are not in the list that the adapter asks for.
 
 ## 0.4.0

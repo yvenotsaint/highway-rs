@@ -46,6 +46,7 @@ mod listing;
 mod mapper;
 mod product;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -77,7 +78,8 @@ const REPLAYED: Listed = Listed {
 };
 
 /// The exchange takes 2000 topics of options on a connection, and names no number for others.
-const MAX_OPTIONS: usize = 2000 / 3;
+/// Each option has two, and the trades have one for each coin: this has room for 20 coins.
+const MAX_OPTIONS: usize = 990;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -318,14 +320,23 @@ fn request(op: &str, id: &str, topics: &[String]) -> String {
 
 fn topics(category: Category, symbols: &[String]) -> Vec<String> {
     let depth = category.book_channel_depth();
-    let of = |symbol| {
-        [
-            format!("orderbook.{depth}.{symbol}"),
-            format!("publicTrade.{symbol}"),
-            format!("tickers.{symbol}"),
-        ]
+    // The trades of all options of a coin are one topic. The exchange accepts the name of an
+    // option there too, but then sends nothing.
+    let traded = |symbol: &String| match symbol.split_once('-') {
+        Some((coin, _)) if category == Category::Option => coin.to_owned(),
+        _ => symbol.clone(),
     };
-    symbols.iter().flat_map(of).collect()
+    let mut with_trades = BTreeSet::new();
+    let mut all = Vec::new();
+    for symbol in symbols {
+        all.push(format!("orderbook.{depth}.{symbol}"));
+        let traded = traded(symbol);
+        if with_trades.insert(traded.clone()) {
+            all.push(format!("publicTrade.{traded}"));
+        }
+        all.push(format!("tickers.{symbol}"));
+    }
+    all
 }
 
 #[cfg(test)]
@@ -362,6 +373,56 @@ mod tests {
             assert_eq!(asked, sizes);
             assert_eq!(requests[0]["op"], "subscribe");
         }
+    }
+
+    /// A fault in an earlier version: trades were asked for by option, and none came.
+    #[test]
+    fn a_new_strike_joins_the_trades_of_its_coin() {
+        let listing = |names: &[&str]| {
+            let of = |name: &&str| ((*name).to_owned(), REPLAYED);
+            names.iter().map(of).collect::<hw_crypto::Listing>()
+        };
+        let category = Category::Option;
+        let shm = CryptoShmPublisher::in_memory(category.source_id());
+        let mapper = BybitMapper::new(category, 20, shm);
+        let mut feed = BybitFeed::new(category, mapper, Vec::new());
+        let selection = Selection::new("", "BTC-*,ETH-*", MAX_OPTIONS).unwrap();
+        feed.selected = Selected::new("bybit", selection);
+        let (old, new) = ("BTC-1JAN27-50000-C-USDT", "BTC-1JAN27-50500-C-USDT");
+        let other = "ETH-1JAN27-3000-P-USDT";
+        drop(apply_listing(&mut feed, listing(&[old, other])));
+        let coins = |topics: &[String]| {
+            let trades = topics.iter().filter(|t| t.starts_with("publicTrade"));
+            trades.cloned().collect::<BTreeSet<_>>()
+        };
+        let both = BTreeSet::from(["publicTrade.BTC", "publicTrade.ETH"].map(str::to_owned));
+        assert_eq!(coins(&feed.topics), both);
+        assert_eq!(feed.subscriptions().len(), 1);
+
+        let sent = apply_listing(&mut feed, listing(&[old, new, other]));
+        let args = |name: &str| format!(r#"{{"args":["orderbook.25.{name}","tickers.{name}"]"#);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with(&args(new)) && sent[0].contains(r#""op":"subscribe""#));
+        let trade = json!({"topic": "publicTrade.BTC", "ts": 1, "data": [
+            {"T": 1, "s": new, "S": "Buy", "v": "0.25", "p": "34", "i": "a"},
+            {"T": 1, "s": "BTC-1JAN27-1-C-USDT", "S": "Buy", "v": "1", "p": "1", "i": "b"}]});
+        assert!(feed.on_text(&trade.to_string()).is_empty());
+        let slots = feed.publisher().take_mem_slots();
+        assert_eq!(slots.iter().filter_map(|s| s.as_trade()).count(), 1);
+
+        // The first option of the coin ends, but the trades of the others go on.
+        drop(apply_listing(&mut feed, listing(&[new, other])));
+        let sent = apply_listing(&mut feed, listing(&[new, other]));
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with(&args(old)) && sent[0].contains(r#""op":"unsubscribe""#));
+        assert_eq!(coins(&feed.topics), both);
+    }
+
+    #[test]
+    fn the_most_options_fit_on_a_connection() {
+        let of = |n: usize| format!("COIN{}-1JAN27-{n}-C-USDT", n % 20);
+        let names: Vec<String> = (0..MAX_OPTIONS).map(of).collect();
+        assert_eq!(topics(Category::Option, &names).len(), 2000);
     }
 
     /// A fault in an earlier version: one unknown symbol took up to 15 others with it.
