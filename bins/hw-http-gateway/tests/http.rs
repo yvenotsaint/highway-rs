@@ -11,7 +11,7 @@ use hw_proto::{encode_heartbeat, encode_kv_batch, encode_path_info};
 use hw_types::flags;
 use hw_types::keys::{
     KEY_BID, KEY_CONTRIB_ASOF, KEY_CONTRIB_VALUE, KEY_DECIMALS, KEY_FUNDING_RATE,
-    KEY_NEXT_FUNDING_TS, KEY_UPDATETIME,
+    KEY_NEXT_FUNDING_TS, KEY_SEQ, KEY_SRC_STATUS, KEY_UPDATETIME,
 };
 use serde_json::{json, Value};
 
@@ -272,6 +272,33 @@ fn a_replayed_contribution_keeps_its_time_of_entry() {
     // A new value has its own time at once, before hw-core sends it back.
     assert_eq!(gateway.post("{}").0, 200);
     assert_eq!(as_of(contributed), "2026-01-01T00:00:01Z");
+}
+
+/// A fault in 0.6.0: `as_of` stayed at the time of the first values, however often new ones came.
+#[test]
+fn as_of_follows_live_updates() {
+    const LOADED: i64 = 1_767_225_600_000_000_000;
+
+    let mut frames = Vec::new();
+    for (inst, path) in [(1, "DEMO.SPOT.AAA"), (2, "DEMO.SPOT.BBB")] {
+        encode_path_info(&mut frames, inst, path);
+        let stored = [(KEY_BID, 9), (KEY_UPDATETIME, LOADED), (KEY_SEQ, 7)];
+        encode_kv_batch(&mut frames, inst, 7, 0, &stored);
+    }
+    // Live updates have only the keys that changed. The second one says that no more come.
+    encode_kv_batch(&mut frames, 2, 8, flags::STALE, &[(KEY_SRC_STATUS, 2)]);
+    encode_kv_batch(&mut frames, 1, 9, 0, &[(KEY_BID, 10)]);
+    let gateway = Gateway::with_core(serve_frames(frames), &[], String::new());
+
+    let live = gateway.get("/v1/lvc?path=DEMO.SPOT.AAA").1;
+    assert!(live["as_of"].as_str() > Some("2026-01-01T00:00:00Z"));
+    let fields = &live["fields"];
+    assert_eq!((&fields["BID"], &fields["SEQ"]), (&json!(0.1), &json!(9)));
+    assert!(fields["UPDATETIME"].as_i64() > Some(LOADED));
+
+    let stale = gateway.get("/v1/lvc?path=DEMO.SPOT.BBB").1;
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["as_of"], "2026-01-01T00:00:00Z");
 }
 
 #[test]

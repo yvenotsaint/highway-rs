@@ -5,7 +5,7 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hw_proto::ServerMsg;
-use hw_types::keys::{KEY_CONTRIB_ASOF, KEY_DECIMALS, KEY_UPDATETIME};
+use hw_types::keys::{KEY_CONTRIB_ASOF, KEY_DECIMALS, KEY_SEQ, KEY_SRC_STATUS, KEY_UPDATETIME};
 use hw_types::{flags, KeyId};
 use serde_json::{Map, Value};
 
@@ -52,6 +52,31 @@ impl InstEntry {
                 || format_utc_ms(self.updated_ms),
                 |time_ns| format_utc_secs(time_ns / 1_000_000_000),
             )
+    }
+
+    /// Store what `hw-core` sent.
+    ///
+    /// It sends `UPDATETIME` and `SEQ` only with the stored values at the start of a
+    /// subscription and after a gap. A live update has just the keys that changed, so both
+    /// are kept up here. A new status alone is no new value.
+    fn store(&mut self, pairs: &[(KeyId, i64)]) {
+        self.values.extend(pairs.iter().copied());
+        if let Some(seq) = self.values.get_mut(&KEY_SEQ) {
+            *seq = self.seq.cast_signed();
+        }
+        let has = |wanted: KeyId| pairs.iter().any(|&(key, _)| key == wanted);
+        let is_status = pairs.iter().all(|&(key, _)| key == KEY_SRC_STATUS);
+        if is_status && self.updated_ms != 0 {
+            return;
+        }
+        self.updated_ms = now_ms();
+        if !has(KEY_UPDATETIME) {
+            if let Some(time) = self.values.get_mut(&KEY_UPDATETIME) {
+                *time = i64::try_from(self.updated_ms)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1_000_000);
+            }
+        }
     }
 
     /// The scaled values of the keys that `wanted` accepts, by key name.
@@ -105,8 +130,7 @@ impl LvcCache {
                 let entry = self.by_id.entry(inst).or_default();
                 entry.seq = seq;
                 entry.flags = flags;
-                entry.updated_ms = now_ms();
-                entry.values.extend(pairs);
+                entry.store(&pairs);
             }
             ServerMsg::LoginAck { .. }
             | ServerMsg::SubAck { .. }
