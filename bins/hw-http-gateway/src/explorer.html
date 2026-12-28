@@ -12,8 +12,12 @@
   input, button { background:#1f2937; color:#f9fafb; border:1px solid #374151; padding:4px 8px; font:inherit; }
   button { cursor:pointer; }
   button:hover { border-color:#f59e0b; color:#fbbf24; }
-  .item { padding:5px 8px; cursor:pointer; border-bottom:1px solid #1f2937; }
-  .item:hover, .item.sel { background:#1e293b; color:#fbbf24; }
+  summary, .item { padding:4px 8px; cursor:pointer; }
+  summary { font-weight:bold; }
+  summary .count { color:#9ca3af; font-weight:normal; margin-left:4px; }
+  details details, details .item { margin-left:12px; }
+  .item { display:block; width:calc(100% - 12px); border:0; border-left:1px solid #374151; background:none; text-align:left; overflow-wrap:anywhere; }
+  summary:hover, .item:hover, .item.sel { background:#1e293b; color:#fbbf24; }
   table { width:100%; border-collapse:collapse; margin-top:8px; }
   th, td { text-align:left; padding:5px 8px; border-bottom:1px solid #1f2937; }
   th { color:#9ca3af; font-size:11px; text-transform:uppercase; }
@@ -51,17 +55,70 @@ async function refresh() {
   renderList();
   if (selected) renderDetail(catalog.find(x => x.path === selected));
 }
+// The groups that are open, such as "BINANCE" and "BINANCE.OPT". Kept over a reload.
+const open = new Set(JSON.parse(sessionStorage.getItem('open') || '[]'));
+let shown = null;
 function renderList() {
   const f = document.getElementById('q').value.trim().toUpperCase();
-  const el = document.getElementById('list');
-  el.innerHTML = '';
-  for (const it of catalog) {
-    if (f && !it.path.includes(f)) continue;
-    const div = document.createElement('div');
-    div.className = 'item' + (it.path === selected ? ' sel' : '');
-    div.textContent = it.path;
-    div.onclick = () => { selected = it.path; renderList(); renderDetail(it); };
-    el.appendChild(div);
+  const paths = catalog.map(it => it.path).filter(path => path.includes(f)).sort();
+  const key = JSON.stringify([f, paths]);
+  // Built again only after a change, so that the keyboard focus and the scroll position stay.
+  if (key !== shown) {
+    shown = key;
+    document.getElementById('list').replaceChildren(...branches(treeOf(paths), '', f !== ''));
+  }
+  markSelected();
+}
+// Every part of a path except the last one is a group: BINANCE > OPT > BTC-270326-50000-C.
+function treeOf(paths) {
+  const root = { groups: new Map(), items: [], count: 0 };
+  for (const path of paths) {
+    const parts = path.split('.');
+    const name = parts.pop();
+    let node = root;
+    for (const part of parts) {
+      if (!node.groups.has(part)) node.groups.set(part, { groups: new Map(), items: [], count: 0 });
+      node = node.groups.get(part);
+      node.count += 1;
+    }
+    node.items.push({ name, path });
+  }
+  return root;
+}
+function branches(node, prefix, isFiltered) {
+  const groups = [...node.groups].map(([name, group]) => {
+    const path = prefix + name;
+    const details = document.createElement('details');
+    // A filter opens everything it finds, and leaves the choice of the user alone.
+    details.open = isFiltered || open.has(path);
+    const summary = document.createElement('summary');
+    const count = document.createElement('span');
+    count.className = 'count';
+    count.textContent = group.count;
+    summary.append(name, ' ', count);
+    summary.onclick = () => {
+      if (isFiltered) return;
+      // The click comes before the group opens or closes.
+      if (details.open) open.delete(path); else open.add(path);
+      sessionStorage.setItem('open', JSON.stringify([...open]));
+    };
+    details.append(summary, ...branches(group, path + '.', isFiltered));
+    return details;
+  });
+  const items = node.items.map(({ name, path }) => {
+    const item = document.createElement('button');
+    item.className = 'item';
+    item.textContent = name;
+    item.title = path;
+    item.dataset.path = path;
+    item.onclick = () => { selected = path; markSelected(); renderDetail(catalog.find(x => x.path === path)); };
+    return item;
+  });
+  return [...groups, ...items];
+}
+function markSelected() {
+  for (const item of document.querySelectorAll('.item')) {
+    item.classList.toggle('sel', item.dataset.path === selected);
   }
 }
 function copyText(t) { navigator.clipboard.writeText(t); }
