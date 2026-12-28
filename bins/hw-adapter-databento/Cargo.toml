@@ -15,6 +15,8 @@ categories.workspace = true
 ahash      = { workspace = true }
 anyhow     = { workspace = true }
 clap       = { workspace = true }
+databento  = { workspace = true }
+dbn        = { workspace = true }
 hashbrown  = { workspace = true }
 hw-crypto  = { workspace = true }
 hw-ring    = { workspace = true }
@@ -22,3 +24,11 @@ hw-types   = { workspace = true }
 log        = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }
+time       = { workspace = true }
+tokio      = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[dev-dependencies]
+hw-lvc     = { workspace = true }
+nix        = { workspace = true }
+sha2       = "0.11"
