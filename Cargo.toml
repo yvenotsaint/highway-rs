@@ -10,6 +10,7 @@ members = [
     "crates/hw-client",
     "crates/hw-client-c",
     "crates/hw-fast",
+    "crates/hw-publisher",
     "crates/hw-crypto",
     "crates/hw-mtesrl",
     "crates/hw-mtesrl-fake",
@@ -25,6 +26,7 @@ members = [
     "bins/hw-adapter-binance",
     "bins/hw-adapter-bybit",
     "bins/hw-adapter-hyperliquid",
+    "bins/hw-adapter-hyperliquid-priv",
     "bins/hw-adapter-okx",
     "bins/hw-adapter-bitget",
     "bins/hw-adapter-deribit",
@@ -55,6 +57,7 @@ hw-gateway = { version = "0.6.1", path = "crates/hw-gateway" }
 hw-contrib = { version = "0.6.1", path = "crates/hw-contrib" }
 hw-client  = { version = "0.6.1", path = "crates/hw-client" }
 hw-fast    = { version = "0.6.1", path = "crates/hw-fast" }
+hw-publisher = { version = "0.6.1", path = "crates/hw-publisher" }
 hw-crypto  = { version = "0.6.1", path = "crates/hw-crypto" }
 hw-adapter-moex-asts = { version = "0.6.1", path = "bins/hw-adapter-moex-asts" }
 hw-mtesrl  = { version = "0.6.1", path = "crates/hw-mtesrl" }

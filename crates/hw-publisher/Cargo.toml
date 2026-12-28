@@ -1,0 +1,19 @@
+[package]
+name = "hw-publisher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Keeps the latest state of every instrument and sends hw-core what it lacks, for highway-rs adapters"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+ahash.workspace = true
+hashbrown.workspace = true
+hw-ring.workspace = true
+hw-types.workspace = true
+log.workspace = true
