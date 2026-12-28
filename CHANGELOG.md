@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### HTTP gateway
+
+- **Fixes a fault in 0.6.0: `as_of` of live instruments stood still.** It stayed at the time when the gateway got the first values, however often new ones came, so a limit on the age of a value refused live prices. It is the time of the last value again. The time of entry of contributed values was not affected.
+- The fields `UPDATETIME` and `SEQ` now follow live updates too. They stood still in earlier versions as well.
+- A message that an instrument is stale no longer gives its old values a new `as_of`.
+- The built-in page shows the instruments as a tree that folds, such as `BINANCE` > `OPT` > `BTC-270326-50000-C`, with the number of instruments in every group. The filter opens the groups with matches.
+
 ## 0.6.0
 
 Databento live data, options of Binance, a program to change the password of a login for the ASTS Bridge of MOEX, and many fixes for `hw-adapter-moex-fast`. The books of all Binance futures are there within about a minute after a start, if the network keeps up. The time of a contributed value is now the time it was entered. Upgrade if you use contributed values through the HTTP gateway, `hw-adapter-moex-fast` or a crypto adapter.
