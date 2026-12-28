@@ -56,6 +56,10 @@ pub enum SourceId {
     FastAstsCurr = 11,
     FastSpectraFut = 12,
     FastSpectraOpt = 13,
+    /// Options on US stocks.
+    DatabentoOpra = 14,
+    /// Every other dataset of Databento.
+    DatabentoOther = 15,
     BinanceSpot = 20,
     BinanceUsdm = 21,
     BinanceCoinm = 22,
@@ -98,6 +102,8 @@ impl SourceId {
             11 => Self::FastAstsCurr,
             12 => Self::FastSpectraFut,
             13 => Self::FastSpectraOpt,
+            14 => Self::DatabentoOpra,
+            15 => Self::DatabentoOther,
             20 => Self::BinanceSpot,
             21 => Self::BinanceUsdm,
             22 => Self::BinanceCoinm,
