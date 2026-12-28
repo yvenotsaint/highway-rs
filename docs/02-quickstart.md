@@ -38,7 +38,16 @@ Configure an `[[adapters]]` SHM ring in your TOML config (for example, `source_i
 - `hw-adapter-okx`
 - `hw-adapter-bitget`
 - `hw-adapter-deribit`
-- `hw-adapter-databento`
+- `hw-adapter-databento`, which needs a key of Databento:
+
+  ```bash
+  export DATABENTO_API_KEY=...   # or --api-key-file <file>
+  cargo run --release -p hw-adapter-databento -- \
+    --shm-path /dev/shm/hw-in-databento.ring \
+    --dataset GLBX.MDP3 --schemas mbp-10,trades --symbols ESH7,NQH7
+  ```
+
+  It has never run on a live feed. See "Databento" in `docs/05-adapters-and-ops.md`.
 
 **How many symbols one adapter takes.** Binance has no fixed limit, but the exchange allows about 90 order books a minute, so 450 symbols take about five minutes until all are `ONLINE`. They also need about 0.5 MB/s, and Binance closes connections that take their data too slowly. Bitget takes 1600 symbols from one IP address. Hyperliquid takes 250 coins from one IP address.
 

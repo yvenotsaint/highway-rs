@@ -15,6 +15,13 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 - SPECTRA: the snapshots of `FO-TRADES` no longer publish the trades of the day again.
 - SPECTRA: `HIGHLIMIT` and `LOWLIMIT` of options are those of the additional weekend session while MOEX sends them.
 
+### Databento
+
+- **`hw-adapter-databento` connects to Databento**: definitions, order books (`mbo`, `mbp-10`, `mbp-1`, `cmbp-1` and others), trades, statistics and the trading status of any dataset. **It has never run on a live feed**, only against a made-up gateway in its tests. See "Databento" in `docs/05-adapters-and-ops.md`.
+- `--replay` also plays DBN files of Databento and can be repeated for several files. JSON lines work as before, and the paths of CME instruments are the same.
+- `hw-types`: `SourceId::DatabentoOpra` (14) and `SourceId::DatabentoOther` (15) are new.
+- The adapter uses the crates `databento` 0.65 and `dbn` 0.74. Newer versions need a newer Rust than 1.91.1.
+
 ### Hub
 
 - `hw-core` always ends on SIGINT and SIGTERM. Before, it ignored them if the program that started it had them blocked, because a program inherits that. Only SIGKILL ended it then, without a last snapshot.
