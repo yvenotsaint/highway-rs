@@ -276,9 +276,9 @@ The definitions give `DECIMALS`, `MINSTEP`, `LOTSIZE` (contract multiplier or ro
 ### Prices and books
 
 - A price, size or time that Databento marks as missing is not published. A trade without a time has the time 0. A statistic that the exchange takes back becomes 0, because `hw-core` cannot forget a value.
-- `DECIMALS` comes from the price step and the strike, and is at least 6 for stocks and 9 without a price step. It stays the same until the adapter restarts. A price that needs more decimals is left out, not rounded, with one warning for each instrument.
+- `DECIMALS` comes from the price step and the strike, and is at least 6 for stocks and 9 without a price step. It stays the same until the adapter restarts. A price that needs more decimals is left out, not rounded, with one warning for each instrument. If it belongs to a level of the book, the instrument is stale until all levels fit again.
 - A book from `mbo` is stale until its snapshot is complete, and changes only at the end of an event. After lost records it stays stale until a new session has loaded it. The adapter starts one for this at most every 10 minutes.
-- An instrument that is first listed while the adapter runs has no snapshot. Its `mbo` book starts empty.
+- An instrument that is first listed while the adapter runs has no snapshot. Its `mbo` book starts empty. If not all definitions came at the start, the adapter cannot tell which ones are new, and their `mbo` books stay stale until the exchange clears them or a new session loads them.
 
 ### When the connection breaks
 

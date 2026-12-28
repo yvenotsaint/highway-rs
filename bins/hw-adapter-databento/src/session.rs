@@ -340,8 +340,11 @@ impl<'a> Runner<'a> {
             self.during(subscribe(client, waiting.then)).await?;
         }
         self.was_live = true;
-        self.feed
-            .go_live(waiting.has_no_gap && waiting.schemas == 0);
+        let is_whole = waiting.schemas == 0;
+        self.feed.go_live(
+            waiting.has_no_gap && is_whole,
+            is_whole && self.past != Past::Nothing,
+        );
         Ok(())
     }
 

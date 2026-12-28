@@ -143,6 +143,8 @@ pub(crate) struct Feed {
     is_live: bool,
     is_file: bool,
     wants_new_books: bool,
+    /// All definitions have come, so an unknown instrument has really just been listed.
+    knows_all: bool,
     last_seen: u64,
 }
 
@@ -170,6 +172,7 @@ impl Feed {
             is_live: false,
             is_file: false,
             wants_new_books: false,
+            knows_all: false,
             last_seen: 0,
         }
     }
@@ -205,10 +208,15 @@ impl Feed {
     pub(crate) fn begin_session(&mut self) {
         self.is_live = false;
         self.wants_new_books = false;
+        self.knows_all = false;
         self.names.clear();
         self.by_id.clear();
         self.left_out.clear();
         self.books.clear();
+        for listing in self.listings.values_mut() {
+            // This session has a snapshot for it.
+            listing.is_new = false;
+        }
         for track in self.tracks.values_mut() {
             track.is_current = false;
             track.repeated = Some(track.last_trade);
@@ -217,9 +225,11 @@ impl Feed {
         self.publisher.emit_status(SourceStatus::ResyncBegin);
     }
 
-    /// The past is over. `has_no_gap` says that everything since the last session has come.
-    pub(crate) fn go_live(&mut self, has_no_gap: bool) {
+    /// The past is over. `has_no_gap` says that everything since the last session has come, and
+    /// `knows_all` that all definitions have.
+    pub(crate) fn go_live(&mut self, has_no_gap: bool, knows_all: bool) {
         self.is_live = true;
+        self.knows_all = knows_all;
         self.publisher.connected();
         let keeps_quotes = has_no_gap && self.plan.book != Some(Schema::Mbo);
         for (local_id, track) in &mut self.tracks {
@@ -443,8 +453,10 @@ impl Feed {
             warn!("[databento] {raw:?} becomes {symbol}, because {other} is another instrument");
             self.taken.insert((board, symbol.clone()));
         }
-        let is_new =
-            self.is_live && !self.is_file && !self.left_out.contains(&def.hd.instrument_id);
+        let is_new = self.is_live
+            && self.knows_all
+            && !self.is_file
+            && !self.left_out.contains(&def.hd.instrument_id);
         let listing = Listing {
             raw: raw.to_owned(),
             board,
@@ -603,17 +615,23 @@ impl Feed {
         self.show(local_id, time(hd.ts_event), sequence, book);
     }
 
-    /// Publish what is new in the book, whose prices are those of Databento.
+    /// Publish what is new in the book, whose prices are those of Databento. If one of them does
+    /// not fit, the whole book is in doubt: without that level the next one would look best.
     fn show(&mut self, local_id: u32, ts: u64, sequence: u32, book: Levels) {
         let Some(track) = self.tracks.get_mut(&local_id) else {
             return;
         };
-        let book = book.map(|side| {
-            let fitting = side.into_iter().filter_map(|level| track.fit_level(level));
-            fitting.collect::<Vec<_>>()
+        let [bids, asks] = book.map(|side| {
+            let fitting = side.into_iter().map(|level| track.fit_level(level));
+            fitting.collect::<Option<Vec<_>>>()
         });
-        let ops = changes(&track.shown, &book);
-        track.shown = book;
+        let (Some(bids), Some(asks)) = (bids, asks) else {
+            self.doubt(local_id);
+            return;
+        };
+        let fitted = [bids, asks];
+        let ops = changes(&track.shown, &fitted);
+        track.shown = fitted;
         track.is_quoted = true;
         track.is_current = true;
         track.is_doubtful = false;

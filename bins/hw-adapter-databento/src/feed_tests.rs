@@ -80,7 +80,7 @@ impl Setup {
         let mut setup = Self::new("GLBX.MDP3", schemas, all());
         setup.feed.begin_session();
         setup.send(&definition(CME, 7, "ZZH1", 'F'));
-        setup.feed.go_live(false);
+        setup.feed.go_live(false, true);
         setup.take();
         setup
     }
@@ -105,7 +105,7 @@ impl Setup {
     }
 
     fn go_live(&mut self, has_no_gap: bool) {
-        self.feed.go_live(has_no_gap);
+        self.feed.go_live(has_no_gap, true);
         self.take();
     }
 
@@ -146,6 +146,45 @@ fn an_instrument_that_is_new_while_the_session_runs() {
     setup.send(&order(8, 10, 'A', 'B', 100, 3, LAST));
     assert_eq!(setup.store.book("CME.FUT.ZZM1"), [vec![(100, 3)], vec![]]);
     assert!(setup.store.is_online("CME.FUT.ZZM1"));
+}
+
+#[test]
+fn an_order_never_makes_a_book_of_an_instrument_that_may_have_others() {
+    // It was new in the last session, but this one has a snapshot for it.
+    let mut setup = Setup::live("mbo");
+    setup.send(&definition(CME, 8, "ZZM1", 'F'));
+    setup.send(&order(8, 10, 'A', 'B', 100, 3, LAST));
+    setup.reconnect();
+    setup.send(&mapping(80, "ZZM1", "ZZM1"));
+    setup.go_live(true);
+    setup.send(&order(80, 11, 'A', 'B', 50, 1, LAST));
+    assert!(!setup.store.is_online("CME.FUT.ZZM1"));
+    assert_eq!(setup.store.book("CME.FUT.ZZM1"), [vec![(100, 3)], vec![]]);
+
+    // Its definition is only late, because not all of them came in time.
+    let mut setup = Setup::new("GLBX.MDP3", "mbo", all());
+    setup.feed.begin_session();
+    setup.feed.go_live(false, false);
+    setup.send(&definition(CME, 8, "ZZM1", 'F'));
+    setup.send(&order(8, 10, 'A', 'B', 100, 3, LAST));
+    assert!(!setup.store.is_online("CME.FUT.ZZM1"));
+    assert_eq!(setup.store.book("CME.FUT.ZZM1"), [vec![], vec![]]);
+}
+
+#[test]
+fn a_level_that_does_not_fit_makes_the_book_stale() {
+    let mut setup = Setup::live("mbp-10");
+    let levels = [pair(100, 1, 125, 2), pair(75, 3, 150, 4)];
+    setup.send(&depth(7, 5, 'A', &levels));
+    let mut fine = levels.clone();
+    fine[0].bid_px += CENT / 10;
+    setup.send(&depth(7, 6, 'A', &fine));
+    // The second bid never looks like the best one.
+    assert!(!setup.store.is_online(FUTURE));
+    assert_eq!(setup.store.value(FUTURE, KEY_BID), Some(100));
+    setup.send(&depth(7, 7, 'A', &levels[1..]));
+    assert!(setup.store.is_online(FUTURE));
+    assert_eq!(setup.store.value(FUTURE, KEY_BID), Some(75));
 }
 
 #[test]
@@ -297,7 +336,7 @@ fn what_is_missing_or_too_fine_never_becomes_a_number() {
     let mut setup = Setup::live("mbp-1,trades,statistics");
     let mut none = pair(100, 5, 0, 0);
     none.ask_px = UNDEF_PRICE;
-    setup.send(&best(CME, 7, 5, 'A', none));
+    setup.send(&best(CME, 7, 5, 'A', none.clone()));
     assert_eq!(setup.store.book(FUTURE), [vec![(100, 5)], vec![]]);
     assert_eq!(setup.store.value(FUTURE, KEY_OFFER), None);
 
@@ -305,7 +344,10 @@ fn what_is_missing_or_too_fine_never_becomes_a_number() {
     let mut fine = pair(100, 5, 125, 1);
     fine.bid_px += CENT / 10;
     setup.send(&best(CME, 7, 6, 'A', fine));
-    assert_eq!(setup.store.book(FUTURE), [vec![], vec![(125, 1)]]);
+    assert_eq!(setup.store.book(FUTURE), [vec![(100, 5)], vec![]]);
+    assert!(!setup.store.is_online(FUTURE));
+    setup.send(&best(CME, 7, 6, 'A', none));
+    assert!(setup.store.is_online(FUTURE));
 
     let mut trades = [
         trade(CME, 7, 7, 100, 1),
