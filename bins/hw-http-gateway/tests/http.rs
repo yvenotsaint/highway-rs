@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use hw_proto::{encode_heartbeat, encode_kv_batch, encode_path_info};
 use hw_types::flags;
-use hw_types::keys::{KEY_BID, KEY_DECIMALS, KEY_FUNDING_RATE, KEY_NEXT_FUNDING_TS};
+use hw_types::keys::{
+    KEY_BID, KEY_CONTRIB_ASOF, KEY_CONTRIB_VALUE, KEY_DECIMALS, KEY_FUNDING_RATE,
+    KEY_NEXT_FUNDING_TS, KEY_UPDATETIME,
+};
 use serde_json::{json, Value};
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -47,6 +50,10 @@ fn fake_core() -> SocketAddr {
         (KEY_BID, 9),
     ];
     encode_kv_batch(&mut frames, 2, 8, flags::STALE, &pairs);
+    serve_frames(frames)
+}
+
+fn serve_frames(frames: Vec<u8>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("address");
     thread::spawn(move || {
@@ -103,10 +110,16 @@ impl Gateway {
     }
 
     fn with_contrib(token: &str, answer: String) -> Self {
+        Self::with_core(fake_core(), &["--api-token", token], answer)
+    }
+
+    /// `core` must send two instruments.
+    fn with_core(core: SocketAddr, args: &[&str], answer: String) -> Self {
         let (contrib, forwarded) = fake_contrib(answer);
         let mut process = Command::new(env!("CARGO_BIN_EXE_hw-http-gateway"))
-            .args(["--http-bind", "127.0.0.1:0", "--api-token", token])
-            .args(["--hw-addr", &fake_core().to_string()])
+            .args(["--http-bind", "127.0.0.1:0"])
+            .args(args)
+            .args(["--hw-addr", &core.to_string()])
             .args(["--contrib-addr", &contrib.to_string()])
             .stderr(Stdio::piped())
             .spawn()
@@ -220,6 +233,48 @@ fn serves_values_of_one_instrument() {
 }
 
 #[test]
+fn a_replayed_contribution_keeps_its_time_of_entry() {
+    const ENTERED: i64 = 1_766_448_000_000_000_000;
+    const RECEIVED: i64 = 1_767_225_600_000_000_000;
+    const ENTERED_AGAIN: i64 = 1_767_225_601_000_000_000;
+
+    let mut frames = Vec::new();
+    encode_path_info(&mut frames, 1, "CONTRIB.RATE.DEMO");
+    let pairs = [
+        (KEY_CONTRIB_VALUE, 71_250),
+        (KEY_CONTRIB_ASOF, ENTERED),
+        (KEY_UPDATETIME, RECEIVED),
+    ];
+    encode_kv_batch(&mut frames, 1, 7, 0, &pairs);
+    encode_path_info(&mut frames, 2, "DEMO.SPOT.AAA");
+    let pairs = [(KEY_BID, 9), (KEY_UPDATETIME, RECEIVED)];
+    encode_kv_batch(&mut frames, 2, 8, 0, &pairs);
+    let record = json!({"path": "CONTRIB.RATE.DEMO", "as_of_ns": ENTERED_AGAIN,
+        "pairs": [[KEY_CONTRIB_VALUE, 71_500]]});
+    let answer = format!("HTTP/1.1 200 OK\r\n\r\n{record}");
+    let gateway = Gateway::with_core(serve_frames(frames), &[], answer);
+
+    let as_of = |target: &str| gateway.get(target).1["as_of"].clone();
+    let contributed = "/v1/lvc?path=CONTRIB.RATE.DEMO";
+    assert_eq!(as_of(contributed), "2025-12-23T00:00:00Z");
+    let one_key = format!("{contributed}&key=VALUE");
+    assert_eq!(as_of(&one_key), "2025-12-23T00:00:00Z");
+    assert_eq!(as_of("/v1/lvc?path=DEMO.SPOT.AAA"), "2026-01-01T00:00:00Z");
+    let (_, catalog) = gateway.get("/v1/catalog");
+    let times: Vec<&Value> = catalog["instruments"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|instrument| &instrument["as_of"])
+        .collect();
+    assert_eq!(times, ["2025-12-23T00:00:00Z", "2026-01-01T00:00:00Z"]);
+
+    // A new value has its own time at once, before hw-core sends it back.
+    assert_eq!(gateway.post("{}").0, 200);
+    assert_eq!(as_of(contributed), "2026-01-01T00:00:01Z");
+}
+
+#[test]
 fn serves_the_catalog_and_the_page() {
     let gateway = Gateway::start("");
     let (_, all) = gateway.get("/v1/catalog");
@@ -265,6 +320,35 @@ fn requires_the_token() {
     let body = "\r\nAuthorization: Bearer Secret\r\n";
     assert_eq!(gateway.post(body).0, 401);
     assert!(gateway.forwarded.try_recv().is_err());
+}
+
+#[test]
+fn reads_the_token_from_a_file() {
+    let file = std::env::temp_dir().join(format!("hw-gateway-token-{}", std::process::id()));
+    let path = file.to_str().expect("text");
+    std::fs::write(&file, "Secret\n").expect("token file");
+    let gateway = Gateway::with_core(fake_core(), &["--api-token-file", path], String::new());
+    assert_eq!(gateway.get("/v1/catalog").0, 401);
+    assert_eq!(gateway.get("/v1/catalog?token=Secret").0, 200);
+
+    let refusal = |args: &[&str]| {
+        // An address in use ends a gateway that wrongly accepts its arguments.
+        let output = Command::new(env!("CARGO_BIN_EXE_hw-http-gateway"))
+            .args(["--http-bind", &gateway.addr.to_string()])
+            .args(args)
+            .output()
+            .expect("gateway runs");
+        assert!(!output.status.success(), "{args:?}");
+        String::from_utf8(output.stderr).expect("text")
+    };
+    let both = refusal(&["--api-token-file", path, "--api-token", "Other"]);
+    assert!(both.contains("cannot be used with"), "{both}");
+    std::fs::write(&file, " \n").expect("token file");
+    let empty = refusal(&["--api-token-file", path]);
+    assert!(empty.contains("is empty"), "{empty}");
+    std::fs::remove_file(&file).expect("token file");
+    let missing = refusal(&["--api-token-file", path]);
+    assert!(missing.contains("API token file"), "{missing}");
 }
 
 #[test]
