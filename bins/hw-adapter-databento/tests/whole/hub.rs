@@ -94,27 +94,31 @@ fn a_client_sees_the_market() {
     session.send(&system(1, SystemCode::ReplayCompleted));
     let requests = [session.request(), session.request()];
     assert_eq!(requests.map(|r| r["schema"].clone()), ["mbo", "trades"]);
-    for record in &snapshot(7, 5, 100, 125) {
-        session.send(record);
-    }
 
     wait_until("port", || std::net::TcpStream::connect(&address).is_ok());
-    let mut tap = Command::new(programs.join("hw-tap"));
-    tap.args([
-        "--addr",
-        &address,
-        "--pattern",
-        "CME.*",
-        "--books",
-        "--trades",
-    ]);
-    let tap = Program::start(&mut tap, &dir, "tap.log");
+    let start_tap = |log| {
+        let mut tap = Command::new(programs.join("hw-tap"));
+        tap.args(["--addr", &address, "--pattern", "CME.*"]);
+        Program::start(tap.args(["--books", "--trades"]), &dir, log)
+    };
+    // This client is there before the book, so the book comes as changes.
+    let tap = start_tap("tap.log");
     let sees = |what: &str| {
         wait_until(what, || tap.output().contains(what));
     };
     sees("path=CME.FUT.ZZH1");
-    sees("BOOK_SNAP");
-    sees("bids=1 asks=1");
+    for record in &snapshot(7, 5, 100, 125) {
+        session.send(record);
+    }
+    sees("BOOK_DELTA");
+    sees("BID=100");
+    sees("OFFER=125");
+    // This one comes later, and gets the book as a whole.
+    let late = start_tap("late.log");
+    wait_until("the whole book", || {
+        let output = late.output();
+        output.contains("BOOK_SNAP") && output.contains("bids=1 asks=1")
+    });
     session.send(&trade(CME, 7, 6, 125, 3));
     sees("px=125 qty=3 side=2");
     session.send(&order(7, 7, 'A', 'B', 110, 2, LAST));
@@ -123,6 +127,6 @@ fn a_client_sees_the_market() {
     // The end of the adapter is the end of its prices.
     adapter.stop();
     sees("status=Stale");
-    drop((tap, hub));
+    drop((late, tap, hub));
     std::fs::remove_dir_all(&dir).unwrap();
 }
