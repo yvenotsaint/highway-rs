@@ -11,6 +11,8 @@ pub mod code {
     /// The trading system refused. The reply holds its text.
     pub const TRADING_SYSTEM: i32 = -8;
     pub const BAD_ARGUMENT: i32 = -17;
+    /// The exchange has rejected a transaction.
+    pub const REJECTED: i32 = -18;
     pub const WRONG_VERSION: i32 = -21;
     pub const LOGIN: i32 = -30;
     pub const NOT_IMPLEMENTED: i32 = -34;
@@ -55,6 +57,38 @@ impl Error {
                 is_final(*code) || (*call == CONNECT && mentions_login(text))
             }
             Self::NoReply(_) | Self::Unusable | Self::Decode(_) => false,
+        }
+    }
+}
+
+/// Why a password was not, or perhaps not, changed.
+#[derive(Debug, Error)]
+pub enum PasswordError {
+    /// The old password still counts.
+    #[error("the password was not changed: {0}")]
+    NotChanged(#[source] Error),
+    /// The request was sent, but there is no clear answer. Either password may count now.
+    #[error("it is not known whether the password was changed: {0}")]
+    Unknown(#[source] Error),
+}
+
+impl PasswordError {
+    /// Sort the result of a request that was sent.
+    pub(crate) fn after_sending(error: Error) -> Self {
+        let is_refusal = matches!(
+            &error,
+            Error::Call {
+                code: code::TRADING_SYSTEM
+                    | code::BAD_ARGUMENT
+                    | code::REJECTED
+                    | code::NOT_IMPLEMENTED,
+                ..
+            }
+        );
+        if is_refusal {
+            Self::NotChanged(error)
+        } else {
+            Self::Unknown(error)
         }
     }
 }

@@ -46,7 +46,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-crypto` | Shared crypto exchange WS/REST book synchronization & fixed-point decimal engine |
 | `hw-cgate` | Safe, read-only wrapper around the MOEX CGate library, which is loaded at run time and not included |
 | `hw-plaza2` | What the two MOEX Plaza2 adapters share: tables, transactions, reconnect, ring output, file replay |
-| `hw-mtesrl` | Safe, read-only wrapper around the MOEX ASTS Bridge library, which is loaded at run time and not included |
+| `hw-mtesrl` | Safe wrapper around the MOEX ASTS Bridge library, which is loaded at run time and not included. Reads tables and changes the login's password; cannot send orders |
 
 ### Standalone Binaries & Adapters
 
@@ -69,6 +69,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-adapter-moex-plaza2-priv` | MOEX money and positions over Plaza2 (CGate), read only. Not yet run against MOEX |
 | `hw-adapter-moex-asts` | MOEX equities, bonds and currency over the ASTS Bridge: instruments, statistics, books. Not yet run against MOEX |
 | `hw-adapter-moex-asts-priv` | MOEX cash and positions over the ASTS Bridge, read only. Not yet run against MOEX |
+| `hw-moex-asts-password` | Changes the password of an ASTS Bridge login, which MOEX demands before its first use. Has not changed a real password yet |
 
 ### Client Bindings
 

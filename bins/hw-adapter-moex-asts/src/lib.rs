@@ -6,6 +6,8 @@
 //! An adapter adds a [`Mapper`], which names the tables it needs and turns their rows into
 //! values and books. Nothing here or in `hw-mtesrl` can send an order.
 //!
+//! The program `hw-moex-asts-password` uses the same settings to change the password of a login.
+//!
 //! Everything runs on one thread, because the exchange's library wants all calls of a
 //! connection on one thread.
 

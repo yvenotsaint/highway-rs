@@ -19,7 +19,7 @@ pub enum Error {
     EnvironmentInUse,
     #[error("the settings for {function} contain a NUL byte")]
     Settings { function: &'static str },
-    #[error("{function} failed: {} (code {code:#x})", describe(*code))]
+    #[error("{function} failed: {} (code {code:#x})", describe(function, *code))]
     Call { function: &'static str, code: u32 },
     #[error("{function} returned no object")]
     NullHandle { function: &'static str },
@@ -28,11 +28,18 @@ pub enum Error {
 }
 
 pub(crate) const OK: u32 = 0;
+/// The function that opens a connection to the router.
+const OPEN: &str = "cg_conn_open";
 pub(crate) const INTERNAL: u32 = 0x2_0000;
 pub(crate) const TIMED_OUT: u32 = 0x2_0003;
 
-fn describe(code: u32) -> &'static str {
+fn describe(function: &str, code: u32) -> &'static str {
     match code {
+        // What the real library means by these two when it opens a connection.
+        0x2_0001 if function == OPEN => "the router does not answer, or a setting is wrong",
+        0x2_0002 if function == OPEN => {
+            "the router is not logged in to the exchange, or the exchange refuses the access key"
+        }
         INTERNAL => "internal error",
         0x2_0001 => "invalid argument",
         0x2_0002 => "not supported",
@@ -62,5 +69,11 @@ mod tests {
             error.to_string(),
             "cg_conn_open failed: wrong state for this call (code 0x20005)"
         );
+        let text = |function| {
+            let code = 0x2_0002;
+            Error::Call { function, code }.to_string()
+        };
+        assert!(text("cg_conn_open").contains("not logged in"));
+        assert!(text("cg_lsn_open").contains("not supported"));
     }
 }

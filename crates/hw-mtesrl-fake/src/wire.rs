@@ -165,14 +165,18 @@ impl Table {
         entry(out, &self.name);
         int32(out, 0);
         int32(out, self.flags);
+        self.encode_params(out);
+        size(out, self.fields.len());
+        for field in &self.fields {
+            field.encode(out);
+        }
+    }
+
+    fn encode_params(&self, out: &mut Vec<u8>) {
         size(out, self.params.len());
         for param in &self.params {
             param.encode(out);
             string(out, b"");
-        }
-        size(out, self.fields.len());
-        for field in &self.fields {
-            field.encode(out);
         }
     }
 }
@@ -180,6 +184,13 @@ impl Table {
 /// The reply that describes `tables`.
 #[must_use]
 pub fn structure(tables: &[Table]) -> Vec<u8> {
+    structure_with(tables, &[])
+}
+
+/// The reply that describes `tables` and `transactions`. Only the name and the parameters of a
+/// transaction count.
+#[must_use]
+pub fn structure_with(tables: &[Table], transactions: &[Table]) -> Vec<u8> {
     let mut out = Vec::new();
     entry(&mut out, "EXAMPLE");
     string(&mut out, b"1");
@@ -194,8 +205,12 @@ pub fn structure(tables: &[Table]) -> Vec<u8> {
     for table in tables {
         table.encode(&mut out);
     }
-    // No transactions.
-    int32(&mut out, 0);
+    size(&mut out, transactions.len());
+    for transaction in transactions {
+        entry(&mut out, &transaction.name);
+        int32(&mut out, 0);
+        transaction.encode_params(&mut out);
+    }
     out
 }
 

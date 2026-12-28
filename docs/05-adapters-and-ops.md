@@ -65,7 +65,7 @@ Known limits:
 `hw-adapter-moex-asts` publishes instruments, statistics, trading status and order books as `MOEX.<BOARD>.<CODE>`, and the `STATUS` of each board as `MOEX.BOARDS.<BOARD>`. With `trades = true` it also sends every trade, with `indexes = true` the indices as `MOEX.IDX.<CODE>`. `hw-adapter-moex-asts-priv` publishes cash and positions as `PRIV.<ENTITY>.<ACCOUNT>.CASH_<CURRENCY>_<SETTLE>` and `PRIV.<ENTITY>.<ACCOUNT>.POS_<CODE>_<SETTLE>`. Neither can send orders.
 
 1. Get the client library (`libmtesrl.so`) and a login from the exchange. The library is not part of this repository. It is loaded when the program starts, so you can build without it.
-2. Copy `deploy/hw-adapter-moex-asts.example.toml` or `deploy/hw-adapter-moex-asts-priv.example.toml` and fill in your values. The password comes from an environment variable or a file.
+2. Copy `deploy/hw-adapter-moex-asts.example.toml` or `deploy/hw-adapter-moex-asts-priv.example.toml` and fill in your values. The password comes from an environment variable or a file. A new login must first get a new password, see "Changing the password of a MOEX login" below.
 3. Declare an `[[adapters]]` ring for each program in the configuration of `hw-core`, and start the program with `--config`, `--shm-path` and the same `--source-id`.
 4. Do not run `hw-adapter-moex-asts` and `hw-adapter-moex-fast` with `--market asts-fond` or `asts-curr` into the same `hw-core`. Both publish the same boards under the same paths and would overwrite each other.
 
@@ -90,6 +90,46 @@ What to know when you run them:
 
 `hw-mtesrl` is the safe Rust wrapper around the library, if you want to read other tables.
 
+### Changing the password of a MOEX login
+
+The exchange gives a new login a first password that must be changed before the login is used. The adapters cannot do that. Change it once by hand, as follows, and do not start an adapter before.
+
+**ASTS Bridge.** `hw-moex-asts-password`, which is built together with `hw-adapter-moex-asts`, changes it. **It has not changed a real password yet.** It was tested with the stand-in library, and with the real library and bridge program of the exchange only up to the login. Try it with a test login first.
+
+1. Stop every program that uses the login.
+2. Put the new password, and nothing else, into a file that only you can read. It may have at most 8 characters, although the interface has room for more: a login does not take a longer one. Blanks are not allowed. The exchange may ask for a mix of small and capital letters, digits and signs.
+3. Run the program with the config of one of the adapters, which has the login and the current password:
+
+   ```bash
+   hw-moex-asts-password --config asts.toml --new-password-file new-password.txt
+   ```
+
+4. Store the new password where the adapters read it (`password_env` or `password_file`), and start them.
+
+The program sends the change once and then logs in with the new password to prove it. It repeats nothing, because repeated wrong logins can lock the account. **Read the message before you run it again:**
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Changed, and a login with the new password works |
+| 1, 2 | Not changed. The old password still counts |
+| 3 | Changed, but the login with the new password failed, or the exchange gave no clear answer. The message says what to do. Do not run it again |
+
+If you stop the program while it waits for the exchange, treat that like code 3: the change may have arrived.
+
+It keeps the library's log off, because that would hold both passwords. If you connect through a bridge program of the exchange, that has its own log. Check that it does not record them.
+
+**Plaza2.** The router of the exchange logs in, not the adapter, so the password is in the settings of the router. The first password must be changed **within 7 days**, or it becomes invalid. With it the router logs in, but no stream opens, and the adapter logs `it does not open` for each of them.
+
+1. Run the program `change_password` that comes with the CGate library, with the address of your router:
+
+   ```bash
+   change_password --host 127.0.0.1 --port 4001
+   ```
+
+   It asks for the current password and the new one. The new one needs at least 8 characters of at least three of the four kinds (small letters, capitals, digits, signs), no character repeated three or more times, and must not have been used before. The program ends with exit code 0 if the change has worked. It needs the router's connection to the exchange: without one it only says `Certificate check failed` or that it cannot connect, and has changed nothing.
+2. Get it right the first time. The exchange limits how often you may try.
+3. The router keeps the old password. Put the new one into its settings (`router.ini`, `PASSWORD` in the section `[AS:NS]`) and restart it. All programs behind this router lose their connection meanwhile. If the router then has a wrong password, the adapter logs that the router is not logged in.
+
 ## MOEX Derivatives over Plaza2 (CGate)
 
 **These two programs have not been run against MOEX, not even against a test stand.** All tests use a small stand-in library with the same C interface (`crates/hw-cgate/tests/fake`; building it needs a C compiler named `cc`). Check every published value against another source before you rely on it.
@@ -101,7 +141,7 @@ What to know when you run them:
 
 Neither can send orders. `hw-cgate` declares no function that sends a message.
 
-**What you need from the exchange.** The CGate library, its router program and the scheme files. They are not in this repository, and the exchange's licence applies to them. See "Terms of the Exchanges" below. The library is loaded from the path in the config, so everything builds without it. If the library needs a key, set the environment variable `HW_CGATE_KEY`; do not write it into the config.
+**What you need from the exchange.** The CGate library, its router program and the scheme files. They are not in this repository, and the exchange's licence applies to them. See "Terms of the Exchanges" below. The library is loaded from the path in the config, so everything builds without it. If the library needs a key, set the environment variable `HW_CGATE_KEY`; do not write it into the config. A new login must first get a new password, see "Changing the password of a MOEX login" above.
 
 **Setting up.**
 

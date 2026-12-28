@@ -42,6 +42,19 @@ unsafe fn copy(text: *const c_char) -> Option<String> {
     Some(text.to_string_lossy().into_owned())
 }
 
+/// Copy at most 256 bytes to the caller.
+///
+/// # Safety
+///
+/// `out` has room for 256 bytes.
+unsafe fn write_text(out: *mut c_char, text: String) {
+    let mut bytes = text.into_bytes();
+    bytes.truncate(ERROR_TEXT_SIZE.saturating_sub(1));
+    bytes.push(0);
+    // SAFETY: at most 256 bytes, for which the caller has room.
+    unsafe { out.cast::<u8>().copy_from(bytes.as_ptr(), bytes.len()) };
+}
+
 /// Give the caller the session's reply.
 ///
 /// # Safety
@@ -77,11 +90,8 @@ unsafe extern "system" fn connect(params: *const c_char, error: *mut c_char) -> 
     match result {
         Ok(id) => id,
         Err((code, text)) => {
-            let mut bytes = text.into_bytes();
-            bytes.truncate(ERROR_TEXT_SIZE.saturating_sub(1));
-            bytes.push(0);
-            // SAFETY: at most 256 bytes, for which the caller has room.
-            unsafe { error.cast::<u8>().copy_from(bytes.as_ptr(), bytes.len()) };
+            // SAFETY: the caller guarantees it.
+            unsafe { write_text(error, text) };
             code
         }
     }
@@ -128,6 +138,31 @@ unsafe extern "system" fn open_table(
         let code = session.open(table, params, complete != 0);
         // SAFETY: the caller guarantees it.
         unsafe { give(session, out) };
+        code
+    })
+}
+
+/// # Safety
+///
+/// `name` and `params` end with a NUL, and `error` has room for 256 bytes.
+#[export_name = "MTEExecTrans"]
+unsafe extern "system" fn transaction(
+    id: i32,
+    name: *const c_char,
+    params: *const c_char,
+    error: *mut c_char,
+) -> i32 {
+    // SAFETY: the caller guarantees it.
+    let name = unsafe { copy(name) };
+    // SAFETY: the caller guarantees it.
+    let params = unsafe { copy(params) };
+    let (Some(name), Some(params)) = (name, params) else {
+        return BAD_POINTER;
+    };
+    with_session(id, |session| {
+        let (code, text) = session.transaction(&name, &params);
+        // SAFETY: the caller guarantees it.
+        unsafe { write_text(error, text) };
         code
     })
 }
