@@ -210,7 +210,88 @@ A Binance contract without trades can lack all five until the exchange sends its
 
 ## Databento
 
-`hw-adapter-databento` cannot connect to Databento yet. `--replay <file>` plays events from a file with one JSON object per line, in a format of its own: `definition`, `mbp-1`, `trades` and `statistics` with prices as whole numbers of 10^-9. It publishes CME instruments (`CME.FUT`, `CME.OPT`, `CME.SPREAD`, by `instrument_class`) and US stocks (`US.EQ`). Instruments of other datasets are left out with a warning.
+`hw-adapter-databento` publishes any dataset of Databento, live or from files.
+
+> **It has never run on a live feed.** Its tests use a made-up gateway on the same computer that speaks Databento's protocol, with invented data. Compare its first live data with another source before you rely on it.
+
+```bash
+export DATABENTO_API_KEY=...
+hw-adapter-databento --shm-path /dev/shm/hw-in-databento.ring \
+  --dataset GLBX.MDP3 --schemas mbo,trades,statistics,status --stype-in parent \
+  --symbols ES.FUT,NQ.FUT --max-instruments 200
+```
+
+| Option | Meaning |
+|---|---|
+| `--dataset` | One dataset, such as `GLBX.MDP3`. Start one adapter with its own ring for each dataset |
+| `--schemas` | What to publish, see below. Default `mbp-1,trades`. The definitions always come too |
+| `--symbols` | Up to 5000 names, or `ALL_SYMBOLS` |
+| `--stype-in` | How the names are written: `raw_symbol` (default), `parent`, `continuous` or `instrument_id` |
+| `--select` | Patterns such as `ES*`. Of what the symbols bring, only these are published |
+| `--max-instruments` | The most instruments to publish. Required for `ALL_SYMBOLS`, `parent` and `continuous`. The log says how many were left out |
+| `--book-depth` | Levels on each side, 20 by default and at most 50 |
+| `--gateway` | `HOST:PORT` instead of the gateway of the dataset |
+| `--api-key-file` | File with the key. Without it, the key is in `DATABENTO_API_KEY`. The key is never an argument and never in the log |
+
+### Schemas
+
+| Schema | Published as |
+|---|---|
+| `mbo` | Full order book, and the trades if no other schema has them |
+| `mbp-10`, `mbp-1` | Order book with 10 levels or 1, and the trades if neither `trades` nor `tbbo` is there |
+| `cmbp-1` | Best prices of all venues together |
+| `trades` | Trades with the side of the aggressor |
+| `tbbo`, `tcbbo` | Trades, and the best prices at each of them if no better schema is there |
+| `bbo-1s`, `bbo-1m`, `cbbo-1s`, `cbbo-1m` | Best prices. The last trade becomes `LAST`, `QTY` and `TIME`, but no trade |
+| `statistics` | `OPEN`, `HIGH`, `LOW`, `CLOSEPRICE`, `SETTLEPRICE`, `WAPRICE`, `HIGHLIMIT`, `LOWLIMIT`, `OPENPOSITION` |
+| `status` | `TRADINGSTATUS`, with the numbers of the crypto adapters |
+| `ohlcv-1d` | `OPEN`, `HIGH`, `LOW`, `CLOSEPRICE`, `VOLTODAY` |
+
+Only one schema can fill the books. Two of them, or `mbp-1` with `tbbo`, are refused at the start. Not every dataset has every schema.
+
+Left out, because `hw-core` has no place for them:
+
+- `ohlcv-1s`, `ohlcv-1m`, `ohlcv-1h`, `ohlcv-eod` and `imbalance` are refused.
+- Statistics about auctions, volatility, delta, blocks, fixings and the cleared volume of the day before. Also settlement prices of CME from before the official one.
+- Currency, underlying and other texts of the definitions: the bus has no texts.
+
+### Instruments
+
+The definitions give `DECIMALS`, `MINSTEP`, `LOTSIZE` (contract multiplier or round lot), `STEPPRICE`, `HIGHLIMIT`, `LOWLIMIT`, and for options `STRIKE` and `OPTIONTYPE`. The expiry is `LASTTRADEDATE` as `YYYYMMDD` in UTC, for bonds `MATDATE`. New instruments appear while the adapter runs. One that is deleted, or expired a day ago, gets `TRADINGSTATUS` 18 and becomes stale. The numbers that Databento gives the instruments change from session to session, which the adapter follows by name.
+
+| Dataset | Path | `source_id` |
+|---|---|---|
+| `GLBX.MDP3` | `CME.FUT.X`, `CME.OPT.X`, `CME.SPREAD.X` | 6 |
+| US stocks, all venues together (`EQUS.MINI`, `XNAS.BASIC`) | `US.EQ.X` | 7 |
+| US stocks of one venue (`XNAS.ITCH`, and each venue in `EQUS.SIP`) | `US.EQ_XNAS.X`, `US.EQ_IEXG.X` | 7 |
+| `OPRA.PILLAR` | `US.OPT.X` | 14 |
+| Any other, such as `IFEU.IMPACT` | By its first part: `IFEU.FUT.X`, `IFEU.OPT.X` | 15 |
+
+- Other boards are `BOND`, `FX`, `SPOT`, `IDX` and `OTHER`.
+- **Venues never share a book.** If a dataset has several, each has its own path. Trades from outside the exchange have one too, such as `IFEU.FUT_XOFF.X`. Only schemas and datasets with the best prices of all venues put everything under one path.
+- Names that a path cannot hold get `_` and eight characters of a hash at the end.
+- Two adapters whose datasets share paths, such as two that publish `US.EQ.X`, would overwrite each other. Run only one of them.
+- If two adapters have the same `source_id` and one stops, the instruments of both become stale, until the other one sends them again.
+
+### Prices and books
+
+- A price, size or time that Databento marks as missing is not published. A trade without a time has the time 0. A statistic that the exchange takes back becomes 0, because `hw-core` cannot forget a value.
+- `DECIMALS` comes from the price step and the strike, and is at least 6 for stocks and 9 without a price step. It stays the same until the adapter restarts. A price that needs more decimals is left out, not rounded, with one warning for each instrument. If it belongs to a level of the book, the instrument is stale until all levels fit again.
+- A book from `mbo` is stale until its snapshot is complete, and changes only at the end of an event. After lost records it stays stale until a new session has loaded it. The adapter starts one for this at most every 10 minutes.
+- An instrument that is first listed while the adapter runs has no snapshot. Its `mbo` book starts empty. If not all definitions came at the start, the adapter cannot tell which ones are new, and their `mbo` books stay stale until the exchange clears them or a new session loads them.
+
+### When the connection breaks
+
+- Everything becomes stale. The next login comes after 1 second, then 2, 4 and so on up to 60. Silence for 15 seconds counts as a broken connection.
+- The adapter asks for what came during the outage, if it was not longer than an hour. Trades that were already published are not sent again. `mbo` has no such replay. **If `mbo` is the only schema with trades, those of the outage are missing**, so ask for `trades` too.
+- **A refused key or subscription is not tried again.** The adapter logs the reason and stays alive with everything stale, so that a supervisor does not restart it into the same refusal. Correct it and restart the adapter. Too many connections for the key is not such a refusal: that is tried again.
+- SIGTERM and Ctrl+C close the connection and mark everything stale.
+
+### Files
+
+`--replay <file>` plays files instead, without a key: DBN files of Databento, also compressed with zstd. Repeat it for several files of one dataset, with the definitions first. Play one day at a time, because the numbers of the instruments change.
+
+A file with one JSON object per line also works, as before, in a format of the adapter's own: `definition`, `mbp-1`, `trades` and `statistics` with prices as whole numbers of 10^-9. It knows CME (`CME.FUT`, `CME.OPT`, `CME.SPREAD`) and US stocks (always `US.EQ`).
 
 ## Terms of the Exchanges
 

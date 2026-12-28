@@ -1,10 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! `hw-adapter-databento` — isolated Databento adapter (`definition`, `mbp-1`,
-//! `trades`, `statistics`) pushing SecDef KV records into `/dev/shm/hw-in-databento.ring`.
+//! `hw-adapter-databento`: market data of Databento, live or from files, for
+//! `/dev/shm/hw-in-databento.ring`.
 //!
-//! Converts Databento's 1e-9 fixed-point `i64` prices into each instrument's
-//! `DECIMALS` scale and diffs unchanged fields per slot.
+//! Prices have the decimal places of their instrument. A price that needs more is left out.
 
 // CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
 // rather than in Cargo.toml because that table would bind the test targets too.
@@ -40,50 +39,51 @@
     )
 )]
 
+mod book;
+mod facts;
+mod feed;
 mod mapper;
+mod market;
+mod options;
+mod plan;
+mod price;
+mod replay;
+mod session;
 
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::Parser;
-use hw_crypto::{init_stderr_logger, REPLAY_PATIENCE};
+use hw_crypto::{init_stderr_logger, CryptoShmPublisher, Ended};
 use hw_ring::ShmSpscProducer;
+use log::info;
 
-use crate::mapper::{DatabentoMapper, DbnEvent};
-
-#[derive(Parser, Debug)]
-#[command(
-    name = "hw-adapter-databento",
-    about = "Isolated Databento SecDef KV adapter"
-)]
-struct Cli {
-    #[arg(long, default_value = "/dev/shm/hw-in-databento.ring")]
-    shm_path: PathBuf,
-    #[arg(long)]
-    replay: Option<PathBuf>,
-}
+use crate::feed::Feed;
+use crate::options::Cli;
+use crate::session::Runner;
 
 fn main() -> Result<()> {
     init_stderr_logger();
     let cli = Cli::parse();
-    let ring = ShmSpscProducer::open(&cli.shm_path)
-        .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))?;
-    let mut mapper = DatabentoMapper::new(ring);
-
-    if let Some(replay) = cli.replay {
-        let f = File::open(&replay)?;
-        for line in BufReader::new(f).lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let ev: DbnEvent = serde_json::from_str(&line)?;
-            mapper.on_event(ev);
-            mapper.heartbeat(REPLAY_PATIENCE);
-        }
-        return Ok(());
+    if cli.replay.is_empty() {
+        return live(&cli);
     }
-    bail!("provide `--replay <file.jsonl>` (live DBN stream attaches via databento crate)");
+    replay::play(&cli, open_ring(&cli)?)
+}
+
+fn open_ring(cli: &Cli) -> Result<ShmSpscProducer> {
+    ShmSpscProducer::open(&cli.shm_path)
+        .with_context(|| format!("open SHM ring {}", cli.shm_path.display()))
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn live(cli: &Cli) -> Result<()> {
+    let (order, plan, choice) = (cli.order()?, cli.plan()?, cli.choice()?);
+    let market = cli.market(None, &plan)?;
+    loop {
+        let publisher = CryptoShmPublisher::from_shm(open_ring(cli)?, market.source);
+        let feed = Feed::new(publisher, market.clone(), plan.clone(), choice.clone());
+        match Runner::new(feed, &market.dataset, &order)?.run().await {
+            Ended::Finished => return Ok(()),
+            Ended::StartOver => info!("[databento] starting over with hw-core"),
+        }
+    }
 }
