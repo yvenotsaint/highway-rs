@@ -927,7 +927,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hw-adapter-binance"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-bitget"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-bybit"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-contrib"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-databento"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-deribit"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-hyperliquid"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-moex-asts"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-moex-asts-priv"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-moex-fast"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-moex-plaza2"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-moex-plaza2-priv"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-okx"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "hw-adapter-sim"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "hw-cgate"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "libloading",
  "thiserror 2.0.21",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "hw-client"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "hw-client-c"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hw-client",
  "hw-proto",
@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "hw-contrib"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "hw-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "hw-crypto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "hw-eod-marks"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "hw-fast"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "hashbrown 0.15.5",
@@ -1277,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "hw-gateway"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "hashbrown 0.15.5",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "hw-http-gateway"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "hw-lvc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1321,7 +1321,7 @@ dependencies = [
 
 [[package]]
 name = "hw-mtesrl"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hw-mtesrl-fake",
  "libloading",
@@ -1330,11 +1330,11 @@ dependencies = [
 
 [[package]]
 name = "hw-mtesrl-fake"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "hw-plaza2"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "hw-cgate",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "hw-proto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hw-types",
  "thiserror 2.0.21",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "hw-ring"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "hw-tap"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1381,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "hw-types"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "serde",

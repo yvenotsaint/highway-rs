@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
+
+Databento live data, options of Binance, a program to change the password of a login for the ASTS Bridge of MOEX, and many fixes for `hw-adapter-moex-fast`. The books of all Binance futures are there within about a minute after a start, if the network keeps up. The time of a contributed value is now the time it was entered. Upgrade if you use contributed values through the HTTP gateway, `hw-adapter-moex-fast` or a crypto adapter.
+
+Why 0.6.0: `as_of` of the HTTP gateway has a new meaning, and a public function of `hw-crypto` changed.
+
+**Not yet tried on real systems:** `hw-adapter-databento` and `hw-adapter-moex-fast` have never run on a live feed, and `hw-moex-asts-password` has not changed a real password.
+
+### Upgrading
+
+- Check every limit on the age of `as_of` in your programs. The value can now be much older than before, because it no longer starts over when the gateway or the adapter restarts.
+- `hw-adapter-moex-fast`: add the new feeds from the example configs in `deploy/` to your own. Without them it works as before.
+- Clients must not take `DECIMALS` for a constant.
+- `--select` on linear or inverse contracts of Bybit can give more instruments than before. Leave room in `--max-instruments` and in the limits of `hw-core`.
+- The wire format, the names of the keys and the snapshot files did not change.
 
 ### MOEX
 
@@ -49,6 +63,22 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 - `hw-crypto`: `LocalOrderBook::replace` is new.
 - `hw-adapter-hyperliquid` opens a connection for every 50 coins. If one is lost, only its coins become stale.
 - `hw-adapter-bitget` gives the values of its tickers the time of the exchange. Before, it was 0.
+
+### Known problems
+
+- `hw-adapter-binance` still loads about 90 order books a minute on spot, and on futures with a `--book-depth` above 20.
+- `hw-adapter-bitget`: `OPENPOSITION` of coin futures is an amount of the coin, while trades and book sizes are in US dollars. Bitget sends it so.
+- With all USD-M symbols, Binance can reset connections again and again on a poor network path. The symbols of such a connection are `STALE` until it is back. In a test over a VPN, 25 to 232 of 839 symbols were stale at a time. A small client of another kind lost as many connections beside it, so the adapter is not the cause. Check this on your own network before you use all symbols.
+- The faster notice of a halt has not been seen with a real halt.
+
+### Tested
+
+On public feeds of the main networks:
+
+- This version for about a minute, with all six crypto adapters on one `hw-core`: 100 options of Bybit, 177 coins of Hyperliquid, and one instrument each of Binance spot, Bybit, OKX, Bitget and Deribit had data. So had 46 of 100 options of Binance, whose quiet books load slowly, and the USD-M symbols as described above.
+- Before the release, each change on its own: 838 of 839 USD-M symbols with a book within a minute, all 1568 options of Binance, and 250 coins of Hyperliquid on 5 connections.
+
+The MOEX and Databento adapters were tested with made-up data only.
 
 ## 0.5.0
 
