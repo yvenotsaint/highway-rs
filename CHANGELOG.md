@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
+
+Fixes the time of live values in `hw-http-gateway`, which stood still in 0.6.0. **Upgrade if you use the HTTP gateway of 0.6.0.** The other programs did not change.
+
+Only `hw-http-gateway` has to be replaced. It works with `hw-core` 0.6.0.
 
 ### HTTP gateway
 
