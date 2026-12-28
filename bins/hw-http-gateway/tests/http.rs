@@ -110,14 +110,15 @@ impl Gateway {
     }
 
     fn with_contrib(token: &str, answer: String) -> Self {
-        Self::with_core(fake_core(), token, answer)
+        Self::with_core(fake_core(), &["--api-token", token], answer)
     }
 
     /// `core` must send two instruments.
-    fn with_core(core: SocketAddr, token: &str, answer: String) -> Self {
+    fn with_core(core: SocketAddr, args: &[&str], answer: String) -> Self {
         let (contrib, forwarded) = fake_contrib(answer);
         let mut process = Command::new(env!("CARGO_BIN_EXE_hw-http-gateway"))
-            .args(["--http-bind", "127.0.0.1:0", "--api-token", token])
+            .args(["--http-bind", "127.0.0.1:0"])
+            .args(args)
             .args(["--hw-addr", &core.to_string()])
             .args(["--contrib-addr", &contrib.to_string()])
             .stderr(Stdio::piped())
@@ -251,7 +252,7 @@ fn a_replayed_contribution_keeps_its_time_of_entry() {
     let record = json!({"path": "CONTRIB.RATE.DEMO", "as_of_ns": ENTERED_AGAIN,
         "pairs": [[KEY_CONTRIB_VALUE, 71_500]]});
     let answer = format!("HTTP/1.1 200 OK\r\n\r\n{record}");
-    let gateway = Gateway::with_core(serve_frames(frames), "", answer);
+    let gateway = Gateway::with_core(serve_frames(frames), &[], answer);
 
     let as_of = |target: &str| gateway.get(target).1["as_of"].clone();
     let contributed = "/v1/lvc?path=CONTRIB.RATE.DEMO";
@@ -319,6 +320,35 @@ fn requires_the_token() {
     let body = "\r\nAuthorization: Bearer Secret\r\n";
     assert_eq!(gateway.post(body).0, 401);
     assert!(gateway.forwarded.try_recv().is_err());
+}
+
+#[test]
+fn reads_the_token_from_a_file() {
+    let file = std::env::temp_dir().join(format!("hw-gateway-token-{}", std::process::id()));
+    let path = file.to_str().expect("text");
+    std::fs::write(&file, "Secret\n").expect("token file");
+    let gateway = Gateway::with_core(fake_core(), &["--api-token-file", path], String::new());
+    assert_eq!(gateway.get("/v1/catalog").0, 401);
+    assert_eq!(gateway.get("/v1/catalog?token=Secret").0, 200);
+
+    let refusal = |args: &[&str]| {
+        // An address in use ends a gateway that wrongly accepts its arguments.
+        let output = Command::new(env!("CARGO_BIN_EXE_hw-http-gateway"))
+            .args(["--http-bind", &gateway.addr.to_string()])
+            .args(args)
+            .output()
+            .expect("gateway runs");
+        assert!(!output.status.success(), "{args:?}");
+        String::from_utf8(output.stderr).expect("text")
+    };
+    let both = refusal(&["--api-token-file", path, "--api-token", "Other"]);
+    assert!(both.contains("cannot be used with"), "{both}");
+    std::fs::write(&file, " \n").expect("token file");
+    let empty = refusal(&["--api-token-file", path]);
+    assert!(empty.contains("is empty"), "{empty}");
+    std::fs::remove_file(&file).expect("token file");
+    let missing = refusal(&["--api-token-file", path]);
+    assert!(missing.contains("API token file"), "{missing}");
 }
 
 #[test]

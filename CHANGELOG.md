@@ -23,6 +23,7 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 
 - **`as_of` of a contributed value is the time it was entered** (`ASOF`), in `/v1/lvc`, `/v1/catalog` and the built-in page. Before, a value entered days ago looked new after every restart of `hw-core`, `hw-adapter-contrib` or the gateway, because the stored values are sent again then. A limit on the age of a value now works.
 - `as_of` of all other instruments is the time `hw-core` got the last value (`UPDATETIME`). Before, it was the time the gateway got it, so everything looked new after a restart of the gateway.
+- `--api-token-file` reads the token from a file. With `--api-token` it is visible in the list of processes. An empty file and both options together are refused.
 
 ### Crypto
 

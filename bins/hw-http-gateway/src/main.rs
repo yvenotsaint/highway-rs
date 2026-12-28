@@ -52,11 +52,13 @@ mod query;
 mod server;
 mod subscriber;
 
+use std::fs;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Parser;
 
 use crate::api::Api;
@@ -76,9 +78,13 @@ struct Cli {
     /// Optional contrib adapter TCP address for POST /v1/contrib proxy.
     #[arg(long, default_value = "127.0.0.1:7480")]
     contrib_addr: String,
-    /// Optional bearer token required on HTTP requests (empty = open).
+    /// Optional bearer token required on HTTP requests (empty = open). Other users of the
+    /// computer can see it in the list of processes; `--api-token-file` avoids that.
     #[arg(long, default_value = "")]
     api_token: String,
+    /// File with the bearer token, instead of `--api-token`.
+    #[arg(long, conflicts_with = "api_token")]
+    api_token_file: Option<PathBuf>,
     /// Web page that may use the gateway from another address, such as
     /// `https://example.org`, or `*` for all. Without it only the built-in page may.
     #[arg(long)]
@@ -87,8 +93,12 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let is_protected = !cli.api_token.is_empty();
-    let api = Arc::new(Api::new(cli.contrib_addr, cli.api_token, cli.allow_origin));
+    let api_token = match &cli.api_token_file {
+        Some(path) => read_token(path)?,
+        None => cli.api_token,
+    };
+    let is_protected = !api_token.is_empty();
+    let api = Arc::new(Api::new(cli.contrib_addr, api_token, cli.allow_origin));
     let subscriber = Arc::clone(&api);
     let (hw_addr, hw_token) = (cli.hw_addr.clone(), cli.hw_token);
     thread::spawn(move || subscriber::run(&hw_addr, &hw_token, subscriber.cache()));
@@ -96,7 +106,7 @@ fn main() -> Result<()> {
     let listener = TcpListener::bind(&cli.http_bind)
         .with_context(|| format!("bind HTTP {}", cli.http_bind))?;
     if !is_protected && !listener.local_addr()?.ip().is_loopback() {
-        eprintln!("[hw-http-gateway] WARNING: open to the network without --api-token");
+        eprintln!("[hw-http-gateway] WARNING: open to the network without --api-token-file or --api-token");
     }
     eprintln!(
         "[hw-http-gateway] listening on http://{} (hw-core={})",
@@ -105,4 +115,18 @@ fn main() -> Result<()> {
     );
     server::run(&listener, &api);
     Ok(())
+}
+
+/// The token in a file, without the white space around it. An empty one would leave the
+/// gateway open.
+fn read_token(path: &Path) -> Result<String> {
+    let text =
+        fs::read_to_string(path).with_context(|| format!("API token file {}", path.display()))?;
+    let token = text.trim();
+    ensure!(
+        !token.is_empty(),
+        "the API token file {} is empty",
+        path.display()
+    );
+    Ok(token.to_string())
 }
