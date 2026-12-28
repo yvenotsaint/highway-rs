@@ -5,11 +5,11 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hw_proto::ServerMsg;
-use hw_types::keys::KEY_DECIMALS;
+use hw_types::keys::{KEY_CONTRIB_ASOF, KEY_DECIMALS, KEY_UPDATETIME};
 use hw_types::{flags, KeyId};
 use serde_json::{Map, Value};
 
-use crate::format::{format_utc_ms, key_name, scale_value};
+use crate::format::{format_utc_ms, format_utc_secs, key_name, scale_value};
 
 /// First id given to a path that `hw-core` has not announced.
 const FIRST_LOCAL_ID: u32 = 100_000;
@@ -38,8 +38,20 @@ impl InstEntry {
         (self.flags & flags::STALE) != 0
     }
 
+    /// When a contributed value was entered, otherwise when `hw-core` last got a value, or
+    /// when this program did if `hw-core` does not say.
+    ///
+    /// `hw-adapter-contrib` sends its stored values again after a restart. Only the time of
+    /// entry stays the same then.
     pub(crate) fn as_of(&self) -> String {
-        format_utc_ms(self.updated_ms)
+        [KEY_CONTRIB_ASOF, KEY_UPDATETIME]
+            .iter()
+            .filter_map(|key| self.values.get(key))
+            .find(|&&time_ns| time_ns > 0)
+            .map_or_else(
+                || format_utc_ms(self.updated_ms),
+                |time_ns| format_utc_secs(time_ns / 1_000_000_000),
+            )
     }
 
     /// The scaled values of the keys that `wanted` accepts, by key name.

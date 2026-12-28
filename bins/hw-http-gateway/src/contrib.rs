@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use hw_types::keys::KEY_CONTRIB_ASOF;
 use hw_types::KeyId;
 use serde_json::Value;
 
@@ -60,14 +61,17 @@ fn connect(addr: &str) -> io::Result<TcpStream> {
     Err(last_error)
 }
 
-/// Store an reply record: `{"path": ..., "pairs": [[key id, value], ...]}`.
+/// Store an reply record: `{"path": ..., "as_of_ns": ..., "pairs": [[key id, value], ...]}`.
 fn store(record: &Value, cache: &SharedCache) {
     let path = record.get("path").and_then(Value::as_str);
     let pairs = record.get("pairs").and_then(Value::as_array);
     if let (Some(path), Some(pairs)) = (path, pairs) {
+        // `hw-core` sends the time of entry as a value too, so an earlier one may be stored.
+        let as_of = record.get("as_of_ns").and_then(Value::as_i64);
+        let pairs = pairs.iter().filter_map(key_and_value);
         cache
             .write()
-            .contribute(path, pairs.iter().filter_map(key_and_value));
+            .contribute(path, pairs.chain(as_of.map(|ns| (KEY_CONTRIB_ASOF, ns))));
     }
 }
 
