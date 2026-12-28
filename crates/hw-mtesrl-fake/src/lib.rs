@@ -6,7 +6,8 @@
 //!
 //! It is stricter than a mock: like the real library it refuses calls from a second thread
 //! and calls between "add table" and "refresh", and it overwrites its last reply on every
-//! call, so a program that keeps a pointer reads garbage. It has no transaction functions.
+//! call, so a program that keeps a pointer reads garbage. The only transaction it accepts is the
+//! change of the password. After one, a login with any other password is refused.
 
 // CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
 // rather than in Cargo.toml because that table would bind the test targets too.

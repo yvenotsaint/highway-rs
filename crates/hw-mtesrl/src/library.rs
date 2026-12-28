@@ -1,21 +1,24 @@
 //! The library itself: the only place in this crate that uses `unsafe`.
 //!
-//! The declarations cover the functions that are called here and no others. In particular
-//! none of the functions that send a transaction is declared.
+//! The declarations cover the functions that are called here and no others. One of them can send
+//! a transaction. It is looked up only by [`Connection::change_password`], which sends
+//! [`CHANGE_PASSWORD`] and nothing else.
 
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::rc::Rc;
 
-use crate::error::{code, readable, Error, CONNECT};
+use crate::error::{code, readable, Error, PasswordError, CONNECT};
 use crate::params::ConnectParams;
-use crate::structure::{Structure, Table};
+use crate::structure::{password_params, Structure, Table};
 
 /// The library asks for at least 256 bytes. More costs nothing.
 const ERROR_TEXT_SIZE: usize = 4096;
 /// Bytes of the length in front of a reply's data.
 const LENGTH_SIZE: usize = 4;
+/// The only transaction that this crate sends.
+const CHANGE_PASSWORD: &CStr = c"CHANGE_PASSWORD";
 
 /// A reply: the length of its data as an `i32`, then the data.
 type Message = u8;
@@ -29,6 +32,8 @@ type AddFn = unsafe extern "system" fn(i32, i32, i32) -> i32;
 type RefreshFn = unsafe extern "system" fn(i32, *mut *mut Message) -> i32;
 type CloseFn = unsafe extern "system" fn(i32, i32) -> i32;
 type ErrorTextFn = unsafe extern "system" fn(i32, *const c_char) -> *const c_char;
+type TransactionFn =
+    unsafe extern "system" fn(i32, *const c_char, *const c_char, *mut c_char) -> i32;
 type VersionFn = unsafe extern "system" fn() -> *const c_char;
 
 /// The library, loaded into this process. It stays loaded until the process ends, because it
@@ -36,7 +41,7 @@ type VersionFn = unsafe extern "system" fn() -> *const c_char;
 ///
 /// It is neither `Send` nor `Sync`, and neither is a [`Connection`] made from it. That is
 /// what keeps a connection on one thread.
-// INVARIANT: each pointer has the C type of its name in `_module`, which is never unloaded.
+// INVARIANT: each pointer has the C type of its name in `module`, which is never unloaded.
 pub struct Library {
     connect: ConnectFn,
     disconnect: NumberFn,
@@ -47,7 +52,7 @@ pub struct Library {
     close_table: CloseFn,
     error_text: ErrorTextFn,
     version: VersionFn,
-    _module: ManuallyDrop<libloading::Library>,
+    module: ManuallyDrop<libloading::Library>,
 }
 
 impl Library {
@@ -73,7 +78,7 @@ impl Library {
             close_table: symbol(&module, "MTECloseTable")?,
             error_text: symbol(&module, "MTEErrorMsgEx")?,
             version: symbol(&module, "MTEGetVersion")?,
-            _module: module,
+            module,
         }))
     }
 
@@ -103,8 +108,7 @@ impl Library {
         // than the 256 bytes that the library may write.
         let id = unsafe { (self.connect)(params, text.as_mut_ptr().cast()) };
         if id < 0 {
-            let message = text.split(|byte| *byte == 0).next().unwrap_or_default();
-            return Err(self.failure(CONNECT, id, readable(message)));
+            return Err(self.failure(CONNECT, id, text_of(&text)));
         }
         Ok(Connection {
             library: Rc::clone(self),
@@ -131,9 +135,14 @@ impl Library {
     }
 }
 
+/// The text at the start of a buffer that the library has written.
+fn text_of(buffer: &[u8]) -> String {
+    readable(buffer.split(|byte| *byte == 0).next().unwrap_or_default())
+}
+
 /// Look up a function. `T` is the function pointer type above that declares `name`.
 fn symbol<T: Copy>(module: &libloading::Library, name: &str) -> Result<T, Error> {
-    // SAFETY: every caller in `Library::load` pairs a name with its own declaration, and the
+    // SAFETY: every caller in this file pairs a name with its own declaration, and the
     // pointer is used only while the module is loaded, which is always.
     let found = unsafe { module.get::<T>(name.as_bytes()) };
     found
@@ -173,13 +182,16 @@ pub struct Connection {
 impl Connection {
     /// Ask for the description of all tables.
     pub fn structure(&mut self) -> Result<Structure, Error> {
+        Ok(Structure::parse(self.description()?)?)
+    }
+
+    fn description(&mut self) -> Result<&[u8], Error> {
         self.check_usable()?;
         let mut reply = std::ptr::null_mut();
         // SAFETY: `id` is connected, this is its thread, and `reply` is writable.
         let result =
             unsafe { (self.library.structure)(self.id, Structure::REQUEST, &raw mut reply) };
-        let data = self.reply("structure", result, reply)?;
-        Ok(Structure::parse(data)?)
+        self.reply("structure", result, reply)
     }
 
     /// Open a table and get all of its rows, for [`crate::decode_open`]. `params` come from
@@ -196,6 +208,42 @@ impl Connection {
         params: &str,
     ) -> Result<(TableHandle, &[u8]), Error> {
         self.open_table(table, params, 0)
+    }
+
+    /// Change the password of this login, and return the answer of the exchange.
+    ///
+    /// This sends one request and never repeats it. Afterwards the exchange accepts only the new
+    /// password. The caller must check that the new one can be used for a login: the interface
+    /// also takes some that cannot, and then the exchange has to reset the login.
+    pub fn change_password(&mut self, current: &str, new: &str) -> Result<String, PasswordError> {
+        let (send, params) = self
+            .prepare_password(current, new)
+            .map_err(PasswordError::NotChanged)?;
+        let mut text = vec![0u8; ERROR_TEXT_SIZE];
+        let (name, params) = (CHANGE_PASSWORD.as_ptr(), params.as_ptr());
+        // SAFETY: `id` is connected, this is its thread, both texts end with a NUL and are only
+        // read, and `text` is writable and larger than the 256 bytes that may be written.
+        let result = unsafe { send(self.id, name, params, text.as_mut_ptr().cast()) };
+        let text = text_of(&text);
+        if result < 0 {
+            let error = self.library.failure("change password", result, text);
+            return Err(PasswordError::after_sending(error));
+        }
+        Ok(text)
+    }
+
+    /// Everything that can fail before the request is sent.
+    fn prepare_password(
+        &mut self,
+        current: &str,
+        new: &str,
+    ) -> Result<(TransactionFn, CString), Error> {
+        let send = symbol(&self.library.module, "MTEExecTrans")?;
+        let name = CHANGE_PASSWORD.to_string_lossy();
+        let params = password_params(self.description()?, &name, current, new)?;
+        let params =
+            CString::new(params).map_err(|_| Error::Params("a password has a NUL".into()))?;
+        Ok((send, params))
     }
 
     fn open_table(

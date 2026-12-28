@@ -15,6 +15,9 @@ const PROCESS_MS: u32 = 20;
 const PAUSE: Duration = Duration::from_millis(20);
 /// How long a connection or stream may take to open.
 const OPEN_LIMIT: Duration = Duration::from_secs(30);
+/// The router logs in with the first password of a new login too, but then no stream opens.
+const NOT_OPENING: &str = "it does not open; if no stream does, check that the first password of \
+     the login has been changed (docs/05-adapters-and-ops.md)";
 
 /// Waits that grow with every try, until something has worked for longer than the longest.
 struct Backoff {
@@ -173,7 +176,7 @@ impl<M: Model> Session<'_, M> {
             _ if !self.engine.is_running(index) => "it is of no use as it is".into(),
             Ok(State::Active) => return,
             Ok(State::Opening) if !is_late => return,
-            Ok(State::Opening) => "it does not open".into(),
+            Ok(State::Opening) => NOT_OPENING.into(),
             Ok(State::Closed) => "it is closed".into(),
             // The library does not say why. A stream that this login may not read looks the
             // same as a failure.

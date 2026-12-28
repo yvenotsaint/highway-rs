@@ -14,6 +14,9 @@ use crate::wire::{self, Row, Table};
 pub(crate) const STRUCTURE: &str = "structure";
 pub(crate) const CONNECT: &str = "connect-";
 pub(crate) const REFRESH: &str = "refresh-";
+pub(crate) const TRANSACTION: &str = "transaction-";
+/// The password that counts, once a scenario or a change has set it.
+pub(crate) const PASSWORD: &str = "password.txt";
 pub(crate) const CALLS: &str = "calls.txt";
 /// Result code, milliseconds to wait, bytes to cut off.
 pub(crate) const HEADER_SIZE: usize = 12;
@@ -170,6 +173,29 @@ impl Scenario {
     /// Answer the next refresh that has no answer yet. Without one, nothing has changed.
     pub fn refresh(&self, refresh: &Refresh) -> io::Result<()> {
         self.write_next(REFRESH, &refresh.encode())
+    }
+
+    /// Describe the change of the password, and accept only `password` from now on.
+    pub fn allow_password_change(&self, tables: &[Table], password: &str) -> io::Result<()> {
+        let change = wire::table("CHANGE_PASSWORD", 0)
+            .param(wire::char("CURRENTPW", 10))
+            .param(wire::char("NEWPW", 10));
+        let mut reply = header(0, 0, 0);
+        reply.extend(wire::structure_with(tables, &[change]));
+        self.write(STRUCTURE, &reply)?;
+        self.write(PASSWORD, password.as_bytes())
+    }
+
+    /// Fail the next transaction that has no answer yet, and change nothing.
+    pub fn refuse_transaction(&self, code: i32, text: &str) -> io::Result<()> {
+        let mut reply = header(code, 0, 0);
+        reply.extend(text.as_bytes());
+        self.write_next(TRANSACTION, &reply)
+    }
+
+    /// The password that counts now.
+    pub fn password(&self) -> io::Result<String> {
+        fs::read_to_string(self.folder.join(PASSWORD))
     }
 
     /// All calls so far, in order.

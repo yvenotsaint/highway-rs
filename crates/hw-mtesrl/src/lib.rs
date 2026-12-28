@@ -1,4 +1,5 @@
-//! Safe, read-only binding to the client library of the MOEX ASTS Bridge.
+//! Safe binding to the client library of the MOEX ASTS Bridge: reading tables, and changing the
+//! password of the login.
 //!
 //! The library is not part of this crate. [`Library::load`] opens it at run time from a path
 //! that you give, so everything builds and tests without it. You get it from the exchange.
@@ -31,8 +32,9 @@
 //!
 //! # No orders
 //!
-//! The library can also send transactions. This crate does not declare those functions, so
-//! nothing built on it can enter, change or cancel an order.
+//! The library can also send transactions. The only one that this crate can send is the change of
+//! the own password, [`Connection::change_password`]. Nothing built on it can enter, change or
+//! cancel an order.
 
 // CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
 // rather than in Cargo.toml because that table would bind the test targets too.
@@ -82,7 +84,7 @@ mod rows;
 mod structure;
 mod value;
 
-pub use error::{code, DecodeError, Error};
+pub use error::{code, DecodeError, Error, PasswordError};
 pub use library::{Connection, Library, TableHandle};
 pub use params::ConnectParams;
 pub use rows::{decode_open, decode_refresh, Row, TableUpdate};

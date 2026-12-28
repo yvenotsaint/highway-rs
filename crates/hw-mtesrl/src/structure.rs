@@ -165,15 +165,8 @@ impl Structure {
     pub(crate) const REQUEST: i32 = 4 | 0x0100;
 
     pub fn parse(data: &[u8]) -> Result<Self, DecodeError> {
-        let mut reader = Reader::new(data);
-        skip_entry(&mut reader)?;
-        // The number of the message set.
-        reader.string()?;
-        for _ in 0..reader.count(SMALLEST_ITEM)? {
-            skip_enumeration(&mut reader)?;
-        }
-        let tables = list(&mut reader, read_table)?;
-        // The transactions follow. Nothing here may send one, so they are not read.
+        let tables = read_tables(&mut Reader::new(data))?;
+        // The transactions follow. No reader of tables needs them, so they are not read.
         Ok(Self { tables })
     }
 
@@ -186,6 +179,58 @@ impl Structure {
     pub fn tables(&self) -> &[Table] {
         &self.tables
     }
+}
+
+/// Everything up to the end of the tables.
+fn read_tables(reader: &mut Reader) -> Result<Vec<Table>, DecodeError> {
+    skip_entry(reader)?;
+    // The number of the message set.
+    reader.string()?;
+    for _ in 0..reader.count(SMALLEST_ITEM)? {
+        skip_enumeration(reader)?;
+    }
+    list(reader, read_table)
+}
+
+/// The fields of the transaction `name`, or `None` if the login does not have it.
+fn read_transaction(data: &[u8], name: &str) -> Result<Option<Vec<Field>>, DecodeError> {
+    let mut reader = Reader::new(data);
+    read_tables(&mut reader)?;
+    for _ in 0..reader.count(SMALLEST_ITEM)? {
+        let found = read_entry(&mut reader)?;
+        // The subsystem, as for a table.
+        reader.int()?;
+        let params = list(&mut reader, read_param)?;
+        if found == name {
+            return Ok(Some(params));
+        }
+    }
+    Ok(None)
+}
+
+/// The text of the transaction `name` that changes a password, from the description of the
+/// interface. Refused unless it has exactly the two expected fields.
+pub(crate) fn password_params(
+    data: &[u8],
+    name: &str,
+    current: &str,
+    new: &str,
+) -> Result<String, Error> {
+    let refuse = |problem| Err(Error::Params(format!("transaction {name}: {problem}")));
+    let Some(fields) = read_transaction(data, name)? else {
+        return refuse("the interface of this login does not have it");
+    };
+    let [first, second] = fields.as_slice() else {
+        return refuse("it has other fields than expected");
+    };
+    let is_text = first.kind == FieldType::Text && second.kind == FieldType::Text;
+    if first.name != "CURRENTPW" || second.name != "NEWPW" || !is_text {
+        return refuse("it has other fields than expected");
+    }
+    let mut out = String::new();
+    pack(&mut out, first, current)?;
+    pack(&mut out, second, new)?;
+    Ok(out)
 }
 
 fn list<T>(
@@ -235,12 +280,7 @@ fn read_table(reader: &mut Reader) -> Result<Table, DecodeError> {
     // The subsystem. It is 0 for all markets of this system.
     reader.int()?;
     let flags = reader.int()?;
-    let params = list(reader, |r| {
-        let field = read_field(r)?;
-        // The default value, meant for entry forms.
-        r.string()?;
-        Ok(field)
-    })?;
+    let params = list(reader, read_param)?;
     let fields = list(reader, read_field)?;
     let by_name = fields
         .iter()
@@ -254,6 +294,13 @@ fn read_table(reader: &mut Reader) -> Result<Table, DecodeError> {
         fields,
         by_name,
     })
+}
+
+fn read_param(reader: &mut Reader) -> Result<Field, DecodeError> {
+    let field = read_field(reader)?;
+    // The default value, meant for entry forms.
+    reader.string()?;
+    Ok(field)
 }
 
 fn read_field(reader: &mut Reader) -> Result<Field, DecodeError> {
@@ -280,7 +327,7 @@ fn read_field(reader: &mut Reader) -> Result<Field, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hw_mtesrl_fake::wire::{char, date, int, structure, table};
+    use hw_mtesrl_fake::wire::{char, date, int, structure, structure_with, table};
 
     fn sample() -> Vec<u8> {
         structure(&[
@@ -314,6 +361,40 @@ mod tests {
             assert!(Structure::parse(&data[..len]).is_err(), "{len} bytes");
         }
         assert!(Structure::parse(&data[..read]).is_ok());
+    }
+
+    #[test]
+    fn a_password_change_needs_exactly_the_expected_fields() {
+        let change = |fields: &[hw_mtesrl_fake::wire::Field]| {
+            let mut transaction = table("CHANGE_PASSWORD", 0);
+            for field in fields {
+                transaction = transaction.param(field.clone());
+            }
+            let all = [table("OTHER", 0).param(int("QUANTITY", 9)), transaction];
+            structure_with(&[table("BOARDS", 1)], &all)
+        };
+        let packed = |data: &[u8]| {
+            password_params(data, "CHANGE_PASSWORD", "old", "new12").map_err(|e| e.to_string())
+        };
+        let good = change(&[char("CURRENTPW", 10), char("NEWPW", 10)]);
+        assert_eq!(packed(&good).unwrap(), "old       new12     ");
+        for len in 0..good.len() {
+            assert!(packed(&good[..len]).is_err(), "{len} bytes");
+        }
+        for bad in [
+            &[char("NEWPW", 10), char("CURRENTPW", 10)][..],
+            &[char("CURRENTPW", 10)],
+            &[char("CURRENTPW", 10), char("NEWPW", 10), char("X", 1)],
+            &[char("CURRENTPW", 10), int("NEWPW", 10)],
+            &[char("CURRENTPW", 10), char("NEWPW", 4)],
+        ] {
+            let error = packed(&change(bad)).unwrap_err();
+            assert!(
+                !error.contains("old") && !error.contains("new12"),
+                "{error}"
+            );
+        }
+        assert!(packed(&sample()).unwrap_err().contains("does not have it"));
     }
 
     #[test]

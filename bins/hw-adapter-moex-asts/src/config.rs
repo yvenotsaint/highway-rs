@@ -65,6 +65,11 @@ fn default_reload_min_ms() -> u64 {
 impl SessionConfig {
     /// Check the settings and add the password.
     pub fn connect_params(&self) -> Result<ConnectParams> {
+        self.connect_params_with(&self.password()?)
+    }
+
+    /// Check the settings and log in with this password instead of the configured one.
+    pub fn connect_params_with(&self, password: &str) -> Result<ConnectParams> {
         ensure!(self.refresh_ms > 0, "refresh_ms must not be 0");
         ensure!(self.reconnect_min_ms > 0, "reconnect_min_ms must not be 0");
         ensure!(self.reload_min_ms > 0, "reload_min_ms must not be 0");
@@ -72,33 +77,31 @@ impl SessionConfig {
             let reserved = RESERVED.iter().any(|r| r.eq_ignore_ascii_case(name));
             ensure!(!reserved, "{name} must not be in [session.params]");
         }
-        let password = self.password()?;
         let mut pairs = vec![
             ("USERID", self.user.as_str()),
-            ("PASSWORD", password.as_str()),
+            ("PASSWORD", password),
             ("LANGUAGE", "English"),
         ];
-        if !self
-            .params
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case(LOGGING.0))
-        {
+        if !self.params.keys().any(|name| is_logging(name)) {
             pairs.push(LOGGING);
         }
         pairs.extend(self.params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         Ok(ConnectParams::new(pairs)?)
     }
 
-    fn password(&self) -> Result<String> {
+    /// Keep the library's own log off, whatever the settings say. It would hold a password that
+    /// is sent in a transaction.
+    pub fn forbid_logging(&mut self) {
+        self.params.retain(|name, _| !is_logging(name));
+    }
+
+    /// The configured password.
+    pub fn password(&self) -> Result<String> {
         let password = match (&self.password_env, &self.password_file) {
             (Some(name), None) => {
                 std::env::var(name).with_context(|| format!("environment variable {name}"))?
             }
-            (None, Some(path)) => {
-                let text = std::fs::read_to_string(path)
-                    .with_context(|| format!("password file {}", path.display()))?;
-                text.trim_end_matches(['\r', '\n']).to_string()
-            }
+            (None, Some(path)) => read_password(path)?,
             _ => bail!("set either password_env or password_file"),
         };
         ensure!(!password.is_empty(), "the password is empty");
@@ -109,6 +112,17 @@ impl SessionConfig {
     pub fn refresh_interval(&self) -> Duration {
         Duration::from_millis(self.refresh_ms)
     }
+}
+
+fn is_logging(name: &str) -> bool {
+    name.eq_ignore_ascii_case(LOGGING.0)
+}
+
+/// Read a file that holds only a password. A line break at the end does not count.
+pub fn read_password(path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("password file {}", path.display()))?;
+    Ok(text.trim_end_matches(['\r', '\n']).to_string())
 }
 
 /// Read a TOML file.

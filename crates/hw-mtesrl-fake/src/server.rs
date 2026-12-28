@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
-use crate::scenario::{open_file, CALLS, CONNECT, HEADER_SIZE, REFRESH, STRUCTURE};
+use crate::scenario::{
+    open_file, CALLS, CONNECT, HEADER_SIZE, PASSWORD, REFRESH, STRUCTURE, TRANSACTION,
+};
 use crate::wire;
 
 const CONFIG: i32 = -1;
@@ -17,6 +19,7 @@ const TRADING_SYSTEM: i32 = -8;
 const REFRESH_STARTED: i32 = -11;
 const REFRESH_NOT_STARTED: i32 = -12;
 const BAD_HANDLE: i32 = -14;
+const REJECTED: i32 = -18;
 const WRONG_THREAD: i32 = -33;
 /// Written over a reply once it is no longer valid.
 const GARBAGE: u8 = 0xDB;
@@ -89,6 +92,14 @@ impl Session {
                 return Err((refusal.code, text));
             }
         }
+        let given = params
+            .lines()
+            .find_map(|line| line.strip_prefix("PASSWORD="));
+        if let Ok(expected) = fs::read_to_string(folder.join(PASSWORD)) {
+            if given != Some(expected.as_str()) {
+                return Err((TRADING_SYSTEM, "(207) Invalid password".into()));
+            }
+        }
         Ok(Self {
             folder,
             thread: thread::current().id(),
@@ -112,6 +123,33 @@ impl Session {
         self.answer("structure", |session| {
             Answer::read(&session.folder.join(STRUCTURE))
         })
+    }
+
+    /// Code and text of the answer to a transaction. The list of calls has no parameters,
+    /// because they are passwords.
+    pub(crate) fn transaction(&mut self, name: &str, params: &str) -> (i32, String) {
+        log(&self.folder, &format!("transaction {name}"));
+        let ready = self.check_ready();
+        if ready != 0 {
+            return (ready, String::new());
+        }
+        if let Some(refusal) = next_file(&self.folder, TRANSACTION) {
+            let text = String::from_utf8_lossy(&refusal.data).into_owned();
+            return (refusal.code, text);
+        }
+        let file = self.folder.join(PASSWORD);
+        let Some((current, new)) = params.split_at_checked(10) else {
+            return (TRADING_SYSTEM, "wrong length".into());
+        };
+        let is_known = name == "CHANGE_PASSWORD" && new.len() == 10;
+        let is_right = fs::read_to_string(&file).is_ok_and(|text| text == current.trim_end());
+        if !is_known || !is_right {
+            return (REJECTED, "(208) Wrong current password".into());
+        }
+        match fs::write(file, new.trim_end()) {
+            Ok(()) => (0, "(209) Password changed".into()),
+            Err(error) => (TRADING_SYSTEM, error.to_string()),
+        }
     }
 
     /// Whether all rows are wanted at once only shows in the list of calls.

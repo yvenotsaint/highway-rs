@@ -15,6 +15,11 @@ Fixes for `hw-adapter-moex-fast`. It has still never run on a live feed.
 - SPECTRA: the snapshots of `FO-TRADES` no longer publish the trades of the day again.
 - SPECTRA: `HIGHLIMIT` and `LOWLIMIT` of options are those of the additional weekend session while MOEX sends them.
 
+**Changing the first password of a login**, which the exchange demands before a new login is used. See "Changing the password of a MOEX login" in `docs/05-adapters-and-ops.md`.
+
+- New program `hw-moex-asts-password` for the ASTS Bridge. It sends the change once and proves it by a login. It was tested with the real library and bridge program of the exchange up to the login, but has not changed a real password yet. The adapters still only read, and `hw-mtesrl` can send no other transaction.
+- For Plaza2 the docs explain the exchange's own program. When a stream does not open, `hw-adapter-moex-plaza2` and `-priv` now say in the log that the first password may be the reason. When the router is not logged in, they say that instead of `not supported`.
+
 ### Databento
 
 - **`hw-adapter-databento` connects to Databento**: definitions, order books (`mbo`, `mbp-10`, `mbp-1`, `cmbp-1` and others), trades, statistics and the trading status of any dataset. **It has never run on a live feed**, only against a made-up gateway in its tests. See "Databento" in `docs/05-adapters-and-ops.md`.
