@@ -413,16 +413,17 @@ impl Session {
                 }
             }
         }
-        let stale = if rec.status == SourceStatus::Stale.as_u8() {
+        let stale = if rec.source_status() == SourceStatus::Stale {
             flags::STALE
         } else {
             0
         };
+        let closed = if rec.is_closed() { flags::DELETED } else { 0 };
         encode_kv_batch(
             &mut self.out_buf,
             inst,
             rec.seq,
-            flags::SNAPSHOT | stale,
+            flags::SNAPSHOT | stale | closed,
             &self.scratch_pairs,
         );
     }

@@ -1,5 +1,6 @@
 //! The hot loop: the only writer of the last-value store and the broadcast ring.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -8,8 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hw_lvc::{InstrumentRegistry, Lvc};
 use hw_ring::{BroadcastRing, ShmSpscConsumer};
 use hw_types::keys::KEY_SRC_STATUS;
-use hw_types::{flags, BusSlot, InstrumentClass, InstrumentId, RecordKind, SourceId, SourceStatus};
+use hw_types::{
+    flags, BusSlot, InstrumentClass, InstrumentId, RecordKind, SourceId, SourceStatus,
+    MAX_KV_PAIRS_PER_SLOT,
+};
 use log::{info, warn};
+
+use super::holdings::{cleared_values, Holdings};
 
 const SEQUENCER_BATCH_LIMIT: usize = 256;
 const ADAPTER_HEARTBEAT_TIMEOUT_NS: u64 = 3_000_000_000;
@@ -49,6 +55,9 @@ pub(crate) struct AdapterLink {
     marked_stale: bool,
     /// O(1) map from adapter-local `inst` ID -> canonical global `InstrumentId`.
     local_to_global: Vec<InstrumentId>,
+    holdings: Holdings,
+    /// Another ring has the same source id, so nobody can tell whose holdings are whose.
+    shares_source: bool,
 }
 
 impl AdapterLink {
@@ -59,6 +68,8 @@ impl AdapterLink {
             ring,
             marked_stale: false,
             local_to_global: Vec::with_capacity(4096),
+            holdings: Holdings::default(),
+            shares_source: false,
         }
     }
 
@@ -104,6 +115,15 @@ impl AdapterLink {
     }
 }
 
+/// Note which adapters have the source id of another one.
+fn find_shared_sources(adapters: &mut [AdapterLink]) {
+    let ids: Vec<u16> = adapters.iter().map(|link| link.source_id).collect();
+    for link in adapters {
+        let same = ids.iter().filter(|id| **id == link.source_id);
+        link.shares_source = same.count() > 1;
+    }
+}
+
 /// What to do while no adapter has records.
 struct Idle {
     busy_spin: bool,
@@ -138,6 +158,7 @@ impl Sequencer {
             busy_spin: self.busy_spin,
             rounds: 0,
         };
+        find_shared_sources(adapters);
         let mut last_check = Instant::now();
         // ORDERING: a plain stop flag; no other data is published through it.
         while !shutdown.load(Ordering::Relaxed) {
@@ -169,10 +190,13 @@ impl Sequencer {
             };
             any = true;
             link.marked_stale = false;
-            if slot.kind() == RecordKind::PathReg {
-                self.register(link, slot);
-            } else {
-                self.apply(link, slot);
+            match slot.kind() {
+                RecordKind::PathReg => self.register(link, slot),
+                RecordKind::Status => self.on_status(link, slot),
+                RecordKind::Empty
+                | RecordKind::KvUpdate
+                | RecordKind::Trade
+                | RecordKind::BookDelta => self.apply(link, slot),
             }
         }
         any
@@ -201,6 +225,11 @@ impl Sequencer {
             );
         }
         link.map_id(local_id, global_id.unwrap_or(REFUSED));
+        let registration = slot.as_path_reg();
+        let path = registration.as_ref().and_then(|reg| reg.path_str());
+        if let Some((id, path)) = global_id.zip(path) {
+            link.holdings.registered(id, path);
+        }
         slot.hdr.inst = global_id.unwrap_or(local_id);
         self.bcast.publish(slot);
     }
@@ -211,12 +240,95 @@ impl Sequencer {
             return;
         };
         slot.hdr.inst = inst;
+        self.store(link, slot);
+    }
+
+    /// Store and send on a record that has the global id of its instrument.
+    // Always, because a call would copy the record once more.
+    #[inline(always)]
+    fn store(&self, link: &AdapterLink, mut slot: BusSlot) {
         // Assign global seq via broadcast ring after applying to LVC.
         slot.hdr.seq = self.next_seq();
         let changed = self.lvc.apply(&slot);
         self.bcast.publish(slot);
         if changed & STATUS_CHANGED != 0 && slot.kind() != RecordKind::Status {
             self.announce_status(link, &slot);
+        }
+    }
+
+    /// A status can begin a new run of the adapter, or end a load.
+    #[cold]
+    fn on_status(&self, link: &mut AdapterLink, slot: BusSlot) {
+        let of_source = slot.as_status().filter(|status| status.scope == 0);
+        if let Some(status) = of_source.filter(|_| !link.shares_source) {
+            if link.holdings.is_new_run(status.epoch) {
+                self.begin_run(link, status.epoch, slot.hdr.ts_recv);
+            }
+            if status.status == SourceStatus::ResyncEnd.as_u8() && status.detail != 0 {
+                self.close_gone(link, status.detail, slot.hdr.ts_recv);
+            }
+        }
+        self.apply(link, slot);
+    }
+
+    /// The adapter has started again. What it sent before is not known to be true any more,
+    /// however short the pause was.
+    fn begin_run(&self, link: &mut AdapterLink, run: u64, now: u64) {
+        let left_over: BTreeSet<InstrumentId> = self
+            .registry
+            .match_pattern("PRIV.*")
+            .into_iter()
+            .filter(|id| {
+                let record = self.lvc.read(*id);
+                record.is_some_and(|r| r.populated_mask() != 0 && r.source == link.source_id)
+            })
+            .collect();
+        let (seq, stale) = (self.next_seq(), SourceStatus::Stale);
+        for id in &left_over {
+            self.lvc.set_instrument_status(*id, seq, now, stale);
+        }
+        if !left_over.is_empty() {
+            info!(
+                "adapter={} has started again; {} holdings are STALE until it has loaded",
+                link.name,
+                left_over.len()
+            );
+            self.publish_source_stale(link, now);
+        }
+        link.holdings.begin_run(run, left_over);
+    }
+
+    /// A load without gaps has ended. What it did not mention is closed.
+    fn close_gone(&self, link: &mut AdapterLink, complete: u64, now: u64) {
+        let mut closed: usize = 0;
+        for id in link.holdings.take_gone(complete, &self.registry) {
+            // One that is not stale has got a value in this run.
+            let record = self.lvc.read(id);
+            let Some(record) = record.filter(|r| r.source_status() == SourceStatus::Stale) else {
+                continue;
+            };
+            let class = InstrumentClass::from_u8(record.class);
+            let values = cleared_values(&record);
+            let mut chunks = values.chunks(MAX_KV_PAIRS_PER_SLOT).peekable();
+            while let Some(chunk) = chunks.next() {
+                let last = if chunks.peek().is_none() {
+                    flags::LAST_IN_TXN
+                } else {
+                    0
+                };
+                let flags = flags::DELETED | last;
+                let source = SourceId::Unknown;
+                let mut slot = BusSlot::kv_update(source, id, class, now, now, flags, chunk);
+                slot.hdr.source = link.source_id;
+                self.store(link, slot);
+            }
+            closed = closed.saturating_add(1);
+        }
+        if closed > 0 {
+            info!(
+                "adapter={} no longer has {closed} holdings; they are closed",
+                link.name
+            );
         }
     }
 
@@ -263,11 +375,21 @@ impl Sequencer {
         // An adapter can also send records with other source ids than that of its ring.
         for inst in link.instruments() {
             let record = self.lvc.read(inst);
-            if record.is_some_and(|r| r.populated_mask() != 0 && r.status != stale.as_u8()) {
+            if record.is_some_and(|r| r.populated_mask() != 0 && r.source_status() != stale) {
                 self.lvc.set_instrument_status(inst, seq, now, stale);
                 affected.push(inst);
             }
         }
+        self.publish_source_stale(link, now);
+        info!(
+            "adapter={} marked {} source instruments STALE",
+            link.name,
+            affected.len()
+        );
+    }
+
+    /// Tell the clients to look up which instruments of the adapter are stale now.
+    fn publish_source_stale(&self, link: &AdapterLink, now: u64) {
         let mut status = BusSlot::status(
             SourceId::from_u16(link.source_id),
             0,
@@ -278,13 +400,11 @@ impl Sequencer {
         );
         status.hdr.source = link.source_id;
         self.bcast.publish(status);
-        info!(
-            "adapter={} marked {} source instruments STALE",
-            link.name,
-            affected.len()
-        );
     }
 }
+
+#[cfg(test)]
+mod restart_tests;
 
 #[cfg(test)]
 mod tests {

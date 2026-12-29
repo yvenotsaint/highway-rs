@@ -859,6 +859,32 @@ fn a_change_of_the_status_reaches_subscribers_as_a_value() {
     }
 }
 
+/// `hw-core` sends the end of a holding once, but clients may come later.
+#[test]
+fn a_client_that_comes_later_hears_that_an_instrument_is_closed() {
+    let gateway = Gateway::start();
+    let flags_of_snapshot = || {
+        let mut client = Client::connect(&gateway);
+        client.subscribe(1 << KEY_LAST, stream_class::CLASS_KV, 0, PATH);
+        loop {
+            if let ServerMsg::KvBatch { flags: sent, .. } = client.next() {
+                break sent & (flags::STALE | flags::DELETED);
+            }
+        }
+    };
+    let mut closed = kv(&gateway, &[(KEY_LAST, 0)]);
+    closed.hdr.flags |= flags::DELETED;
+    gateway.publish(closed);
+    assert_eq!(flags_of_snapshot(), flags::DELETED);
+    let stale = SourceStatus::Stale;
+    let slot = BusSlot::status(SourceId::System, gateway.inst, stale, 1, 1, 2);
+    gateway.publish(slot);
+    assert_eq!(flags_of_snapshot(), flags::DELETED | flags::STALE);
+    gateway.publish(kv(&gateway, &[(KEY_LAST, 3)]));
+    assert_eq!(flags_of_snapshot(), 0);
+    gateway.stop();
+}
+
 #[test]
 fn unsubscribe_ends_one_request_and_leaves_the_others() {
     let gateway = Gateway::start();

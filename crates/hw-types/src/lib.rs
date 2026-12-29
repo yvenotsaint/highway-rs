@@ -44,7 +44,7 @@ pub mod record;
 pub use keys::{KeyClass, KeyDef, KeyId, ValueType, KEY_DICT, MAX_SLOTS};
 pub use path::{is_private_path, InstrumentPath, PathError};
 pub use record::{
-    book_action, flags, stream_class, BookDeltaPayload, BookLevelOp, BusSlot, Hdr, InstrumentClass,
+    book_action, complete_load, flags, stream_class, BookDeltaPayload, BookLevelOp, BusSlot, Hdr, InstrumentClass,
     KvUpdatePayload, PathRegPayload, RecordKind, SourceId, SourceStatus, StatusPayload,
     TradePayload, MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT,
 };

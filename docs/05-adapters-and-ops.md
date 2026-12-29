@@ -80,7 +80,7 @@ What to know when you run them:
 - **Accounts with a plus.** In a path a `+` is `__` and any other special character `_`, so that accounts which differ only in the sign stay apart.
 - **Positions with decimals of the type `ftFloat`** stay stale. The places of this type are those of the security (`DECIMALS` of `SECURITIES`). The interface does not say that this also holds for a balance, and money has no security at all. The adapter does not guess.
 - **Status columns.** `STATUS`, `TRADINGSTATUS` and `TRADINGSESSION` are the ASCII code of the exchange's letter, for example 84 for `T`.
-- **Deleted holdings.** Cash or a position that the exchange no longer lists becomes 0 and carries the `DELETED` flag.
+- **Deleted holdings.** Cash or a position that the exchange no longer lists becomes 0 and carries the `DELETED` flag. This also holds if it was closed while the adapter was down, see "Holdings After a Restart".
 
 `--replay <file>` publishes rows from a JSONL file instead of connecting, for tests:
 
@@ -89,6 +89,23 @@ What to know when you run them:
 ```
 
 `hw-mtesrl` is the safe Rust wrapper around the library, if you want to read other tables.
+
+### Holdings After a Restart
+
+An adapter for account data knows only what the exchange lists now. So `hw-core` takes care of what an earlier run of the adapter has left:
+
+- **When the adapter starts again, all its old holdings become stale**, even if it was away for less than 3 seconds.
+- **After a full load, what the load did not mention becomes 0 and carries the `DELETED` flag.** Clients that connect later get the flag too. A new value for the holding ends it.
+
+A holding stays stale, with its old size, if nobody can know that it is gone:
+
+- The load had a row that could not be read, or an open position in a contract without a code.
+- It is the money of a derivatives account (`hw-adapter-moex-plaza2-priv`). No row does not mean no money.
+- The load mentions nothing at all of the owner (`<ENTITY>`).
+- Another ring has the same `source_id`. **Give every adapter for account data a `source_id` of its own.**
+- The adapter is `hw-adapter-hyperliquid-priv`, which has `--known-file` for this.
+
+**Before you take a table or an account out of the config of an adapter, or use another login**, think of the holdings that it no longer lists. For the same owner they become 0, although they may still exist.
 
 ### Changing the password of a MOEX login
 

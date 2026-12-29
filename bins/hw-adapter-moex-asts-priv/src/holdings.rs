@@ -13,7 +13,7 @@ use hw_adapter_moex_asts::{Absent, Mapper, Publisher, Record, Request, Scale};
 use hw_mtesrl::{BadValue, Value};
 use hw_types::keys as key;
 use hw_types::keys::KeyId;
-use hw_types::{InstrumentClass, InstrumentPath};
+use hw_types::{complete_load, InstrumentClass, InstrumentPath};
 use log::error;
 use serde::Deserialize;
 
@@ -115,6 +115,13 @@ impl Kind {
             Self::Position => &POSITION,
         }
     }
+
+    fn complete_load(self) -> u64 {
+        match self {
+            Self::Cash => complete_load::CASH,
+            Self::Position => complete_load::POSITIONS,
+        }
+    }
 }
 
 struct Source {
@@ -149,6 +156,8 @@ pub(crate) struct HoldingsMapper {
     /// The rows of every path.
     places: HashMap<String, Place, RandomState>,
     reported: HashSet<String, RandomState>,
+    /// Since the last load began.
+    has_unknown_rows: bool,
 }
 
 impl HoldingsMapper {
@@ -167,6 +176,7 @@ impl HoldingsMapper {
             holdings: HashMap::with_hasher(RandomState::new()),
             places: HashMap::with_hasher(RandomState::new()),
             reported: HashSet::with_hasher(RandomState::new()),
+            has_unknown_rows: false,
         })
     }
 
@@ -308,13 +318,20 @@ impl Mapper for HoldingsMapper {
     }
 
     fn absent(&self) -> Absent {
-        Absent::AreDeleted
+        // With an unknown row in between, a holding that seems to be gone may be that row.
+        if self.has_unknown_rows {
+            return Absent::StayStale;
+        }
+        let kinds = self.sources.iter().map(|source| source.table.kind);
+        let complete = kinds.fold(0, |bits, kind| bits | kind.complete_load());
+        Absent::AreDeleted { complete }
     }
 
     fn begin_load(&mut self) {
         self.holdings.clear();
         self.places.clear();
         self.reported.clear();
+        self.has_unknown_rows = false;
     }
 
     fn apply(
@@ -335,6 +352,7 @@ impl Mapper for HoldingsMapper {
                 }
                 Err(problem) => {
                     all_known = false;
+                    self.has_unknown_rows = true;
                     let table = self.requests.get(request).map(|r| r.table.clone());
                     self.report(format!("{}: {problem}", table.unwrap_or_default()));
                 }

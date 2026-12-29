@@ -207,10 +207,14 @@ impl GatewayServer {
     /// Tell a session which of its instruments are stale now.
     fn sync_stale(&self, sess: &mut Session) {
         let wanted = sess.subs.iter().filter(|(_, sub)| sub.wants_status());
-        let online = SourceStatus::Online.as_u8();
+        let online = SourceStatus::Online;
         let stale: Vec<InstrumentId> = wanted
             .map(|(&inst, _)| inst)
-            .filter(|&inst| self.lvc.read(inst).is_some_and(|rec| rec.status != online))
+            .filter(|&inst| {
+                self.lvc
+                    .read(inst)
+                    .is_some_and(|rec| rec.source_status() != online)
+            })
             .collect();
         for inst in stale {
             sess.sync_keys(&self.lvc, inst, STATUS_MASK);

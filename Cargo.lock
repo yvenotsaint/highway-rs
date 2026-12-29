@@ -1243,6 +1243,7 @@ dependencies = [
  "hw-gateway",
  "hw-lvc",
  "hw-proto",
+ "hw-publisher",
  "hw-ring",
  "hw-types",
  "log",

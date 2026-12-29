@@ -36,6 +36,12 @@ pub trait Model {
     fn is_events(&self, _stream: usize) -> bool {
         false
     }
+    /// The kinds of holdings of which every one was published by the last [`Model::publish`] of
+    /// everything: the bits of [`hw_types::complete_load`]. `hw-core` closes the others that
+    /// it has from earlier runs.
+    fn complete_load(&self) -> u64 {
+        0
+    }
     /// Publish what has changed since the last call, or everything.
     fn publish(&mut self, out: &mut Publisher, everything: bool);
 }
@@ -301,7 +307,12 @@ impl<M: Model> Engine<M> {
         let stopped = self.streams.iter().any(|s| s.phase == Phase::Stopped);
         self.out.set_incomplete(stopped);
         self.model.publish(&mut self.out, true);
-        self.out.status(SourceStatus::ResyncEnd);
+        let complete = if stopped {
+            0
+        } else {
+            self.model.complete_load()
+        };
+        self.out.load_end(complete);
         self.out.status(if stopped {
             SourceStatus::Gap
         } else {

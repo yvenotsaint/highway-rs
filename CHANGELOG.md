@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A position that was closed while its adapter was down no longer stays with its old size.** After a restart of `hw-adapter-moex-asts-priv` or `hw-adapter-moex-plaza2-priv`, `hw-core` marks their old holdings stale at once, and after a full load it sets those that the exchange no longer lists to 0 with the `DELETED` flag. Before, such a position looked live after a crash with a quick restart. **Replace `hw-core` and the adapters together**: with an old adapter the holdings only become stale. See "Holdings After a Restart" in `docs/05-adapters-and-ops.md`, also before you change the login or the tables of an adapter.
+- The `DELETED` flag now also comes with the values that a client gets when it subscribes.
+- `hw-adapter-moex-asts-priv`: after a load with a row that cannot be read, missing holdings are stale. Before they were deleted, although one of them could be that row.
+- `hw-publisher`: `Absent::AreDeleted` has the field `complete`. `hw-lvc`: read the status of a `KvRecord` with `source_status`, because `status` now also holds whether the instrument is closed.
 - **Security: `hw-core` no longer starts with an empty token.** `deploy/highway.baremetal.toml` had the SHA-256 of an empty text as its example token. Whoever used it unchanged gave `PRIV.DESK1.*` to every client that logged in without a token. **Check your own config for a `token_sha256` that begins with `e3b0c442`.** The example now has a placeholder that `hw-core` refuses.
 - `hw-core` also refuses to start if a token has a `token_sha256` that is not 64 hexadecimal digits, has neither `token` nor `token_sha256`, or has a role that does not exist. Before, such a token had fewer rights than intended, without a message. This also holds with `mode = "open"`.
 - `hw-gateway`: `RbacPolicy::from_config` returns a `Result` now, with the new `RbacConfigError`.

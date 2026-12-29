@@ -13,7 +13,7 @@ use hw_types::keys::{
     KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_COLLATERAL, KEY_CASH_CURRENT, KEY_CASH_OPEN,
     KEY_DECIMALS, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN, KEY_POS_VM,
 };
-use hw_types::{InstrumentClass, KeyId};
+use hw_types::{complete_load, InstrumentClass, KeyId};
 use log::warn;
 
 use crate::tables::{
@@ -360,6 +360,24 @@ impl Model for Portfolio {
                     .reset(|id, record, is_new| index.margin(true, id, record, is_new));
             }
             _ => {}
+        }
+    }
+
+    /// Never the money, because no row is not the same as no money. And not the positions if
+    /// one of them is open and has no name to be published under.
+    fn complete_load(&self) -> u64 {
+        let has_name = |isin_id: i64| {
+            let contract = self.contracts.get(isin_id);
+            contract.is_some_and(|contract| self.contracts.owns_path(contract))
+        };
+        let has_unnamed = self.index.positions.iter().any(|((_, isin_id), rows)| {
+            let position = rows.last().and_then(|id| self.positions.get(*id));
+            position.is_some_and(|position| position.current != 0) && !has_name(*isin_id)
+        });
+        if self.positions.is_complete() && !has_unnamed {
+            complete_load::POSITIONS
+        } else {
+            0
         }
     }
 
