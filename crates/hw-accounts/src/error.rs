@@ -3,6 +3,7 @@
 use std::io;
 use std::path::PathBuf;
 
+use hw_types::account::OPERATOR;
 use thiserror::Error;
 
 /// Why the file cannot be used. No text contains a code.
@@ -52,6 +53,12 @@ pub enum AccountsError {
          digits or _"
     )]
     BadName {
+        /// The line of the code.
+        line: usize,
+    },
+    /// The owner has the name of the adapters' own records.
+    #[error("accounts file, line {line}: the owner {OPERATOR} is reserved for the adapters")]
+    ReservedOwner {
         /// The line of the code.
         line: usize,
     },

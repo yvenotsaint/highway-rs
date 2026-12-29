@@ -26,6 +26,17 @@ Every TCP frame starts with a 6-byte little-endian header:
 - The adapters for account data send names, the others do not yet. `hw-core` keeps them in `registry.snap`. The websocket gateway does not pass them on.
 - `hw-tap --names` prints them. In the Rust client it is `subscribe_classes` with `CLASS_NAMES`, then `names_for`.
 
+**All holdings of an account from one moment.** An adapter changes `UPDATE_NO` of `PRIV.<OWNER>.<ACCOUNT>.ACCOUNT` to an odd number before it sends the first change of an update, and to an even one after the last. What you have of the account is from one moment if all of this holds:
+
+- `UPDATE_NO` is even, and the record is not `STALE`.
+- No holding of the account has a `KvBatch` with a higher `seq` than the last `KvBatch` of the record.
+- That last `KvBatch` of the record came without the flag `SNAPSHOT`, or its `seq` is not above the `snapshot_seq` of your `SubAck`.
+- You have as many holdings that are neither `STALE` nor `DELETED` as `COUNT` says. Fewer means that some are still on their way, or that `hw-core` has refused them.
+
+If one of them does not hold, wait for the next message. After a `Gap`, or after another `Subscribe` that covers the account, start again with a new connection. This works only with one subscription that covers the whole account with all keys and `CLASS_KV`, and with `throttle_ms` 0: a client with a throttle gets the values in another order. A client that reads too slowly does too, and then the third rule tells it to wait. The websocket and HTTP gateways do not pass on what is needed for this.
+
+`UPDATE_NO` can begin again at 1 when the adapter restarts. Use it only to see whether it is even.
+
 **Restarts of the hub.** Behind its documented fields, a `LoginAck` has a `u64` that is another number after each start of `hw-core`, and one byte that is 1 if the token is in the hub's list. Numbers of instruments can differ between two runs. Hubs before this addition do not send these 9 bytes. `decode_hub_info` reads them.
 
 **Books in parts.** The flags of a `BookDelta` are those of the record: `SNAPSHOT` (1), `LAST_IN_TXN` (2) on the last part of an update, and `STALE` (4). A book is complete only after the last part. Not every adapter marks it. A subscription with a depth, such as `OB10.`, gets no frame for a part that lies wholly below that depth, so it can miss the mark. Older hubs always send 0.

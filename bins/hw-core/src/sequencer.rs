@@ -417,6 +417,8 @@ impl Sequencer {
 }
 
 #[cfg(test)]
+mod account_tests;
+#[cfg(test)]
 mod restart_tests;
 
 #[cfg(test)]

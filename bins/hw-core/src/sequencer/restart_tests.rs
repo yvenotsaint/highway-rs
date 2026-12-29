@@ -6,8 +6,11 @@ use std::path::PathBuf;
 use hw_lvc::{load_snapshot, save_snapshot, KvRecord};
 use hw_publisher::{Absent, Publisher};
 use hw_ring::{BroadcastReader, ReadOutcome};
+use hw_types::account::account_status::{COMPLETE as IS_COMPLETE, INCOMPLETE, LOADING};
 use hw_types::complete_load::{self, CASH, POSITIONS};
-use hw_types::keys::{KEY_CASH_CURRENT, KEY_DECIMALS, KEY_POS_CURRENT};
+use hw_types::keys::{
+    KEY_CASH_CURRENT, KEY_COUNT, KEY_DECIMALS, KEY_POS_CURRENT, KEY_STATUS, KEY_UPDATE_NO,
+};
 
 use super::*;
 
@@ -102,6 +105,14 @@ impl Hub {
         (record.get_slot(key).unwrap(), is_stale, record.is_closed())
     }
 
+    /// The state and count of the account, and whether an update is going on.
+    fn account(&self) -> (i64, i64, bool) {
+        let record = self.record("PRIV.DEMO.A1.ACCOUNT");
+        assert_ne!(record.source_status(), SourceStatus::Stale);
+        let of = |key| record.get_slot(key).unwrap();
+        (of(KEY_STATUS), of(KEY_COUNT), of(KEY_UPDATE_NO) % 2 == 1)
+    }
+
     fn sent(&mut self) -> Vec<BusSlot> {
         std::iter::from_fn(|| match self.output.try_read() {
             ReadOutcome::Record(slot) => Some(slot),
@@ -181,6 +192,48 @@ fn a_holding_sold_during_a_short_crash_is_closed_after_the_load() {
     set(&mut adapter, &[(SOLD, 3)]);
     hub.pass(&mut adapter);
     assert_eq!(hub.state(SOLD), is(3, LIVE));
+}
+
+#[test]
+fn the_record_of_an_account_follows_a_load() {
+    let mut hub = after_a_crash("record");
+    assert_eq!(hub.account(), (IS_COMPLETE, 3, false));
+    let mut adapter = hub.adapter();
+    adapter.begin_load();
+    set(&mut adapter, &[(KEPT, 6)]);
+    hub.pass(&mut adapter);
+    // The count is still that of before.
+    assert_eq!(hub.account(), (LOADING, 3, true));
+    set(&mut adapter, &[(MONEY, 90)]);
+    adapter.end_load(COMPLETE);
+    hub.pass(&mut adapter);
+    assert_eq!(hub.account(), (IS_COMPLETE, 2, false));
+
+    // `hw-core` closes the sold holding before it hears that the account is complete.
+    let id = |path: &str| hub.sequencer.registry.resolve(path).unwrap();
+    let (sold, record) = (id(SOLD), id("PRIV.DEMO.A1.ACCOUNT"));
+    let sent = hub.sent();
+    let last = |inst| sent.iter().rposition(|slot| slot.hdr.inst == inst);
+    assert!(last(sold).is_some() && last(record) > last(sold));
+
+    // A holding that cannot be read, and one that could belong to any account.
+    let kept = adapter.instrument(KEPT, InstrumentClass::Unknown).unwrap();
+    adapter.set_stale(kept);
+    hub.pass(&mut adapter);
+    assert_eq!(hub.account(), (INCOMPLETE, 1, false));
+    set(&mut adapter, &[(KEPT, 6)]);
+    adapter.set_unsure(true);
+    hub.pass(&mut adapter);
+    assert_eq!(hub.account(), (INCOMPLETE, 2, false));
+    adapter.set_unsure(false);
+    hub.pass(&mut adapter);
+    assert_eq!(hub.account(), (IS_COMPLETE, 2, false));
+
+    // A hub that lost everything gets it again.
+    hub.sequencer = sequencer();
+    hub.link = Hub::ring(&hub.dir);
+    hub.pass(&mut adapter);
+    assert_eq!(hub.account(), (IS_COMPLETE, 2, false));
 }
 
 #[test]

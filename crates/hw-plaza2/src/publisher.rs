@@ -1,11 +1,16 @@
 //! Output to `hw-core`: only what has changed, and everything again when it is needed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hw_ring::{RingError, ShmSpscProducer};
-use hw_types::keys::{KEY_DECIMALS, KEY_LAST, KEY_QTY};
+use hw_types::account::{
+    account_of, account_record, account_status, feed_record, AccountUpdate, Shown,
+};
+use hw_types::keys::{
+    KEY_COUNT, KEY_DECIMALS, KEY_LAST, KEY_LOADED_AT, KEY_QTY, KEY_STATUS, KEY_UPDATE_NO,
+};
 use hw_types::{
     book_action, flags, BookLevelOp, BusSlot, InstrumentClass, KeyId, Names, SourceId,
     SourceStatus, MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT,
@@ -52,7 +57,19 @@ pub struct Trade {
     pub aggressor: u8,
 }
 
+/// An account and its record.
+struct AccountEntry {
+    record: usize,
+    update: AccountUpdate,
+    /// Something of it could not be published.
+    is_unsure: bool,
+}
+
 struct Instrument {
+    /// The one of `Publisher::accounts` that it is a holding of.
+    account: Option<usize>,
+    /// What `hw-core` has of it, as counted in its account.
+    shown: Option<Shown>,
     path: String,
     class: InstrumentClass,
     registered: bool,
@@ -98,6 +115,17 @@ pub struct Publisher {
     incomplete: bool,
     /// Whether another process has written to this ring before.
     ring_is_used: bool,
+    accounts: Vec<AccountEntry>,
+    by_account: BTreeMap<String, usize>,
+    /// Accounts whose record must be sent after their holdings.
+    open: BTreeSet<usize>,
+    /// The adapter's own record, if it has one, and the codes that its accounts file lacks.
+    feed_record: Option<usize>,
+    unknown_codes: i64,
+    /// Everything is being sent.
+    is_loading: bool,
+    /// Nanoseconds since 1970.
+    loaded_at: Option<i64>,
 }
 
 impl Publisher {
@@ -120,6 +148,13 @@ impl Publisher {
             lost: false,
             incomplete: false,
             ring_is_used: epoch > 1,
+            accounts: Vec::new(),
+            by_account: BTreeMap::new(),
+            open: BTreeSet::new(),
+            feed_record: None,
+            unknown_codes: 0,
+            is_loading: false,
+            loaded_at: None,
         })
     }
 
@@ -157,7 +192,12 @@ impl Publisher {
         for instrument in &mut self.instruments {
             instrument.registered = false;
             instrument.is_stale = false;
+            instrument.shown = None;
             instrument.forget();
+        }
+        self.open.clear();
+        for entry in &mut self.accounts {
+            entry.update.forget();
         }
         Tick::SendAll
     }
@@ -218,7 +258,12 @@ impl Publisher {
     pub fn all_stale(&mut self) {
         self.status(SourceStatus::Stale);
         for index in 0..self.instruments.len() {
-            self.stale(index);
+            self.mark_stale(index);
+        }
+        self.is_loading = false;
+        self.open.clear();
+        for entry in &mut self.accounts {
+            entry.update.interrupt();
         }
     }
 
@@ -227,8 +272,11 @@ impl Publisher {
         if let Some(index) = self.ids.get(path) {
             return *index;
         }
+        let account = account_of(path).map(|account| self.account(account));
         let index = self.instruments.len();
         self.instruments.push(Instrument {
+            account,
+            shown: None,
             path: path.into(),
             class,
             registered: false,
@@ -244,6 +292,138 @@ impl Publisher {
         index
     }
 
+    /// The number of an account, new or known.
+    fn account(&mut self, account: &str) -> usize {
+        if let Some(index) = self.by_account.get(account) {
+            return *index;
+        }
+        let record = self.instrument(&account_record(account), InstrumentClass::Unknown);
+        let index = self.accounts.len();
+        self.accounts.push(AccountEntry {
+            record,
+            update: AccountUpdate::default(),
+            is_unsure: false,
+        });
+        self.by_account.insert(account.into(), index);
+        index
+    }
+
+    /// Say whether something of the account `PRIV.<OWNER>.<ACCOUNT>` could not be published.
+    pub fn set_unsure(&mut self, account: &str, is_unsure: bool) {
+        let index = self.account(account);
+        if let Some(entry) = self.accounts.get_mut(index) {
+            if entry.is_unsure != is_unsure {
+                entry.is_unsure = is_unsure;
+                self.begin_update(index);
+            }
+        }
+    }
+
+    /// Say how many codes of the exchange the accounts file lacks. Makes the adapter's own
+    /// record `PRIV.OPS.SOURCE_<ID>.FEED`.
+    pub fn set_unknown_codes(&mut self, count: usize) {
+        self.unknown_codes = i64::try_from(count).unwrap_or(i64::MAX);
+        if self.feed_record.is_none() {
+            let path = feed_record(self.source_id);
+            self.feed_record = Some(self.instrument(&path, InstrumentClass::Unknown));
+        }
+    }
+
+    /// Everything is sent from now until [`Publisher::end_updates`].
+    pub fn begin_load(&mut self) {
+        self.is_loading = true;
+        for index in 0..self.accounts.len() {
+            self.begin_update(index);
+        }
+    }
+
+    /// Say that the holdings of the account are changing, unless that was said already.
+    fn begin_update(&mut self, account: usize) {
+        let Some(entry) = self.accounts.get_mut(account) else {
+            return;
+        };
+        let (record, number) = (entry.record, entry.update.begin());
+        if number.is_some() {
+            self.open.insert(account);
+            let status = self.is_loading.then_some(account_status::LOADING);
+            let mut values = vec![(KEY_UPDATE_NO, number)];
+            values.extend(status.map(|status| (KEY_STATUS, Some(status))));
+            self.send_record(record, values);
+        }
+    }
+
+    fn send_record(&mut self, record: usize, values: Vec<(KeyId, Option<i64>)>) {
+        let update = Update {
+            values,
+            ..Update::default()
+        };
+        self.update(record, &update);
+    }
+
+    /// Everything that has changed is sent: send the records of the accounts, and that of the
+    /// adapter.
+    pub fn end_updates(&mut self) {
+        if std::mem::take(&mut self.is_loading) {
+            self.loaded_at = i64::try_from(now_ns()).ok();
+        }
+        let status_of = |is_unsure: bool| {
+            if is_unsure {
+                account_status::INCOMPLETE
+            } else {
+                account_status::COMPLETE
+            }
+        };
+        let loaded_at = (KEY_LOADED_AT, self.loaded_at);
+        for account in std::mem::take(&mut self.open) {
+            let Some(entry) = self.accounts.get_mut(account) else {
+                continue;
+            };
+            let status = status_of(self.incomplete || entry.is_unsure);
+            let values = vec![
+                (KEY_UPDATE_NO, entry.update.end()),
+                (KEY_COUNT, Some(entry.update.live())),
+                (KEY_STATUS, Some(status)),
+                loaded_at,
+            ];
+            let record = entry.record;
+            self.send_record(record, values);
+        }
+        if let Some(record) = self.feed_record {
+            let is_unsure = self.incomplete || self.accounts.iter().any(|entry| entry.is_unsure);
+            let values = vec![
+                (KEY_COUNT, Some(self.unknown_codes)),
+                (KEY_STATUS, Some(status_of(is_unsure))),
+                loaded_at,
+            ];
+            self.send_record(record, values);
+        }
+    }
+
+    /// Before a record of a holding.
+    fn before_change(&mut self, index: usize) {
+        let account = self.instruments.get(index).and_then(|i| i.account);
+        if let Some(account) = account {
+            self.begin_update(account);
+        }
+    }
+
+    /// Count a holding by what `hw-core` has of it now.
+    fn recount(&mut self, index: usize) {
+        let Some(instrument) = self.instruments.get_mut(index) else {
+            return;
+        };
+        let after = Some(if instrument.is_stale {
+            Shown::Stale
+        } else {
+            Shown::Live
+        });
+        let before = std::mem::replace(&mut instrument.shown, after);
+        let account = instrument.account;
+        if let Some(entry) = account.and_then(|account| self.accounts.get_mut(account)) {
+            entry.update.recount(before, after);
+        }
+    }
+
     /// Say what the exchange itself calls the instrument. Sent with its next record.
     pub fn set_names(&mut self, index: usize, names: &Names) {
         if let Some(instrument) = self.instruments.get_mut(index) {
@@ -256,6 +436,13 @@ impl Publisher {
 
     /// Mark one instrument stale, for example because the exchange no longer lists it.
     pub fn stale(&mut self, index: usize) {
+        if self.instruments.get(index).is_some_and(|i| !i.is_stale) {
+            self.before_change(index);
+            self.mark_stale(index);
+        }
+    }
+
+    fn mark_stale(&mut self, index: usize) {
         let Some(instrument) = self.instruments.get_mut(index) else {
             return;
         };
@@ -267,6 +454,7 @@ impl Publisher {
         let registration = instrument.register(index);
         registration.into_iter().for_each(|slot| self.push(slot));
         self.instrument_stale(local_id(index));
+        self.recount(index);
     }
 
     /// Send what differs from what was sent before.
@@ -283,10 +471,13 @@ impl Publisher {
             return;
         }
         instrument.is_stale = false;
-        let registration = instrument.register(index);
-        registration.into_iter().for_each(|slot| self.push(slot));
+        self.before_change(index);
+        let registration = self.instruments.get_mut(index).map(|i| i.register(index));
+        let registration = registration.into_iter().flatten();
+        registration.for_each(|slot| self.push(slot));
         self.send_values(index, class, update.ts_venue, &values);
         self.send_levels(index, update.ts_venue, decimals, &ops);
+        self.recount(index);
     }
 
     /// Send a trade. Ignored if the instrument is stale or has never been sent.

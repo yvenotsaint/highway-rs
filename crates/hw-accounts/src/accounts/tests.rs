@@ -135,6 +135,14 @@ fn bad_codes_and_names_are_refused() {
 }
 
 #[test]
+fn no_client_can_have_the_name_of_the_adapters_own_records() {
+    for owner in ["OPS", "ops"] {
+        let text = refusal(clients(&entry("a", owner, "A1", "")));
+        assert!(text.contains("line 2: the owner OPS is reserved"), "{text}");
+    }
+}
+
+#[test]
 fn unreadable_files_are_refused_without_quoting_them() {
     for (text, line) in [
         ("[[account]]\ncode = SECRET1\n", 2),
