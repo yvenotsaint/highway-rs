@@ -210,6 +210,7 @@ impl Input<'_> {
             ServerMsg::SubAck { .. }
             | ServerMsg::KvBatch { .. }
             | ServerMsg::PathInfo { .. }
+            | ServerMsg::NameInfo { .. }
             | ServerMsg::BookSnap { .. }
             | ServerMsg::BookDelta { .. }
             | ServerMsg::Trade { .. }

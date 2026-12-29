@@ -128,6 +128,19 @@ impl<'a> Row<'a> {
             .filter(|text| text.is_ascii())
     }
 
+    /// A text for people, up to its NUL byte. The exchange writes it in Windows-1251; characters
+    /// other than those of names become `?`.
+    #[must_use]
+    pub fn label(&self, field: &Field) -> Option<String> {
+        let bytes = self.bytes(field)?;
+        if field.kind()? != Kind::Text {
+            return None;
+        }
+        let text = bytes.split(|byte| *byte == 0).next()?;
+        let text: String = text.iter().map(|byte| character(*byte)).collect();
+        Some(text.trim().to_owned())
+    }
+
     /// `None` also for a date that does not exist, such as an unset one.
     #[must_use]
     pub fn time(&self, field: &Field) -> Option<DateTime> {
@@ -148,6 +161,24 @@ impl<'a> Row<'a> {
         };
         let is_date = (1..=12).contains(&month) && (1..=31).contains(&day) && time.year > 0;
         (is_date && hour < 24 && minute < 60 && second <= 60).then_some(time)
+    }
+}
+
+/// A character of Windows-1251.
+fn character(byte: u8) -> char {
+    match byte {
+        b' '..=b'~' => char::from(byte),
+        // The Russian letters without their two special cases.
+        0xC0..=0xFF => u32::from(byte)
+            .checked_add(0x0350)
+            .and_then(char::from_u32)
+            .unwrap_or('?'),
+        0xA0 => ' ',
+        0xA8 => '\u{401}',
+        0xB8 => '\u{451}',
+        0xB9 => '\u{2116}',
+        0xAB | 0xBB => char::from(byte),
+        _ => '?',
     }
 }
 
@@ -255,6 +286,16 @@ mod tests {
         let read = row.time(time).unwrap();
         assert_eq!((read.year, read.month, read.day), (2026, 12, 25));
         assert_eq!((read.second, read.millisecond), (58, 999));
+    }
+
+    #[test]
+    fn a_label_is_read_in_the_russian_code_page() {
+        let scheme = scheme(&[("c9", 10)]);
+        let body = b"\xC6\xE8 \xB91\x80\0x\0";
+        let body = [&body[..], &[0; 1]].concat();
+        let row = Row::new(&scheme, 0, 1, &[], &body[..10], &NoDecimals).unwrap();
+        let label = row.label(&scheme.tables[0].fields[0]);
+        assert_eq!(label.unwrap(), "\u{416}\u{438} \u{2116}1?");
     }
 
     #[test]

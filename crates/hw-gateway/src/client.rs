@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use hw_lvc::{InstrumentMeta, InstrumentRegistry};
 use hw_proto::{
-    decode_client_msg, encode_heartbeat, encode_login_ack_with_hub, encode_path_info,
-    encode_sub_ack, ClientMsg, HubInfo, ProtoError,
+    decode_client_msg, encode_heartbeat, encode_login_ack_with_hub, encode_name_info,
+    encode_path_info, encode_sub_ack, ClientMsg, HubInfo, ProtoError,
 };
 use hw_types::{is_private_path, stream_class, InstrumentId};
 use log::{debug, info, warn};
@@ -266,16 +266,25 @@ impl GatewayServer {
         self.send_start(sess, inst, wanted);
     }
 
-    /// Send the path of `inst` and its stored state, as far as `wanted`.
+    /// Send the path of `inst`, its names and its stored state, as far as `wanted`.
     pub(crate) fn send_start(&self, sess: &mut Session, inst: InstrumentId, wanted: SubEntry) {
         if let Some(meta) = self.registry.meta_for(inst) {
             encode_path_info(&mut sess.out_buf, inst, &meta.path);
+        }
+        if wanted.wants(stream_class::CLASS_NAMES) {
+            self.send_names(sess, inst);
         }
         if wanted.wants(stream_class::CLASS_KV) {
             sess.send_snapshot_from_lvc(&self.lvc, inst, wanted.key_mask);
         }
         if wanted.wants(stream_class::CLASS_BOOK) {
             sess.send_book_snapshot_from_lvc(&self.lvc, inst, wanted.book_depth);
+        }
+    }
+    /// Send what the exchange calls `inst`, if that is known.
+    pub(crate) fn send_names(&self, sess: &mut Session, inst: InstrumentId) {
+        if let Some(names) = self.registry.names_for(inst) {
+            encode_name_info(&mut sess.out_buf, inst, &names);
         }
     }
 }

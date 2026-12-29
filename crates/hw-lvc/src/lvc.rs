@@ -314,7 +314,7 @@ impl Lvc {
                 };
                 self.apply_book_delta(&slot.hdr, &bd)
             }
-            RecordKind::PathReg | RecordKind::Empty => 0,
+            RecordKind::PathReg | RecordKind::NameInfo | RecordKind::Empty => 0,
         }
     }
 

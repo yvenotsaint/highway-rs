@@ -83,6 +83,7 @@ What to know when you run them:
 - **If the trading date is missing or unreadable**, all amounts that are due are stale until it comes.
 - **Limits** (`kind = "limit"`) have their value in `LIMIT_VALUE`. With `set`, `STATUS` is 1 if the limit is set and 0 if not, and then `LIMIT_VALUE` is 0 and means nothing. How much of a limit is used is not published.
 - **Decimal places** are in `AMT_DECIMALS` for money and in `QTY_DECIMALS` for positions: 2 and 0, or what `decimals` says for the table. An amount with more places makes the holding stale, it is not rounded.
+- **Names of the exchange.** Clients can ask for the exact code of a security or currency, see "Names of the exchange" in [chapter 4](04-protocol-and-rbac.md). `unit` says what the quantities of a table count, such as `"lot"`; without it the unit is empty. If different codes lead to the same path, it has no names.
 - **Key fields.** After the login the log names the columns that tell the rows of each table apart, or says that there are none. If a table has none and `sum = true` adds up several of its rows, a change does not say which row it is. The holding is then stale until the table is loaded again, which the program does by itself.
 - **Positions with decimals of the type `ftFloat`** stay stale. The places of this type are those of the security (`DECIMALS` of `SECURITIES`). The interface does not say that this also holds for a balance, and money has no security at all. The adapter does not guess.
 - **Status columns.** `STATUS`, `TRADINGSTATUS` and `TRADINGSESSION` are the ASCII code of the exchange's letter, for example 84 for `T`.
@@ -192,6 +193,7 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 - `SETTLEPRICE_CLR` is the price that the next clearing uses once the exchange has fixed it. Before that it is the price of the last clearing.
 - The price step, step price and lot of an option are those of its series.
 - Trades start with the program. Those made while the connection is lost are missing. Negotiated and technical trades are left out.
+- Clients can ask for the exact code and the name of a contract, see "Names of the exchange" in [chapter 4](04-protocol-and-rbac.md).
 - `LIMIT_<CURRENCY>` has the trading limit in `LIMIT_VALUE`, with the pledges. `STATUS` is 1 if the exchange checks it. If it is 0 there is no limit, and `LIMIT_VALUE` is 0 and means nothing. How much is used is not published, because the exchange has no such field; `CASH_AVAIL` is what is left.
 - `CASH_CURRENT` is without pledges, which are in `CASH_COLLATERAL`. `CASH_OPEN` still has them, because the exchange does not say how much of it was pledged.
 - In the code of a contract every special character becomes `_` in the path, and other letters than A to Z become `U` and their number. If two contracts of a session still have the same path, one is published and the log says so.

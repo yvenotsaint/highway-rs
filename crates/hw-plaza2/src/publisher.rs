@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hw_ring::{RingError, ShmSpscProducer};
 use hw_types::keys::{KEY_DECIMALS, KEY_LAST, KEY_QTY};
 use hw_types::{
-    book_action, flags, BookLevelOp, BusSlot, InstrumentClass, KeyId, SourceId, SourceStatus,
-    MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT,
+    book_action, flags, BookLevelOp, BusSlot, InstrumentClass, KeyId, Names, SourceId,
+    SourceStatus, MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT,
 };
 use log::{info, warn};
 
@@ -56,6 +56,9 @@ struct Instrument {
     path: String,
     class: InstrumentClass,
     registered: bool,
+    /// What the exchange calls it, and whether `hw-core` has that.
+    names: Names,
+    has_names: bool,
     /// The values sent. `None` for one that must be sent again: `hw-core` still has some value.
     sent: BTreeMap<KeyId, Option<i64>>,
     /// Whether an earlier adapter process can have sent values that this one does not know.
@@ -229,6 +232,8 @@ impl Publisher {
             path: path.into(),
             class,
             registered: false,
+            names: Names::default(),
+            has_names: true,
             sent: BTreeMap::new(),
             has_old_values: self.ring_is_used,
             book: None,
@@ -237,6 +242,16 @@ impl Publisher {
         });
         self.ids.insert(path.into(), index);
         index
+    }
+
+    /// Say what the exchange itself calls the instrument. Sent with its next record.
+    pub fn set_names(&mut self, index: usize, names: &Names) {
+        if let Some(instrument) = self.instruments.get_mut(index) {
+            if instrument.names != *names {
+                instrument.names.clone_from(names);
+                instrument.has_names = false;
+            }
+        }
     }
 
     /// Mark one instrument stale, for example because the exchange no longer lists it.
@@ -249,9 +264,8 @@ impl Publisher {
         }
         instrument.is_stale = true;
         instrument.forget();
-        if let Some(slot) = instrument.register(index) {
-            self.push(slot);
-        }
+        let registration = instrument.register(index);
+        registration.into_iter().for_each(|slot| self.push(slot));
         self.instrument_stale(local_id(index));
     }
 
@@ -264,13 +278,13 @@ impl Publisher {
         let class = instrument.class;
         let values = instrument.changed_values(update);
         let ops = instrument.changed_levels(update, decimals);
-        if values.is_empty() && ops.is_empty() {
+        let is_new_name = !instrument.has_names;
+        if values.is_empty() && ops.is_empty() && !is_new_name {
             return;
         }
         instrument.is_stale = false;
-        if let Some(slot) = instrument.register(index) {
-            self.push(slot);
-        }
+        let registration = instrument.register(index);
+        registration.into_iter().for_each(|slot| self.push(slot));
         self.send_values(index, class, update.ts_venue, &values);
         self.send_levels(index, update.ts_venue, decimals, &ops);
     }
@@ -350,12 +364,27 @@ impl Update {
 }
 
 impl Instrument {
-    /// The registration to send first, if `hw-core` does not have it.
-    fn register(&mut self, index: usize) -> Option<BusSlot> {
-        if self.registered {
-            return None;
+    /// The registration and the names to send first, if `hw-core` does not have them.
+    fn register(&mut self, index: usize) -> Vec<BusSlot> {
+        let mut slots = Vec::new();
+        if !self.registered {
+            self.registered = true;
+            self.has_names = self.names.is_empty();
+            slots.extend(self.registration(index));
         }
-        self.registered = true;
+        if !self.has_names {
+            self.has_names = true;
+            let id = local_id(index);
+            let slot = BusSlot::name_info(SourceId::Unknown, id, &self.names, now_ns());
+            if slot.is_none() {
+                warn!("the names of {} are too long", self.path);
+            }
+            slots.extend(slot);
+        }
+        slots
+    }
+
+    fn registration(&self, index: usize) -> Option<BusSlot> {
         let id = local_id(index);
         let slot = BusSlot::path_reg(SourceId::Unknown, id, &self.path, self.class, now_ns());
         if slot.is_none() {

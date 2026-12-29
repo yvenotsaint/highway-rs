@@ -65,6 +65,9 @@ struct Cli {
     /// Also subscribe to RELIABLE Trade prints.
     #[arg(long, default_value_t = false)]
     trades: bool,
+    /// Also print what the exchange calls the instruments, as far as the adapters say it.
+    #[arg(long, default_value_t = false)]
+    names: bool,
 }
 
 fn parse_key_mask(raw: &str) -> Result<u128> {
@@ -105,6 +108,9 @@ fn subscribe(cli: &Cli) -> Result<TcpStream> {
     }
     if cli.trades {
         classes |= stream_class::CLASS_TRADE;
+    }
+    if cli.names {
+        classes |= stream_class::CLASS_NAMES;
     }
     let mut out = Vec::with_capacity(256);
     encode_login(&mut out, &cli.token, "hw-tap");
@@ -173,6 +179,11 @@ fn print_message(out: &mut impl Write, msg: &ServerMsg) -> io::Result<()> {
             print_values(out, pairs)
         }
         ServerMsg::PathInfo { inst, path } => writeln!(out, "PATH_INFO inst={inst} path={path}"),
+        ServerMsg::NameInfo { inst, names } => writeln!(
+            out,
+            "NAMES inst={inst} code={:?} name={:?} currency={:?} unit={:?}",
+            names.code, names.name, names.currency, names.unit
+        ),
         ServerMsg::Status {
             source,
             inst,
@@ -231,6 +242,7 @@ fn print_market(out: &mut impl Write, msg: &ServerMsg) -> io::Result<()> {
         | ServerMsg::SubAck { .. }
         | ServerMsg::KvBatch { .. }
         | ServerMsg::PathInfo { .. }
+        | ServerMsg::NameInfo { .. }
         | ServerMsg::Status { .. }
         | ServerMsg::Heartbeat { .. } => Ok(()),
     }
@@ -255,6 +267,12 @@ mod tests {
         wire::encode_login_ack(&mut buf, 7, 5000, true);
         wire::encode_sub_ack(&mut buf, 1, 2, 3);
         wire::encode_path_info(&mut buf, 4, "SIM.SPOT.A");
+        let names = hw_types::Names {
+            code: "A/1".into(),
+            unit: "lot".into(),
+            ..hw_types::Names::default()
+        };
+        wire::encode_name_info(&mut buf, 4, &names);
         wire::encode_kv_batch(&mut buf, 4, 9, 1, &[(KEY_BID, -5), (999, 6)]);
         wire::encode_book_snap(&mut buf, 4, 10, 2, &[(1, 2, 3)], &[(4, 5, 6), (7, 8, 9)]);
         wire::encode_book_delta(&mut buf, 4, 11, 12, 2, &[BookLevelOp::default()]);
@@ -268,6 +286,7 @@ mod tests {
 LOGIN_ACK session=7 ok=true hb=5000ms
 SUB_ACK req=1 instruments=2 snap_seq=3
 PATH_INFO inst=4 path=SIM.SPOT.A
+NAMES inst=4 code=\"A/1\" name=\"\" currency=\"\" unit=\"lot\"
 KV inst=4 seq=9 flags=0x1 BID=-5 ?=6
 BOOK_SNAP inst=4 seq=10 dec=2 bids=1 asks=2
 BOOK_DELTA inst=4 seq=11 rpt_seq=12 ops=1

@@ -3,7 +3,9 @@
 //! The per-record functions are `inline(always)`: with plain `inline` each record costs about
 //! 10% more, because the compiler leaves calls in the drain loop.
 
-use hw_proto::{encode_book_delta_flagged, encode_kv_batch, encode_status, encode_trade};
+use hw_proto::{
+    encode_book_delta_flagged, encode_kv_batch, encode_name_info, encode_status, encode_trade,
+};
 use hw_ring::ReadOutcome;
 use hw_types::keys::{
     KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH, KEY_QTY, KEY_SRC_STATUS, KEY_TIME,
@@ -61,6 +63,9 @@ impl GatewayServer {
             let subs: Vec<(InstrumentId, SubEntry)> =
                 sess.subs.iter().map(|(&i, &e)| (i, e)).collect();
             for (inst, sub) in subs {
+                if sub.wants(stream_class::CLASS_NAMES) {
+                    self.send_names(sess, inst);
+                }
                 if sub.wants(stream_class::CLASS_KV) {
                     sess.send_snapshot_from_lvc(&self.lvc, inst, sub.key_mask);
                 }
@@ -79,6 +84,7 @@ impl GatewayServer {
             RecordKind::Trade => self.fan_out_trade(slot, sessions),
             RecordKind::Status => self.fan_out_status(slot, sessions),
             RecordKind::PathReg => self.add_new_instruments(sessions),
+            RecordKind::NameInfo => self.fan_out_names(slot, sessions),
             RecordKind::Empty => {}
         }
     }
@@ -168,6 +174,22 @@ impl GatewayServer {
             let hit = sub.key_mask & LAST_MASK;
             if hit != 0 && sub.wants(stream_class::CLASS_KV) {
                 sess.sync_keys(&self.lvc, inst, hit);
+            }
+        }
+    }
+
+    /// Names that an adapter no longer has arrive as empty texts.
+    #[cold]
+    fn fan_out_names(&self, slot: &BusSlot, sessions: &mut Sessions) {
+        let Some(names) = slot.as_names() else {
+            return;
+        };
+        for tok in self.subscribers(slot.hdr.inst) {
+            let Some((sess, sub)) = subscribed(sessions, *tok, slot.hdr.inst) else {
+                continue;
+            };
+            if sub.wants(stream_class::CLASS_NAMES) {
+                encode_name_info(&mut sess.out_buf, slot.hdr.inst, &names);
             }
         }
     }

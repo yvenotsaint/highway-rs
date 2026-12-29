@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Clients can read what the exchange itself calls a holding**: the exact code, its name, the currency and the unit, in the new message `NameInfo` (0x25). Only a `Subscribe` with the new bit `CLASS_NAMES` (8) gets it, so older clients see no change. With that bit alone a client gets a list of its holdings. The three adapters for account data send names; `hw-adapter-moex-asts-priv` takes `unit` for a table of positions. `hw-core` keeps the names in `registry.snap`, which older versions can still read. `hw-tap --names` prints them.
+- For programs in Rust: `ServerMsg`, `MsgType` and `RecordKind` have a new variant, and `Contract` of `hw-plaza2` has two new fields.
+
 ## 0.7.0
 
 Rules for who sees which topics, a websocket gateway for many clients, account data of many clients on one login of MOEX, and account data of Hyperliquid. It also closes security gaps in `hw-core`. **Existing setups need changes before the upgrade, see below.**

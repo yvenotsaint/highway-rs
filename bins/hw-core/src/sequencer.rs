@@ -192,6 +192,7 @@ impl Sequencer {
             link.marked_stale = false;
             match slot.kind() {
                 RecordKind::PathReg => self.register(link, slot),
+                RecordKind::NameInfo => self.name(link, slot),
                 RecordKind::Status => self.on_status(link, slot),
                 RecordKind::Empty
                 | RecordKind::KvUpdate
@@ -232,6 +233,18 @@ impl Sequencer {
         }
         slot.hdr.inst = global_id.unwrap_or(local_id);
         self.bcast.publish(slot);
+    }
+
+    /// What the exchange calls an instrument. Clients hear of it only if it is new.
+    #[cold]
+    fn name(&self, link: &AdapterLink, mut slot: BusSlot) {
+        let Some((inst, names)) = link.global_id(slot.hdr.inst).zip(slot.as_names()) else {
+            return;
+        };
+        if self.registry.set_names(inst, names) {
+            slot.hdr.inst = inst;
+            self.bcast.publish(slot);
+        }
     }
 
     #[inline]
@@ -512,6 +525,37 @@ mod tests {
             hub.sent(),
             [(reg, 1), (kv, 1), (reg, 2), (reg, 1), (kv, 2), (kv, 1)]
         );
+    }
+
+    #[test]
+    fn names_go_to_the_instrument_of_the_path_and_are_sent_on_once() {
+        let mut hub = Hub::new("names", 8);
+        let (mut a, mut a_ring) = hub.adapter("a");
+        let (mut b, mut b_ring) = hub.adapter("b");
+        assert!(a_ring.push(register(1, "TEST.MAIN.A")));
+        let code = |code: &str| hw_types::Names {
+            code: code.into(),
+            ..hw_types::Names::default()
+        };
+        let named = |text: &str| BusSlot::name_info(SOURCE, 1, &code(text), 1).unwrap();
+        // The second path is refused, so its name must not go to another instrument.
+        let slots = [register(1, "TEST.MAIN.B"), named("b."), named("b.")];
+        for slot in slots
+            .into_iter()
+            .chain([register(1, "nonsense"), named("x")])
+        {
+            assert!(b_ring.push(slot));
+        }
+        hub.sequencer.drain(&mut a);
+        hub.sequencer.drain(&mut b);
+        let registry = &hub.sequencer.registry;
+        assert_eq!(registry.names_for(1), None);
+        assert_eq!(registry.names_for(2), Some(code("b.")));
+        let sent = hub.sent();
+        let names = sent
+            .iter()
+            .filter(|(kind, _)| *kind == RecordKind::NameInfo);
+        assert_eq!(names.collect::<Vec<_>>(), [&(RecordKind::NameInfo, 2)]);
     }
 
     #[test]

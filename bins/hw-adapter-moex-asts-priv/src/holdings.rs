@@ -13,7 +13,7 @@ use hw_adapter_moex_asts::record::bad;
 use hw_adapter_moex_asts::{Absent, Mapper, Publisher, Record, Request};
 use hw_mtesrl::BadValue;
 use hw_types::keys::{KeyId, KEY_DUE_DATE};
-use hw_types::InstrumentClass;
+use hw_types::{InstrumentClass, Names};
 use log::{error, info, warn};
 
 use crate::due;
@@ -24,6 +24,8 @@ struct Holding {
     path: String,
     /// The account of the exchange, as it writes it.
     code: String,
+    /// The currency or security, exactly.
+    item: String,
     /// For an amount that is due.
     due: Option<Due>,
     values: Values,
@@ -283,9 +285,9 @@ impl HoldingsMapper {
             self.hidden.extend(key);
             return Ok(None);
         };
-        let due = match self.sources.get(index) {
-            Some(source) => source.due(row)?,
-            None => None,
+        let (due, item) = match self.sources.get(index) {
+            Some(source) => (source.due(row)?, source.exact_item(row)?),
+            None => (None, String::new()),
         };
         let id = key.unwrap_or_else(|| {
             let count = counts.map(|counts| {
@@ -310,6 +312,7 @@ impl HoldingsMapper {
         self.holdings.entry(id.clone()).or_insert_with(|| Holding {
             path,
             code,
+            item,
             due,
             values: BTreeMap::new(),
             broken: false,
@@ -346,6 +349,7 @@ impl HoldingsMapper {
             self.places.remove(path);
             return;
         }
+        publisher.set_names(instrument, &self.names_of(&place.rows));
         let rows: Vec<&RowId> = place.rows.iter().collect();
         match self.add_up(&rows) {
             Ok(values) => {
@@ -374,6 +378,7 @@ impl HoldingsMapper {
             self.places.remove(path);
             return;
         }
+        let names = self.names_of(&place.rows);
         let today = self.today.as_ref().map(|today| today.date);
         let is_broken = |id: &RowId| self.holdings.get(id).is_none_or(|row| row.broken);
         let has_broken_row = place.rows.iter().any(is_broken);
@@ -399,6 +404,9 @@ impl HoldingsMapper {
         let source = days.first().and_then(|(_, id)| self.sources.get(id.0));
         let none = source.map(Source::zeros).unwrap_or_default();
         let shown = self.publish_tags(plan.tags, &none, publisher);
+        for instrument in shown.values() {
+            publisher.set_names(*instrument, &names);
+        }
         let gone = before.iter().filter(|(old, _)| !shown.contains_key(*old));
         gone.for_each(|(_, old)| publisher.delete(*old));
         if let Some(changed) = self.places.get_mut(path) {
@@ -438,6 +446,21 @@ impl HoldingsMapper {
             }
         }
         shown
+    }
+
+    /// What the exchange calls the rows of a path. Different codes can lead to the same path,
+    /// and then no name is right for all of them.
+    fn names_of(&self, ids: &BTreeSet<RowId>) -> Names {
+        let mut names = ids.iter().filter_map(|id| {
+            let source = self.sources.get(id.0)?;
+            Some(source.names(&self.holdings.get(id)?.item))
+        });
+        let first = names.next().unwrap_or_default();
+        if names.all(|other| other == first) {
+            first
+        } else {
+            Names::default()
+        }
     }
 
     /// The values of rows that belong together, or why they have none. The text is empty if

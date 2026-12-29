@@ -11,7 +11,7 @@ use hw_types::keys::{
     KEY_POS_VM, KEY_QTY_DECIMALS, KEY_STATUS,
 };
 use hw_types::SourceStatus::Online;
-use hw_types::{complete_load, is_private_path, KeyId};
+use hw_types::{complete_load, is_private_path, KeyId, Names};
 use serde_json::{json, Value};
 use support::{future, Exchange, Fields, Hub, Program, CONTRACTS, CONTRACT_TABLES};
 
@@ -576,6 +576,42 @@ fn the_example_files_fit() {
     assert!(map.code_count() > 1);
     let config = std::fs::read_to_string(deploy.join("moex-plaza2-priv.example.toml")).unwrap();
     assert!(config.contains("\naccounts = ") && !config.contains("\nentity"));
+}
+
+#[test]
+fn clients_can_read_what_the_exchange_calls_a_holding() {
+    let mut setup = Setup::with("names", "", |exchange| {
+        let mut contract = future(11, 7, "aa-3.35");
+        contract["name"] = "Demo future".into();
+        exchange.rows(CONTRACTS, "fut_sess_contents", &[((2, 5), contract)]);
+        exchange.rows(POSITIONS, "position", &[((2, 5), position(11, 6))]);
+    });
+    let names = |setup: &Setup, path: &str| {
+        let id = setup.hub.registry.resolve(path).expect(path);
+        setup.hub.registry.names_for(id).expect(path)
+    };
+    let of_position = Names {
+        code: "aa-3.35".into(),
+        name: "Demo future".into(),
+        currency: "RUB".into(),
+        unit: "contract".into(),
+    };
+    let of_money = Names {
+        currency: "RUB".into(),
+        ..Names::default()
+    };
+    let position = "PRIV.C001.MXD_1.POS_AA-3_35";
+    for _ in 0..2 {
+        assert_eq!(names(&setup, position), of_position);
+        assert_eq!(names(&setup, CASH), of_money);
+        assert_eq!(names(&setup, LIMIT), of_money);
+        // A new hub does not know them.
+        setup.hub.restart();
+        let state = |hub: &Hub| hub.source_states.last() == Some(&Online);
+        setup.hub.wait("everything", state);
+        setup.hub.pump();
+    }
+    setup.end();
 }
 
 #[test]

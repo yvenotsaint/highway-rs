@@ -8,6 +8,7 @@ use hashbrown::{HashMap, HashSet};
 use hw_lvc::book::PriceLevel;
 use hw_lvc::Lvc;
 use hw_proto::{encode_book_snap, encode_kv_batch, encode_status};
+use hw_types::names::MAX_NAMES_LEN;
 use hw_types::path::MAX_PATH_LEN;
 use hw_types::{flags, stream_class, InstrumentId, KeyId, SourceStatus, MAX_SLOTS};
 use log::warn;
@@ -31,15 +32,18 @@ const MAX_PATTERNS: usize = 4096;
 /// Size of the largest `PathInfo` frame: header, instrument id, length field and path.
 const MAX_PATH_INFO_BYTES: usize = 6 + 4 + 2 + MAX_PATH_LEN;
 
+/// Size of the largest `NameInfo` frame: header, instrument id, four length fields and texts.
+const MAX_NAME_INFO_BYTES: usize = 6 + 4 + 4 * 2 + MAX_NAMES_LEN;
+
 /// Queued output above which a session is closed, for a gateway of `instruments` instruments.
 ///
 /// Requests alone never get a session here: they wait while `MAX_OUT_BUF_BYTES` are
 /// queued, so they add at most one `Subscribe` to that, which names each instrument once.
-/// An instrument that is registered later adds its path once. The rest is room for notices
-/// that concern the whole session.
+/// An instrument that is registered later adds its path and names once. The rest is room for
+/// notices that concern the whole session, and for names that change, which is rare.
 pub(crate) fn close_limit(instruments: usize) -> usize {
     instruments
-        .saturating_mul(MAX_PATH_INFO_BYTES)
+        .saturating_mul(MAX_PATH_INFO_BYTES + MAX_NAME_INFO_BYTES)
         .saturating_add(2 * MAX_OUT_BUF_BYTES)
 }
 

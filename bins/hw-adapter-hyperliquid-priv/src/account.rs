@@ -375,6 +375,7 @@ impl Account {
             self.report(format!("{} cannot be published", holding.item()));
             return None;
         };
+        self.out.set_names(place, &holding.names());
         self.known.add(holding);
         self.holdings.insert(holding.clone(), place);
         Some(place)

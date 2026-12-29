@@ -11,11 +11,20 @@ Every TCP frame starts with a 6-byte little-endian header:
 ```
 
 - **Client frames:** `Login (0x01)`, `Subscribe (0x10)`, `Unsubscribe (0x11)`, `Heartbeat (0x40)`
-- **Server frames:** `LoginAck (0x02)`, `SubAck (0x12)`, `KvBatch (0x20)`, `PathInfo (0x21)`, `BookSnap (0x22)`, `BookDelta (0x23)`, `Trade (0x24)`, `Status (0x30)`, `Heartbeat (0x40)`
+- **Server frames:** `LoginAck (0x02)`, `SubAck (0x12)`, `KvBatch (0x20)`, `PathInfo (0x21)`, `BookSnap (0x22)`, `BookDelta (0x23)`, `Trade (0x24)`, `NameInfo (0x25)`, `Status (0x30)`, `Heartbeat (0x40)`
 
 **Status of an instrument.** The value `SRC_STATUS` (key 34) says whether the values of an instrument are live: 0 is `ONLINE`, 1 is `STALE`. Subscribe to this key to hear of every change. A `KvBatch` with the flag `STALE` (4) carries values that are stale. A `Status` frame with an instrument goes only to the sessions that subscribe to it. One with instrument 0 is about a whole source and goes to every session; with an access file (below) only to those that may hear of the source.
 
 **Instruments that come later.** A `Subscribe` also covers instruments that are registered after it, for a pattern such as `BYBIT.OPT.*` as well as for a full name that does not exist yet. The session then gets a `PathInfo` for the new instrument, its stored values if there are any, and from then on its data. There is no second `SubAck`, whose count is that of the moment of the `Subscribe`. So a `PathInfo` can arrive at any time. A session can have 4,096 different subscriptions of this kind; any further ones cover only what exists when they arrive, and the log of `hw-core` says so.
+
+**Names of the exchange.** A path holds only some characters, so it cannot show every code exactly. A `NameInfo` does: after the `u32` number of the instrument it has four texts, each a `u16` length and UTF-8, namely `code`, `name`, `currency` and `unit`. An empty text is one that the adapter does not know, or that does not apply. The name is cut if all four together are longer than 92 bytes; the other three never are. Rules:
+
+- **Only a `Subscribe` with the bit `CLASS_NAMES` (8) in its flags gets it.** Clients that do not know the message would take it for an error. The bit is not in `CLASS_ALL` (7), and older hubs ignore it.
+- It comes behind the `PathInfo`, before the values, and again when something changes. It can come twice; the last one holds. Nothing comes for an instrument without names.
+- The access rules are those of the path.
+- **For a list of holdings, subscribe to `PRIV.*` with `CLASS_NAMES` alone.** The `SubAck` says how many there are, and each has a `PathInfo` and, if known, a `NameInfo`.
+- The adapters for account data send names, the others do not yet. `hw-core` keeps them in `registry.snap`. The websocket gateway does not pass them on.
+- `hw-tap --names` prints them. In the Rust client it is `subscribe_classes` with `CLASS_NAMES`, then `names_for`.
 
 **Restarts of the hub.** Behind its documented fields, a `LoginAck` has a `u64` that is another number after each start of `hw-core`, and one byte that is 1 if the token is in the hub's list. Numbers of instruments can differ between two runs. Hubs before this addition do not send these 9 bytes. `decode_hub_info` reads them.
 
@@ -27,11 +36,11 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 
 ## Per-Key Filtering & Dirty-Bitset Conflation (`hw-gateway`)
 
-- Each `Subscribe` carries a `u128` `key_mask`, a `class_mask` (`CLASS_KV`, `CLASS_BOOK`, `CLASS_TRADE`), and `throttle_ms`. The last `throttle_ms` holds for the whole session.
+- Each `Subscribe` carries a `u128` `key_mask`, a `class_mask` (`CLASS_KV`, `CLASS_BOOK`, `CLASS_TRADE`, `CLASS_NAMES`), and `throttle_ms`. The last `throttle_ms` holds for the whole session.
 - Live fan-out filters fields in a single bitwise AND (`changed_mask & sub.key_mask`).
 - If `throttle_ms > 0` or a session's output buffer exceeds `HIGH_WATERMARK_BYTES` (768 KB, capped at 1 MB), state updates (`KvUpdate`, `BookDelta`) are folded into per-session dirty bitsets and flushed from the LVC on the next interval.
 - If there is no room for the starting values of a subscription, they follow once there is.
-- A client that does not read is slowed down, then disconnected. While 1 MB of output is queued for a session, the gateway leaves its further requests unread. If the queue grows past 2 MB plus 76 bytes per instrument of capacity, it closes the connection. It also closes it when output has waited for 30 seconds and the client took none of it.
+- A client that does not read is slowed down, then disconnected. While 1 MB of output is queued for a session, the gateway leaves its further requests unread. If the queue grows past 2 MB plus 186 bytes per instrument of capacity, it closes the connection. It also closes it when output has waited for 30 seconds and the client took none of it.
 - A connection without an accepted `Login` is closed after 10 seconds. The time starts again when a later login of a session is rejected.
 - `CLASS_TRADE` events are **never conflated**; trades that find no room are lost. Once there is room, and before the next trade of the instrument, the client gets one `SlowConsumer` and one `Gap` status frame for it, however many trades it missed.
 

@@ -10,9 +10,9 @@ use hw_accounts::{Account, CodeType, Scope};
 use hw_adapter_moex_asts::record::{bad, number, text};
 use hw_adapter_moex_asts::{Record, Request, Scale};
 use hw_mtesrl::{BadValue, Value};
-use hw_types::complete_load;
 use hw_types::keys as key;
 use hw_types::keys::KeyId;
+use hw_types::{complete_load, Names};
 use serde::de::{Error, IgnoredAny};
 use serde::{Deserialize, Deserializer};
 
@@ -69,6 +69,9 @@ pub(crate) struct TableConfig {
     due_type: Option<String>,
     /// Column that says with `Y` or `N` whether a limit is set.
     set: Option<String>,
+    /// What the quantities of a position count, such as `share` or `lot`. Clients can read it.
+    #[serde(default)]
+    unit: String,
     /// Decimal places of the values. An amount with more of them is not published.
     pub(crate) decimals: Option<u8>,
     /// Add the rows with the same path up. Without it they make the path stale.
@@ -266,6 +269,27 @@ impl Source {
         }
     }
 
+    /// The currency or security exactly as the exchange writes it.
+    pub(crate) fn exact_item(&self, row: &dyn Record) -> Result<String, BadValue> {
+        exact(row, &self.table.item)
+    }
+
+    /// What the exchange calls a holding, whose exact currency or security is `item`.
+    pub(crate) fn names(&self, item: &str) -> Names {
+        let item = item.to_owned();
+        match self.table.kind {
+            Kind::Position => Names {
+                code: item,
+                unit: self.table.unit.clone(),
+                ..Names::default()
+            },
+            Kind::Cash | Kind::Due | Kind::Limit => Names {
+                currency: item,
+                ..Names::default()
+            },
+        }
+    }
+
     /// The path of a row. For an amount that is due it is that of `T0`, because the tag of a
     /// day depends on the other days.
     pub(crate) fn path(&self, account: &Account, row: &dyn Record) -> Result<String, BadValue> {
@@ -381,6 +405,10 @@ impl TableConfig {
             let has_none = date.is_none() && self.due_type.is_none();
             ensure!(has_none, "date and type need kind = \"due\"");
         }
+        if self.kind != Kind::Position {
+            ensure!(self.unit.is_empty(), "unit needs kind = \"position\"");
+        }
+        ensure!(self.unit.len() <= 32, "unit: at most 32 bytes");
         if self.kind != Kind::Limit {
             ensure!(self.set.is_none(), "set needs kind = \"limit\"");
         }
@@ -422,31 +450,29 @@ fn is_set(row: &dyn Record, column: &str) -> Result<Option<Option<i64>>, BadValu
     }
 }
 
-/// An account as the exchange writes it, without the blanks that fill the column up.
+/// An account as the exchange writes it.
 pub(crate) fn account_code(row: &dyn Record, column: &str) -> Result<String, BadValue> {
+    exact(row, column).map_err(|_| bad(column, "no value, but it says whose row it is"))
+}
+
+/// A code as the exchange writes it, without the blanks that fill the column up.
+fn exact(row: &dyn Record, column: &str) -> Result<String, BadValue> {
     match row.value(column)? {
         Some(Value::Number(number)) if number.scale == 0 => Ok(number.mantissa.to_string()),
         _ => text(row, column)?
             .map(str::to_string)
-            .ok_or_else(|| bad(column, "no value, but it says whose row it is")),
+            .ok_or_else(|| bad(column, "no value, but it is part of the path")),
     }
 }
 
 /// A column as a part of a path. Characters that a path cannot have become `_`, and a plus
 /// becomes `__`.
 fn segment(row: &dyn Record, column: &str) -> Result<String, BadValue> {
-    let clean = |text: &str| {
-        let letters = text.chars().map(|c| match c {
-            '+' => "__".to_string(),
-            c if c.is_ascii_alphanumeric() => c.to_string(),
-            _ => "_".to_string(),
-        });
-        letters.collect()
-    };
-    match row.value(column)? {
-        Some(Value::Number(number)) if number.scale == 0 => Ok(number.mantissa.to_string()),
-        _ => text(row, column)?
-            .map(clean)
-            .ok_or_else(|| bad(column, "no value, but it is part of the path")),
-    }
+    let text = exact(row, column)?;
+    let letters = text.chars().map(|c| match c {
+        '+' => "__".to_string(),
+        c if c.is_ascii_alphanumeric() => c.to_string(),
+        _ => "_".to_string(),
+    });
+    Ok(letters.collect())
 }

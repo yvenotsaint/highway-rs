@@ -1,6 +1,6 @@
 //! Frame decoding. The input comes from the network, so every read is checked.
 
-use hw_types::{stream_class, BookLevelOp, KeyId, SourceStatus};
+use hw_types::{stream_class, BookLevelOp, KeyId, Names, SourceStatus};
 
 use crate::{ClientMsg, HubInfo, MsgType, ProtoError, ServerMsg, FRAME_HEADER_LEN, MAX_FRAME_LEN};
 
@@ -175,6 +175,7 @@ pub fn decode_client_msg(buf: &[u8]) -> Result<(usize, ClientMsg), ProtoError> {
         | MsgType::BookSnap
         | MsgType::BookDelta
         | MsgType::Trade
+        | MsgType::NameInfo
         | MsgType::Status => return Err(ProtoError::MalformedPayload),
     };
     Ok((consumed, msg))
@@ -206,6 +207,15 @@ pub fn decode_server_msg(buf: &[u8]) -> Result<(usize, ServerMsg), ProtoError> {
         MsgType::PathInfo => ServerMsg::PathInfo {
             inst: p.u32()?,
             path: p.string()?,
+        },
+        MsgType::NameInfo => ServerMsg::NameInfo {
+            inst: p.u32()?,
+            names: Names {
+                code: p.string()?,
+                name: p.string()?,
+                currency: p.string()?,
+                unit: p.string()?,
+            },
         },
         MsgType::BookSnap => book_snap(&mut p)?,
         MsgType::BookDelta => book_delta(&mut p)?,

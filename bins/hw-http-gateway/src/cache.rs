@@ -147,6 +147,7 @@ impl LvcCache {
             }
             ServerMsg::LoginAck { .. }
             | ServerMsg::SubAck { .. }
+            | ServerMsg::NameInfo { .. }
             | ServerMsg::BookSnap { .. }
             | ServerMsg::BookDelta { .. }
             | ServerMsg::Trade { .. }

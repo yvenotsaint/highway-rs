@@ -109,6 +109,7 @@ fn until_answer(ws: &mut Ws, mark: u64) -> Vec<ServerMsg> {
 fn instrument(msg: &ServerMsg) -> Option<InstrumentId> {
     match msg {
         ServerMsg::PathInfo { inst, .. }
+        | ServerMsg::NameInfo { inst, .. }
         | ServerMsg::KvBatch { inst, .. }
         | ServerMsg::BookSnap { inst, .. }
         | ServerMsg::BookDelta { inst, .. }

@@ -53,8 +53,8 @@ use hashbrown::HashMap;
 use hw_ring::ShmSpscProducer;
 use hw_types::keys::{KeyId, KEY_LAST, KEY_QTY, KEY_TIME};
 use hw_types::{
-    book_action, flags, BookLevelOp, BusSlot, InstrumentClass, InstrumentPath, SourceId,
-    SourceStatus, MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT, MAX_SLOTS,
+    book_action, flags, BookLevelOp, BusSlot, InstrumentClass, InstrumentPath, Names, NamesPayload,
+    SourceId, SourceStatus, MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT, MAX_SLOTS,
 };
 use log::{info, warn};
 
@@ -137,6 +137,9 @@ struct Instrument {
     /// Trades that wait for room, oldest first.
     trades: VecDeque<Trade>,
     registered: bool,
+    /// What the exchange calls it.
+    names: Names,
+    names_unsent: bool,
     state: State,
     stale_unsent: bool,
     /// Whether the current full load has brought it, in whatever condition.
@@ -175,6 +178,7 @@ impl Instrument {
     /// `hw-core` may lack anything, so send all of it again.
     fn resend(&mut self) {
         self.unsent |= self.known | self.ever;
+        self.names_unsent |= !self.names.is_empty();
         self.book_unsent |= self.book.is_some();
         self.stale_unsent |= self.state == State::Stale;
     }
@@ -205,6 +209,7 @@ impl Instrument {
     /// Send what `hw-core` lacks. Returns whether all of it found room.
     fn send(&mut self, link: &mut Link) -> bool {
         self.register(link)
+            && self.send_names(link)
             && self.send_trades(link)
             && match self.state {
                 State::Stale => self.send_stale(link),
@@ -223,6 +228,15 @@ impl Instrument {
             self.registered = slot.is_some_and(|slot| link.push(slot));
         }
         self.registered
+    }
+
+    fn send_names(&mut self, link: &mut Link) -> bool {
+        if self.names_unsent {
+            let slot = BusSlot::name_info(SourceId::Unknown, self.id, &self.names, now_ns());
+            // `set_names` lets only names through that fit.
+            self.names_unsent = !slot.is_some_and(|slot| link.push(slot));
+        }
+        !self.names_unsent
     }
 
     /// `hw-core` takes the last price from a trade. The exchange's own last price may be a
@@ -464,6 +478,8 @@ impl Publisher {
             book_unsent: false,
             trades: VecDeque::new(),
             registered: false,
+            names: Names::default(),
+            names_unsent: false,
             state: State::Stale,
             stale_unsent: false,
             loaded: false,
@@ -490,6 +506,22 @@ impl Publisher {
         for index in 0..self.instruments.len() {
             self.change(InstrumentRef(index), &change);
         }
+    }
+
+    /// Say what the exchange itself calls the instrument. Its values stay as they are.
+    pub fn set_names(&mut self, instrument: InstrumentRef, names: &Names) {
+        let known = self.instruments.get(instrument.0);
+        if known.is_none_or(|known| known.names == *names) {
+            return;
+        }
+        if NamesPayload::new(names).is_none() {
+            warn!("[ring] the names of an instrument are too long and are not sent");
+            return;
+        }
+        self.change(instrument, |instrument| {
+            instrument.names.clone_from(names);
+            instrument.names_unsent = true;
+        });
     }
 
     /// Set values that belong together. `None` for a key that has no value any more. The

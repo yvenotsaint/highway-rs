@@ -7,7 +7,7 @@ use std::path::Path;
 
 use hw_crypto::sanitize_symbol;
 use hw_types::keys as key;
-use hw_types::KeyId;
+use hw_types::{KeyId, Names};
 use log::warn;
 
 /// Decimal places of all values. The exchange sends at most 8 that matter.
@@ -32,6 +32,26 @@ impl Holding {
             Self::Margin(market) if market.is_empty() => "CASH_PERP".to_owned(),
             Self::Margin(market) => format!("CASH_PERP_{}", sanitize_symbol(market)),
             Self::Spot(token) => format!("CASH_SPOT_{}", sanitize_symbol(token)),
+        }
+    }
+
+    /// What the exchange calls it.
+    pub(crate) fn names(&self) -> Names {
+        match self {
+            Self::Position(coin) => Names {
+                code: coin.clone(),
+                unit: coin.clone(),
+                ..Names::default()
+            },
+            Self::Margin(market) => Names {
+                code: market.clone(),
+                ..Names::default()
+            },
+            Self::Spot(token) => Names {
+                code: token.clone(),
+                currency: token.clone(),
+                ..Names::default()
+            },
         }
     }
 

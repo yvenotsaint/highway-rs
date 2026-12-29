@@ -12,7 +12,7 @@ use hw_proto::{
     decode_server_msg, encode_heartbeat, encode_login, encode_subscribe, encode_subscribe_classes,
     encode_unsubscribe, ProtoError, ServerMsg,
 };
-use hw_types::{flags, InstrumentId, KeyId, Seq};
+use hw_types::{flags, InstrumentId, KeyId, Names, Seq};
 
 use crate::{ClientError, SnapshotRow, SubSummary};
 
@@ -33,6 +33,7 @@ pub struct HighwayClient {
     pub heartbeat_ms: u32,
     paths: HashMap<InstrumentId, String, RandomState>,
     by_path: HashMap<String, InstrumentId, RandomState>,
+    names: HashMap<InstrumentId, Names, RandomState>,
     books: HashMap<InstrumentId, OrderBook, RandomState>,
     pending_events: VecDeque<ServerMsg>,
 }
@@ -79,6 +80,7 @@ impl HighwayClient {
             heartbeat_ms: 1000,
             paths: HashMap::with_hasher(RandomState::new()),
             by_path: HashMap::with_hasher(RandomState::new()),
+            names: HashMap::with_hasher(RandomState::new()),
             books: HashMap::with_hasher(RandomState::new()),
             pending_events: VecDeque::new(),
         };
@@ -108,6 +110,12 @@ impl HighwayClient {
 
     pub fn path_for(&self, inst: InstrumentId) -> Option<&str> {
         self.paths.get(&inst).map(String::as_str)
+    }
+
+    /// What the exchange calls the instrument. Only known after a subscription with
+    /// `CLASS_NAMES`, and only if the adapter says it.
+    pub fn names_for(&self, inst: InstrumentId) -> Option<&Names> {
+        self.names.get(&inst)
     }
 
     pub fn book_for(&self, inst: InstrumentId) -> Option<&OrderBook> {
@@ -148,7 +156,8 @@ impl HighwayClient {
         })
     }
 
-    /// Subscribe with explicit `class_mask` (`CLASS_KV`, `CLASS_BOOK`, `CLASS_TRADE`).
+    /// Subscribe with explicit `class_mask` (`CLASS_KV`, `CLASS_BOOK`, `CLASS_TRADE`,
+    /// `CLASS_NAMES`).
     pub fn subscribe_classes(
         &mut self,
         pattern: &str,
@@ -327,6 +336,9 @@ impl HighwayClient {
             ServerMsg::PathInfo { inst, path } => {
                 self.paths.insert(*inst, path.clone());
                 self.by_path.insert(path.clone(), *inst);
+            }
+            ServerMsg::NameInfo { inst, names } => {
+                self.names.insert(*inst, names.clone());
             }
             ServerMsg::BookSnap {
                 inst,
