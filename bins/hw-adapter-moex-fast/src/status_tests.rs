@@ -255,6 +255,9 @@ fn asts_data_is_sent_again_when_the_price_precision_changes() {
 #[test]
 fn an_aggregated_book_changes_its_scale_too() {
     let mut a = adapter("precision-levels", &ASTS, false, |s| s);
+    // A new ring, because the first mapper still has the old one.
+    std::fs::remove_file(&a.shm).unwrap();
+    a.ring = hw_ring::ShmSpscConsumer::create(&a.shm, 1024, 1).unwrap();
     a.mapper = Mapper::Asts(AstsFastMapper::new(
         SourceId::FastAstsFond,
         AstsBookMode::Obr,

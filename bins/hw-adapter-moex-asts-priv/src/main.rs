@@ -97,7 +97,7 @@ fn main() -> Result<()> {
     let mut publisher = Publisher::new(cli.shm_path, cli.source_id);
     let stop = Stop::on_signals()?;
     if let Some(path) = &cli.replay {
-        if !session::wait_for_ring(&mut publisher, &stop) {
+        if !session::wait_for_ring(&mut publisher, &stop)? {
             return Ok(());
         }
         let delay = Duration::from_millis(cli.replay_delay_ms);

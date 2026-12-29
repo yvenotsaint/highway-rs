@@ -18,12 +18,13 @@ pub mod account_status {
     pub const INCOMPLETE: i64 = 3;
 }
 
-/// `PRIV.<OWNER>.<ACCOUNT>` of the path of a holding.
+/// `PRIV.<OWNER>.<ACCOUNT>` of the path of a holding. The adapters' own records are none.
 #[must_use]
 pub fn account_of(path: &str) -> Option<&str> {
     let (account, item) = path.rsplit_once('.')?;
     let is_holding = is_private_path(path) && account.split('.').count() == 3;
-    (is_holding && item != "ACCOUNT").then_some(account)
+    let is_operators = account.split('.').nth(1) == Some(OPERATOR);
+    (is_holding && !is_operators && item != "ACCOUNT").then_some(account)
 }
 
 /// The path of the record of an account, from [`account_of`].
@@ -124,7 +125,8 @@ mod tests {
     fn only_holdings_belong_to_an_account() {
         assert_eq!(account_of("PRIV.C001.A1.POS_X"), Some("PRIV.C001.A1"));
         let record = account_record("PRIV.C001.A1");
-        for other in ["MOEX.TQBR.X", "PRIV.DESK.CASH", "PRIV", &record] {
+        let feed = feed_record(7);
+        for other in ["MOEX.TQBR.X", "PRIV.DESK.CASH", "PRIV", &record, &feed] {
             assert_eq!(account_of(other), None, "{other}");
         }
         assert!(crate::InstrumentPath::parse(&feed_record(u16::MAX)).is_ok());

@@ -160,6 +160,20 @@ fn after_a_loss_everything_is_sent_again() {
     assert_eq!(marks.iter().filter(|mark| mark.scope == 1).count(), 6);
 }
 
+#[test]
+fn the_record_of_the_adapter_is_not_a_holding() {
+    let mut ring = Ring::new("feed-record", 64);
+    let mut out = Publisher::open(&ring.path, 200).unwrap();
+    out.set_unknown_codes(0);
+    out.end_updates();
+    let paths: Vec<String> = ring
+        .records()
+        .iter()
+        .filter_map(|slot| slot.as_path_reg()?.path_str().map(str::to_owned))
+        .collect();
+    assert_eq!(paths, ["PRIV.OPS.SOURCE_200.FEED"]);
+}
+
 fn values(records: &[BusSlot]) -> Vec<(u16, i64)> {
     let updates = records.iter().filter_map(BusSlot::as_kv_update);
     let pairs = updates.flat_map(|u| {

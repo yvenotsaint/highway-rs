@@ -8,7 +8,8 @@
 - **Operators see how many codes the accounts file lacks**, in `PRIV.OPS.SOURCE_<SOURCE_ID>.FEED` of each adapter for account data.
 - **The owner `OPS` is reserved.** An accounts file or `--entity` with it is refused. Clients that read `PRIV.*` get the new paths too.
 - `hw-gateway` no longer sends a newer value of one instrument before an older one of another that still waits for room.
-- For programs in Rust: `ServerMsg`, `MsgType` and `RecordKind` have a new variant, and `Contract` of `hw-plaza2` has two new fields.
+- **A ring takes only one program.** A second adapter with the same ring ends with an error instead of damaging the data of the first. `hw-core` warns at its start about adapters with the same `source_id`. Chapter 5 says how to run several adapters for account data.
+- For programs in Rust: `ServerMsg`, `MsgType`, `RecordKind` and `RingError` (`InUse`) have a new variant, and `Contract` of `hw-plaza2` has two new fields.
 - `hw-crypto` is ready for connections that need a key: `run_managed_ws_from` asks for a new address before every attempt, `run_managed_ws` also takes a bounded channel and connects again when it is full, `build_private_rest_client` follows no redirect, and `parse_exact_decimal` refuses a number instead of rounding it.
 - **The log of the crypto adapters shows only the host of a websocket, no longer the whole address**, because an address can contain a key.
 

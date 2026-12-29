@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use hw_mtesrl::{
     decode_open, decode_refresh, Connection, Error, Library, Structure, Table, TableHandle,
 };
@@ -117,10 +117,19 @@ pub fn pause(time: Duration, publisher: &mut Publisher, stop: &Stop) {
 }
 
 /// Wait until `hw-core` has made the ring. Returns whether it is open now.
-pub fn wait_for_ring(publisher: &mut Publisher, stop: &Stop) -> bool {
+///
+/// # Errors
+///
+/// If another program writes to the ring.
+pub fn wait_for_ring(publisher: &mut Publisher, stop: &Stop) -> Result<bool> {
     let mut told = false;
     while !publisher.is_attached() && !stop.is_set() {
         publisher.service();
+        if let Some(pid) = publisher.ring_user() {
+            bail!(
+                "process {pid} already writes to this ring: give each adapter its own --shm-path"
+            );
+        }
         if !publisher.is_attached() {
             if !told {
                 warn!("[ring] waiting for hw-core to create it");
@@ -129,7 +138,7 @@ pub fn wait_for_ring(publisher: &mut Publisher, stop: &Stop) -> bool {
             std::thread::sleep(SERVICE_INTERVAL);
         }
     }
-    publisher.is_attached()
+    Ok(publisher.is_attached())
 }
 
 /// Run sessions until the program must stop. An error means that no login was tried.
@@ -142,7 +151,7 @@ pub fn run(
     let params = config.connect_params()?;
     let library = Library::load(&config.library)?;
     info!("[session] library: {}", library.version());
-    if !wait_for_ring(publisher, stop) {
+    if !wait_for_ring(publisher, stop)? {
         return Ok(());
     }
     let mut backoff = Backoff::new(config);

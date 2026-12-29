@@ -208,6 +208,7 @@ fn a_closed_holding_has_no_debt_left() {
     assert_eq!(hub.record(MONEY).get_slot(KEY_CASH_DEBT), Some(40));
 
     // The loan is paid back and the balance is gone while the adapter is down.
+    drop(adapter);
     let mut adapter = hub.adapter();
     hub.load(&mut adapter, &[(KEPT, 5)], COMPLETE);
     assert_eq!(hub.state(MONEY), is(0, CLOSED));
@@ -320,6 +321,7 @@ fn amounts_that_are_due_and_limits_are_closed_only_by_a_load_of_their_kind() {
     let mut adapter = hub.adapter();
     let other = ("PRIV.C001.A1.POS_DEMO", 1);
     hub.load(&mut adapter, &[other, (DUE, 3), (LIMIT, 4)], COMPLETE);
+    drop(adapter);
     let mut adapter = hub.adapter();
     let old = Absent::AreDeleted {
         complete: POSITIONS | CASH,
@@ -377,11 +379,28 @@ fn rings_with_the_same_source_leave_the_holdings_of_each_other_alone() {
         links.each_ref().map(|l| l.shares_source),
         [true, true, false]
     );
+    let warnings = shared_source_warnings(&links);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(&format!("source_id {SOURCE}:")));
+    assert!(!warnings[0].contains("market"));
     let [_, second, _] = links;
     hub.link = second;
     let mut adapter = hub.adapter();
     hub.load(&mut adapter, &[(KEPT, 5)], COMPLETE);
     assert_eq!(hub.state(SOLD), is(7, LIVE));
+}
+
+#[test]
+fn a_second_adapter_stays_out_of_a_ring_that_is_taken() {
+    let hub = Hub::new("taken");
+    let (mut first, mut second) = (hub.adapter(), hub.adapter());
+    first.service();
+    assert!(first.is_attached() && !second.service());
+    assert_eq!((first.ring_user(), second.is_attached()), (None, false));
+    assert_eq!(second.ring_user(), Some(std::process::id()));
+    drop(first);
+    second.service();
+    assert_eq!((second.ring_user(), second.is_attached()), (None, true));
 }
 
 /// It attaches only after it has lost the exchange again, and then loads once more.

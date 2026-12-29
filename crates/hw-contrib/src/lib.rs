@@ -472,6 +472,15 @@ mod tests {
     use hw_types::keys::KEY_CONTRIB_VALUE;
     use hw_types::RecordKind;
 
+    /// What `hw-core` does when it starts: a new ring takes the place of the old one.
+    fn new_ring(path: &Path, capacity: usize) -> ShmSpscConsumer {
+        let new_path = path.with_extension("new");
+        let ring =
+            ShmSpscConsumer::create(&new_path, capacity, SourceId::Contrib.as_u16()).unwrap();
+        fs::rename(&new_path, path).unwrap();
+        ring
+    }
+
     #[test]
     fn contrib_persists_only_last_value_and_replays_on_restart() {
         let dir = std::env::temp_dir().join(format!("hw-contrib-test-{}", std::process::id()));
@@ -511,6 +520,7 @@ mod tests {
         while consumer.pop().is_some() {}
 
         // Simulate restart: new publisher opens store + ring and replays latest.
+        drop(pub1);
         let store2 = FileContribStore::open(&store_path).unwrap();
         let prod2 = ShmSpscProducer::open(&shm_path).unwrap();
         let mut pub2 = ContribPublisher::new(store2, prod2);
@@ -607,7 +617,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hw-contrib-full-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let ring = dir.join("ring");
-        let mut hub = ShmSpscConsumer::create(&ring, 4, SourceId::Contrib.as_u16()).unwrap();
+        let _old_hub = new_ring(&ring, 4);
         let store = FileContribStore::open(dir.join("contrib.json")).unwrap();
         let mut publisher = ContribPublisher::new(store, ShmSpscProducer::open(&ring).unwrap());
         let mut contribute = |name: &str| {
@@ -620,8 +630,8 @@ mod tests {
         let refused = contribute("ACME.CURVE.C");
         assert!(matches!(refused, Err(ContribError::RingFull(path)) if path == "ACME.CURVE.C"));
 
-        while hub.pop().is_some() {}
-        // More records than the ring holds, with a hub that is a little late.
+        // More records than the new ring holds, with a hub that is a little late.
+        let mut hub = new_ring(&ring, 4);
         let hub = std::thread::spawn(move || {
             let mut kinds = Vec::new();
             while kinds.len() < 6 {
@@ -719,6 +729,7 @@ mod tests {
         }
         let mut publisher = ContribPublisher::new(store, ShmSpscProducer::open(&ring).unwrap());
         let at_start = publisher.replay_all().unwrap();
+        let mut new_hub = new_ring(&ring, 32);
         let after_restart = publisher
             .reattach(ShmSpscProducer::open(&ring).unwrap())
             .unwrap();
@@ -726,10 +737,12 @@ mod tests {
             assert_eq!(replay.sent, 1);
             assert_eq!(replay.skipped, [private, "priv.owner1.acc01.cash_eur"]);
         }
-        let paths: Vec<_> = std::iter::from_fn(|| hub.pop())
-            .filter_map(|slot| Some(slot.as_path_reg()?.path_str()?.to_owned()))
-            .collect();
-        assert_eq!(paths, ["ACME.RATE.A", "ACME.RATE.A"]);
+        for hub in [&mut hub, &mut new_hub] {
+            let paths: Vec<_> = std::iter::from_fn(|| hub.pop())
+                .filter_map(|slot| Some(slot.as_path_reg()?.path_str()?.to_owned()))
+                .collect();
+            assert_eq!(paths, ["ACME.RATE.A"]);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

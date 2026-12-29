@@ -50,7 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
-use hw_ring::ShmSpscProducer;
+use hw_ring::{RingError, ShmSpscProducer};
 use hw_types::account::{
     account_of, account_record, account_status, feed_record, AccountUpdate, Shown,
 };
@@ -464,6 +464,8 @@ pub struct Publisher {
     path: PathBuf,
     source_id: u16,
     link: Option<Link>,
+    /// The process that has the ring instead of this one.
+    ring_user: Option<u32>,
     instruments: Vec<Instrument>,
     by_path: HashMap<String, usize, RandomState>,
     /// Positions of the instruments that have something to send.
@@ -503,6 +505,7 @@ impl Publisher {
             path,
             source_id,
             link: None,
+            ring_user: None,
             instruments: Vec::new(),
             by_path: HashMap::with_hasher(RandomState::new()),
             queue: VecDeque::new(),
@@ -793,6 +796,14 @@ impl Publisher {
         done
     }
 
+    /// The process that writes to the ring already, so that this one must not. 0 if its number
+    /// is not known. Two adapters with the same ring are a mistake in their settings, so better
+    /// end the program than wait.
+    #[must_use]
+    pub fn ring_user(&self) -> Option<u32> {
+        self.ring_user
+    }
+
     /// Whether the ring of `hw-core` is open.
     #[must_use]
     pub fn is_attached(&self) -> bool {
@@ -800,7 +811,13 @@ impl Publisher {
     }
 
     fn attach(&mut self) {
-        let Ok(ring) = ShmSpscProducer::open(&self.path) else {
+        let opened = ShmSpscProducer::open(&self.path);
+        self.ring_user = if let Err(RingError::InUse { pid }) = &opened {
+            Some(*pid)
+        } else {
+            None
+        };
+        let Ok(ring) = opened else {
             return;
         };
         let now = Instant::now();
