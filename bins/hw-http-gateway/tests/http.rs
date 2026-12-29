@@ -1,6 +1,7 @@
 //! A running gateway between a fake `hw-core`, a fake contrib adapter and HTTP clients.
 
 mod access;
+mod admin;
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};

@@ -44,6 +44,7 @@
 )]
 
 mod access;
+mod admin;
 mod api;
 mod cache;
 mod contrib;
@@ -52,6 +53,7 @@ mod http;
 mod query;
 mod server;
 mod subscriber;
+mod topics;
 
 use std::fs;
 use std::net::TcpListener;
@@ -59,10 +61,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
 
 use crate::access::Gate;
+use crate::admin::Admin;
 use crate::api::Api;
 
 #[derive(Parser, Debug)]
@@ -91,6 +94,10 @@ struct Cli {
     /// unless the file has `[anonymous]`. A change of the file holds from the next request.
     #[arg(long, conflicts_with_all = ["api_token", "api_token_file"])]
     access_file: Option<PathBuf>,
+    /// Address of a second listener for the page and API that change the access file, such as
+    /// `127.0.0.1:7493`. Off without it. Only the tokens of admins are let in.
+    #[arg(long, requires = "access_file")]
+    admin_bind: Option<String>,
     /// Web page that may use the gateway from another address, such as
     /// `https://example.org`, or `*` for all. Without it only the built-in page may.
     #[arg(long)]
@@ -105,6 +112,10 @@ fn main() -> Result<()> {
         cli.api_token,
     )?;
     let is_protected = !matches!(&gate, Gate::Token(token) if token.is_empty());
+    let shared = match &gate {
+        Gate::Rules(shared) => Some(Arc::clone(shared)),
+        Gate::Token(_) => None,
+    };
     let api = Arc::new(Api::new(cli.contrib_addr, gate, cli.allow_origin));
     let subscriber = Arc::clone(&api);
     let (hw_addr, hw_token) = (cli.hw_addr.clone(), cli.hw_token);
@@ -115,11 +126,22 @@ fn main() -> Result<()> {
     if !is_protected && !listener.local_addr()?.ip().is_loopback() {
         eprintln!("[hw-http-gateway] WARNING: open to the network without --access-file, --api-token-file or --api-token");
     }
+    // Bound before the first line, so that a failure stops the start.
+    let admin = match (&cli.admin_bind, cli.access_file, shared) {
+        (Some(bind), Some(file), Some(shared)) => {
+            Some(Admin::bind(bind, file, shared, Arc::clone(&api))?)
+        }
+        (None, _, _) => None,
+        (Some(_), _, _) => bail!("--admin-bind needs --access-file"),
+    };
     eprintln!(
         "[hw-http-gateway] listening on http://{} (hw-core={})",
         listener.local_addr().context("HTTP address")?,
         cli.hw_addr
     );
+    if let Some(admin) = admin {
+        admin.start()?;
+    }
     server::run(&listener, &api);
     Ok(())
 }

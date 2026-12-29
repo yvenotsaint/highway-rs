@@ -27,6 +27,7 @@
 - **`hw-core` can take its access rules from `access.toml`**: `access_file` under `[rbac]`. Market data can then be hidden too, per user and per group, by parent topic. A change of the file applies within about half a second, also to connected clients: hidden instruments end with a last stale notice, new ones arrive for earlier subscriptions, and a removed user is disconnected. Without `access_file` nothing changes. See "Access file" in `docs/04-protocol-and-rbac.md` and `deploy/access.example.toml`.
 - `hw-gateway`: `GatewayServer::with_policy_updates` and `RbacPolicy::from_access` are new, and `RbacConfig` has the field `access_file`.
 - **`hw-client-gateway --access-file`**: the gateway reads `access.toml` itself, decides each login at once without asking `hw-core`, and shows each user only what the rules allow, also while the file changes. The new close code 4014 means that access has changed and the client should connect again at once; `HighwaySocket` does. `/metrics` has `access_file_ok` and `access_changes_total`. Without the option it still accepts only tokens of users who see all market data.
+- **`hw-http-gateway --admin-bind` opens a page for administrators**: it shows the topics as a tree with the number of instruments that a user, a group or an unknown token sees, and changes rules, users, groups, members and tokens. It is off unless you name an address, needs `--access-file`, and lets in only the tokens of admins. See "The Page for Administrators" in `docs/05-adapters-and-ops.md`.
 
 ## 0.6.1
 

@@ -12,6 +12,7 @@ use crate::contrib;
 use crate::format::scale_value;
 use crate::http::{Request, Response};
 use crate::query::{parse_query, wildcard_match};
+use crate::server::Service;
 
 const EXPLORER_HTML: &str = include_str!("explorer.html");
 
@@ -33,15 +34,11 @@ impl Api {
         }
     }
 
-    pub(crate) fn allow_origin(&self) -> Option<&str> {
-        self.allow_origin.as_deref()
-    }
-
     pub(crate) fn cache(&self) -> &SharedCache {
         &self.cache
     }
 
-    pub(crate) fn handle(&self, request: &Request) -> Response {
+    fn handle(&self, request: &Request) -> Response {
         let first_line = request.head.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("");
@@ -56,6 +53,7 @@ impl Api {
                 status: "204 No Content",
                 content_type: "text/plain",
                 body: String::new(),
+                headers: String::new(),
             };
         }
         match (method, path) {
@@ -63,6 +61,7 @@ impl Api {
                 status: "200 OK",
                 content_type: "text/html; charset=utf-8",
                 body: EXPLORER_HTML.to_string(),
+                headers: String::new(),
             },
             ("GET", "/health") => self.health(),
             // Whether a route exists is told only to those who are let in.
@@ -103,7 +102,7 @@ impl Api {
     /// Whether the request comes from no web page, from the built-in one or from an allowed
     /// one. A browser sends some requests of any page that is open, values to contribute too.
     fn is_origin_allowed(&self, request: &Request) -> bool {
-        let allowed = self.allow_origin();
+        let allowed = self.allow_origin.as_deref();
         request.header("origin").all(|origin| {
             let host = origin.split_once("://").map_or("", |(_, host)| host);
             allowed.is_some_and(|allowed| allowed == "*" || allowed == origin)
@@ -214,6 +213,16 @@ impl Api {
             "fields": entry.fields(|key| filter.as_ref().is_none_or(|f| f.contains(&key))),
         });
         Response::json("200 OK", body.to_string())
+    }
+}
+
+impl Service for Api {
+    fn answer(&self, request: &Request) -> Response {
+        self.handle(request)
+    }
+
+    fn allow_origin(&self) -> Option<&str> {
+        self.allow_origin.as_deref()
     }
 }
 

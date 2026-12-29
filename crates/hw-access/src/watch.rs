@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use crate::error::{AccessError, MAX_FILE_BYTES};
 use crate::policy::AccessPolicy;
+use crate::sha256::sha256_hex;
+use crate::store::Revision;
 
 /// The time between two calls of [`Watcher::poll`].
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -96,6 +98,19 @@ impl Watcher {
                 self.pending = Pending::Candidate(text);
                 Change::None
             }
+        }
+    }
+
+    /// Read the file once and use it at once, if it is the text that the caller has just written:
+    /// `written` is what [`crate::Store::edit`] returned. It came with a rename, so it is whole.
+    /// Any other text is left to [`Watcher::poll`].
+    pub fn poll_written(&mut self, written: &Revision) -> Change {
+        match read(&self.path) {
+            Ok(text) if text != self.text && Revision::from(sha256_hex(&text)) == *written => {
+                self.apply(text)
+            }
+            // Nothing to hurry: `poll` sees the same and reports it.
+            Ok(_) | Err(_) => Change::None,
         }
     }
 
