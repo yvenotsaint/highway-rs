@@ -433,6 +433,29 @@ access check
 - `access.toml.new` is also the lock. If the program says that another one is writing and none is, delete that file.
 - Each change adds one line to `access.toml.audit.log`: time (UTC), who (`cli:` and your user name) and what, for tokens only their number. A line with `failed:` means that the change before it was not made. `init` is not logged.
 
+### The Page for Administrators
+
+`hw-http-gateway --access-file access.toml --admin-bind 127.0.0.1:7493` also opens a page at `http://127.0.0.1:7493/`. It is off without `--admin-bind`. Make the first admin with `access admin add ops --out ops.token` and type that token into the page. The browser keeps it until the tab is closed or you log out.
+
+The page shows who sees what, as a tree of topics, and changes users, groups, members, rules, the default and `[anonymous]`. It can make a new token for a user and shows it once. Admins and token hashes are changed with `hw-access-admin` only, so a stolen admin token cannot make itself permanent. It can still add users and tokens, so after a theft remove the admin, then check the users and the audit log.
+
+In the tree, `3 of 5 seen` counts the instruments below a topic that the gateway has now and how many of them the chosen one sees. A parent topic is shown as a whole if both numbers are equal. The line below the counts tells what holds for the topic itself, which is what holds below it where no more specific rule does. A group is shown as a user who is in that group only. The gateway has no `PRIV.*` data, so private topics are listed only if a rule names them; type others into the field above the tree.
+
+- Every request but the page needs `Authorization: Bearer <admin token>`. A token in the address is not read. Without it the answer is `401`. A user's token opens nothing here, and an admin token opens no data on the normal listener.
+- It does not encrypt. To use it from another computer, use an SSH tunnel or a TLS proxy.
+- A request from another web page is refused, also with `--allow-origin`. On a loopback address the `Host` header must name `localhost` or a loopback address, so a proxy on the same computer must send such a `Host`.
+- Each change is checked against the file that the page last read. If the file has changed, or another program is writing it, the answer is `409` and nothing is changed. A change holds on the normal listener at once. The audit log names the admin as `admin:NAME`.
+
+| Request | Answer |
+|---|---|
+| `GET /v1/access` | `{revision, default, anonymous, groups, users, admins}`, with the number of tokens of each user |
+| `POST /v1/access` `{revision, edit}` | `{revision}`. `400` faulty edit, `403` `add_admin`, `remove_admin` and `set_tokens`, `409` changed meanwhile or busy, `500` cannot write |
+| `POST /v1/access/token` `{revision, user, keep_old}` | `{revision, token}`, the only time the token is sent |
+| `GET /v1/topics?who=user:alice&under=MOEX.` | The next level: `[{topic, name, instruments, shown, setting, reason}]`. `who` is `user:NAME`, `group:NAME` or `anonymous` |
+| `GET /v1/explain?user=alice&path=MOEX.TQBR.SBER` | `{shown, reason}` |
+
+An `edit` is, for example, `{"op":"set_topic","who":{"user":"alice"},"topic":"MOEX.*","visibility":"hide"}`. `op` is one of `add_group`, `remove_group`, `add_user`, `remove_user`, `set_member`, `set_topic`, `set_disabled`, `set_contribute`, `set_default` or `set_anonymous`.
+
 ## Terms of the Exchanges
 
 You need your own agreements with an exchange, and its terms decide what you may do with its software and its data. For example, the Moscow Exchange treats automatic processing for algorithmic trading or risk management as non-display use, which needs an agreement of its own; see [its page on market data](https://www.moex.com/s3503) for the rules in force. See also `DISCLAIMER.md` in the repository.
@@ -442,6 +465,7 @@ You need your own agreements with an exchange, and its terms decide what you may
 - **Stopping `hw-core`:** `SIGTERM` or Ctrl+C saves a snapshot and ends it. A second signal ends it at once. If it cannot open its port, or if the gateway fails later, it ends with an error. The check for the port comes first, so a second `hw-core` by mistake does not take the rings of the first.
 - **HTTP gateway:** `hw-http-gateway` listens on `127.0.0.1:7490`. To reach it from other computers, set `--http-bind` and always a token: `--api-token-file <file>` reads it from a file, which only the user of the gateway should be able to read. `--api-token <token>` also works, but shows the token in the list of processes. An empty file and both options together are refused. Other web pages than its own are refused unless you name one with `--allow-origin`. It does not encrypt, so put a TLS proxy in front of it outside a private network. It never serves `PRIV.*`, because all its users share one login at `hw-core`.
   - **Users of their own:** `--access-file <file>` names a file with users, groups and what each of them sees. It cannot be given with `--api-token` or `--api-token-file`. Every request logs in with its own token, sent as before (the last word of `Authorization`, or `?token=`). Without a known token a request gets `401`, unless the file has `[anonymous]`. A disabled user always gets `401`.
+  - **Page for administrators:** `--admin-bind <address>` changes the file from a browser. See "The Page for Administrators" above. An admin token gets `401` on the normal listener, also with `[anonymous]`.
   - The gateway does not start with a faulty file. It reads changes by itself, and they hold from the next request. While the file is faulty the last good rules stay. The log says once when that begins and once when it ends.
   - `/v1/catalog` and `/v1/lvc` answer for a hidden path as for one that does not exist, and `count` and `sources` cover only what the user sees. `/health` then leaves out the number of instruments. `MOEX.ROPD.*` follows the rules of `MOEX.ROPT.*`.
   - `POST /v1/contrib` needs `contribute = true` and a path that the user sees. Otherwise it answers `403`, whether the path exists or not. The body must be a JSON object with a `path`.

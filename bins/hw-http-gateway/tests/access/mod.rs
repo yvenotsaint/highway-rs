@@ -16,8 +16,8 @@ use super::{post, serve_frames, Gateway, GET_HEALTH, WAIT};
 
 const ENTERED: i64 = 1_767_225_600_000_000_000;
 /// Shown to nobody who only has the group `desk`.
-const HIDDEN: &str = "SIM.FUT.BBB";
-const PATHS: [&str; 5] = [
+pub(super) const HIDDEN: &str = "SIM.FUT.BBB";
+pub(super) const PATHS: [&str; 5] = [
     "PRIV.C001.A1.CASH_USD",
     HIDDEN,
     "SIM.OPEN.CCC",
@@ -27,10 +27,10 @@ const PATHS: [&str; 5] = [
 const RECORD: &str = "HTTP/1.1 200 OK\r\n\r\n";
 
 /// An access file of its own for one test.
-struct AccessFile(PathBuf);
+pub(super) struct AccessFile(PathBuf);
 
 impl AccessFile {
-    fn new(text: &str) -> Self {
+    pub(super) fn new(text: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let number = NEXT.fetch_add(1, Ordering::SeqCst);
         let name = format!("hw-gateway-access-{}-{number}.toml", std::process::id());
@@ -40,13 +40,13 @@ impl AccessFile {
     }
 
     /// Replaced in one step, so that the gateway never reads half of it.
-    fn write(&self, text: &str) {
+    pub(super) fn write(&self, text: &str) {
         let new = self.0.with_extension("new");
         std::fs::write(&new, text).expect("write");
         std::fs::rename(&new, &self.0).expect("rename");
     }
 
-    fn path(&self) -> &str {
+    pub(super) fn path(&self) -> &str {
         self.0.to_str().expect("text")
     }
 }
@@ -58,14 +58,14 @@ impl Drop for AccessFile {
     }
 }
 
-fn user(name: &str, rest: &str) -> String {
+pub(super) fn user(name: &str, rest: &str) -> String {
     let hash = sha256_hex(format!("{name}-token").as_bytes());
     format!("[[user]]\nname = \"{name}\"\ntoken_sha256 = [\"{hash}\"]\n{rest}\n")
 }
 
 /// `alice` has a group and may contribute, `bob` sees the futures only and may not, `carol` is
 /// disabled.
-fn rules(anonymous: bool) -> String {
+pub(super) fn rules(anonymous: bool) -> String {
     let mut text = String::from("version = 1\ndefault = \"hide\"\n");
     if anonymous {
         text.push_str("[anonymous]\nshow = [\"SIM.OPEN.*\"]\n");
@@ -80,7 +80,7 @@ fn rules(anonymous: bool) -> String {
     text
 }
 
-fn hub(paths: &[&str]) -> std::net::SocketAddr {
+pub(super) fn hub(paths: &[&str]) -> std::net::SocketAddr {
     let mut frames = Vec::new();
     for (inst, path) in (1..).zip(paths) {
         encode_path_info(&mut frames, inst, path);
@@ -90,7 +90,7 @@ fn hub(paths: &[&str]) -> std::net::SocketAddr {
     serve_frames(frames)
 }
 
-fn request(target: &str, token: Option<&str>) -> String {
+pub(super) fn request(target: &str, token: Option<&str>) -> String {
     let login = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
     format!("GET {target} HTTP/1.1\r\nHost: x\r\n{login}\r\n")
 }
@@ -101,7 +101,7 @@ fn contribution(token: &str, path: &str) -> String {
 }
 
 /// The whole answer, status line and headers included.
-fn raw(gateway: &Gateway, request: &str) -> String {
+pub(super) fn raw(gateway: &Gateway, request: &str) -> String {
     let mut stream = gateway.connect();
     std::io::Write::write_all(&mut stream, request.as_bytes()).expect("request");
     let mut text = String::new();
@@ -110,7 +110,7 @@ fn raw(gateway: &Gateway, request: &str) -> String {
 }
 
 /// The status and the paths that the catalog lists for `token`.
-fn listed(gateway: &Gateway, token: Option<&str>) -> (u16, Vec<String>) {
+pub(super) fn listed(gateway: &Gateway, token: Option<&str>) -> (u16, Vec<String>) {
     let (status, body) = gateway.send(request("/v1/catalog", token));
     let catalog: Value = serde_json::from_str(&body).expect("JSON");
     let paths: Vec<String> = catalog["instruments"]
@@ -125,7 +125,7 @@ fn listed(gateway: &Gateway, token: Option<&str>) -> (u16, Vec<String>) {
     (status, paths)
 }
 
-fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
+pub(super) fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
     let give_up = Instant::now() + WAIT;
     while !is_done() {
         assert!(Instant::now() < give_up, "{what}");

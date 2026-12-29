@@ -22,6 +22,8 @@ pub(crate) struct Response {
     pub(crate) status: &'static str,
     pub(crate) content_type: &'static str,
     pub(crate) body: String,
+    /// More header lines, each ending in `\r\n`.
+    pub(crate) headers: String,
 }
 
 impl Response {
@@ -30,6 +32,7 @@ impl Response {
             status,
             content_type: "application/json",
             body,
+            headers: String::new(),
         }
     }
 
@@ -47,12 +50,13 @@ impl Response {
             status,
             content_type,
             body,
+            headers,
         } = self;
         let cors = allow_origin.map_or(String::new(), |origin| {
             format!("Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\n")
         });
         let text = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{headers}{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         write_within(stream, text.as_bytes(), deadline_in(RESPONSE_TIMEOUT))

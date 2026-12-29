@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use hw_access::{AccessError, Change, TokenHash, Watcher};
+use hw_access::{sha256_hex, AccessError, Change, Revision, TokenHash, Watcher};
 
 const OPEN: &str = "version = 1\ndefault = \"show\"\n[anonymous]\n";
 const CLOSED: &str = "version = 1\ndefault = \"show\"\n";
@@ -126,4 +126,23 @@ fn a_file_that_is_too_large_or_faulty_at_the_start_is_refused() {
     assert!(Watcher::open(directory.file()).is_err());
     let watcher = directory.watcher(OPEN);
     assert!(!format!("{watcher:?}").contains("anonymous"));
+}
+
+#[test]
+fn a_text_that_the_caller_wrote_counts_at_once() {
+    let directory = Directory::new("written");
+    let mut watcher = directory.watcher(OPEN);
+    directory.write(CLOSED);
+    let other = Revision::from(sha256_hex(b"another text"));
+    let change = watcher.poll_written(&other);
+    assert!(matches!(change, Change::None), "{change:?}");
+    assert!(is_open(&watcher));
+
+    let written = Revision::from(sha256_hex(CLOSED.as_bytes()));
+    assert!(matches!(watcher.poll_written(&written), Change::New(_)));
+    assert!(!is_open(&watcher));
+    // A later return to the first text is seen, as it is a change again.
+    directory.write(OPEN);
+    assert_quiet(&mut watcher);
+    assert!(matches!(watcher.poll(), Change::New(_)));
 }

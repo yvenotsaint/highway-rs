@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MAVR Highway Access</title>
+<style nonce="__NONCE__">
+  body { margin:0; font:12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; background:#0b0f14; color:#e5e7eb; }
+  header strong { color:#f59e0b; }
+  header { padding:8px 14px; background:#111827; border-bottom:1px solid #1f2937; display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; }
+  main { display:grid; grid-template-columns:320px 1fr; }
+  aside { border-right:1px solid #1f2937; padding:8px 12px; min-width:0; }
+  section { padding:8px 12px; min-width:0; }
+  @media (max-width:760px) { main { grid-template-columns:1fr; } aside { border-right:0; border-bottom:1px solid #1f2937; } }
+  h2 { font-size:11px; text-transform:uppercase; color:#9ca3af; margin:14px 0 4px; }
+  input, button, select { background:#1f2937; color:#f9fafb; border:1px solid #374151; padding:4px 8px; font:inherit; max-width:100%; }
+  button { cursor:pointer; }
+  button:hover { border-color:#f59e0b; color:#fbbf24; }
+  button[aria-pressed="true"] { border-color:#f59e0b; color:#fbbf24; background:#1e293b; }
+  label { display:inline-block; margin-right:8px; }
+  .row { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:4px 0; }
+  .node { border-bottom:1px solid #1f2937; padding:3px 0; }
+  .children { margin-left:14px; border-left:1px solid #374151; padding-left:6px; }
+  .name { font-weight:bold; overflow-wrap:anywhere; min-width:8em; }
+  .muted { color:#9ca3af; }
+  .shown { color:#34d399; }
+  .hidden-topic { color:#f87171; }
+  .partly { color:#fbbf24; }
+  #message { color:#fbbf24; min-height:1.4em; padding:4px 12px; }
+  #secret { border:1px solid #f59e0b; padding:8px; margin:8px 12px; overflow-wrap:anywhere; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div><strong>MAVR HIGHWAY ACCESS</strong></div>
+  <form id="login" class="row">
+    <input id="token" type="password" placeholder="Admin token" autocomplete="off" />
+    <button type="submit">Log in</button>
+    <button type="button" id="logout">Log out</button>
+  </form>
+</header>
+<div id="message" role="status"></div>
+<div id="secret" hidden>
+  <div>New token for <strong id="secret-user"></strong>. It is shown only now:</div>
+  <p id="secret-token"></p>
+  <button type="button" id="secret-close">I have copied it</button>
+</div>
+<main id="app" hidden>
+  <aside>
+    <h2>Who</h2>
+    <div class="row"><select id="who"></select></div>
+    <div id="subject"></div>
+    <h2>Create</h2>
+    <form id="create-user" class="row"><input id="new-user" placeholder="New user" /><button>Add user</button></form>
+    <form id="create-group" class="row"><input id="new-group" placeholder="New group" /><button>Add group</button></form>
+    <h2>Market data that no rule names</h2>
+    <div id="default" class="row"></div>
+    <h2>Admins</h2>
+    <div id="admins" class="muted"></div>
+  </aside>
+  <section>
+    <h2>A topic that is not in the tree</h2>
+    <form id="typed" class="row">
+      <input id="typed-topic" placeholder="PRIV.C001.*" />
+      <button type="button" data-setting="show">Show</button>
+      <button type="button" data-setting="hide">Hide</button>
+      <button type="button" data-setting="inherit">Inherit</button>
+    </form>
+    <h2>Topics</h2>
+    <div id="tree"></div>
+  </section>
+</main>
+<script nonce="__NONCE__">
+'use strict';
+const byId = id => document.getElementById(id);
+// The file as `GET /v1/access` gives it, and who is chosen: {user}, {group} or 'anonymous'.
+let access = null;
+let chosen = 'anonymous';
+let isBusy = false;
+// Raised on each new drawing of the tree, so that a late answer for an old one is dropped.
+let drawing = 0;
+// The parents that are open, by the `under` of their level.
+const open = new Set();
+
+function say(text) { byId('message').textContent = text; }
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function button(text, action) {
+  const node = element('button', text);
+  node.type = 'button';
+  node.addEventListener('click', action);
+  return node;
+}
+
+function checkbox(text, isOn, action) {
+  const label = element('label');
+  const box = element('input');
+  box.type = 'checkbox';
+  box.checked = isOn;
+  box.addEventListener('change', () => action(box.checked));
+  label.append(box, ' ' + text);
+  return label;
+}
+
+function logOut(text) {
+  sessionStorage.removeItem('adminToken');
+  access = null;
+  drawing += 1;
+  open.clear();
+  closeSecret();
+  byId('app').hidden = true;
+  byId('tree').replaceChildren();
+  byId('subject').replaceChildren();
+  say(text);
+}
+
+// The answer as {status, body}, or null if there is none to use.
+async function call(target, body) {
+  const token = sessionStorage.getItem('adminToken');
+  if (!token) return null;
+  const options = { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' };
+  if (body !== undefined) {
+    options.method = 'POST';
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  try {
+    const response = await fetch(target, options);
+    if (response.status === 401) {
+      logOut('The token is not that of an admin.');
+      return null;
+    }
+    return { status: response.status, body: await response.json() };
+  } catch {
+    say('No connection to the gateway.');
+    return null;
+  }
+}
+
+async function reload() {
+  const answer = await call('/v1/access');
+  if (!answer) return;
+  if (answer.status !== 200) {
+    say(answer.body.error);
+    return;
+  }
+  access = answer.body;
+  byId('app').hidden = false;
+  draw();
+}
+
+// Send one change. Returns the answer if the change was made.
+async function send(target, body) {
+  if (isBusy || !access) return null;
+  isBusy = true;
+  say('Saving...');
+  const answer = await call(target, { revision: access.revision, ...body });
+  let made = null;
+  let text = null;
+  if (answer && answer.status === 200) {
+    made = answer.body;
+    text = 'Saved.';
+  } else if (answer) {
+    text = answer.status === 409
+      ? 'Not saved: ' + answer.body.error + '. The settings were read again; please look and repeat.'
+      : 'Not saved: ' + answer.body.error;
+  }
+  // Also after a refusal, so that the controls show what holds.
+  if (answer) await reload();
+  if (text) say(text);
+  isBusy = false;
+  return made;
+}
+
+const edit = change => send('/v1/access', { edit: change });
+
+function whoText() {
+  if (chosen === 'anonymous') return chosen;
+  return chosen.user !== undefined ? 'user:' + chosen.user : 'group:' + chosen.group;
+}
+
+const findUser = name => access.users.find(one => one.name === name);
+const findGroup = name => access.groups.find(one => one.name === name);
+
+function ownRules() {
+  if (chosen === 'anonymous') return access.anonymous;
+  return chosen.user !== undefined ? findUser(chosen.user) : findGroup(chosen.group);
+}
+
+function draw() {
+  // The one who was chosen may be gone.
+  if (!ownRules() && chosen !== 'anonymous') chosen = 'anonymous';
+  drawChoice();
+  drawSubject();
+  drawDefault();
+  byId('admins').textContent = access.admins.join(', ') + ' (changed with hw-access-admin only)';
+  drawTree();
+}
+
+function drawChoice() {
+  const select = byId('who');
+  const option = (text, value) => {
+    const node = element('option', text);
+    node.value = value;
+    return node;
+  };
+  const list = (label, kind, items) => {
+    const node = element('optgroup');
+    node.label = label;
+    node.append(...items.map(one => option(one.name, kind + ':' + one.name)));
+    return node;
+  };
+  select.replaceChildren(
+    option('anonymous (unknown tokens)', 'anonymous'),
+    list('Users', 'user', access.users),
+    list('Groups', 'group', access.groups),
+  );
+  select.value = whoText();
+}
+
+function drawSubject() {
+  const panel = byId('subject');
+  if (chosen === 'anonymous') {
+    const isAllowed = access.anonymous !== null;
+    panel.replaceChildren(
+      element('p', isAllowed ? 'Unknown tokens get in.' : 'Unknown tokens are refused.'),
+      button(isAllowed ? 'Refuse unknown tokens' : 'Let unknown tokens in', () => {
+        const question = isAllowed
+          ? 'Refuse unknown tokens and remove their rules?'
+          : 'Let everyone in who has no token of a user?';
+        if (confirm(question)) edit({ op: 'set_anonymous', allowed: !isAllowed });
+      }),
+    );
+  } else if (chosen.user !== undefined) {
+    panel.replaceChildren(...userControls(findUser(chosen.user)));
+  } else {
+    panel.replaceChildren(...groupControls(findGroup(chosen.group)));
+  }
+}
+
+function userControls(user) {
+  const tokens = user.tokens === 1 ? '1 token' : user.tokens + ' tokens';
+  const state = element('p', (user.disabled ? 'Disabled' : 'Enabled') + ', ' + tokens);
+  const actions = element('div', undefined, 'row');
+  actions.append(
+    button(user.disabled ? 'Enable' : 'Disable', () =>
+      edit({ op: 'set_disabled', user: user.name, disabled: !user.disabled })),
+    button('Remove user', () => {
+      if (confirm('Remove the user ' + user.name + '?')) edit({ op: 'remove_user', name: user.name });
+    }),
+  );
+  const contribute = checkbox('may contribute values', user.contribute, isOn =>
+    edit({ op: 'set_contribute', user: user.name, contribute: isOn }));
+  const groups = element('div', undefined, 'row');
+  groups.append('Groups: ', ...access.groups.map(group =>
+    checkbox(group.name, isMember(user, group), isOn =>
+      edit({ op: 'set_member', group: group.name, user: user.name, member: isOn }))));
+  const keep = element('input');
+  keep.type = 'checkbox';
+  const keepLabel = element('label');
+  keepLabel.append(keep, ' keep old tokens');
+  const token = element('div', undefined, 'row');
+  token.append(button('New token', () => newToken(user.name, keep.checked)), keepLabel);
+  return [state, actions, contribute, groups, token];
+}
+
+function isMember(user, group) {
+  const wanted = group.name.toLowerCase();
+  return user.groups.some(name => name.toLowerCase() === wanted);
+}
+
+function groupControls(group) {
+  const members = element('div', undefined, 'row');
+  members.append('Members: ', ...access.users.map(user =>
+    checkbox(user.name, isMember(user, group), isOn =>
+      edit({ op: 'set_member', group: group.name, user: user.name, member: isOn }))));
+  const remove = button('Remove group', () => {
+    if (confirm('Remove the group ' + group.name + '?')) edit({ op: 'remove_group', name: group.name });
+  });
+  return [members, remove];
+}
+
+async function newToken(user, keepOld) {
+  if (!keepOld && !confirm('Make a new token for ' + user + '? The old tokens stop working.')) return;
+  closeSecret();
+  const made = await send('/v1/access/token', { user, keep_old: keepOld });
+  if (!made) return;
+  byId('secret-user').textContent = user;
+  byId('secret-token').textContent = made.token;
+  byId('secret').hidden = false;
+}
+
+function closeSecret() {
+  byId('secret').hidden = true;
+  byId('secret-token').textContent = '';
+}
+
+function drawDefault() {
+  const choice = (value, text) => {
+    const node = button(text, () => {
+      if (value === access.default) return;
+      if (value === 'show' && !confirm('Show all market data that no rule names, to everyone?')) return;
+      edit({ op: 'set_default', default: value });
+    });
+    node.setAttribute('aria-pressed', String(access.default === value));
+    return node;
+  };
+  byId('default').replaceChildren(choice('show', 'Show'), choice('hide', 'Hide'));
+}
+
+function setTopic(topic, setting) {
+  if (chosen === 'anonymous' && access.anonymous === null) {
+    say('Let unknown tokens in first.');
+    return;
+  }
+  edit({ op: 'set_topic', who: chosen, topic, visibility: setting });
+}
+
+function settingButtons(topic, setting) {
+  return ['show', 'hide', 'inherit'].map(value => {
+    const text = value[0].toUpperCase() + value.slice(1);
+    const node = button(text, () => setTopic(topic, value));
+    node.setAttribute('aria-pressed', String(setting === value));
+    return node;
+  });
+}
+
+function drawTree() {
+  drawing += 1;
+  const rules = ownRules();
+  let setting = 'inherit';
+  if (rules && rules.show.includes('*')) setting = 'show';
+  if (rules && rules.hide.includes('*')) setting = 'hide';
+  const root = element('div', undefined, 'row node');
+  root.append(element('span', '* (everything)', 'name'), ...settingButtons('*', setting));
+  const below = element('div');
+  byId('tree').replaceChildren(root, below);
+  drawLevel(below, '', drawing);
+}
+
+async function drawLevel(box, under, mine) {
+  const query = new URLSearchParams({ who: whoText(), under });
+  const answer = await call('/v1/topics?' + query);
+  if (!answer || mine !== drawing) return;
+  if (answer.status !== 200) {
+    say(answer.body.error);
+    return;
+  }
+  box.replaceChildren(...answer.body.map(entry => topicNode(entry, mine)));
+  if (!answer.body.length) box.append(element('div', 'no topics', 'muted'));
+}
+
+function topicNode(entry, mine) {
+  const node = element('div', undefined, 'node');
+  const row = element('div', undefined, 'row');
+  const children = element('div', undefined, 'children');
+  const isParent = entry.topic.endsWith('.*');
+  const under = isParent ? entry.topic.slice(0, -1) : null;
+  if (isParent) {
+    const fold = button('', () => {
+      if (open.has(under)) {
+        open.delete(under);
+        children.replaceChildren();
+      } else {
+        open.add(under);
+        drawLevel(children, under, mine);
+      }
+      mark();
+    });
+    const mark = () => {
+      fold.textContent = open.has(under) ? '-' : '+';
+      fold.setAttribute('aria-expanded', String(open.has(under)));
+    };
+    mark();
+    row.append(fold);
+    if (open.has(under)) drawLevel(children, under, mine);
+  }
+  row.append(element('span', entry.name, 'name'), count(entry), ...settingButtons(entry.topic, entry.setting));
+  const verdict = entry.reason.startsWith('shown') ? 'shown' : 'hidden-topic';
+  node.append(row, element('div', entry.reason, verdict), children);
+  return node;
+}
+
+// How many of the instruments are seen.
+function count(entry) {
+  let className = 'muted';
+  if (entry.instruments) {
+    className = entry.shown === entry.instruments ? 'shown' : entry.shown ? 'partly' : 'hidden-topic';
+  }
+  return element('span', entry.shown + ' of ' + entry.instruments + ' seen', className);
+}
+
+byId('login').addEventListener('submit', event => {
+  event.preventDefault();
+  const token = byId('token').value.trim();
+  byId('token').value = '';
+  if (token) sessionStorage.setItem('adminToken', token);
+  say('');
+  reload();
+});
+byId('logout').addEventListener('click', () => logOut('Logged out.'));
+byId('secret-close').addEventListener('click', closeSecret);
+byId('who').addEventListener('change', event => {
+  const value = event.target.value;
+  const colon = value.indexOf(':');
+  if (colon < 0) chosen = 'anonymous';
+  else chosen = { [value.slice(0, colon)]: value.slice(colon + 1) };
+  closeSecret();
+  draw();
+});
+for (const [form, field, op, kind] of [['create-user', 'new-user', 'add_user', 'user'],
+  ['create-group', 'new-group', 'add_group', 'group']]) {
+  byId(form).addEventListener('submit', async event => {
+    event.preventDefault();
+    const name = byId(field).value.trim();
+    if (!name || !(await edit({ op, name }))) return;
+    byId(field).value = '';
+    chosen = { [kind]: name };
+    draw();
+  });
+}
+byId('typed').addEventListener('submit', event => event.preventDefault());
+for (const node of document.querySelectorAll('#typed button')) {
+  node.addEventListener('click', () => {
+    const topic = byId('typed-topic').value.trim();
+    if (topic) setTopic(topic, node.dataset.setting);
+  });
+}
+reload();
+</script>
+</body>
+</html>
