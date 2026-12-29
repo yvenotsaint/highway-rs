@@ -1,6 +1,6 @@
 //! The whole program against an invented OKX on this computer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
@@ -93,6 +93,8 @@ struct Okx {
     /// channels.
     streams: BTreeMap<usize, (usize, Vec<String>)>,
     has_snapshots: bool,
+    /// The channels that have had their first snapshot, of each connection.
+    begun: BTreeSet<(usize, &'static str)>,
     /// Instead of an accepted login.
     stream_code: Option<&'static str>,
     /// The stream lists this instead, for every key.
@@ -239,11 +241,15 @@ impl Okx {
         answers
     }
 
-    /// What OKX sends every 5 seconds. The positions come on several pages.
-    fn snapshots(&self) -> Vec<(usize, String)> {
+    /// What OKX sends every 5 seconds. The positions come on several pages. Without any, there is
+    /// one empty snapshot after the subscription and then nothing: seen on the demo. That an
+    /// account without coins is as silent is an assumption.
+    fn snapshots(&mut self) -> Vec<(usize, String)> {
         let mut all = Vec::new();
         for (connection, (number, channels)) in &self.streams {
             let client = &self.clients[*number];
+            let begun = &mut self.begun;
+            let mut is_first = |channel| begun.insert((*connection, channel));
             let mut add = |channel: &str, page: usize, is_last: bool, data: Value| {
                 let message = json!({
                     "arg": {"channel": channel, "uid": UIDS[*number]}, "eventType": "snapshot",
@@ -260,8 +266,13 @@ impl Okx {
             let coins: Vec<&Value> = coins.collect();
             let time = exchange_ms().to_string();
             let account = json!([{"uTime": time, "totalEq": "100", "details": coins}]);
-            add("account", 1, true, account);
+            if is_first("account") || !coins.is_empty() {
+                add("account", 1, true, account);
+            }
             let positions = self.stream_positions.as_ref().unwrap_or(&client.positions);
+            if is_first("positions") && positions.is_empty() {
+                add("positions", 1, true, json!([]));
+            }
             for (index, position) in positions.iter().enumerate() {
                 let page = index + 1;
                 add(
@@ -346,6 +357,7 @@ impl World {
             is_demo: false,
             streams: BTreeMap::new(),
             has_snapshots: true,
+            begun: BTreeSet::new(),
             stream_code: None,
             stream_positions: None,
             hidden_coin: "",
@@ -361,7 +373,7 @@ impl World {
         let ticker = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                let okx = state.lock().unwrap();
+                let mut okx = state.lock().unwrap();
                 let messages = if okx.has_snapshots {
                     okx.snapshots()
                 } else {
@@ -835,6 +847,64 @@ async fn values_stay_live_over_a_lost_connection() {
     world.wait(0, "POS_BTC-USDT-SWAP", live(6)).await;
     assert!(world.connection(0) >= Some(fifth));
     world.check_log();
+}
+
+/// OKX repeats only what there is, so silence is no fault here.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_without_anything_keeps_its_connection() {
+    let mut world = World::new().await;
+    world.pace = &FOLLOW;
+    world.change(|okx| {
+        okx.clients[0].positions.clear();
+        okx.clients[0].coins.clear();
+    });
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let first = world.wait_connected(0, None).await;
+    tokio::time::sleep(FOLLOW.longest_gap * 3).await;
+    assert_eq!(world.connection(0), Some(first));
+    assert_eq!(world.see(0, "CASH_TOTAL_UTA_USD"), live(100));
+
+    // The first position, and it comes on the same connection.
+    world.change(|okx| okx.clients[0].positions = vec![position("BTC-USDT-SWAP", "5", 1)]);
+    world.wait(0, "POS_BTC-USDT-SWAP", live(5)).await;
+    tokio::time::sleep(FOLLOW.longest_gap * 2).await;
+    assert_eq!(world.connection(0), Some(first));
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_the_last_position_keeps_the_connection() {
+    let (mut world, first) = World::following().await;
+    // The worst case: not even a message that it has closed.
+    world.change(|okx| okx.clients[0].positions.clear());
+    for symbol in ["BTC", "ETH"] {
+        let item = format!("POS_{symbol}-USDT-SWAP");
+        world.wait(0, &item, CLOSED).await;
+    }
+    tokio::time::sleep(FOLLOW.longest_gap * 3).await;
+    assert_eq!(world.connection(0), Some(first));
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), live(100));
+}
+
+/// The stream was silent for good reason, and then says nothing about the first position.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_is_deaf_for_the_first_position_is_given_up() {
+    let mut world = World::new().await;
+    world.pace = &FOLLOW;
+    world.change(|okx| okx.clients[0].positions.clear());
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let first = world.wait_connected(0, None).await;
+    tokio::time::sleep(FOLLOW.longest_gap * 2).await;
+    assert_eq!(world.connection(0), Some(first));
+    world.change(|okx| {
+        okx.stream_positions = Some(Vec::new());
+        okx.clients[0].positions = vec![position("BTC-USDT-SWAP", "5", 1)];
+    });
+    world.wait(0, "POS_BTC-USDT-SWAP", live(5)).await;
+    world.wait_connected(0, Some(first)).await;
+    assert_eq!(world.see(0, "POS_BTC-USDT-SWAP"), live(5));
 }
 
 /// The connection answers pings, but its data has stopped.
