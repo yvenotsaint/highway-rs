@@ -259,6 +259,7 @@ fn policy() -> RbacPolicy {
             token("all", vec!["private".into()]),
         ],
     })
+    .unwrap()
 }
 
 /// The program, without its command line.
