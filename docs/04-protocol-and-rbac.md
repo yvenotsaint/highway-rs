@@ -35,5 +35,6 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 
 - Market-data paths (`EXCHANGE.BOARD.SYMBOL`) remain open with zero per-tick authorization overhead.
 - Private paths (`PRIV.<ENTITY>.<ACCOUNT>.<ITEM>`) are checked once at `SUBSCRIBE` against SHA-256-hashed bearer tokens and role `allow` / `deny` glob rules (explicit denies win), and for an instrument that comes later once when it is registered.
+- `hw-core` does not start if a token is empty or missing, if a `token_sha256` is not 64 hexadecimal digits, or if a token has a role that does not exist.
 - Only account feeds write private paths. `hw-adapter-contrib` refuses a contributed value under `PRIV.*` with `400`, also through `hw-http-gateway`, and at its start leaves out stored ones. Contributed values may use `PRIVATE.*`, which `scope_contrib_reads` protects.
 - Unauthorized paths are silently excluded from `SubAck`, `PathInfo`, and the reverse subscription index — ensuring zero existence leakage and zero hot-path overhead.

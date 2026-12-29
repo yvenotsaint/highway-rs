@@ -104,6 +104,8 @@ fn default_spsc_capacity() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hw_gateway::rbac::sha256_hex;
+    use hw_gateway::{RbacConfigError, RbacPolicy};
 
     #[test]
     fn the_example_files_are_valid() {
@@ -114,6 +116,23 @@ mod tests {
             let cfg: CoreConfig = toml::from_str(text).unwrap();
             assert!(!cfg.adapters.is_empty());
         }
+    }
+
+    /// An unchanged copy must not give the example's private data to anybody.
+    #[test]
+    fn the_baremetal_example_needs_a_token_of_your_own() {
+        let text = include_str!("../../../deploy/highway.baremetal.toml");
+        let check = |text: &str| {
+            let cfg: CoreConfig = toml::from_str(text).unwrap();
+            RbacPolicy::from_config(&cfg.rbac)
+        };
+        assert!(matches!(
+            check(text),
+            Err(RbacConfigError::InvalidHash { .. })
+        ));
+        let hash = sha256_hex(b"example");
+        let filled_in = text.replace("REPLACE_WITH_THE_SHA256_OF_YOUR_SECRET", &hash);
+        assert!(check(&filled_in).is_ok());
     }
 
     #[test]

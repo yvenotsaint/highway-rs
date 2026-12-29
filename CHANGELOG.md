@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Security: `hw-core` no longer starts with an empty token.** `deploy/highway.baremetal.toml` had the SHA-256 of an empty text as its example token. Whoever used it unchanged gave `PRIV.DESK1.*` to every client that logged in without a token. **Check your own config for a `token_sha256` that begins with `e3b0c442`.** The example now has a placeholder that `hw-core` refuses.
+- `hw-core` also refuses to start if a token has a `token_sha256` that is not 64 hexadecimal digits, has neither `token` nor `token_sha256`, or has a role that does not exist. Before, such a token had fewer rights than intended, without a message. This also holds with `mode = "open"`.
+- `hw-gateway`: `RbacPolicy::from_config` returns a `Result` now, with the new `RbacConfigError`.
 - `hw-core` gives up on stuck clients sooner and holds less for them. **Clients must log in within 10 seconds** and are disconnected when they take none of their waiting output for 30 seconds. Until now, connections that never logged in stayed for good and could use up `max_sessions`.
 - `hw-core` reports lost trades with one `SlowConsumer` and one `Gap` for each instrument once the client reads again, no longer with two for every trade. Those notices alone could take up 22 MB for one stuck client at the default capacity.
 - **Contributed values can no longer replace private account data.** `hw-contrib` took paths under `PRIV.*`, so a value sent to `POST /v1/contrib`, also through `hw-http-gateway`, could replace the balance or position that an account feed had published. Such a path is now refused with `400` and the new `ContribError::PrivatePath`, in upper or lower case. Private paths that are already in the Redis or file store are left out at the start and named in the log. To upgrade, replace `hw-adapter-contrib`. If a private path was ever contributed, restart the account feed too, so that it sends the real values again.
