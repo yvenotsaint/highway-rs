@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use hw_crypto_priv::Budget;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -12,7 +13,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-use crate::api::{action, Action, Method, Shared, CALL_WEIGHT};
+use crate::api::{action, Action, Method, CALL_WEIGHT};
 
 /// For the connection, and for every message that is sent.
 const SEND_PATIENCE: Duration = Duration::from_secs(10);
@@ -187,14 +188,14 @@ impl Conn {
     /// drops everything else. Also returns when the request was sent.
     pub(crate) async fn call(
         &mut self,
-        shared: &Shared,
+        budget: &Budget,
         id: u64,
         method: Method,
         params: Value,
         patience: Duration,
     ) -> Result<(Answer, Instant), End> {
         let too_heavy = |_| lost("a request does not fit into the limit");
-        shared.budget.take(CALL_WEIGHT).await.map_err(too_heavy)?;
+        budget.take(CALL_WEIGHT).await.map_err(too_heavy)?;
         let sent = Instant::now();
         self.send(id, method, params).await?;
         let deadline = sent.checked_add(patience).unwrap_or(sent);

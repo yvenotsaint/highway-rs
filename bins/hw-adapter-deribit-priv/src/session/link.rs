@@ -33,6 +33,12 @@ pub(crate) struct Pace {
     pub(crate) start: Duration,
     /// After a message about a position, a lock or a liquidation, the loads follow so soon.
     pub(crate) after_news: Duration,
+    /// After so long without an accepted answer, one is accepted although messages are newer.
+    pub(crate) accept_anyway: Duration,
+    /// Between two questions for a currency that keeps failing: the first and the longest wait.
+    pub(crate) proof_retry: [Duration; 2],
+    /// So long after a wait for too many requests, the waits begin again with the first.
+    pub(crate) calm: Duration,
 }
 
 pub(crate) const PACE: Pace = Pace {
@@ -50,6 +56,9 @@ pub(crate) const PACE: Pace = Pace {
     time: Duration::from_secs(300),
     start: Duration::from_millis(500),
     after_news: Duration::from_millis(500),
+    accept_anyway: Duration::from_secs(60),
+    proof_retry: [Duration::from_secs(10), Duration::from_secs(300)],
+    calm: Duration::from_secs(600),
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,6 +86,20 @@ impl Job {
             Self::Positions => Method::GetPositions,
             Self::Balances => Method::GetAccountSummaries,
             Self::Proof(_) => Method::GetAccountSummary,
+        }
+    }
+
+    /// The currency of a question about one; else empty.
+    pub(super) fn currency(&self) -> &str {
+        match self {
+            Self::Proof(currency) => currency,
+            Self::Test
+            | Self::Subscribe
+            | Self::Time
+            | Self::Check
+            | Self::Locks
+            | Self::Positions
+            | Self::Balances => "",
         }
     }
 

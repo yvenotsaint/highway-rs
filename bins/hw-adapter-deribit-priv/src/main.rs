@@ -106,6 +106,7 @@ fn sessions(shared: Shared, pace: &'static Pace) -> Result<Vec<Session>> {
         let name = &login.name;
         let credentials = Credentials::load(&login.key, &EXCHANGE);
         let api = Api {
+            budget: shared.login_budget(),
             name: name.clone(),
             shared: Arc::clone(&shared),
             credentials: credentials.with_context(|| format!("login {name}"))?,

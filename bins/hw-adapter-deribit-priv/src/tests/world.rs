@@ -18,6 +18,7 @@ use crate::session::Pace;
 mod cases;
 mod fake;
 mod messages;
+mod review;
 
 use fake::{coin, key_text, position, Fake, Instead, UIDS};
 
@@ -37,6 +38,9 @@ const FAST: Pace = Pace {
     time: Duration::from_secs(1),
     start: Duration::from_millis(1),
     after_news: Duration::from_millis(100),
+    accept_anyway: Duration::from_secs(60),
+    proof_retry: [Duration::from_millis(100), Duration::from_secs(1)],
+    calm: Duration::from_secs(1),
 };
 const UNIT: i64 = 100_000_000;
 /// How often the tests look, up to 20 s. The computer can be busy.
@@ -82,6 +86,8 @@ async fn until(what: &str, mut is_there: impl FnMut() -> bool) {
 
 struct World {
     pace: &'static Pace,
+    /// The request limit of each login, if it is to be a small one.
+    credits: Option<u32>,
     /// The first account shows only balances.
     is_limited: bool,
     socket: Arc<FakeStream>,
@@ -104,6 +110,7 @@ impl World {
         let hear = move |connection, text: &str| state.lock().unwrap().hear(connection, text);
         Self {
             pace: &FAST,
+            credits: None,
             is_limited: false,
             socket: Arc::new(FakeStream::start(hear).await.unwrap()),
             exchange,
@@ -146,7 +153,10 @@ impl World {
         let settings = Settings::load(&config, &EXCHANGE).unwrap();
         let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
         let shared = Shared::new(settings, directory).unwrap();
-        let shared = shared.at(self.server.host(), self.socket.address());
+        let mut shared = shared.at(self.server.host(), self.socket.address());
+        if let Some(credits) = self.credits {
+            shared.credits = std::num::NonZeroU32::new(credits).unwrap();
+        }
         let sessions = crate::sessions(shared, self.pace).unwrap();
         self.program = Some(tokio::spawn(crate::run(sessions)));
     }

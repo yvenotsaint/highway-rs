@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hw_accounts::Account;
-use hw_crypto_priv::Credentials;
+use hw_crypto_priv::{Budget, Credentials};
 use log::warn;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -23,6 +23,8 @@ pub(crate) struct Api {
     pub(crate) name: String,
     pub(crate) shared: Arc<Shared>,
     pub(crate) credentials: Credentials,
+    /// Of all calls of this login over its websocket.
+    pub(crate) budget: Budget,
 }
 
 impl Api {
@@ -83,7 +85,7 @@ impl Dial<'_> {
         self.id = self.id.saturating_add(1);
         let call = self
             .conn
-            .call(&self.api.shared, self.id, method, params, self.patience);
+            .call(&self.api.budget, self.id, method, params, self.patience);
         let (answer, sent) = call.await?;
         match &answer.result {
             Ok(result) => Ok((result.clone(), answer, sent)),

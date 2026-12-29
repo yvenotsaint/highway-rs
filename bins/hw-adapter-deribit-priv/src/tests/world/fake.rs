@@ -269,7 +269,9 @@ impl Fake {
             Err(code) => json!({"jsonrpc": "2.0", "id": id, "testnet": testnet,
                 "error": {"code": code, "message": "HIDDEN text"}}),
         };
-        if matches!(instead, Some(Instead::Hold)) {
+        // The question of a login, who the account is, is never kept back.
+        let is_load = params["extended"] != true;
+        if matches!(instead, Some(Instead::Hold)) && is_load {
             self.held.push((connection, answer.to_string()));
             return Vec::new();
         }

@@ -69,12 +69,12 @@ impl Method {
 
 /// Credits: every call here costs 500, and an account gets 10,000 in a second.
 pub(crate) const CALL_WEIGHT: u32 = 500;
-/// 20 calls in a second for all logins together.
+/// 20 calls in a second for each login: the exchange counts them for each (sub)account.
 const CREDITS: NonZeroU32 = match NonZeroU32::new(100_000) {
     Some(count) => count,
     None => NonZeroU32::MIN,
 };
-const WINDOW: Duration = Duration::from_secs(10);
+pub(crate) const WINDOW: Duration = Duration::from_secs(10);
 /// The list of instruments has limits of its own.
 const LISTS: NonZeroU32 = match NonZeroU32::new(4) {
     Some(count) => count,
@@ -88,8 +88,8 @@ pub(crate) struct Shared {
     pub(crate) settings: Settings,
     pub(crate) directory: Directory,
     pub(crate) clock: ExchangeClock,
-    /// Of all calls over the websockets.
-    pub(crate) budget: Budget,
+    /// The request limit of each login.
+    pub(crate) credits: NonZeroU32,
     pub(crate) instruments: Instruments,
     pub(crate) lists: Rest,
     url: String,
@@ -115,7 +115,7 @@ impl Shared {
             settings,
             directory,
             clock: ExchangeClock::default(),
-            budget: Budget::new(CREDITS, WINDOW),
+            credits: CREDITS,
             instruments: Instruments::default(),
             lists: list_client(host)?,
             url: url.to_string(),
@@ -131,8 +131,13 @@ impl Shared {
         self.url = format!("ws://{socket}/ws/api/v2");
         self.connect_gap = Duration::ZERO;
         // Tests ask far more often than the program does.
-        self.budget = Budget::new(NonZeroU32::MAX, WINDOW);
+        self.credits = NonZeroU32::MAX;
         self
+    }
+
+    /// A limit for the calls of one login.
+    pub(crate) fn login_budget(&self) -> Budget {
+        Budget::new(self.credits, WINDOW)
     }
 
     pub(crate) fn url(&self) -> &str {

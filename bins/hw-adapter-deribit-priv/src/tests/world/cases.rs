@@ -182,6 +182,14 @@ async fn a_currency_that_disappears_is_asked_for() {
     world.wait(0, "CASH_MAIN_BTC", stale(2)).await;
     assert_eq!(world.see(0, "CASH_TOTAL_SEG_BTC"), stale(2));
     assert_eq!(world.see(0, "CASH_MAIN_USDC"), live(1_000));
+    // Asked again with growing waits, over the same connection.
+    let proofs = world.asked(0, "private/get_account_summary");
+    world
+        .wait_asked(0, "private/get_account_summaries", 8)
+        .await;
+    assert!(world.asked(0, "private/get_account_summary") <= proofs + 6);
+    assert_eq!(world.asked(0, "public/auth"), 1);
+    assert_eq!(world.see(0, "CASH_MAIN_USDC"), live(1_000));
     // Money is left in it.
     world.change(|fake| {
         fake.instead.clear();
@@ -278,7 +286,8 @@ async fn a_holding_that_is_not_understood_is_stale_and_the_others_go_on() {
     world.change(|fake| {
         let uid = fake.clients[0].uid;
         let positions = &mut fake.clients[0].positions;
-        positions[0]["size"] = json!(1e-12);
+        // Not exact, and too far from a size with 8 places to be noise.
+        positions[0]["size"] = json!(1e-9);
         positions.push(position("INVENTED-1JAN27", "future", 1.0, uid));
         positions[1]["size"] = json!(4.0);
         positions[1]["size_currency"] = json!(4.0);

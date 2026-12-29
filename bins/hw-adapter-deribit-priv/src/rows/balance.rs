@@ -34,6 +34,10 @@ pub(crate) struct Coin {
     pub(crate) blocked: Option<i64>,
     /// The margin model, if the row has one that is known and agrees with its flags.
     pub(crate) family: Option<Family>,
+    /// The row has no `margin_model` at all.
+    pub(crate) is_model_absent: bool,
+    /// `cross_collateral_enabled`, if the row has it.
+    pub(crate) cross_flag: Option<bool>,
     /// The margin account of this currency, in segregated models. `None` inside if it is not
     /// understood.
     pub(crate) own_total: Option<Values>,
@@ -118,7 +122,7 @@ pub(crate) fn summaries(rows: &[&RawValue], lookup: &Lookup<'_>) -> Summaries {
 
 fn note_models(all: &mut Summaries) {
     if all.coins.iter().any(|coin| coin.family.is_none()) {
-        let note = "the margin model is missing, unknown or does not fit; totals are stale";
+        let note = "a margin model is missing, unknown or does not fit; its totals are stale";
         all.notes.push(note.to_string());
     }
 }
@@ -166,6 +170,8 @@ pub(crate) fn summary(raw: &RawValue, lookup: &Lookup<'_>) -> Option<Coin> {
         is_empty,
         blocked,
         family,
+        is_model_absent: row.margin_model.is_none(),
+        cross_flag: row.cross_collateral_enabled,
         own_total: own_total.flatten(),
         cross,
     })

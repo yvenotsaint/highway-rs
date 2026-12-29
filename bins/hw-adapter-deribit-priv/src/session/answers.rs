@@ -30,8 +30,17 @@ impl Session {
         let method = job.method();
         let reason = format!("{} failed with code {}", method.name(), error.code);
         let is_fatal = match job {
-            // For one currency, only the connection matters; the coin stays stale.
-            Job::Proof(_) => action(error.code) != Action::OurFault,
+            // For one currency, only what is wrong with the whole login matters; else the
+            // coin stays stale and is asked for again.
+            Job::Proof(_) => matches!(
+                action(error.code),
+                Action::Reconnect
+                    | Action::Refused
+                    | Action::Unauthorized
+                    | Action::Rights
+                    | Action::Maintenance
+                    | Action::TooMany
+            ),
             // The loads are enough without a stream.
             Job::Subscribe => matches!(action(error.code), Action::Reconnect | Action::TooMany),
             Job::Test | Job::Time | Job::Check | Job::Locks | Job::Positions | Job::Balances => {
@@ -59,7 +68,10 @@ impl Session {
         if let Output::Account(table) = &mut self.output {
             match &job {
                 Job::Positions => self.book.positions_failed(table),
-                Job::Proof(currency) => self.book.prove(table, currency, None, 0),
+                Job::Proof(currency) => {
+                    self.book.prove(table, currency, None, 0);
+                    self.book.proof_failed(currency, self.pace.proof_retry);
+                }
                 Job::Subscribe
                 | Job::Test
                 | Job::Time
@@ -70,16 +82,17 @@ impl Session {
         }
         match job {
             // The last measured time is still good.
-            Job::Subscribe | Job::Test | Job::Time | Job::Locks => Ok(()),
-            Job::Check | Job::Positions | Job::Balances | Job::Proof(_) if is_last => Err(
-                End::Lost(format!("{job:?} failed {FAILURES} times in a row")),
-            ),
-            Job::Check | Job::Positions | Job::Balances | Job::Proof(_) => Ok(()),
+            // A single currency never ends the connection.
+            Job::Subscribe | Job::Test | Job::Time | Job::Locks | Job::Proof(_) => Ok(()),
+            Job::Check | Job::Positions | Job::Balances if is_last => Err(End::Lost(format!(
+                "{job:?} failed {FAILURES} times in a row"
+            ))),
+            Job::Check | Job::Positions | Job::Balances => Ok(()),
         }
     }
 
     fn succeeded(&mut self, job: &Job) {
-        let used = self.api.shared.budget.used_percent();
+        let used = self.api.budget.used_percent();
         let Some(link) = &mut self.link else {
             return;
         };
@@ -95,10 +108,13 @@ impl Session {
 
     /// A good answer.
     fn take(&mut self, job: Job, result: &RawValue, id: u64, asked: Instant) -> Result<(), End> {
+        // Newer than every message so far, for what is put together from one and an answer.
+        self.number = self.number.saturating_add(1);
         let stamp = Stamp {
             mark: id,
             asked,
             newest: self.number,
+            accept_anyway: self.pace.accept_anyway,
         };
         let is_understood = match &job {
             Job::Test => true,
@@ -182,6 +198,7 @@ impl Session {
         let was_loaded = link.is_loaded();
         let corrections = self.book.positions(table, parsed, at);
         link.got(Part::Positions);
+        self.was_unauthorized &= !link.is_loaded();
         // Expiry, delivery and transfers can come without a message, so no new connection.
         if was_loaded && corrections.sizes > 0 {
             self.untold = self.untold.saturating_add(corrections.sizes);
@@ -218,11 +235,13 @@ impl Session {
         for currency in self.book.balances(table, parsed, at, places) {
             let job = Job::Proof(currency);
             let is_asked = link.pending.values().any(|p| p.job == job);
-            if !is_asked && !link.queue.contains(&job) {
+            let is_due = self.book.may_ask(job.currency());
+            if is_due && !is_asked && !link.queue.contains(&job) {
                 link.queue.push_back(job);
             }
         }
         link.got(Part::Balances);
+        self.was_unauthorized &= !link.is_loaded();
         true
     }
 

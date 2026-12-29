@@ -59,6 +59,8 @@ pub(crate) struct Session {
     dial_at: Instant,
     retry: Option<Duration>,
     too_many: usize,
+    /// When the last wait for too many requests ends.
+    refused_until: Instant,
     was_unauthorized: bool,
     /// The number of the last request or message.
     number: u64,
@@ -88,6 +90,7 @@ impl Session {
             dial_at: later(Instant::now(), pace.start.saturating_mul(number)),
             retry: None,
             too_many: 0,
+            refused_until: Instant::now(),
             was_unauthorized: false,
             number: FIRST_NUMBER,
             untold: 0,
@@ -110,7 +113,7 @@ impl Session {
                 Some(done) = self.dials.join_next() => self.dialed(done)?,
                 Some(_) = self.lists.join_next() => self.hurry(&Job::Positions),
                 message = next_message(&mut self.link) => self.receive(message).await,
-                taken = api.shared.budget.take(CALL_WEIGHT), if has_queue => {
+                taken = api.budget.take(CALL_WEIGHT), if has_queue => {
                     taken?;
                     self.send_next().await;
                 }
@@ -303,8 +306,8 @@ impl Session {
         };
         match done {
             Ok(ready) => self.connected(ready),
-            // The old connection goes on; try again later.
-            Err(end) if self.link.is_some() => {
+            // The old connection goes on; try again later. Not after a refusal.
+            Err(end) if self.link.is_some() && !matches!(end, End::Refused(_)) => {
                 self.dial_at = later(Instant::now(), self.pace.longest_retry);
                 warn!("[{}] no new connection: {end}", self.api.name);
             }
@@ -404,11 +407,16 @@ impl Session {
             End::Unauthorized | End::Refused(_) => self.pace.refused,
             End::Wait(wait, _) => *wait,
             End::TooMany(_) => {
+                let now = Instant::now();
+                if now.saturating_duration_since(self.refused_until) >= self.pace.calm {
+                    self.too_many = 0;
+                }
                 let seconds = TOO_MANY_WAITS.get(self.too_many).or(TOO_MANY_WAITS.last());
                 let wait = Duration::from_secs(seconds.copied().unwrap_or(60));
                 self.too_many = self.too_many.saturating_add(1);
-                // It holds for the address, so for all logins.
-                self.api.shared.budget.pause(Instant::now(), wait);
+                // The exchange counts for each (sub)account: the other logins go on.
+                self.refused_until = later(now, wait);
+                self.api.budget.pause(now, wait);
                 wait
             }
         }

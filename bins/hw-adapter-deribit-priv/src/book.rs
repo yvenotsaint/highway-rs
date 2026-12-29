@@ -8,10 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use hw_crypto_priv::{Corrections, Load, Row, State, Table, Values};
-use hw_types::keys::{
-    KEY_AMT_DECIMALS, KEY_CASH_BLOCKED, KEY_CASH_CURRENT, KEY_DECIMALS, KEY_QTY_DECIMALS,
-};
-use hw_types::KeyId;
+use hw_types::keys::{KEY_CASH_BLOCKED, KEY_CASH_CURRENT};
 use tokio::time::Instant;
 
 use crate::holding::{Holding, Part};
@@ -28,6 +25,8 @@ pub(crate) struct Stamp {
     pub(crate) asked: Instant,
     /// The newest number that there is now.
     pub(crate) newest: u64,
+    /// See [`crate::session::Pace::accept_anyway`].
+    pub(crate) accept_anyway: Duration,
 }
 
 /// What is remembered about one account, besides the table.
@@ -43,6 +42,13 @@ pub(crate) struct Book {
     touched: BTreeMap<Holding, u64>,
     /// When the last answer for it was taken as a whole.
     accepted: BTreeMap<Holding, Instant>,
+    /// The values of the last message about a coin or a total.
+    told: BTreeMap<Holding, Values>,
+    /// Coins and totals that a message has left unknown, with its number. Only an answer that
+    /// was asked after it can tell.
+    unknown: BTreeMap<Holding, u64>,
+    /// Currencies whose question has failed: the wait, and when to ask again.
+    retries: BTreeMap<String, (Duration, Instant)>,
     /// The positions of the last answer.
     listed: BTreeSet<Holding>,
 }
@@ -54,6 +60,8 @@ impl Book {
         self.closing.clear();
         self.touched.clear();
         self.accepted.clear();
+        self.told.clear();
+        self.unknown.clear();
         self.listed.clear();
     }
 
@@ -168,19 +176,24 @@ impl Book {
         let own = Holding::CoinTotal(coin.name.clone());
         match coin.family {
             Some(Family::Segregated) => {
-                table.doubt(&Holding::CrossTotal);
+                self.doubt_since(table, Holding::CrossTotal, mark);
                 self.touch(table, own, coin.own_total, mark);
             }
             Some(Family::Cross) => {
                 let own_totals = self.seen.iter();
-                own_totals.for_each(|name| table.doubt(&Holding::CoinTotal(name.clone())));
+                let own_totals: Vec<Holding> = own_totals
+                    .map(|name| Holding::CoinTotal(name.clone()))
+                    .collect();
+                for total in own_totals {
+                    self.doubt_since(table, total, mark);
+                }
                 if let Some((values, _)) = cross_total(std::slice::from_ref(&coin)) {
                     self.touch(table, Holding::CrossTotal, values, mark);
                 }
             }
             None => {
-                table.doubt(&Holding::CrossTotal);
-                table.doubt(&own);
+                self.doubt_since(table, Holding::CrossTotal, mark);
+                self.doubt_since(table, own, mark);
             }
         }
     }
@@ -198,8 +211,45 @@ impl Book {
         self.accepted
             .entry(holding.clone())
             .or_insert_with(Instant::now);
-        let state = values.map_or(State::Unclear, State::Open);
+        let state = match values {
+            Some(values) => {
+                self.unknown.remove(&holding);
+                self.told.insert(holding.clone(), values.clone());
+                State::Open(values)
+            }
+            None => {
+                self.told.remove(&holding);
+                self.unknown.insert(holding.clone(), mark);
+                State::Unclear
+            }
+        };
         table.update(row(holding, mark, state));
+    }
+
+    /// A message has changed something of `holding` that it does not tell.
+    fn doubt_since(&mut self, table: &mut Table<Holding>, holding: Holding, mark: u64) {
+        table.doubt(&holding);
+        self.told.remove(&holding);
+        self.unknown.insert(holding, mark);
+    }
+
+    fn is_unknown_since(&self, holding: &Holding, mark: u64) -> bool {
+        self.unknown.get(holding).is_some_and(|since| *since > mark)
+    }
+
+    /// Whether a currency that the list lacks is due to be asked for.
+    pub(crate) fn may_ask(&self, currency: &str) -> bool {
+        let retry = self.retries.get(currency);
+        retry.is_none_or(|(_, again)| *again <= Instant::now())
+    }
+
+    /// Ask again after twice as long as before, from `first` to `longest`.
+    pub(crate) fn proof_failed(&mut self, currency: &str, [first, longest]: [Duration; 2]) {
+        let last = self.retries.get(currency);
+        let wait = last.map_or(first, |(wait, _)| wait.saturating_mul(2).min(longest));
+        let now = Instant::now();
+        let again = now.checked_add(wait).unwrap_or(now);
+        self.retries.insert(currency.to_string(), (wait, again));
     }
 
     /// A load of positions has failed. What the one before lacked is stale then.
@@ -225,7 +275,7 @@ impl Book {
         }
         let mut rows = self.coin_rows(&parsed.coins, at);
         rows.extend(self.cross_row(table, &parsed.coins, at));
-        if rows.is_empty() && !parsed.is_partial {
+        if rows.is_empty() && !parsed.is_partial && !self.seen.contains(ALWAYS) {
             rows.push(nothing(at.mark, usdc_places));
         }
         let listed: BTreeSet<Holding> = rows.iter().map(|row| row.holding.clone()).collect();
@@ -276,6 +326,7 @@ impl Book {
             }
             self.seen.insert(coin.name.clone());
             self.proven.remove(&coin.name);
+            self.retries.remove(&coin.name);
             let holding = Holding::Coin(coin.name.clone());
             rows.push(self.cash_row(holding, coin.values.clone(), coin.blocked, at));
             if family == Some(Family::Segregated) {
@@ -305,7 +356,7 @@ impl Book {
         }
         // Any currency that a message has changed can have changed the total.
         if self.touched.values().any(|mark| *mark > at.mark)
-            && !self.is_overdue(&Holding::CrossTotal)
+            && !self.is_overdue(&Holding::CrossTotal, at.accept_anyway)
         {
             return Some(keep(Holding::CrossTotal));
         }
@@ -313,14 +364,14 @@ impl Book {
     }
 
     /// Whether messages have come so often that no answer was taken for too long.
-    fn is_overdue(&self, holding: &Holding) -> bool {
-        const LONGEST: Duration = Duration::from_secs(60);
+    fn is_overdue(&self, holding: &Holding, longest: Duration) -> bool {
         let accepted = self.accepted.get(holding);
-        accepted.is_some_and(|at| at.elapsed() >= LONGEST)
+        accepted.is_some_and(|at| at.elapsed() >= longest)
     }
 
     /// The row of a coin or total in an answer. If a message has changed it since the question,
-    /// only `blocked` is taken, which messages do not have.
+    /// only `blocked` is taken, which messages do not have, and put together with what the
+    /// message has told.
     fn cash_row(
         &mut self,
         holding: Holding,
@@ -328,23 +379,33 @@ impl Book {
         blocked: Option<i64>,
         at: Stamp,
     ) -> Row<Holding> {
+        if self.is_unknown_since(&holding, at.mark) {
+            return keep(holding);
+        }
         let is_newer = self
             .touched
             .get(&holding)
             .is_some_and(|mark| *mark > at.mark);
-        let is_overdue = self.is_overdue(&holding);
+        let is_overdue = self.is_overdue(&holding, at.accept_anyway);
         if is_newer && !is_overdue {
-            return match blocked.zip(values) {
-                Some((_, values)) => {
-                    let values = values.into_iter().filter(|(key, _)| is_blocked_only(*key));
-                    row(holding, at.newest, State::Open(values.collect()))
-                }
+            return match self.with_blocked(&holding, blocked) {
+                Some(merged) => row(holding, at.newest, State::Open(merged)),
                 None => keep(holding),
             };
         }
         self.accepted.insert(holding.clone(), Instant::now());
+        self.unknown.remove(&holding);
         let mark = if is_overdue { at.newest } else { at.mark };
         row(holding, mark, values.map_or(State::Unclear, State::Open))
+    }
+
+    /// The values of the last message, with what is blocked from a newer answer.
+    fn with_blocked(&mut self, holding: &Holding, blocked: Option<i64>) -> Option<Values> {
+        let told = self.told.get_mut(holding)?;
+        let blocked = blocked?;
+        told.retain(|(key, _)| *key != KEY_CASH_BLOCKED);
+        told.push((KEY_CASH_BLOCKED, Some(blocked)));
+        Some(told.clone())
     }
 
     /// Take the answer of `private/get_account_summary` for a currency that the list lacks.
@@ -364,6 +425,10 @@ impl Book {
             table.report(format!("{name} is not in the list and cannot be asked for"));
             return;
         };
+        if self.is_unknown_since(&holding, mark) {
+            return;
+        }
+        self.retries.remove(name);
         let total = Holding::CoinTotal(name.to_string());
         if coin.is_empty && name != ALWAYS {
             self.seen.remove(name);
@@ -380,11 +445,17 @@ impl Book {
     }
 }
 
-/// The margin model of the account. `None` if a row lacks it or two rows disagree.
+/// The margin model of the account, which the user sets for all of it. A row may lack it; then
+/// the others say which it is. `None` if no row has it, if two disagree, or if one is unknown.
+/// The total of a coin whose row lacks it is stale all the same.
 fn common_family(coins: &[Coin]) -> Option<Family> {
-    let first = coins.first()?.family?;
-    let all = coins.iter().all(|coin| coin.family == Some(first));
-    all.then_some(first)
+    let family = coins.iter().find_map(|coin| coin.family)?;
+    let is_cross = family == Family::Cross;
+    let fits = |coin: &Coin| {
+        let is_silent = coin.is_model_absent && coin.cross_flag.is_none_or(|flag| flag == is_cross);
+        coin.family == Some(family) || is_silent
+    };
+    coins.iter().all(fits).then_some(family)
 }
 
 fn row(holding: Holding, mark: u64, state: State) -> Row<Holding> {
@@ -398,16 +469,6 @@ fn row(holding: Holding, mark: u64, state: State) -> Row<Holding> {
 /// A row that changes nothing, because it is older than everything.
 fn keep(holding: Holding) -> Row<Holding> {
     row(holding, 0, State::Open(Vec::new()))
-}
-
-fn is_blocked_only(key: KeyId) -> bool {
-    [
-        KEY_CASH_BLOCKED,
-        KEY_DECIMALS,
-        KEY_QTY_DECIMALS,
-        KEY_AMT_DECIMALS,
-    ]
-    .contains(&key)
 }
 
 /// An account without any money still shows one item, so that older ones can be closed.

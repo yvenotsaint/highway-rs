@@ -377,6 +377,51 @@ fn a_row_without_a_plain_currency_is_not_one() {
 }
 
 #[test]
+fn a_size_with_the_noise_of_binary_sums() {
+    let size = |text: &str| {
+        let direction = if text.starts_with('-') { "sell" } else { "buy" };
+        let found = only(position("BTC-PERPETUAL", "future", direction, text));
+        match found {
+            Found::Unclear => None,
+            Found::Open(_) | Found::Flat(_) => value(&found, KEY_POS_CURRENT).flatten(),
+        }
+    };
+    for (text, expected) in [
+        ("0.30000000000000004", 30_000_000),
+        ("-0.30000000000000004", -30_000_000),
+        ("0.29999999999999998", 30_000_000),
+        ("5.551115123125783e-17", 0),
+        ("-5.551115123125783e-17", 0),
+        ("1e-100000", 0),
+        // Just inside 1e-10, on both sides.
+        ("0.3000000001", 30_000_000),
+        ("0.2999999999", 30_000_000),
+        ("-2.0000000001", -200_000_000),
+        ("1e-10", 0),
+        ("3.0000000000000004e2", 30_000_000_000),
+        ("30000000000000.004e-15", 3_000_000),
+        // A large size.
+        ("90000000000.000000000001", 9_000_000_000_000_000_000),
+        ("89999999999.99999999999999", 9_000_000_000_000_000_000),
+    ] {
+        assert_eq!(size(text), Some(expected), "{text}");
+    }
+    for text in [
+        "0.30000000011",
+        "0.29999999989",
+        "-0.30000000011",
+        "1.1e-10",
+        "0.0000000002",
+        "2e-9",
+        "0.000000005",
+        "90000000000.0000000002",
+        "1.00000000010000000001",
+    ] {
+        assert_eq!(size(text), None, "{text}");
+    }
+}
+
+#[test]
 fn nothing_and_empty() {
     let zero = r#"{"currency":"BTC","balance":0,"equity":0.0,"available_withdrawal_funds":0,
         "locked_balance":0,"spot_reserve":0,"additional_reserve":0}"#;

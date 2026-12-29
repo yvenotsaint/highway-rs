@@ -118,19 +118,6 @@ async fn a_balance_of_a_message_stays_over_an_older_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_before_the_first_load_is_loaded_again() {
-    let mut world = World::new().await;
-    world.instead("private/get_account_summaries", 0, Instead::Hold);
-    world.start("mainnet", [true, true]).await;
-    world.wait_held().await;
-    world.usual();
-    world.tell(0, "user.portfolio.any", coin("BTC", 55, "segregated_sm"));
-    world.release();
-    world.wait_loaded(0).await;
-    world.wait(0, "CASH_MAIN_BTC", live(2)).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn maintenance_and_other_messages() {
     let mut world = World::started().await;
     world.tell(0, "user.isolated.liquidation", json!({}));
