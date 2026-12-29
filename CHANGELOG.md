@@ -24,6 +24,8 @@
 - `hw-access` is new: the rules of that file as a library, with checked changes and an audit log.
 - **`hw-http-gateway --access-file`**: every request logs in as a user of `access.toml` and gets only the topics that the rules show. A hidden path is answered like one that does not exist, and a change holds from the next request. `POST /v1/contrib` then needs `contribute = true` for the user and a path that they see. Without the option nothing changes.
 - `hw-http-gateway`: when a new `hw-core` gives the number of one instrument to another, the old path no longer shows the values of the new one. The built-in page always has its field for a token.
+- **`hw-core` can take its access rules from `access.toml`**: `access_file` under `[rbac]`. Market data can then be hidden too, per user and per group, by parent topic. A change of the file applies within about half a second, also to connected clients: hidden instruments end with a last stale notice, new ones arrive for earlier subscriptions, and a removed user is disconnected. Without `access_file` nothing changes. See "Access file" in `docs/04-protocol-and-rbac.md` and `deploy/access.example.toml`.
+- `hw-gateway`: `GatewayServer::with_policy_updates` and `RbacPolicy::from_access` are new, and `RbacConfig` has the field `access_file`.
 
 ## 0.6.1
 

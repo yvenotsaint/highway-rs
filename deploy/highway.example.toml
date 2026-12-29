@@ -31,5 +31,7 @@ shm_path = "/tmp/highway-sim/hw-in-contrib.ring"
 capacity = 16384
 
 [rbac]
+# For users, groups and rules in a file of their own, see deploy/access.example.toml:
+# set mode = "enforced" and access_file = "/etc/highway/access.toml".
 mode = "open"
 allow_anonymous_market_data = true

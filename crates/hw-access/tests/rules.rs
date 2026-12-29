@@ -63,6 +63,26 @@ fn the_other_name_of_an_option_follows_its_rules() {
 }
 
 #[test]
+fn differences_name_what_a_change_concerns() {
+    let old = view_with("show = [\"MOEX.*\"]", "show = [\"SIM.*\"]");
+    let new = view_with(
+        "show = [\"MOEX.*\"]\nhide = [\"MOEX.ROPT.*\"]",
+        "show = [\"SIM.*\"]",
+    );
+    let differences = old.differences(&new);
+    for path in ["MOEX.ROPT.X", "MOEX.ROPD.X", "moex.ropd.x"] {
+        assert!(differences.may_concern(path), "{path}");
+    }
+    for path in ["MOEX.TQBR.SBER", "SIM.SPOT.X", "PRIV.C001.A1.X"] {
+        assert!(!differences.may_concern(path), "{path}");
+    }
+    // The same rule, but of the group and no longer of the user, has another rank.
+    let moved = view_with("show = [\"MOEX.*\", \"SIM.*\"]", "");
+    assert!(old.differences(&moved).may_concern("SIM.SPOT.X"));
+    assert!(!old.differences(&old).may_concern("SIM.SPOT.X"));
+}
+
+#[test]
 fn private_data_needs_a_rule_that_names_it() {
     let view = view_with("show = [\"*\"]", "");
     for path in [

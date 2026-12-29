@@ -37,6 +37,8 @@ shm_path = "/dev/shm/hw-in-contrib.ring"
 capacity = 16384
 
 [rbac]
+# Instead of the roles and tokens below, a file can say who sees what, see
+# deploy/access.example.toml: access_file = "/etc/highway/access.toml"
 mode = "enforced"
 allow_anonymous_market_data = true
 

@@ -1,6 +1,6 @@
 //! Random rules against a slow, plain model of the rule.
 
-use hw_access::{AccessPolicy, Topic};
+use hw_access::{AccessPolicy, Topic, View};
 
 const SEED: u64 = 0x005e_ed0f_acce_55ed;
 const CASES: usize = 1_600;
@@ -117,6 +117,8 @@ fn views_agree_with_the_model() {
     let mut generator = Generator(SEED);
     let mut decisions = 0usize;
     let mut shown = 0usize;
+    let mut before: Option<std::sync::Arc<View>> = None;
+    let (mut changed, mut untouched) = (0usize, 0usize);
     for case in 0..CASES {
         let is_show_by_default = generator.below(2) == 0;
         let own = generator.rules();
@@ -139,6 +141,19 @@ fn views_agree_with_the_model() {
         let policy = AccessPolicy::from_text(&text).expect(&text);
         let identity = policy.user("u").expect("u");
         assert_eq!(identity.view, policy.user("r").expect("r").view);
+        if let Some(before) = before.replace(identity.view.clone()) {
+            let differences = before.differences(&identity.view);
+            assert_eq!(differences, identity.view.differences(&before));
+            for path in PATHS {
+                let is_changed = before.shows(path) != identity.view.shows(path);
+                assert!(
+                    differences.may_concern(path) || !is_changed,
+                    "seed {SEED:#x}, case {case}, {path}: {differences:?}"
+                );
+                changed += usize::from(is_changed);
+                untouched += usize::from(!differences.may_concern(path));
+            }
+        }
         let union: Vec<(&str, bool)> = groups.concat();
         for path in PATHS {
             let upper = path.to_ascii_uppercase();
@@ -155,6 +170,10 @@ fn views_agree_with_the_model() {
             shown += usize::from(expected);
         }
     }
+    assert!(
+        changed > 1_000 && untouched > 1_000,
+        "{changed} {untouched}"
+    );
     // Both answers must be common, or the rules hardly overlap.
     assert!(decisions >= 20_000, "seed {SEED:#x}: {decisions}");
     assert!(shown > decisions / 5 && shown < decisions * 4 / 5);

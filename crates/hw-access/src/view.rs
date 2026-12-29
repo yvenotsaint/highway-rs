@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::file::Visibility;
@@ -116,6 +117,30 @@ fn canonical(path: &str) -> Cow<'_, str> {
     }
 }
 
+/// Where the answers of two views can differ, see [`View::differences`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Differences {
+    /// The topics of the rules that only one of the views has. `None` for all paths.
+    topics: Option<Vec<Topic>>,
+}
+
+impl Differences {
+    /// Any path may be concerned.
+    #[must_use]
+    pub fn everywhere() -> Self {
+        Self { topics: None }
+    }
+
+    /// `false` if both views surely say the same about `path`.
+    #[must_use]
+    pub fn may_concern(&self, path: &str) -> bool {
+        let path = canonical(path);
+        self.topics
+            .as_ref()
+            .is_none_or(|topics| topics.iter().any(|topic| topic.covers(&path)))
+    }
+}
+
 /// What one user sees. Equal views show the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
@@ -138,6 +163,31 @@ impl View {
     /// The rules in the order in which they are tried. A rule that several groups have comes once.
     pub fn rules(&self) -> impl Iterator<Item = &Rule> {
         self.own.iter().chain(&self.groups)
+    }
+
+    /// Where `other` can say something else than this view. When rules change, views often have
+    /// the same differences, so the paths concerned can be looked for once for many users.
+    #[must_use]
+    pub fn differences(&self, other: &Self) -> Differences {
+        if self.default != other.default {
+            return Differences::everywhere();
+        }
+        // A path is decided by the rules that cover it, in the same order in both views. If they
+        // are the same, so is the answer. Which group has a rule makes no difference.
+        let key = |rule: &'_ Rule| {
+            let is_shown = rule.visibility == Visibility::Show;
+            (rule.topic.clone(), is_shown, rule.group.is_none())
+        };
+        let ours: BTreeSet<_> = self.rules().map(key).collect();
+        let theirs: BTreeSet<_> = other.rules().map(key).collect();
+        let mut topics: Vec<Topic> = ours
+            .symmetric_difference(&theirs)
+            .map(|(topic, ..)| topic.clone())
+            .collect();
+        topics.dedup();
+        Differences {
+            topics: Some(topics),
+        }
     }
 
     /// The first rule that covers `path`: own rules before group rules.
