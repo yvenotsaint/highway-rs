@@ -198,6 +198,12 @@ impl Publisher {
         self.push(slot);
     }
 
+    /// Everything is sent. `complete` has the bits of [`hw_types::complete_load`].
+    pub fn load_end(&mut self, complete: u64) {
+        let slot = BusSlot::load_end(SourceId::Unknown, complete, self.epoch, now_ns());
+        self.push(slot);
+    }
+
     fn instrument_stale(&mut self, local_id: u32) {
         let status = SourceStatus::Stale;
         let slot = BusSlot::status(SourceId::Unknown, local_id, status, 1, self.epoch, now_ns());

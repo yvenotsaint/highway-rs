@@ -29,6 +29,10 @@ const fn key_bit(key: KeyId) -> u128 {
 /// as changed only when it is another status than before.
 const HEADER_KEYS: u128 = key_bit(KEY_UPDATETIME) | key_bit(KEY_SEQ);
 
+/// In `KvRecord::status`, next to the code of a `SourceStatus`: the holding or instrument is
+/// closed. The record has no other room.
+const CLOSED: u8 = 1 << 7;
+
 /// Fixed-layout value record for one instrument (128 `i64` key slots).
 ///
 /// Hot LIVE keys (0..31) occupy the first slots; `populated_lo`/`populated_hi`
@@ -43,6 +47,7 @@ pub struct KvRecord {
     pub inst: InstrumentId,
     pub source: u16,
     pub class: u8,
+    /// Use [`KvRecord::source_status`] and [`KvRecord::is_closed`] to read it.
     pub status: u8,
     pub slots: [i64; MAX_SLOTS],
 }
@@ -82,6 +87,27 @@ impl KvRecord {
         (self.populated_mask() & key_bit(key) != 0).then_some(*value)
     }
 
+    #[inline]
+    #[must_use]
+    pub fn source_status(&self) -> SourceStatus {
+        SourceStatus::from_u8(self.status & !CLOSED)
+    }
+
+    /// Whether the last update carried the `DELETED` flag. A change of the status alone does
+    /// not end that.
+    #[inline]
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.status & CLOSED != 0
+    }
+
+    /// Set the status and leave the instrument closed if it is.
+    #[inline]
+    pub(crate) fn set_source_status(&mut self, status: SourceStatus) {
+        self.status = status.as_u8() | (self.status & CLOSED);
+        self.set_slot(KEY_SRC_STATUS, i64::from(status.as_u8()));
+    }
+
     /// Take over what a slot header says about this record. It wins over the slot's own
     /// pairs, so it comes after them. Returns the mask of the keys changed.
     #[inline]
@@ -97,8 +123,13 @@ impl KvRecord {
         } else {
             SourceStatus::Stale.as_u8()
         };
-        let is_new = status != self.status;
-        self.status = status;
+        let is_new = status != self.status & !CLOSED;
+        let closed = if hdr.flags & flags::DELETED == 0 {
+            0
+        } else {
+            CLOSED
+        };
+        self.status = status | closed;
         self.set_slot(KEY_UPDATETIME, hdr.ts_recv.cast_signed());
         self.set_slot(KEY_SEQ, hdr.seq.cast_signed());
         self.set_slot(KEY_SRC_STATUS, i64::from(status));
@@ -402,8 +433,7 @@ impl Lvc {
         cell.write_with(|rec| {
             rec.seq = seq;
             rec.ts_recv = ts_recv;
-            rec.status = status.as_u8();
-            rec.set_slot(KEY_SRC_STATUS, i64::from(status.as_u8()));
+            rec.set_source_status(status);
             rec.set_slot(KEY_SEQ, seq.cast_signed());
         });
         const { key_bit(KEY_SRC_STATUS) | key_bit(KEY_SEQ) }

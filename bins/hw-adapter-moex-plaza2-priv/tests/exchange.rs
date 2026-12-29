@@ -10,7 +10,7 @@ use hw_types::keys::{
     KEY_DECIMALS, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN, KEY_POS_VM,
 };
 use hw_types::SourceStatus::Online;
-use hw_types::{is_private_path, KeyId};
+use hw_types::{complete_load, is_private_path, KeyId};
 use serde_json::{json, Value};
 use support::{future, Exchange, Fields, Hub, Program, CONTRACTS, CONTRACT_TABLES};
 
@@ -103,6 +103,17 @@ impl Setup {
         assert_eq!(how, "mode=snapshot+online");
         self.exchange.rows(POSITIONS, "position", rows);
         self.exchange.online(POSITIONS);
+    }
+
+    /// Load the positions again, with `more` next to the usual one.
+    fn load_again(&mut self, times: usize, more: &[((i64, i64), Value)]) {
+        self.hub.complete = 99;
+        self.exchange.clear(POSITIONS, "position", i64::MAX);
+        let mut rows = vec![((1, 1), position(10, -3))];
+        rows.extend_from_slice(more);
+        self.load_positions(times, &rows);
+        self.settle();
+        assert_eq!(self.hub.source_states.last(), Some(&Online));
     }
 
     fn settle(&mut self) {
@@ -268,6 +279,30 @@ fn a_position_waits_for_the_code_of_its_contract() {
     setup.settle();
     let path = "PRIV.DEMO.TEST001.POS_BBH1";
     assert_eq!(setup.hub.value(path, KEY_POS_CURRENT), Some(8));
+    setup.end();
+}
+
+/// Money is never vouched for: no row does not mean no money.
+#[test]
+fn a_load_vouches_for_the_positions_unless_one_is_missing() {
+    let mut setup = Setup::online("vouch");
+    assert_eq!(setup.hub.complete, complete_load::POSITIONS);
+
+    // An open position in a contract without a code.
+    let rows = [((2, 5), position(11, 8))];
+    setup.load_again(2, &rows);
+    assert_eq!(setup.hub.complete, 0);
+    // The same without a size.
+    let rows = [((2, 5), position(11, 0))];
+    setup.load_again(3, &rows);
+    assert_eq!(setup.hub.complete, complete_load::POSITIONS);
+    // A row without an account.
+    let mut unreadable = position(10, 8);
+    unreadable["client_code"] = "".into();
+    setup.load_again(4, &[((2, 5), unreadable)]);
+    assert_eq!(setup.hub.complete, 0);
+    setup.load_again(5, &[]);
+    assert_eq!(setup.hub.complete, complete_load::POSITIONS);
     setup.end();
 }
 
