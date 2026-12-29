@@ -207,10 +207,14 @@ impl GatewayServer {
     /// Tell a session which of its instruments are stale now.
     fn sync_stale(&self, sess: &mut Session) {
         let wanted = sess.subs.iter().filter(|(_, sub)| sub.wants_status());
-        let online = SourceStatus::Online.as_u8();
+        let online = SourceStatus::Online;
         let stale: Vec<InstrumentId> = wanted
             .map(|(&inst, _)| inst)
-            .filter(|&inst| self.lvc.read(inst).is_some_and(|rec| rec.status != online))
+            .filter(|&inst| {
+                self.lvc
+                    .read(inst)
+                    .is_some_and(|rec| rec.source_status() != online)
+            })
             .collect();
         for inst in stale {
             sess.sync_keys(&self.lvc, inst, STATUS_MASK);
@@ -308,6 +312,7 @@ fn is_within_depth(op: &BookLevelOp, depth: u8) -> bool {
 #[inline(always)]
 fn send_trade(sess: &mut Session, hdr: &Hdr, trade: &TradePayload) {
     if sess.has_room() {
+        sess.report_lost_trade(hdr.inst);
         encode_trade(
             &mut sess.out_buf,
             hdr.inst,
@@ -320,8 +325,6 @@ fn send_trade(sess: &mut Session, hdr: &Hdr, trade: &TradePayload) {
             trade.decimals,
         );
     } else {
-        for status in [SourceStatus::SlowConsumer, SourceStatus::Gap] {
-            encode_status(&mut sess.out_buf, hdr.source, hdr.inst, status);
-        }
+        sess.note_lost_trade(hdr.inst, hdr.source);
     }
 }

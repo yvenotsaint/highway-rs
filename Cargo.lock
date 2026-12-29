@@ -1243,6 +1243,7 @@ dependencies = [
  "hw-gateway",
  "hw-lvc",
  "hw-proto",
+ "hw-publisher",
  "hw-ring",
  "hw-types",
  "log",
@@ -1309,6 +1310,7 @@ dependencies = [
  "mio",
  "serde",
  "smallvec",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

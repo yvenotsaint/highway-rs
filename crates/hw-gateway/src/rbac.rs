@@ -14,6 +14,7 @@ use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_types::is_private_path;
 use serde::Deserialize;
+use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,6 +68,48 @@ pub struct TokenConfig {
     pub principal: String,
     #[serde(default)]
     pub roles: Vec<String>,
+}
+
+/// A mistake in the access rules. The hub must not start with one, because it would let in too
+/// many clients or too few.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RbacConfigError {
+    #[error("the token of {principal:?} is empty, so everybody who logs in without one has it")]
+    EmptyToken { principal: String },
+    #[error("{principal:?} has neither a token nor a token_sha256")]
+    MissingToken { principal: String },
+    #[error("the token_sha256 of {principal:?} is not a SHA-256 hash of 64 hexadecimal digits")]
+    InvalidHash { principal: String },
+    #[error("{principal:?} has the role {role:?}, which does not exist")]
+    UnknownRole { principal: String, role: String },
+}
+
+impl TokenConfig {
+    /// The hash that the tokens of clients are compared with.
+    fn hash(&self) -> Result<String, RbacConfigError> {
+        let principal = || self.principal.clone();
+        let hash = match (&self.token_sha256, &self.token) {
+            (Some(hash), _) => hash.trim().to_ascii_lowercase(),
+            (None, Some(token)) if token.trim().is_empty() => String::new(),
+            (None, Some(token)) => sha256_hex(token.as_bytes()),
+            (None, None) => {
+                return Err(RbacConfigError::MissingToken {
+                    principal: principal(),
+                })
+            }
+        };
+        if hash.is_empty() || hash == sha256_hex(b"") {
+            return Err(RbacConfigError::EmptyToken {
+                principal: principal(),
+            });
+        }
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(RbacConfigError::InvalidHash {
+                principal: principal(),
+            });
+        }
+        Ok(hash)
+    }
 }
 
 /// Per-session resolved ACL bound at `LOGIN`.
@@ -153,7 +196,12 @@ impl RbacPolicy {
         }
     }
 
-    pub fn from_config(cfg: &RbacConfig) -> Self {
+    /// Check the access rules and prepare them for logins.
+    ///
+    /// # Errors
+    /// If a token is empty or missing, a hash is not one, or a token has a role that does not
+    /// exist. This does not depend on the mode.
+    pub fn from_config(cfg: &RbacConfig) -> Result<Self, RbacConfigError> {
         let mut roles: HashMap<String, (&[String], &[String]), RandomState> =
             HashMap::with_hasher(RandomState::new());
         for r in &cfg.roles {
@@ -162,20 +210,18 @@ impl RbacPolicy {
 
         let mut by_token_hash = HashMap::with_hasher(RandomState::new());
         for t in &cfg.tokens {
-            let hash = if let Some(ref h) = t.token_sha256 {
-                h.trim().to_ascii_lowercase()
-            } else if let Some(ref raw) = t.token {
-                sha256_hex(raw.as_bytes())
-            } else {
-                continue;
-            };
+            let hash = t.hash()?;
             let mut allow = Vec::new();
             let mut deny = Vec::new();
             for role_name in &t.roles {
-                if let Some(&(a, d)) = roles.get(role_name) {
-                    allow.extend(a.iter().map(|s| s.trim().to_ascii_uppercase()));
-                    deny.extend(d.iter().map(|s| s.trim().to_ascii_uppercase()));
-                }
+                let Some(&(a, d)) = roles.get(role_name) else {
+                    return Err(RbacConfigError::UnknownRole {
+                        principal: t.principal.clone(),
+                        role: role_name.clone(),
+                    });
+                };
+                allow.extend(a.iter().map(|s| s.trim().to_ascii_uppercase()));
+                deny.extend(d.iter().map(|s| s.trim().to_ascii_uppercase()));
             }
             by_token_hash.insert(
                 hash,
@@ -189,12 +235,12 @@ impl RbacPolicy {
             );
         }
 
-        Self {
+        Ok(Self {
             mode: cfg.mode,
             allow_anonymous_market_data: cfg.allow_anonymous_market_data,
             scope_contrib_reads: cfg.scope_contrib_reads,
             by_token_hash,
-        }
+        })
     }
 
     /// Whether `token` is one of the configured tokens. Always `false` in open mode, where no
@@ -434,7 +480,7 @@ mod tests {
                 },
             ],
         };
-        let policy = RbacPolicy::from_config(&cfg);
+        let policy = RbacPolicy::from_config(&cfg).unwrap();
 
         // 1. Anonymous user: full market data, zero private data.
         let anon = policy.authenticate("random-token", "excel").unwrap();
@@ -460,5 +506,65 @@ mod tests {
         // 4. Risk: all entities & tables.
         let risk = policy.authenticate("risk-token", "risk-ui").unwrap();
         assert!(risk.allows_path("PRIV.FUND2.ACC99.POS_LKOH_T1"));
+    }
+
+    fn error_of(token: Option<&str>, token_sha256: Option<&str>, role: &str) -> String {
+        let cfg = RbacConfig {
+            roles: vec![RoleConfig {
+                name: "desk".into(),
+                allow: vec!["PRIV.DESK1.*".into()],
+                deny: vec![],
+            }],
+            tokens: vec![TokenConfig {
+                token: token.map(Into::into),
+                token_sha256: token_sha256.map(Into::into),
+                principal: "demo".into(),
+                roles: vec![role.into()],
+            }],
+            ..RbacConfig::default()
+        };
+        RbacPolicy::from_config(&cfg).map_or_else(|e| e.to_string(), |_| "none".into())
+    }
+
+    #[test]
+    fn mistakes_in_the_access_rules_are_refused() {
+        let good = sha256_hex(b"example");
+        let empty = sha256_hex(b"");
+        for (token, hash, role, expected) in [
+            (Some("example"), None, "desk", "none"),
+            (None, Some(good.as_str()), "desk", "none"),
+            (
+                None,
+                Some(&*format!(" {} ", good.to_uppercase())),
+                "desk",
+                "none",
+            ),
+            (Some(""), None, "desk", "is empty"),
+            (Some("  "), None, "desk", "is empty"),
+            (None, Some(""), "desk", "is empty"),
+            (None, Some(empty.as_str()), "desk", "is empty"),
+            (None, Some(&*empty.to_uppercase()), "desk", "is empty"),
+            (None, None, "desk", "neither"),
+            (None, Some("REPLACE_ME"), "desk", "not a SHA-256"),
+            (
+                None,
+                Some(&*format!("{}x", &good[1..])),
+                "desk",
+                "not a SHA-256",
+            ),
+            (Some("example"), None, "dsek", "does not exist"),
+        ] {
+            let error = error_of(token, hash, role);
+            assert!(
+                error.contains(expected),
+                "{token:?} {hash:?} {role}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_error_does_not_show_the_token() {
+        let hash = "my-secret-by-mistake";
+        assert!(!error_of(None, Some(hash), "desk").contains(hash));
     }
 }

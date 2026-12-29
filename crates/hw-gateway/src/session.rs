@@ -7,7 +7,7 @@ use ahash::RandomState;
 use hashbrown::{HashMap, HashSet};
 use hw_lvc::book::PriceLevel;
 use hw_lvc::Lvc;
-use hw_proto::{encode_book_snap, encode_kv_batch};
+use hw_proto::{encode_book_snap, encode_kv_batch, encode_status};
 use hw_types::path::MAX_PATH_LEN;
 use hw_types::{flags, stream_class, InstrumentId, KeyId, SourceStatus, MAX_SLOTS};
 use log::warn;
@@ -35,8 +35,8 @@ const MAX_PATH_INFO_BYTES: usize = 6 + 4 + 2 + MAX_PATH_LEN;
 ///
 /// Requests alone never get a session here: they wait while `MAX_OUT_BUF_BYTES` are
 /// queued, so they add at most one `Subscribe` to that, which names each instrument once.
-/// An instrument that is registered later adds its path once. The rest is room for the loss
-/// notices that follow while it catches up.
+/// An instrument that is registered later adds its path once. The rest is room for notices
+/// that concern the whole session.
 pub(crate) fn close_limit(instruments: usize) -> usize {
     instruments
         .saturating_mul(MAX_PATH_INFO_BYTES)
@@ -99,6 +99,11 @@ pub(crate) struct Session {
     out_head: usize,
     pub(crate) throttle_ms: u32,
     last_flush: Instant,
+    /// Whether the client took output since [`Session::is_stuck`] last looked.
+    took_output: bool,
+    last_progress: Instant,
+    /// When it connected, or when a later login was rejected.
+    pub(crate) logged_out_since: Instant,
     pub(crate) authenticated: bool,
     pub(crate) acl: SessionAcl,
     pub(crate) patterns: Vec<Pattern>,
@@ -109,6 +114,9 @@ pub(crate) struct Session {
     dirty: HashMap<InstrumentId, u128, RandomState>,
     /// Dirty books waiting for conflated `BookSnap` flush.
     pub(crate) dirty_books: HashSet<InstrumentId, RandomState>,
+    /// Instruments with trades that found no room, and their sources. The client is told once
+    /// there is room, so a client that does not read does not make the output grow.
+    lost_trades: HashMap<InstrumentId, u16, RandomState>,
     /// Pre-allocated scratch buffer for encoding KV pairs without heap allocs.
     scratch_pairs: Vec<(KeyId, i64)>,
 }
@@ -119,6 +127,7 @@ type Requests = SmallVec<[(Option<u32>, SubEntry); 1]>;
 
 impl Session {
     pub(crate) fn new(id: u32, stream: TcpStream) -> Self {
+        let now = Instant::now();
         Self {
             id,
             stream,
@@ -127,7 +136,10 @@ impl Session {
             out_buf: Vec::with_capacity(INITIAL_OUT_BUF_CAP),
             out_head: 0,
             throttle_ms: 0,
-            last_flush: Instant::now(),
+            last_flush: now,
+            took_output: false,
+            last_progress: now,
+            logged_out_since: now,
             authenticated: false,
             acl: SessionAcl::market_only("unauthenticated", false),
             patterns: Vec::new(),
@@ -135,6 +147,7 @@ impl Session {
             subs: HashMap::with_hasher(RandomState::new()),
             dirty: HashMap::with_hasher(RandomState::new()),
             dirty_books: HashSet::with_hasher(RandomState::new()),
+            lost_trades: HashMap::with_hasher(RandomState::new()),
             scratch_pairs: Vec::with_capacity(MAX_SLOTS),
         }
     }
@@ -250,6 +263,7 @@ impl Session {
         self.subs.remove(&inst);
         self.dirty.remove(&inst);
         self.dirty_books.remove(&inst);
+        self.lost_trades.remove(&inst);
     }
 
     /// Queue `mask` for the next conflated flush.
@@ -278,7 +292,10 @@ impl Session {
                         "peer closed write half",
                     ));
                 }
-                Ok(n) => self.out_head = self.out_head.saturating_add(n),
+                Ok(n) => {
+                    self.out_head = self.out_head.saturating_add(n);
+                    self.took_output = true;
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             }
@@ -300,6 +317,54 @@ impl Session {
             return Ok(());
         }
         self.flush_socket()
+    }
+
+    /// Whether output has waited for `limit` and the client took none of it. To be asked in
+    /// every loop pass, after flushing.
+    pub(crate) fn is_stuck(&mut self, now: Instant, limit: Duration) -> bool {
+        if std::mem::take(&mut self.took_output) || self.pending_bytes() == 0 {
+            self.last_progress = now;
+        }
+        now.saturating_duration_since(self.last_progress) >= limit
+    }
+
+    /// Remember that a trade of `inst` found no room.
+    #[cold]
+    pub(crate) fn note_lost_trade(&mut self, inst: InstrumentId, source: u16) {
+        self.lost_trades.insert(inst, source);
+    }
+
+    /// Tell the client about lost trades of `inst`, which must come before its next trade.
+    #[inline]
+    pub(crate) fn report_lost_trade(&mut self, inst: InstrumentId) {
+        if self.lost_trades.is_empty() {
+            return;
+        }
+        if let Some(source) = self.lost_trades.remove(&inst) {
+            self.encode_loss(inst, source);
+        }
+    }
+
+    /// Tell the client about all lost trades, as far as there is room.
+    pub(crate) fn report_lost_trades(&mut self) {
+        if self.lost_trades.is_empty() || !self.has_room() {
+            return;
+        }
+        let mut lost = std::mem::take(&mut self.lost_trades);
+        lost.retain(|&inst, &mut source| {
+            let has_room = self.has_room();
+            if has_room {
+                self.encode_loss(inst, source);
+            }
+            !has_room
+        });
+        self.lost_trades = lost;
+    }
+
+    fn encode_loss(&mut self, inst: InstrumentId, source: u16) {
+        for status in [SourceStatus::SlowConsumer, SourceStatus::Gap] {
+            encode_status(&mut self.out_buf, source, inst, status);
+        }
     }
 
     /// Encode everything marked dirty if the throttle interval has passed and there is room.
@@ -348,16 +413,17 @@ impl Session {
                 }
             }
         }
-        let stale = if rec.status == SourceStatus::Stale.as_u8() {
+        let stale = if rec.source_status() == SourceStatus::Stale {
             flags::STALE
         } else {
             0
         };
+        let closed = if rec.is_closed() { flags::DELETED } else { 0 };
         encode_kv_batch(
             &mut self.out_buf,
             inst,
             rec.seq,
-            flags::SNAPSHOT | stale,
+            flags::SNAPSHOT | stale | closed,
             &self.scratch_pairs,
         );
     }

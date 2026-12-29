@@ -7,7 +7,7 @@ use hw_mtesrl_fake::wire::{char, date, decimal, fixed, int, table, Row, Table};
 use hw_mtesrl_fake::{Refresh, Scenario};
 use hw_types::keys as key;
 use hw_types::SourceStatus::{ResyncBegin, ResyncEnd, Stale};
-use hw_types::{flags, BusSlot};
+use hw_types::{complete_load, flags, BusSlot, StatusPayload};
 
 use support::{replay, Hub, Stage};
 
@@ -221,6 +221,45 @@ fn after_a_lost_connection_what_is_gone_is_deleted() {
     assert_eq!(hub.value(ROUBLES, key::KEY_CASH_CURRENT), Some(99));
     assert_eq!(hub.value(SHARES, key::KEY_POS_CURRENT), Some(500));
     assert_eq!(stage.count("connect"), 2);
+}
+
+/// The kinds that the last load has vouched for.
+fn vouched(hub: &Hub) -> u64 {
+    let of_source = |slot: &BusSlot| slot.as_status().filter(|status| status.scope == 0);
+    let end = |status: &StatusPayload| status.status == ResyncEnd.as_u8();
+    let last = hub.records.iter().rev().filter_map(of_source).find(end);
+    last.unwrap().detail
+}
+
+#[test]
+fn a_load_vouches_for_its_kinds_unless_a_row_is_unknown() {
+    let both = complete_load::CASH | complete_load::POSITIONS;
+    let mut stage = started("priv-vouch");
+    assert_eq!(vouched(&stage.hub), both);
+
+    // Without a currency nobody knows which holding the row is.
+    let rows = [cash("RUB", "T0", "99"), cash("", "T1", "5")];
+    stage.exchange.open(&money(), "", &rows).unwrap();
+    stage.exchange.refresh(&Refresh::new().fail(-5)).unwrap();
+    stage.hub.wait("the second load", is_loaded);
+    assert_eq!(vouched(&stage.hub), 0);
+    assert!(stage.hub.is_stale(DOLLARS) && !is_deleted(&stage.hub, DOLLARS));
+
+    stage.hub.marks.clear();
+    first_load(&stage.exchange);
+    stage.exchange.refresh(&Refresh::new().fail(-5)).unwrap();
+    stage.hub.wait("the third load", is_loaded);
+    assert_eq!(vouched(&stage.hub), both);
+    assert!(!stage.hub.is_stale(DOLLARS));
+
+    stage.hub.restart();
+    stage.hub.wait("everything again", is_loaded);
+    assert_eq!(vouched(&stage.hub), both);
+    stage.stop();
+
+    // Only a table with cash.
+    let stage = owed("priv-cash", "settle = { label = 'T0' }\nsum = true");
+    assert_eq!(vouched(&stage.hub), complete_load::CASH);
 }
 
 #[test]

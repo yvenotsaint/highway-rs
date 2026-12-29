@@ -301,6 +301,60 @@ fn as_of_follows_live_updates() {
     assert_eq!(stale["as_of"], "2026-01-01T00:00:00Z");
 }
 
+/// All users share the gateway's login at `hw-core`, so nobody gets the data of an account.
+#[test]
+fn private_data_is_never_served() {
+    const PRIVATE: &str = "PRIV.DEMO.A1.POS_EXAMPLE";
+    let mut frames = Vec::new();
+    let mut send = |inst, path: &str, bid| {
+        encode_path_info(&mut frames, inst, path);
+        encode_kv_batch(&mut frames, inst, 7, 0, &[(KEY_BID, bid)]);
+    };
+    send(1, "DEMO.SPOT.AAA", 9);
+    send(2, PRIVATE, 777_001);
+    send(3, "priv.demo.a1.cash_rub", 777_002);
+    // A new hub can give a number to something else, in both directions.
+    send(4, "DEMO.SPOT.OLD", 777_003);
+    send(4, "PRIV.DEMO.A1.POS_LATER", 777_004);
+    send(3, "DEMO.SPOT.BBB", 10);
+    // Without a new path it still belongs to the private instrument.
+    encode_kv_batch(&mut frames, 2, 8, 0, &[(KEY_BID, 777_005)]);
+    let record = json!({"path": "priv.demo.a1.cash_usd", "pairs": [[KEY_BID, 777_006]]});
+    let answer = format!("HTTP/1.1 200 OK\r\n\r\n{record}");
+    let gateway = Gateway::with_core(serve_frames(frames), &[], answer);
+
+    // The adapter for contributed values takes the path, but nobody can read it here.
+    assert_eq!(gateway.post("{}").0, 200);
+    let paths = |target: &str| {
+        let (_, catalog) = gateway.get(target);
+        let text = catalog.to_string();
+        assert!(!text.contains("PRIV") && !text.contains("777"), "{text}");
+        let list = catalog["instruments"].as_array().expect("list").iter();
+        list.map(|one| one["path"].as_str().expect("path").to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths("/v1/catalog"), ["DEMO.SPOT.AAA", "DEMO.SPOT.BBB"]);
+    assert!(paths("/v1/catalog?pattern=PRIV.*").is_empty());
+    assert_eq!(gateway.get("/health").1["instruments"], 2);
+    let value = gateway.get("/v1/lvc?path=DEMO.SPOT.BBB&key=BID").1;
+    assert_eq!(value["raw"], 10);
+
+    // The answer does not tell which private paths exist.
+    let known = gateway.get(&format!("/v1/lvc?path={PRIVATE}&key=BID"));
+    assert_eq!(known.0, 404);
+    for path in [
+        "PRIV.NO.SUCH.PATH",
+        "%20priv.demo.a1.cash_usd",
+        "PRIV.DEMO.A1.POS_LATER",
+    ] {
+        assert_eq!(
+            gateway.get(&format!("/v1/lvc?path={path}")),
+            known,
+            "{path}"
+        );
+    }
+}
+
 #[test]
 fn serves_the_catalog_and_the_page() {
     let gateway = Gateway::start("");
