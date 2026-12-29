@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hw_accounts::{Account, AccountMap, CodeType, Scope, UnknownCodes};
 use hw_cgate::{Decimal, Row, Scheme};
 use hw_plaza2::columns::SchemeError;
 use hw_plaza2::contracts::{ContractWrite, Contracts};
@@ -13,7 +14,7 @@ use hw_types::keys::{
     KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_COLLATERAL, KEY_CASH_CURRENT, KEY_CASH_OPEN,
     KEY_DECIMALS, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN, KEY_POS_VM,
 };
-use hw_types::{complete_load, InstrumentClass, KeyId};
+use hw_types::{complete_load, InstrumentClass, InstrumentPath, KeyId};
 use log::warn;
 
 use crate::tables::{
@@ -39,15 +40,16 @@ pub(crate) enum Change {
     OptionMargin(Write<Margin>),
 }
 
-/// Account and contract.
+/// Client code and contract.
 type Holding = (String, i64);
 /// The session, whether the table is that of the options, and the row. The greatest counts.
 type MarginKey = (i64, bool, i64);
 
 pub(crate) struct Portfolio {
-    /// `PRIV.<ENTITY>`
-    root: String,
-    currency: String,
+    accounts: AccountMap,
+    unknown: UnknownCodes,
+    /// The item of the money: `CASH_<CURRENCY>`.
+    money_item: String,
     contracts: Contracts,
     money: Replica<MoneyColumns>,
     positions: Replica<PositionColumns>,
@@ -58,15 +60,18 @@ pub(crate) struct Portfolio {
     published_positions: BTreeMap<Holding, usize>,
     /// Contracts of positions that could not be published, to say it only once.
     unnamed: BTreeSet<i64>,
+    /// Codes and holdings with several rows, to say it only once.
+    doubled_money: BTreeSet<String>,
+    doubled_positions: BTreeSet<Holding>,
 }
 
-/// Where the rows of an account or holding are, and which of them have changed.
+/// Where the rows of a client code or holding are, and which of them have changed.
 #[derive(Default)]
 struct Index {
     money: BTreeMap<String, BTreeSet<i64>>,
     positions: BTreeMap<Holding, BTreeSet<i64>>,
     margins: BTreeMap<Holding, BTreeSet<MarginKey>>,
-    accounts_of: BTreeMap<i64, BTreeSet<String>>,
+    codes_of: BTreeMap<i64, BTreeSet<String>>,
     dirty_money: BTreeSet<String>,
     dirty_positions: BTreeSet<Holding>,
 }
@@ -93,20 +98,20 @@ fn note<K: Ord + Clone, R: Ord>(
 
 impl Index {
     fn money(&mut self, id: i64, record: &Money, is_new: bool) {
-        let key = record.account.clone();
+        let key = record.code.clone();
         note(&mut self.money, &mut self.dirty_money, key, id, is_new);
     }
 
     fn position(&mut self, id: i64, record: &Position, is_new: bool) {
-        let key = (record.account.clone(), record.isin_id);
-        let accounts = self.accounts_of.entry(record.isin_id).or_default();
-        accounts.insert(record.account.clone());
+        let key = (record.code.clone(), record.isin_id);
+        let codes = self.codes_of.entry(record.isin_id).or_default();
+        codes.insert(record.code.clone());
         let dirty = &mut self.dirty_positions;
         note(&mut self.positions, dirty, key, id, is_new);
     }
 
     fn margin(&mut self, is_option: bool, id: i64, record: &Margin, is_new: bool) {
-        let key = (record.account.clone(), record.isin_id);
+        let key = (record.code.clone(), record.isin_id);
         let row = (record.session, is_option, id);
         let dirty = &mut self.dirty_positions;
         note(&mut self.margins, dirty, key, row, is_new);
@@ -114,11 +119,12 @@ impl Index {
 }
 
 impl Portfolio {
-    /// Both names must already be in the form of a path.
-    pub(crate) fn new(entity: &str, currency: &str) -> Self {
+    /// The currency must already be in the form of a path.
+    pub(crate) fn new(accounts: AccountMap, unknown: UnknownCodes, currency: &str) -> Self {
         Self {
-            root: format!("PRIV.{entity}"),
-            currency: currency.into(),
+            accounts,
+            unknown,
+            money_item: format!("CASH_{currency}"),
             contracts: Contracts::default(),
             money: Replica::new("part", bind_money),
             positions: Replica::new("position", bind_position),
@@ -128,11 +134,24 @@ impl Portfolio {
             published_money: BTreeMap::new(),
             published_positions: BTreeMap::new(),
             unnamed: BTreeSet::new(),
+            doubled_money: BTreeSet::new(),
+            doubled_positions: BTreeSet::new(),
         }
     }
 
-    pub(crate) fn money_path(&self, account: &str) -> String {
-        format!("{}.{account}.CASH_{}", self.root, self.currency)
+    /// The account of a client code. Without one, count the code and say so once.
+    fn account(&mut self, code: &str) -> Option<&Account> {
+        let account = self.accounts.find(CodeType::Client, code);
+        if account.is_none() {
+            if let Some(shown) = self.unknown.record(CodeType::Client, code) {
+                let count = self.unknown.count();
+                warn!(
+                    "client code {shown} is not in the accounts file; nothing of it is \
+                     published (unknown codes so far: {count})"
+                );
+            }
+        }
+        account
     }
 
     fn publish_money(&mut self, out: &mut Publisher, everything: bool) {
@@ -141,28 +160,45 @@ impl Portfolio {
             changed.extend(self.index.money.keys().cloned());
             changed.extend(self.published_money.keys().cloned());
         }
-        for account in changed {
-            let row = self.index.money.get(&account).and_then(BTreeSet::last);
-            let Some(money) = row.and_then(|id| self.money.get(*id)) else {
-                // No row is not the same as no money.
-                if let Some(instrument) = self.published_money.remove(&account) {
-                    out.stale(instrument);
-                }
-                continue;
-            };
-            let path = self.money_path(&account);
-            let instrument = out.instrument(&path, InstrumentClass::Unknown);
-            out.update(instrument, &money_update(money));
-            self.published_money.insert(account, instrument);
+        for code in changed {
+            self.publish_money_of(out, code);
         }
+    }
+
+    fn publish_money_of(&mut self, out: &mut Publisher, code: String) {
+        let item = self.money_item.clone();
+        let Some(path) = self.account(&code).and_then(|a| a.path(&item).ok()) else {
+            return;
+        };
+        let rows = self.index.money.get(&code);
+        let is_double = rows.is_some_and(|rows| rows.len() > 1);
+        let row = rows.and_then(BTreeSet::last);
+        let money = row.and_then(|id| self.money.get(*id));
+        let Some(money) = money.filter(|_| !is_double) else {
+            // No row is not the same as no money.
+            if let Some(instrument) = self.published_money.remove(&code) {
+                out.stale(instrument);
+            }
+            if !is_double {
+                self.doubled_money.remove(&code);
+            } else if self.doubled_money.insert(code) {
+                warn!("{} has several rows and is stale", path.as_str());
+            } else {
+                // Already said.
+            }
+            return;
+        };
+        let instrument = out.instrument(path.as_str(), InstrumentClass::Unknown);
+        out.update(instrument, &money_update(money));
+        self.doubled_money.remove(&code);
+        self.published_money.insert(code, instrument);
     }
 
     fn publish_positions(&mut self, out: &mut Publisher, everything: bool) {
         let mut changed = std::mem::take(&mut self.index.dirty_positions);
         for isin_id in self.contracts.take_changed() {
-            let accounts = self.index.accounts_of.get(&isin_id);
-            let accounts = accounts.into_iter().flatten();
-            changed.extend(accounts.map(|account| (account.clone(), isin_id)));
+            let codes = self.index.codes_of.get(&isin_id).into_iter().flatten();
+            changed.extend(codes.map(|code| (code.clone(), isin_id)));
         }
         if everything {
             changed.extend(self.index.positions.keys().cloned());
@@ -191,18 +227,63 @@ impl Portfolio {
         Some((KEY_POS_VM, margin))
     }
 
+    /// `None` if nothing may be published of it, or its contract has no code or not one of its
+    /// own.
+    fn position_path(&self, (code, isin_id): &Holding) -> Option<InstrumentPath> {
+        let account = self.accounts.find(CodeType::Client, code)?;
+        let contract = self.contracts.get(*isin_id)?;
+        let is_named = account.scope() == Scope::Full && self.contracts.owns_path(contract);
+        let item = is_named.then(|| format!("POS_{}", contract.code))?;
+        account.path(&item).ok()
+    }
+
+    /// Whether several rows claim to be the holding, or its margin of the same session. Which of
+    /// them is right cannot be known.
+    fn is_double(&self, holding: &Holding) -> bool {
+        let has_two = |rows: &BTreeSet<i64>| rows.len() > 1;
+        let latest_twice = |rows: &BTreeSet<MarginKey>| {
+            let mut latest = rows.iter().rev().map(|(session, _, _)| session);
+            let session = latest.next();
+            session.is_some() && session == latest.next()
+        };
+        self.index.positions.get(holding).is_some_and(has_two)
+            || self.index.margins.get(holding).is_some_and(latest_twice)
+    }
+
+    /// Say once that a holding has several rows, and whether they are of different types.
+    fn report_double(&mut self, holding: &Holding, path: &str) {
+        if !self.doubled_positions.insert(holding.clone()) {
+            return;
+        }
+        let rows = self.index.positions.get(holding).into_iter().flatten();
+        let types: BTreeSet<Option<i64>> = rows
+            .filter_map(|id| self.positions.get(*id))
+            .map(|position| position.account_type)
+            .collect();
+        let hint = if types.len() > 1 {
+            "; they differ in account_type"
+        } else {
+            ""
+        };
+        warn!("{path} has several rows and is stale{hint}");
+    }
+
     fn publish_position(&mut self, out: &mut Publisher, holding: Holding) {
+        let account = self.account(&holding.0);
+        if account.is_none_or(|account| account.scope() != Scope::Full) {
+            return;
+        }
         let row = self.index.positions.get(&holding).and_then(BTreeSet::last);
         let position = row.and_then(|id| self.positions.get(*id));
-        let (account, isin_id) = &holding;
-        let contract = self.contracts.get(*isin_id);
-        let contract = contract.filter(|contract| self.contracts.owns_path(contract));
+        let isin_id = &holding.1;
         // If the stream has stopped, no row does not mean that the position is closed.
-        let contract = contract.filter(|_| self.positions.is_bound());
-        let Some(contract) = contract else {
+        let path = self.position_path(&holding);
+        let Some(path) = path.filter(|_| self.positions.is_bound()) else {
             let is_open = position.is_some_and(|position| position.current != 0);
             if is_open && self.unnamed.insert(*isin_id) {
-                warn!("a position in the contract {isin_id} is not published: it has no code");
+                warn!(
+                    "a position in the contract {isin_id} is not published: it has no usable code"
+                );
             }
             if let Some(instrument) = self.published_positions.remove(&holding) {
                 out.stale(instrument);
@@ -213,8 +294,16 @@ impl Portfolio {
         if position.is_none() && known.is_none() {
             return;
         }
-        let path = format!("{}.{account}.POS_{}", self.root, contract.code);
-        let instrument = out.instrument(&path, InstrumentClass::Unknown);
+        if self.is_double(&holding) {
+            // Still remembered, so that it becomes 0 when all rows are gone.
+            if let Some(instrument) = known {
+                out.stale(instrument);
+            }
+            self.report_double(&holding, path.as_str());
+            return;
+        }
+        self.doubled_positions.remove(&holding);
+        let instrument = out.instrument(path.as_str(), InstrumentClass::Unknown);
         let mut update = position_update(position);
         update.values.extend(self.margin_value(&holding));
         out.update(instrument, &update);
@@ -364,17 +453,20 @@ impl Model for Portfolio {
     }
 
     /// Never the money, because no row is not the same as no money. And not the positions if
-    /// one of them is open and has no name to be published under.
+    /// one that should be published is not: an open one without a name, or one with several
+    /// rows.
     fn complete_load(&self) -> u64 {
-        let has_name = |isin_id: i64| {
-            let contract = self.contracts.get(isin_id);
-            contract.is_some_and(|contract| self.contracts.owns_path(contract))
+        let is_published = |code: &str| {
+            let account = self.accounts.find(CodeType::Client, code);
+            account.is_some_and(|account| account.scope() == Scope::Full)
         };
-        let has_unnamed = self.index.positions.iter().any(|((_, isin_id), rows)| {
+        let is_missing = |(holding, rows): (&Holding, &BTreeSet<i64>)| {
             let position = rows.last().and_then(|id| self.positions.get(*id));
-            position.is_some_and(|position| position.current != 0) && !has_name(*isin_id)
-        });
-        if self.positions.is_complete() && !has_unnamed {
+            let is_open = position.is_some_and(|position| position.current != 0);
+            is_published(&holding.0)
+                && (self.is_double(holding) || (is_open && self.position_path(holding).is_none()))
+        };
+        if self.positions.is_complete() && !self.index.positions.iter().any(is_missing) {
             complete_load::POSITIONS
         } else {
             0

@@ -23,20 +23,35 @@ const MONEY_TABLE: Fields<'static> = (
 );
 const POSITION_TABLE: Fields<'static> = (
     "position",
-    "client_code c7, isin_id i4, xpos i8, xopen_qty i8, waprice d16.5",
+    "client_code c7, isin_id i4, xpos i8, xopen_qty i8, waprice d16.5, account_type i1",
 );
 
-const CASH: &str = "PRIV.DEMO.TEST001.CASH_RUB";
-const POSITION: &str = "PRIV.DEMO.TEST001.POS_AAH1";
+const CASH: &str = "PRIV.C001.MXD_1.CASH_RUB";
+const POSITION: &str = "PRIV.C001.MXD_1.POS_AAH1";
 const SOURCE_ID: u16 = 200;
+/// One client with one account.
+const ACCOUNTS: &str = "[[account]]\ncode = \"test001\"\nowner = \"C001\"\naccount = \"MXD_1\"\n";
+/// Two more codes that differ from the first one only in a letter's case or a sign, and the
+/// firm, which has only money.
+const MORE_ACCOUNTS: &str = "\
+    [[account]]\ncode = \"TEST001\"\nowner = \"C002\"\naccount = \"MXD_1\"\n\
+    [[account]]\ncode = \"TST-001\"\nowner = \"C003\"\naccount = \"MXD_1\"\n\
+    [[account]]\ncode = \"TST_001\"\nowner = \"C004\"\naccount = \"MXD_1\"\n\
+    [[account]]\ncode = \"FIRM\"\nowner = \"FIRM\"\naccount = \"MXD_1\"\nscope = \"limits\"\n";
 
 fn money(free: &str) -> Value {
     json!({"client_code": "test001", "money_free": free, "money_blocked": "250.50",
            "money_old": "900.00", "money_amount": "-1000.25", "money_pledge_amount": "10.00"})
 }
 
+/// `row` of another client code.
+fn of(code: &str, mut row: Value) -> Value {
+    row["client_code"] = code.into();
+    row
+}
+
 fn position(isin_id: i64, current: i64) -> Value {
-    json!({"client_code": "TEST001", "isin_id": isin_id, "xpos": current, "xopen_qty": 4,
+    json!({"client_code": "test001", "isin_id": isin_id, "xpos": current, "xopen_qty": 4,
            "waprice": "100.12345"})
 }
 
@@ -48,6 +63,11 @@ struct Setup {
 }
 
 impl Setup {
+    /// The program with this accounts file.
+    fn with_accounts(name: &str, accounts: &str, more: &str) -> Self {
+        Self::start(name, accounts, more, |_| {})
+    }
+
     /// The program, online with one future, one account and one position.
     fn online(name: &str) -> Self {
         Self::with(name, "", |_| {})
@@ -55,18 +75,26 @@ impl Setup {
 
     /// The same with more in the config, and streams that `load` opens.
     fn with(name: &str, more: &str, load: impl FnOnce(&mut Exchange)) -> Self {
+        Self::start(name, ACCOUNTS, more, load)
+    }
+
+    /// `more` begins with settings of the first level, if it has any.
+    fn start(name: &str, accounts: &str, more: &str, load: impl FnOnce(&mut Exchange)) -> Self {
         let mut exchange = Exchange::new(name);
         exchange.define(CONTRACTS, &CONTRACT_TABLES);
         exchange.define(MONEY, &[MONEY_TABLE]);
         exchange.define(POSITIONS, &[POSITION_TABLE]);
         let ring = exchange.script.dir.join("ring");
         let hub = Hub::new(ring.clone(), SOURCE_ID);
+        let accounts_file = exchange.script.dir.join("accounts.toml");
+        std::fs::write(&accounts_file, accounts).unwrap();
         let stream = |key: &str, name: &str| {
             format!("[streams.{key}]\nname = \"{name}\"\nscheme_file = \"none.ini\"\n")
         };
         let config = format!(
-            "ring = \"{}\"\nsource_id = {SOURCE_ID}\nentity = \"demo\"\n{}{}{}{more}",
+            "ring = \"{}\"\nsource_id = {SOURCE_ID}\naccounts = \"{}\"\n{more}{}{}{}",
             ring.display(),
+            accounts_file.display(),
             stream("contracts", CONTRACTS),
             stream("money", MONEY),
             stream("positions", POSITIONS),
@@ -277,7 +305,7 @@ fn a_position_waits_for_the_code_of_its_contract() {
     let rows = [((2, 5), future(11, 7, "BBH1"))];
     setup.exchange.rows(CONTRACTS, "fut_sess_contents", &rows);
     setup.settle();
-    let path = "PRIV.DEMO.TEST001.POS_BBH1";
+    let path = "PRIV.C001.MXD_1.POS_BBH1";
     assert_eq!(setup.hub.value(path, KEY_POS_CURRENT), Some(8));
     setup.end();
 }
@@ -304,6 +332,221 @@ fn a_load_vouches_for_the_positions_unless_one_is_missing() {
     setup.load_again(5, &[]);
     assert_eq!(setup.hub.complete, complete_load::POSITIONS);
     setup.end();
+}
+
+/// Each of these pairs had one path before, and one client saw the values of the other.
+#[test]
+fn codes_that_look_alike_belong_to_different_owners() {
+    let mut setup = Setup::with_accounts("alike", &(ACCOUNTS.to_owned() + MORE_ACCOUNTS), "");
+    let codes = ["TEST001", "TST-001", "TST_001"];
+    let mut rows = Vec::new();
+    let mut holdings = Vec::new();
+    for (code, number) in codes.iter().zip(2..) {
+        rows.push(((number, 5), of(code, money(&format!("{number}.00")))));
+        holdings.push(((number, 5), of(code, position(10, number * 10))));
+    }
+    setup.exchange.rows(MONEY, "part", &rows);
+    setup.exchange.rows(POSITIONS, "position", &holdings);
+    setup.settle();
+    for (owner, number) in [("C002", 2), ("C003", 3), ("C004", 4)] {
+        let value = |item, key| setup.hub.value(&format!("PRIV.{owner}.MXD_1.{item}"), key);
+        assert_eq!(value("CASH_RUB", KEY_CASH_AVAIL), Some(number * 100));
+        assert_eq!(value("POS_AAH1", KEY_POS_CURRENT), Some(number * 10));
+    }
+    assert_eq!(setup.hub.value(CASH, KEY_CASH_AVAIL), Some(74_975));
+    assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(-3));
+    assert_eq!(setup.hub.registry.len(), 8);
+    setup.end();
+}
+
+#[test]
+fn a_firm_has_money_and_no_positions() {
+    let mut setup = Setup::with_accounts("firm", &(ACCOUNTS.to_owned() + MORE_ACCOUNTS), "");
+    let rows = [((2, 5), of("FIRM", money("5.00")))];
+    setup.exchange.rows(MONEY, "part", &rows);
+    // Also in a contract without a code: nobody misses it.
+    let rows = [
+        ((2, 5), of("FIRM", position(10, 8))),
+        ((3, 5), of("FIRM", position(11, 8))),
+    ];
+    setup.load_again(2, &rows);
+    let cash = setup.hub.value("PRIV.FIRM.MXD_1.CASH_RUB", KEY_CASH_AVAIL);
+    assert_eq!(cash, Some(500));
+    assert_eq!(setup.hub.registry.len(), 3);
+    assert_eq!(setup.hub.complete, complete_load::POSITIONS);
+    let stderr = setup.program.stderr();
+    let is_quiet = !stderr.contains("not published") && !stderr.contains("not in the accounts");
+    assert!(is_quiet, "{stderr}");
+    setup.end();
+}
+
+#[test]
+fn nothing_is_published_of_a_code_that_the_file_lacks() {
+    for (name, setting, shown) in [
+        ("lacks", "", "client code ***77 is not"),
+        (
+            "lacksfull",
+            "log_full_codes = true\n",
+            "client code \"XYZ9977\" is not",
+        ),
+    ] {
+        let mut setup = Setup::with_accounts(name, ACCOUNTS, setting);
+        for revision in 5..7 {
+            let rows = [((2, revision), of("XYZ9977", money("5.00")))];
+            setup.exchange.rows(MONEY, "part", &rows);
+            let rows = [
+                ((2, revision), of("XYZ9977", position(10, 8))),
+                ((3, revision), of("XYZ9977", position(11, revision))),
+            ];
+            setup.exchange.rows(POSITIONS, "position", &rows);
+        }
+        setup.settle();
+        assert_eq!(setup.hub.registry.len(), 2);
+        let stderr = setup.program.stderr();
+        assert_eq!(stderr.matches("WARN").count(), 1, "{stderr}");
+        assert!(stderr.contains(shown), "{stderr}");
+        assert_eq!(stderr.contains("XYZ9977"), !setting.is_empty(), "{stderr}");
+        assert!(stderr.contains("unknown codes so far: 1"), "{stderr}");
+        // The positions of the others are still complete.
+        let rows = [((2, 9), of("XYZ9977", position(11, 8)))];
+        setup.load_again(2, &rows);
+        assert_eq!(setup.hub.complete, complete_load::POSITIONS);
+        setup.end();
+    }
+}
+
+/// Before, the row with the greater number won and nobody could see it.
+#[test]
+fn two_rows_for_one_holding_make_it_stale() {
+    let mut setup = Setup::online("double");
+    let mut second = position(10, 50);
+    second["account_type"] = 1.into();
+    let rows = [((2, 5), second.clone())];
+    setup.exchange.rows(POSITIONS, "position", &rows);
+    let rows = [((2, 5), money("5.00"))];
+    setup.exchange.rows(MONEY, "part", &rows);
+    setup.settle();
+    for (path, key, before) in [
+        (POSITION, KEY_POS_CURRENT, -3),
+        (CASH, KEY_CASH_AVAIL, 74_975),
+    ] {
+        assert!(setup.hub.is_stale(path), "{path}");
+        assert_eq!(setup.hub.value(path, key), Some(before));
+    }
+    let stderr = setup.program.stderr();
+    let of_position =
+        format!("{POSITION} has several rows and is stale; they differ in account_type");
+    assert!(stderr.contains(&of_position), "{stderr}");
+    assert!(
+        stderr.contains(&format!("{CASH} has several rows and is stale\n")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("test001"), "{stderr}");
+
+    // One of the rows ends, so the other one counts again.
+    for (stream, table, mut gone) in [
+        (POSITIONS, "position", second.clone()),
+        (MONEY, "part", money("5.00")),
+    ] {
+        gone["replAct"] = 9.into();
+        setup.exchange.rows(stream, table, &[((2, 6), gone)]);
+    }
+    setup.settle();
+    assert!(setup.hub.is_online(POSITION) && setup.hub.is_online(CASH));
+    assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(-3));
+
+    // Such a load does not say that other positions are closed.
+    setup.load_again(2, &[((2, 5), second.clone())]);
+    assert!(setup.hub.is_stale(POSITION));
+    assert_eq!(setup.hub.complete, 0);
+
+    // Both rows end.
+    let mut rows = [((1, 7), position(10, -3)), ((2, 7), second)];
+    for (_, row) in &mut rows {
+        row["replAct"] = 9.into();
+    }
+    setup.exchange.rows(POSITIONS, "position", &rows);
+    setup.settle();
+    assert!(setup.hub.is_online(POSITION));
+    assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(0));
+    setup.end();
+}
+
+/// The exchange can replace a row by one with another number.
+#[test]
+fn a_row_replaced_within_a_transaction_is_no_second_row() {
+    let mut setup = Setup::online("replaced");
+    setup.exchange.begin(POSITIONS);
+    let mut gone = position(10, -3);
+    gone["replAct"] = 9.into();
+    // The new row comes first.
+    for (key, row) in [((2, 5), position(10, 7)), ((1, 6), gone)] {
+        setup.exchange.row(POSITIONS, "position", key, row);
+    }
+    setup.exchange.commit(POSITIONS);
+    setup.settle();
+    assert!(setup.hub.is_online(POSITION));
+    assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(7));
+    assert!(!setup.program.stderr().contains("several rows"));
+    setup.end();
+}
+
+/// The program must end before it logs in.
+#[test]
+fn an_old_config_or_a_bad_accounts_file_ends_the_program() {
+    let dir = std::env::temp_dir().join(format!("hw-plaza2-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let accounts = dir.join("accounts.toml");
+    let named = format!("accounts = \"{}\"\n", accounts.display());
+    let twice = ACCOUNTS.replace("C001", "C002") + ACCOUNTS;
+    for (settings, content, reason) in [
+        (
+            "entity = \"DEMO\"\n",
+            ACCOUNTS,
+            "`entity` is no longer used",
+        ),
+        ("", ACCOUNTS, "missing field `accounts`"),
+        (named.as_str(), "", "has no [[account]]"),
+        (named.as_str(), &twice, "lines 2 and 6: the same code twice"),
+        (
+            "accounts = \"/no/such/file\"\n",
+            "",
+            "cannot read the accounts file /no/such/file",
+        ),
+    ] {
+        std::fs::write(&accounts, content).unwrap();
+        let stream = "{ name = \"X\", scheme_file = \"none.ini\" }";
+        let config = format!(
+            "ring = \"/no/such/ring\"\nsource_id = {SOURCE_ID}\n{settings}\
+             cgate = {{ library = \"/no/such/library\", environment = \"\", connection = \"\" }}\n\
+             streams = {{ contracts = {stream}, money = {stream}, positions = {stream} }}\n"
+        );
+        let file = dir.join("config.toml");
+        std::fs::write(&file, config).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_hw-adapter-moex-plaza2-priv"))
+            .arg("--config")
+            .arg(&file)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !output.status.success() && stderr.contains(reason),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("test001"), "{stderr}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The example files must stay usable.
+#[test]
+fn the_example_files_fit() {
+    let deploy = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+    let accounts = deploy.join("moex-plaza2-priv.accounts.example.toml");
+    let map = hw_accounts::AccountMap::load_clients(&accounts).unwrap();
+    assert!(map.code_count() > 1);
+    let config = std::fs::read_to_string(deploy.join("moex-plaza2-priv.example.toml")).unwrap();
+    assert!(config.contains("\naccounts = ") && !config.contains("\nentity"));
 }
 
 #[test]
@@ -354,7 +597,7 @@ fn positions_have_the_variation_margin_of_a_clearing_now() {
     let of_future = format!("{common}, swap_rate d16.5, index_div d18.4");
     let of_option = format!("{common}, premium d26.2");
     let row = |session: i64, amount: &str| {
-        json!({"isin_id": 10, "sess_id": session, "client_code": "TEST001", "vm": amount,
+        json!({"isin_id": 10, "sess_id": session, "client_code": "test001", "vm": amount,
                "vm_at_settl": "7.00000", "swap_rate": "2.50400", "index_div": "0.2500"})
     };
     let config = format!("[streams.margin]\nname = \"{MARGIN}\"\nscheme_file = \"none.ini\"\n");
@@ -384,10 +627,15 @@ fn positions_have_the_variation_margin_of_a_clearing_now() {
     let rows = [((1, 10), row(7, "1.00000"))];
     setup.exchange.rows(MARGIN, "fut_vm", &rows);
     setup.settle();
-    let of_option = setup
-        .hub
-        .value("PRIV.DEMO.TEST001.POS_AA100BC1", KEY_POS_VM);
+    let of_option = setup.hub.value("PRIV.C001.MXD_1.POS_AA100BC1", KEY_POS_VM);
     assert_eq!(of_option, Some(1234));
+    assert_eq!(setup.hub.value(POSITION, KEY_POS_VM), Some(-125));
+
+    // Two margins of one session. A missing margin would be sent as 0, which is wrong too.
+    let rows = [((3, 11), row(7, "9.00000"))];
+    setup.exchange.rows(MARGIN, "fut_vm", &rows);
+    setup.settle();
+    assert!(setup.hub.is_stale(POSITION));
     assert_eq!(setup.hub.value(POSITION, KEY_POS_VM), Some(-125));
     setup.end();
 }

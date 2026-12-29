@@ -4,8 +4,11 @@
 //! Highway, read only.
 //!
 //! Reads the Plaza2 streams through the exchange's CGate library, which it loads at run time:
-//! - money: `PRIV.<ENTITY>.<CLIENT_CODE>.CASH_<CURRENCY>`
-//! - positions: `PRIV.<ENTITY>.<CLIENT_CODE>.POS_<CODE>`
+//! - money: `PRIV.<OWNER>.<ACCOUNT>.CASH_<CURRENCY>`
+//! - positions: `PRIV.<OWNER>.<ACCOUNT>.POS_<CODE>`
+//!
+//! A file says which owner and account each client code belongs to, see `hw-accounts`. Nothing
+//! is published of a code that is not in it.
 //!
 //! It cannot send orders: `hw-cgate` has no function that sends anything.
 
@@ -50,11 +53,14 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use hw_accounts::{AccountMap, CodeDisplay, UnknownCodes};
 use hw_plaza2::config::{self, CgateConfig, StreamConfig};
 use hw_plaza2::contracts::path_code;
 use hw_plaza2::program;
 use hw_types::InstrumentPath;
-use serde::Deserialize;
+use log::info;
+use serde::de::{Error, IgnoredAny};
+use serde::{Deserialize, Deserializer};
 
 use crate::portfolio::Portfolio;
 
@@ -79,13 +85,27 @@ struct Config {
     ring: PathBuf,
     /// The source id of the ring, as in the config of `hw-core`.
     source_id: u16,
-    /// Second part of the paths: whose accounts these are.
-    entity: String,
+    /// The file that says whose account each client code is.
+    accounts: PathBuf,
+    /// Write client codes that are not in that file into the log as they are, not shortened.
+    #[serde(default)]
+    log_full_codes: bool,
+    /// The setting of earlier versions, only to say what to do instead.
+    #[serde(default, rename = "entity", deserialize_with = "refuse_entity")]
+    _entity: (),
     /// The currency of the money, as it appears in the paths.
     #[serde(default = "default_currency")]
     currency: String,
     cgate: CgateConfig,
     streams: Streams,
+}
+
+fn refuse_entity<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    IgnoredAny::deserialize(deserializer)?;
+    Err(D::Error::custom(
+        "`entity` is no longer used: remove it, and set `accounts` to a file that names the \
+         owner of every client code, see deploy/moex-plaza2-priv.accounts.example.toml",
+    ))
 }
 
 fn default_currency() -> String {
@@ -107,11 +127,23 @@ fn main() -> Result<()> {
     program::init_logger();
     let cli = Cli::parse();
     let config: Config = config::load(&cli.config)?;
-    let entity = path_code(&config.entity).context("the entity has no letters or digits")?;
     let currency = path_code(&config.currency).context("the currency has no letters")?;
-    let portfolio = Portfolio::new(&entity, &currency);
-    // `hw-core` would refuse paths with names that are too long.
-    InstrumentPath::parse(&portfolio.money_path("X")).context("unusable entity or currency")?;
+    // It must fit even with the longest names that the accounts can have.
+    InstrumentPath::parse(&format!(
+        "PRIV.OWNER_OWNER_.ACCOUNT_ACCOUNT_.CASH_{currency}"
+    ))
+    .context("unusable currency")?;
+    let accounts = AccountMap::load_clients(&config.accounts)?;
+    info!(
+        "the accounts file has {} client codes",
+        accounts.code_count()
+    );
+    let display = if config.log_full_codes {
+        CodeDisplay::Full
+    } else {
+        CodeDisplay::Shortened
+    };
+    let portfolio = Portfolio::new(accounts, UnknownCodes::new(display), &currency);
     let Streams {
         contracts,
         money,

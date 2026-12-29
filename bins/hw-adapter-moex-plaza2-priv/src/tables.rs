@@ -2,13 +2,19 @@
 
 use hw_cgate::{Decimal, Row};
 use hw_plaza2::columns::{Binder, DecimalColumn, IntColumn, SchemeError, TextColumn};
-use hw_plaza2::contracts::path_code;
 use hw_plaza2::replica::Columns;
 use hw_plaza2::scale;
 
+/// The code of a client or firm as the exchange writes it. Codes can differ in nothing but the
+/// case of a letter or a sign. `None` if there is none.
+fn client_code(column: &TextColumn, row: &Row<'_>) -> Option<String> {
+    let code = column.get(row)?.trim();
+    (!code.is_empty()).then(|| code.to_string())
+}
+
 /// `part`: the money of a client or firm.
 pub(crate) struct MoneyColumns {
-    account: TextColumn,
+    code: TextColumn,
     opening: DecimalColumn,
     limit: DecimalColumn,
     free: DecimalColumn,
@@ -18,7 +24,7 @@ pub(crate) struct MoneyColumns {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Money {
-    pub(crate) account: String,
+    pub(crate) code: String,
     /// Money and pledges at the end of the day before.
     pub(crate) opening: Option<Decimal>,
     /// All that counts for trading: money and pledges.
@@ -30,7 +36,7 @@ pub(crate) struct Money {
 
 pub(crate) fn bind_money(binder: &Binder<'_>) -> Result<MoneyColumns, SchemeError> {
     Ok(MoneyColumns {
-        account: binder.text("client_code")?,
+        code: binder.text("client_code")?,
         opening: binder.decimal("money_old")?,
         limit: binder.decimal("money_amount")?,
         free: binder.decimal("money_free")?,
@@ -44,7 +50,7 @@ impl Columns for MoneyColumns {
 
     fn decode(&self, row: &Row<'_>) -> Option<Money> {
         Some(Money {
-            account: path_code(self.account.get(row)?)?,
+            code: client_code(&self.code, row)?,
             opening: self.opening.get(row),
             limit: self.limit.get(row),
             free: self.free.get(row),
@@ -56,30 +62,34 @@ impl Columns for MoneyColumns {
 
 /// `position`: what a client or firm holds of one contract.
 pub(crate) struct PositionColumns {
-    account: TextColumn,
+    code: TextColumn,
     isin_id: IntColumn,
     current: IntColumn,
     opening: IntColumn,
     average_price: DecimalColumn,
+    account_type: Option<IntColumn>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Position {
-    pub(crate) account: String,
+    pub(crate) code: String,
     pub(crate) isin_id: i64,
     /// Negative if short.
     pub(crate) current: i64,
     pub(crate) opening: i64,
     pub(crate) average_price: Option<Decimal>,
+    /// Only for the log. What the numbers mean is not known.
+    pub(crate) account_type: Option<i64>,
 }
 
 pub(crate) fn bind_position(binder: &Binder<'_>) -> Result<PositionColumns, SchemeError> {
     Ok(PositionColumns {
-        account: binder.text("client_code")?,
+        code: binder.text("client_code")?,
         isin_id: binder.int("isin_id")?,
         current: binder.int("xpos")?,
         opening: binder.int("xopen_qty")?,
         average_price: binder.decimal("waprice")?,
+        account_type: binder.int_if_present("account_type")?,
     })
 }
 
@@ -88,11 +98,15 @@ impl Columns for PositionColumns {
 
     fn decode(&self, row: &Row<'_>) -> Option<Position> {
         Some(Position {
-            account: path_code(self.account.get(row)?)?,
+            code: client_code(&self.code, row)?,
             isin_id: self.isin_id.get(row)?,
             current: self.current.get(row)?,
             opening: self.opening.get(row)?,
             average_price: self.average_price.get(row),
+            account_type: self
+                .account_type
+                .as_ref()
+                .and_then(|column| column.get(row)),
         })
     }
 }
@@ -102,7 +116,7 @@ const MARGIN_PLACES: u8 = 5;
 
 /// `fut_vm` or `opt_vm`: what a position has gained or lost today.
 pub(crate) struct MarginColumns {
-    account: TextColumn,
+    code: TextColumn,
     isin_id: IntColumn,
     session: IntColumn,
     amount: DecimalColumn,
@@ -117,7 +131,7 @@ struct PerpetualColumns {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Margin {
-    pub(crate) account: String,
+    pub(crate) code: String,
     pub(crate) isin_id: i64,
     pub(crate) session: i64,
     amount: Option<Decimal>,
@@ -155,7 +169,7 @@ pub(crate) fn bind_future_margin(binder: &Binder<'_>) -> Result<MarginColumns, S
 
 pub(crate) fn bind_option_margin(binder: &Binder<'_>) -> Result<MarginColumns, SchemeError> {
     Ok(MarginColumns {
-        account: binder.text("client_code")?,
+        code: binder.text("client_code")?,
         isin_id: binder.int("isin_id")?,
         session: binder.int("sess_id")?,
         amount: binder.decimal("vm")?,
@@ -169,7 +183,7 @@ impl Columns for MarginColumns {
     fn decode(&self, row: &Row<'_>) -> Option<Margin> {
         let perpetual = self.perpetual.as_ref();
         Some(Margin {
-            account: path_code(self.account.get(row)?)?,
+            code: client_code(&self.code, row)?,
             isin_id: self.isin_id.get(row)?,
             session: self.session.get(row)?,
             amount: self.amount.get(row),
