@@ -193,6 +193,8 @@ pub struct Hub {
     pub lvc: Arc<Lvc>,
     /// States of the whole source, in order.
     pub source_states: Vec<SourceStatus>,
+    /// The kinds of holdings that the last full load has vouched for.
+    pub complete: u64,
     /// How many records came since the last [`Hub::pump`] with this set to 0.
     pub records: usize,
     /// The trades, with their instruments' paths.
@@ -209,6 +211,7 @@ impl Hub {
             registry: InstrumentRegistry::new(1000),
             lvc: Lvc::new(1000),
             source_states: Vec::new(),
+            complete: 0,
             records: 0,
             trades: Vec::new(),
         }
@@ -239,6 +242,9 @@ impl Hub {
             }
             let status = slot.as_status().filter(|status| status.scope == 0);
             if let Some(status) = status {
+                if status.status == SourceStatus::ResyncEnd.as_u8() {
+                    self.complete = status.detail;
+                }
                 self.source_states
                     .push(SourceStatus::from_u8(status.status));
                 continue;

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use hw_types::keys::{key_def, lookup_key};
-use hw_types::KeyId;
+use hw_types::{is_private_path, KeyId};
 use serde_json::{json, Value};
 
 use crate::cache::{InstEntry, SharedCache};
@@ -151,6 +151,10 @@ impl Api {
             return Response::error("400 Bad Request", "missing path query param");
         };
         let path = path.trim().to_ascii_uppercase();
+        if is_private_path(&path) {
+            // The same whether the path exists or not.
+            return Response::error("404 Not Found", "private data is not served over HTTP");
+        }
         let cache = self.cache.read();
         let Some(entry) = cache.get(&path) else {
             return Response::error("404 Not Found", &format!("path not found: {path}"));
