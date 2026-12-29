@@ -4,7 +4,7 @@
 
 use bytemuck::{NoUninit, Pod, Zeroable};
 
-use crate::{InstrumentId, KeyId, Seq, Ts};
+use crate::{InstrumentId, KeyId, Names, NamesPayload, Seq, Ts};
 
 /// Maximum `(KeyId, i64)` pairs carried in a single 128-byte `BusSlot`.
 pub const MAX_KV_PAIRS_PER_SLOT: usize = 8;
@@ -18,6 +18,10 @@ pub mod stream_class {
     pub const CLASS_KV: u8 = 1 << 0;
     pub const CLASS_BOOK: u8 = 1 << 1;
     pub const CLASS_TRADE: u8 = 1 << 2;
+    /// What the exchange calls the instruments. Not in `CLASS_ALL`: a client that does not know
+    /// the message takes it for an error, so it must ask for it.
+    pub const CLASS_NAMES: u8 = 1 << 3;
+    /// All classes of market data.
     pub const CLASS_ALL: u8 = CLASS_KV | CLASS_BOOK | CLASS_TRADE;
 }
 
@@ -189,6 +193,8 @@ pub enum RecordKind {
     Trade = 4,
     /// State stream — aggregated order book level deltas.
     BookDelta = 5,
+    /// What the exchange calls an instrument, see [`NamesPayload`].
+    NameInfo = 6,
 }
 
 impl RecordKind {
@@ -207,6 +213,7 @@ impl RecordKind {
             3 => Self::PathReg,
             4 => Self::Trade,
             5 => Self::BookDelta,
+            6 => Self::NameInfo,
             _ => Self::Empty,
         }
     }
@@ -646,6 +653,37 @@ impl BusSlot {
         } else {
             None
         }
+    }
+
+    /// `None` if the texts are too long.
+    #[must_use]
+    pub fn name_info(
+        source: SourceId,
+        inst: InstrumentId,
+        names: &Names,
+        ts_recv: Ts,
+    ) -> Option<Self> {
+        let payload = NamesPayload::new(names)?;
+        Some(Self {
+            hdr: Hdr {
+                seq: 0,
+                ts_venue: ts_recv,
+                ts_recv,
+                kind: RecordKind::NameInfo.as_u8(),
+                flags: flags::LAST_IN_TXN,
+                source: source.as_u16(),
+                inst,
+            },
+            payload: bytemuck::cast(payload),
+        })
+    }
+
+    /// `None` also if the record is damaged.
+    #[must_use]
+    pub fn as_names(&self) -> Option<Names> {
+        let payload: NamesPayload = bytemuck::cast(self.payload);
+        let is_names = self.kind() == RecordKind::NameInfo;
+        is_names.then(|| payload.names()).flatten()
     }
 
     #[inline]

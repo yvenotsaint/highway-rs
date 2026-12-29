@@ -141,9 +141,10 @@ impl Store {
             | ServerMsg::BookSnap { inst, .. }
             | ServerMsg::BookDelta { inst, .. }
             | ServerMsg::Trade { inst, .. } => *inst,
-            ServerMsg::LoginAck { .. } | ServerMsg::SubAck { .. } | ServerMsg::Heartbeat { .. } => {
-                return Ok(Applied::Nothing)
-            }
+            ServerMsg::LoginAck { .. }
+            | ServerMsg::SubAck { .. }
+            | ServerMsg::NameInfo { .. }
+            | ServerMsg::Heartbeat { .. } => return Ok(Applied::Nothing),
         };
         if self.path(inst).is_none() {
             return Ok(Applied::Unnamed);
@@ -196,6 +197,7 @@ impl Store {
             ServerMsg::LoginAck { .. }
             | ServerMsg::SubAck { .. }
             | ServerMsg::PathInfo { .. }
+            | ServerMsg::NameInfo { .. }
             | ServerMsg::Status { .. }
             | ServerMsg::Heartbeat { .. } => {}
         }

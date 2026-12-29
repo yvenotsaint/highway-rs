@@ -11,7 +11,7 @@ use hw_lvc::Lvc;
 use hw_publisher::Publisher;
 use hw_ring::ShmSpscConsumer;
 use hw_types::keys as key;
-use hw_types::{KeyId, RecordKind, SourceStatus};
+use hw_types::{KeyId, Names, RecordKind, SourceStatus};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -33,6 +33,7 @@ struct Hub {
     state: Arc<Lvc>,
     ids: HashMap<String, u32>,
     marks: Vec<SourceStatus>,
+    names: HashMap<u32, Names>,
 }
 
 impl Hub {
@@ -54,6 +55,7 @@ impl Hub {
             state: Lvc::new(256),
             ids: HashMap::new(),
             marks: Vec::new(),
+            names: HashMap::new(),
         }
     }
 
@@ -68,6 +70,9 @@ impl Hub {
                 RecordKind::Status if slot.as_status().unwrap().scope == 0 => {
                     let status = slot.as_status().unwrap().status;
                     self.marks.push(SourceStatus::from_u8(status));
+                }
+                RecordKind::NameInfo => {
+                    self.names.insert(slot.hdr.inst, slot.as_names().unwrap());
                 }
                 _ => {
                     self.state.apply(&slot);
@@ -176,6 +181,17 @@ fn loaded() -> Bench {
     ]));
     bench.say(&spot(&[("USDC", "70.5", "20.25"), ("PURR", "4", "0.0")]));
     bench
+}
+
+#[test]
+fn holdings_keep_the_names_of_the_exchange() {
+    let hub = loaded().hub;
+    let names = |item: &str| &hub.names[&hub.ids[&format!("PRIV.DESK1.HL_1.{item}")]];
+    assert_eq!(names("POS_XYZ_TSLA").code, "xyz:TSLA");
+    assert_eq!(names("CASH_PERP_XYZ").code, "xyz");
+    assert_eq!(names("CASH_SPOT_PURR").currency, "PURR");
+    let nothing = hub.ids["PRIV.DESK1.HL_1.CASH_PERP"];
+    assert!(!hub.names.contains_key(&nothing));
 }
 
 #[test]
@@ -507,6 +523,8 @@ async fn a_session_outlives_a_lost_connection_and_a_restart_of_hw_core() {
         hub.size("BTC") == Some(UNIT)
     })
     .await;
+    let position = hub.ids["PRIV.DESK1.HL_1.POS_BTC"];
+    assert_eq!(hub.names[&position].code, "BTC");
     wait(&mut hub, "the close", |hub| hub.size("BTC") == Some(0)).await;
     wait(&mut hub, "the rest", |hub| hub.size("ETH") == Some(UNIT)).await;
     assert!(hub.marks.contains(&SourceStatus::Stale));

@@ -22,7 +22,7 @@ use hw_proto::{
 use hw_ring::BroadcastRing;
 use hw_types::keys::{KEY_BID, KEY_LAST, KEY_SRC_STATUS};
 use hw_types::{
-    book_action, flags, stream_class, BookLevelOp, BusSlot, InstrumentClass, InstrumentId,
+    book_action, flags, stream_class, BookLevelOp, BusSlot, InstrumentClass, InstrumentId, Names,
     SourceId, SourceStatus,
 };
 
@@ -369,6 +369,62 @@ fn a_hidden_path_is_answered_like_one_that_does_not_exist() {
     assert_eq!(paths(&control.subscribe(VALUES, ALL, SBER)), [SBER]);
     gateway.tick(visible, 7);
     assert!(!about(&control.settle(), visible).is_empty());
+    gateway.stop();
+}
+
+/// The code in every message with names.
+fn codes(messages: &[ServerMsg]) -> Vec<&str> {
+    let code = |msg| match msg {
+        &ServerMsg::NameInfo { ref names, .. } => Some(names.code.as_str()),
+        _ => None,
+    };
+    messages.iter().filter_map(code).collect()
+}
+
+/// Older clients take an unknown message for an error, so they must not get this one.
+#[test]
+fn names_go_only_to_those_who_ask_and_may_see_the_path() {
+    const NAMES: u8 = stream_class::CLASS_NAMES;
+    let gateway = Gateway::start(rules(&[
+        ("alice", "show = ['PRIV.C001.*']"),
+        ("bob", STOCKS),
+    ]));
+    let private = gateway.register(CASH, SourceId::System);
+    let stock = gateway.register(SBER, SourceId::System);
+    let rename = |inst, code: &str| {
+        let names = Names {
+            code: code.into(),
+            ..Names::default()
+        };
+        assert!(gateway.registry.set_names(inst, names.clone()));
+        let slot = BusSlot::name_info(SourceId::System, inst, &names, 1);
+        gateway.publish(slot.expect("short names"));
+    };
+    rename(private, "RUB.1");
+    rename(stock, "S.1");
+    gateway.value(private, 5);
+
+    let mut asks = Client::connect(&gateway, "alice");
+    let mut old = Client::connect(&gateway, "alice");
+    let mut other = Client::connect(&gateway, "bob");
+    // Without values: a list of the holdings.
+    let list = asks.subscribe(0, NAMES, "*");
+    assert_eq!((resolved(&list), list.len()), (1, 3));
+    assert_eq!((paths(&list), codes(&list)), (vec![CASH], vec!["RUB.1"]));
+    assert!(codes(&old.subscribe(VALUES, ALL, "*")).is_empty());
+    assert_eq!(codes(&other.subscribe(VALUES, ALL | NAMES, "*")), ["S.1"]);
+
+    // Changes, and instruments that come later.
+    rename(private, "RUB.2");
+    let later = gateway.register("PRIV.C001.A1.NEW", SourceId::System);
+    gateway.announce(later, "PRIV.C001.A1.NEW");
+    rename(later, "NEW.1");
+    let got = asks.settle();
+    let mut new = codes(&got);
+    // The hub may read the second name before or after it handles the registration.
+    new.dedup();
+    assert_eq!(new, ["RUB.2", "NEW.1"]);
+    assert!(codes(&old.settle()).is_empty() && codes(&other.settle()).is_empty());
     gateway.stop();
 }
 

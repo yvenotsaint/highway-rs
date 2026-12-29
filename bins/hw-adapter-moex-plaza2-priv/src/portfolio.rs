@@ -15,7 +15,7 @@ use hw_types::keys::{
     KEY_CASH_OPEN, KEY_DECIMALS, KEY_LIMIT_VALUE, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN,
     KEY_POS_VM, KEY_QTY_DECIMALS, KEY_STATUS,
 };
-use hw_types::{complete_load, InstrumentClass, InstrumentPath, KeyId};
+use hw_types::{complete_load, InstrumentClass, InstrumentPath, KeyId, Names};
 use log::warn;
 
 use crate::tables::{
@@ -49,6 +49,7 @@ type MarginKey = (i64, bool, i64);
 pub(crate) struct Portfolio {
     accounts: AccountMap,
     unknown: UnknownCodes,
+    currency: String,
     /// The items of the money and of its limit: `CASH_<CURRENCY>` and `LIMIT_<CURRENCY>`.
     money_item: String,
     limit_item: String,
@@ -129,6 +130,7 @@ impl Portfolio {
         Self {
             accounts,
             unknown,
+            currency: currency.to_owned(),
             money_item: format!("CASH_{currency}"),
             limit_item: format!("LIMIT_{currency}"),
             contracts: Contracts::default(),
@@ -208,6 +210,7 @@ impl Portfolio {
         };
         self.too_fine.remove(&code);
         let instrument = out.instrument(path.as_str(), InstrumentClass::Unknown);
+        out.set_names(instrument, &self.money_names());
         out.update(instrument, &update);
         self.publish_limit(out, &code, &money);
         self.published_money.insert(code, instrument);
@@ -238,8 +241,27 @@ impl Portfolio {
             ],
             ..Update::default()
         };
+        out.set_names(instrument, &self.money_names());
         out.update(instrument, &update);
         self.published_limits.insert(code.to_owned(), instrument);
+    }
+
+    fn money_names(&self) -> Names {
+        Names {
+            currency: self.currency.clone(),
+            ..Names::default()
+        }
+    }
+
+    /// Of the contract, exactly as the exchange has them.
+    fn contract_names(&self, isin_id: i64) -> Names {
+        let contract = self.contracts.get(isin_id);
+        Names {
+            code: contract.map(|c| c.exact_code.clone()).unwrap_or_default(),
+            name: contract.map(|c| c.name.clone()).unwrap_or_default(),
+            currency: self.currency.clone(),
+            unit: "contract".to_owned(),
+        }
     }
 
     fn money_is_stale(&mut self, out: &mut Publisher, code: &str) {
@@ -365,6 +387,7 @@ impl Portfolio {
             let places = Some(i64::from(MONEY_PLACES));
             update.values.extend([margin, (KEY_AMT_DECIMALS, places)]);
         }
+        out.set_names(instrument, &self.contract_names(*isin_id));
         out.update(instrument, &update);
         self.unnamed.remove(isin_id);
         self.published_positions.insert(holding, instrument);

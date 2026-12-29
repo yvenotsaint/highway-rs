@@ -7,8 +7,9 @@ use std::sync::{Arc, LockResult, PoisonError, RwLock};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
-use hw_types::{InstrumentClass, InstrumentId, InstrumentPath, SourceId};
+use hw_types::{InstrumentClass, InstrumentId, InstrumentPath, Names, SourceId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::table_index;
 
@@ -26,6 +27,8 @@ struct Inner {
     by_path: HashMap<String, InstrumentId, RandomState>,
     aliases: HashMap<String, InstrumentId, RandomState>,
     meta: Vec<InstrumentMeta>,
+    /// Only for instruments in `meta`, so it does not grow beyond the capacity.
+    names: BTreeMap<InstrumentId, Names>,
     /// Interned string table (index 0 reserved for empty string).
     strings: Vec<String>,
     string_to_id: HashMap<String, u32, RandomState>,
@@ -55,6 +58,7 @@ impl InstrumentRegistry {
                 by_path: HashMap::with_hasher(RandomState::new()),
                 aliases: HashMap::with_hasher(RandomState::new()),
                 meta: Vec::new(),
+                names: BTreeMap::new(),
                 strings,
                 string_to_id,
             }),
@@ -155,6 +159,27 @@ impl InstrumentRegistry {
         g.meta.get(table_index(id).checked_sub(1)?).cloned()
     }
 
+    /// Store what the exchange calls the instrument. Returns whether that is new.
+    pub fn set_names(&self, id: InstrumentId, names: Names) -> bool {
+        let is_known = |g: &Inner| {
+            let index = table_index(id).checked_sub(1);
+            index.is_some_and(|index| index < g.meta.len())
+        };
+        let mut g = ignore_poison(self.inner.write());
+        if !is_known(&g) || g.names.get(&id) == Some(&names) {
+            return false;
+        }
+        if names.is_empty() {
+            return g.names.remove(&id).is_some();
+        }
+        g.names.insert(id, names);
+        true
+    }
+
+    pub fn names_for(&self, id: InstrumentId) -> Option<Names> {
+        ignore_poison(self.inner.read()).names.get(&id).cloned()
+    }
+
     pub fn intern_string(&self, s: &str) -> u32 {
         if let Ok(g) = self.inner.read() {
             if let Some(&id) = g.string_to_id.get(s) {
@@ -198,6 +223,14 @@ impl InstrumentRegistry {
             instruments: g.meta.clone(),
             aliases: g.aliases.iter().map(|(k, &v)| (k.clone(), v)).collect(),
             strings: g.strings.clone(),
+            names: g
+                .names
+                .iter()
+                .map(|(&id, names)| NamesEntry {
+                    id,
+                    names: names.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -213,6 +246,10 @@ impl InstrumentRegistry {
         }
         for (k, v) in snap.aliases {
             inner.aliases.insert(k, v);
+        }
+        inner.names.clear();
+        for NamesEntry { id, names } in snap.names {
+            inner.names.insert(id, names);
         }
         inner.strings = if snap.strings.is_empty() {
             vec![String::new()]
@@ -231,6 +268,16 @@ pub(crate) struct RegistrySnapshot {
     pub instruments: Vec<InstrumentMeta>,
     pub aliases: Vec<(String, InstrumentId)>,
     pub strings: Vec<String>,
+    /// Missing in the file of an older version, which in turn ignores it.
+    #[serde(default)]
+    pub names: Vec<NamesEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct NamesEntry {
+    id: InstrumentId,
+    #[serde(flatten)]
+    names: Names,
 }
 
 #[cfg(test)]
@@ -264,6 +311,34 @@ mod tests {
         assert_eq!(copy.intern_string("EUR"), 3);
         assert_eq!(copy.get_string(1).as_deref(), Some("RUB"));
         assert_eq!(copy.get_string(4), None);
+    }
+
+    #[test]
+    fn names_are_kept_in_the_snapshot_and_only_for_known_instruments() {
+        let reg = InstrumentRegistry::new(4);
+        let id = reg.get_or_register("TEST.MAIN.A", SourceId::AstsEq, InstrumentClass::Unknown);
+        let id = id.unwrap();
+        let names = |code: &str| Names {
+            code: code.into(),
+            name: "\u{416} \"x\"".into(),
+            ..Names::default()
+        };
+        assert!(!reg.set_names(0, names("a")) && !reg.set_names(id + 1, names("a")));
+        assert!(!reg.set_names(id, Names::default()));
+        assert!(reg.set_names(id, names("a")) && !reg.set_names(id, names("a")));
+        assert!(reg.set_names(id, names("b")));
+
+        let text = toml::to_string(&reg.export()).unwrap();
+        let copy = InstrumentRegistry::new(4);
+        copy.import(toml::from_str(&text).unwrap());
+        assert_eq!(copy.names_for(id), Some(names("b")));
+        // The file of an older version.
+        let (old, _) = text.split_once("[[names]]").unwrap();
+        copy.import(toml::from_str(old).unwrap());
+        assert_eq!((copy.len(), copy.names_for(id)), (1, None));
+
+        assert!(reg.set_names(id, Names::default()));
+        assert_eq!(reg.names_for(id), None);
     }
 
     #[test]

@@ -37,11 +37,13 @@
 )]
 
 pub mod keys;
+pub mod names;
 pub mod num;
 pub mod path;
 pub mod record;
 
 pub use keys::{KeyClass, KeyDef, KeyId, ValueType, KEY_DICT, MAX_SLOTS};
+pub use names::{Names, NamesPayload};
 pub use path::{is_private_path, InstrumentPath, PathError};
 pub use record::{
     book_action, complete_load, flags, stream_class, BookDeltaPayload, BookLevelOp, BusSlot, Hdr, InstrumentClass,

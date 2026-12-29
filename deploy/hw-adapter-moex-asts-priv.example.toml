@@ -57,6 +57,8 @@ kind = "position"
 account = "ACCOUNT"
 item = "SECCODE"
 settle = { label = "SETTLED" }
+# What the quantities count, for clients that ask. Look it up in the exchange's guide.
+# unit = "lot"
 params = { ACCOUNT = "EXAMPLE-ACC1" }
 values = { open = "OPENBAL", current = "CURRENTPOS", planned = "PLANNED" }
 

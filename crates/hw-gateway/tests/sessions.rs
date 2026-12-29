@@ -19,7 +19,7 @@ use hw_proto::{
 use hw_ring::BroadcastRing;
 use hw_types::keys::{KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH, KEY_SRC_STATUS};
 use hw_types::{
-    book_action, flags, stream_class, BookLevelOp, BusSlot, InstrumentClass, InstrumentId,
+    book_action, flags, stream_class, BookLevelOp, BusSlot, InstrumentClass, InstrumentId, Names,
     SourceId, SourceStatus,
 };
 
@@ -488,23 +488,31 @@ fn a_login_tells_the_run_and_whether_the_token_is_known() {
 fn a_reader_that_fell_behind_is_told_and_resynced() {
     let gateway = Gateway::with_limits(16, 4);
     let mut client = Client::connect(&gateway);
-    client.subscribe(1 << KEY_LAST, stream_class::CLASS_KV, 0, PATH);
+    let classes = stream_class::CLASS_KV | stream_class::CLASS_NAMES;
+    client.subscribe(1 << KEY_LAST, classes, 0, PATH);
     client.expect_ack(1);
     client.expect_path();
+    // The record that says so is one of those that are lost.
+    let names = Names {
+        code: "T.1".into(),
+        ..Names::default()
+    };
+    assert!(gateway.registry.set_names(gateway.inst, names.clone()));
     // The worker sleeps up to 1 ms between two polls, in which four slots are soon overwritten.
     for value in 1..=20_000 {
         gateway.publish(kv(&gateway, &[(KEY_LAST, value)]));
     }
-    let mut gap = false;
+    let (mut gap, mut named) = (false, false);
     loop {
         match client.next() {
             ServerMsg::Status { status, .. } => gap |= status == SourceStatus::Gap,
+            ServerMsg::NameInfo { names: got, .. } => named |= got == names,
             ServerMsg::KvBatch { pairs, .. } if pairs == [(KEY_LAST, 20_000)] => break,
             ServerMsg::KvBatch { .. } => {}
             other => panic!("unexpected {other:?}"),
         }
     }
-    assert!(gap, "no gap was reported");
+    assert!(gap && named, "gap: {gap}, names: {named}");
     gateway.stop();
 }
 

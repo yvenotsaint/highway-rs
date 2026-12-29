@@ -32,6 +32,10 @@ pub struct Contract {
     pub session: i64,
     /// The short code, in the form used in paths.
     pub code: String,
+    /// The short code as the exchange writes it.
+    pub exact_code: String,
+    /// Its name for people. Empty if the exchange does not send one.
+    pub name: String,
     /// Digits after the point of its prices.
     pub decimals: u8,
     /// Empty for an option, see [`Contracts::steps`].
@@ -72,6 +76,7 @@ impl Contract {
 pub struct ContractColumns {
     isin_id: IntColumn,
     code: TextColumn,
+    name: Option<TextColumn>,
     decimals: IntColumn,
     last_trade_date: TimeColumn,
     /// Not in the schemes from 9.12 on.
@@ -142,6 +147,7 @@ fn bind_common(binder: &Binder<'_>) -> Result<ContractColumns, SchemeError> {
     Ok(ContractColumns {
         isin_id: binder.int("isin_id")?,
         code: binder.text("short_isin")?,
+        name: binder.text_if_present("name")?,
         decimals: binder.int("roundto")?,
         last_trade_date: binder.time("last_trade_date")?,
         open_settlement: binder.decimal_if_present("settlement_price_open")?,
@@ -196,7 +202,9 @@ impl Columns for ContractColumns {
     type Record = Contract;
 
     fn decode(&self, row: &Row<'_>) -> Option<Contract> {
-        let code = path_code(self.code.get(row)?)?;
+        let exact_code = self.code.get(row)?.trim();
+        let code = path_code(exact_code)?;
+        let name = self.name.as_ref().and_then(|column| column.label(row));
         let option = match &self.option {
             Some(columns) => Some(OptionTerms {
                 series: columns.series.get(row)?,
@@ -218,6 +226,8 @@ impl Columns for ContractColumns {
             isin_id: self.isin_id.get(row)?,
             session: session.map_or(Some(0), |columns| columns.session.get(row))?,
             code,
+            exact_code: exact_code.to_owned(),
+            name: name.unwrap_or_default(),
             decimals: u8::try_from(self.decimals.get(row)?).ok()?,
             steps: self
                 .steps

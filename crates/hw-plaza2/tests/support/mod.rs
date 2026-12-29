@@ -28,7 +28,7 @@ const KEYS: &str = "replID i8, replRev i8, replAct i8, ";
 pub const CONTRACT_TABLES: [Fields<'static>; 4] = [
     (
         "fut_sess_contents",
-        "sess_id i4, isin_id i4, short_isin c25, roundto i4, min_step d16.5, step_price d16.5, \
+        "sess_id i4, isin_id i4, short_isin c25, name c75, roundto i4, min_step d16.5, step_price d16.5, \
          lot_volume i4, buy_deposit d16.2, limit_up d16.5, limit_down d16.5, \
          settlement_price_open d16.5, settlement_price d16.5, settlement_price_clr d16.5, \
          last_trade_date t, state i4",
@@ -250,6 +250,11 @@ impl Hub {
                 continue;
             }
             slot.hdr.inst = self.ids[&slot.hdr.inst];
+            if let Some(names) = slot.as_names() {
+                let is_new = self.registry.set_names(slot.hdr.inst, names);
+                assert!(is_new, "names are sent only once");
+                continue;
+            }
             assert_ne!(slot.kind(), RecordKind::Empty);
             if let Some(trade) = slot.as_trade() {
                 let meta = self.registry.meta_for(slot.hdr.inst).unwrap();

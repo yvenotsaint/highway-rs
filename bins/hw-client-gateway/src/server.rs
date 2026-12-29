@@ -356,7 +356,7 @@ impl<'a> Server<'a> {
             }
             RecordKind::Status => self.status(slot, now),
             RecordKind::PathReg => self.registered(inst, now),
-            RecordKind::Empty => {}
+            RecordKind::NameInfo | RecordKind::Empty => {}
         }
     }
 

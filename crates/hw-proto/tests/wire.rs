@@ -1,7 +1,7 @@
 //! The wire format byte by byte, and what the decoders do with malformed input.
 
 use hw_proto::*;
-use hw_types::{BookLevelOp, SourceStatus};
+use hw_types::{BookLevelOp, Names, SourceStatus};
 
 const OP: BookLevelOp = BookLevelOp {
     price: 1,
@@ -28,6 +28,15 @@ fn client_frames() -> Vec<Vec<u8>> {
     ]
 }
 
+fn names() -> Names {
+    Names {
+        code: "A.1".into(),
+        name: "\u{416}".into(),
+        currency: String::new(),
+        unit: "lot".into(),
+    }
+}
+
 fn server_frames() -> Vec<Vec<u8>> {
     vec![
         encoded(|b| encode_login_ack(b, 1, 2, true)),
@@ -37,6 +46,7 @@ fn server_frames() -> Vec<Vec<u8>> {
         encoded(|b| encode_book_snap(b, 1, 2, 3, &[(4, 5, 6)], &[(7, 8, 9), (1, 2, 3)])),
         encoded(|b| encode_book_delta(b, 1, 2, 3, 4, &[OP, OP])),
         encoded(|b| encode_trade(b, 1, 2, 3, 4, 5, 6, 1, 2)),
+        encoded(|b| encode_name_info(b, 1, &names())),
         encoded(|b| encode_status(b, 1, 2, SourceStatus::Gap)),
         encoded(|b| encode_heartbeat(b, 9)),
     ]
@@ -104,6 +114,13 @@ fn frame_bytes_are_pinned() {
         encoded(|b| encode_status(b, 0x0102, 3, SourceStatus::Gap)),
         [13, 0, 0, 0, 0x30, 0, 2, 1, 3, 0, 0, 0, 4]
     );
+    assert_eq!(
+        encoded(|b| encode_name_info(b, 1, &names())),
+        [
+            26, 0, 0, 0, 0x25, 0, 1, 0, 0, 0, 3, 0, b'A', b'.', b'1', 2, 0, 0xD0, 0x96, 0, 0, 3, 0,
+            b'l', b'o', b't'
+        ]
+    );
     let headers: Vec<(u8, usize)> = client_frames()
         .iter()
         .chain(&server_frames())
@@ -123,6 +140,7 @@ fn frame_bytes_are_pinned() {
             (0x22, 81),
             (0x23, 70),
             (0x24, 52),
+            (0x25, 26),
             (0x30, 13),
             (0x40, 14)
         ]

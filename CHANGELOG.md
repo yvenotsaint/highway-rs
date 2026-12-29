@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Clients can read what the exchange itself calls a holding**: the exact code, its name, the currency and the unit, in the new message `NameInfo` (0x25). Only a `Subscribe` with the new bit `CLASS_NAMES` (8) gets it, so older clients see no change. With that bit alone a client gets a list of its holdings. The three adapters for account data send names; `hw-adapter-moex-asts-priv` takes `unit` for a table of positions. `hw-core` keeps the names in `registry.snap`, which older versions can still read. `hw-tap --names` prints them.
+- For programs in Rust: `ServerMsg`, `MsgType` and `RecordKind` have a new variant, and `Contract` of `hw-plaza2` has two new fields.
 - **`hw-adapter-moex-asts-priv` publishes amounts that are due by day**, as `DUE_T0_RUB`, `DUE_T1_RUB` and so on, with the date in the new key `DUE_DATE` (121). Before, the example config put the date into the path, which used up new paths of `hw-core` every day. **To upgrade:** change such a table to `kind = "due"`, `date` and `type`, and set `trade_date`, see `deploy/hw-adapter-moex-asts-priv.example.toml`.
 - **Limits**: `hw-adapter-moex-plaza2-priv` publishes the trading limit as `LIMIT_<CURRENCY>`, and `hw-adapter-moex-asts-priv` can read limits from a table (`kind = "limit"`). `STATUS` says whether a limit is set.
 - Both adapters publish the decimal places of private data in `AMT_DECIMALS` and `QTY_DECIMALS`. **An amount of money, a limit or a position with more places than that makes the holding stale. Before, it was rounded.** `POS_VM` is still rounded to 2 places. `hw-adapter-moex-asts-priv` takes `decimals` for every table.

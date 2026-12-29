@@ -45,7 +45,7 @@ mod decode;
 
 pub use decode::{decode_client_msg, decode_hub_info, decode_server_msg, peek_frame};
 
-use hw_types::{stream_class, BookLevelOp, InstrumentId, KeyId, Seq, SourceStatus, Ts};
+use hw_types::{stream_class, BookLevelOp, InstrumentId, KeyId, Names, Seq, SourceStatus, Ts};
 use thiserror::Error;
 
 pub const FRAME_HEADER_LEN: usize = 6;
@@ -64,6 +64,7 @@ pub enum MsgType {
     BookSnap = 0x22,
     BookDelta = 0x23,
     Trade = 0x24,
+    NameInfo = 0x25,
     Status = 0x30,
     Heartbeat = 0x40,
 }
@@ -81,6 +82,7 @@ impl MsgType {
             Self::BookSnap => 0x22,
             Self::BookDelta => 0x23,
             Self::Trade => 0x24,
+            Self::NameInfo => 0x25,
             Self::Status => 0x30,
             Self::Heartbeat => 0x40,
         }
@@ -98,6 +100,7 @@ impl MsgType {
             0x22 => Some(Self::BookSnap),
             0x23 => Some(Self::BookDelta),
             0x24 => Some(Self::Trade),
+            0x25 => Some(Self::NameInfo),
             0x30 => Some(Self::Status),
             0x40 => Some(Self::Heartbeat),
             _ => None,
@@ -161,6 +164,11 @@ pub enum ServerMsg {
         inst: InstrumentId,
         path: String,
     },
+    /// What the exchange calls the instrument. Only for a `Subscribe` with `CLASS_NAMES`.
+    NameInfo {
+        inst: InstrumentId,
+        names: Names,
+    },
     BookSnap {
         inst: InstrumentId,
         seq: Seq,
@@ -202,7 +210,7 @@ const _: () = assert!(FRAME_HEADER_LEN == 6);
 
 #[inline]
 fn write_header(buf: &mut Vec<u8>, msg_type: MsgType, flags: u8, payload_len: u32) {
-    // Never saturates: the largest payload is two strings of 64 KiB.
+    // Never saturates: the largest payload is four strings of 64 KiB.
     let total = payload_len.saturating_add(HEADER_LEN);
     buf.extend_from_slice(&total.to_le_bytes());
     buf.push(msg_type.code());
@@ -373,6 +381,17 @@ pub fn encode_path_info(buf: &mut Vec<u8>, inst: InstrumentId, path: &str) {
     write_header(buf, MsgType::PathInfo, 0, path.payload_len(4));
     buf.extend_from_slice(&inst.to_le_bytes());
     path.write(buf);
+}
+
+pub fn encode_name_info(buf: &mut Vec<u8>, inst: InstrumentId, names: &Names) {
+    let texts = [&names.code, &names.name, &names.currency, &names.unit];
+    let texts = texts.map(|text| WireStr::new(text));
+    let payload_len = texts.iter().fold(4, |len, text| text.payload_len(len));
+    write_header(buf, MsgType::NameInfo, 0, payload_len);
+    buf.extend_from_slice(&inst.to_le_bytes());
+    for text in &texts {
+        text.write(buf);
+    }
 }
 
 pub fn encode_book_snap(

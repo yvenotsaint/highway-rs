@@ -7,7 +7,7 @@ use hw_mtesrl_fake::wire::{char, date, decimal, fixed, int, table, Row, Table};
 use hw_mtesrl_fake::{Refresh, Scenario};
 use hw_types::keys as key;
 use hw_types::SourceStatus::{ResyncBegin, ResyncEnd, Stale};
-use hw_types::{complete_load, flags, BusSlot, StatusPayload};
+use hw_types::{complete_load, flags, BusSlot, Names, StatusPayload};
 
 use support::{replay, Hub, Stage};
 
@@ -405,6 +405,55 @@ fn nothing_is_published_of_an_unknown_account_or_the_positions_of_a_firm() {
     }
 }
 
+/// The last names that came for `path`.
+fn names(hub: &Hub, path: &str) -> Option<Names> {
+    let id = *hub.ids.get(path)?;
+    let of_path = hub.records.iter().filter(|slot| slot.hdr.inst == id);
+    of_path.filter_map(BusSlot::as_names).last()
+}
+
+#[test]
+fn clients_can_read_what_the_exchange_calls_a_holding() {
+    let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+    let tables = "[[private.tables]]
+        name = 'STOCK'
+        kind = 'position'
+        account = 'ACC'
+        item = 'CODE'
+        settle = { label = 'T0' }
+        unit = 'lot'
+        values = { current = 'QTY' }";
+    let stock = || {
+        table("STOCK", 1)
+            .field(char("ACC", 12).key())
+            .field(char("CODE", 8).key())
+            .field(decimal("QTY", 16))
+    };
+    let row = |code| stock().full(&[("ACC", "DEPO7"), ("CODE", code), ("QTY", "5.00")]);
+    let config = config("priv-names", tables);
+    let known = [stock()];
+    let mut stage = Stage::start("priv-names", program, 100, &config, &known, |exchange| {
+        let rows = [row("DEMO+"), row("AB.1"), row("AB-1")];
+        exchange.open(&stock(), "", &rows).unwrap();
+    });
+    stage.hub.wait("the first load", is_loaded);
+    let of = |code: &str| Names {
+        code: code.into(),
+        unit: "lot".into(),
+        ..Names::default()
+    };
+    let hub = &stage.hub;
+    assert_eq!(
+        names(hub, "PRIV.C001.MXS_1.POS_DEMO___T0"),
+        Some(of("DEMO+"))
+    );
+    // Two securities with one path: neither name is right.
+    let path = "PRIV.C001.MXS_1.POS_AB_1_T0";
+    assert!(hub.value(path, key::KEY_POS_CURRENT).is_none());
+    let both = names(hub, path).unwrap_or_default();
+    assert_eq!(both, Names::default());
+}
+
 /// The exchange's own date and time.
 fn clock() -> Table {
     table("CLOCK", 3).field(date("DAY"))
@@ -479,6 +528,9 @@ fn what_is_due_moves_up_with_the_trading_day_and_needs_no_new_paths() {
     // Nothing is due on the 16th and 17th, so `T1` is the 18th.
     assert_eq!(owes(hub, 1), (Some(20_350_618), Some(-450)));
     assert_eq!(hub.value(&tag(0), key::KEY_AMT_DECIMALS), Some(2));
+    for path in [tag(0), tag(1)] {
+        assert_eq!(names(hub, &path).unwrap().currency, "RUB", "{path}");
+    }
     assert_eq!(vouched(hub), complete_load::DUE);
     assert_eq!(hub.ids.len(), 2);
 
@@ -830,6 +882,10 @@ fn an_old_config_or_a_bad_accounts_file_ends_the_program() {
         (
             good.replace("priv-refused.accounts", "priv-refused.type"),
             "line 2: this adapter needs type = ",
+        ),
+        (
+            good.replace("kind = 'cash'", "kind = 'cash'\n    unit = 'lot'"),
+            "unit needs kind",
         ),
         (
             good.replace("kind = 'cash'", "kind = 'due'"),

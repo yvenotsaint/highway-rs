@@ -52,6 +52,12 @@ impl TextColumn {
     pub fn get<'a>(&self, row: &Row<'a>) -> Option<&'a str> {
         row.text(&self.0)
     }
+
+    /// The text for people, which can have Russian letters.
+    #[must_use]
+    pub fn label(&self, row: &Row<'_>) -> Option<String> {
+        row.label(&self.0)
+    }
 }
 
 impl TimeColumn {
@@ -149,6 +155,16 @@ impl<'a> Binder<'a> {
     pub fn text(&self, name: &'static str) -> Result<TextColumn, SchemeError> {
         let field = self.field(name, "a text", |kind| kind == Kind::Text);
         field.map(TextColumn)
+    }
+
+    /// A text column that not every version of the scheme has.
+    ///
+    /// # Errors
+    ///
+    /// If there is such a field, but it is not a text.
+    pub fn text_if_present(&self, name: &'static str) -> Result<Option<TextColumn>, SchemeError> {
+        let is_there = self.table.field(name).is_some();
+        is_there.then(|| self.text(name)).transpose()
     }
 
     /// # Errors
