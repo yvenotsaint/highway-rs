@@ -11,6 +11,8 @@
 - For programs in Rust: `ServerMsg`, `MsgType` and `RecordKind` have a new variant, and `Contract` of `hw-plaza2` has two new fields.
 - `hw-crypto` is ready for connections that need a key: `run_managed_ws_from` asks for a new address before every attempt, `run_managed_ws` also takes a bounded channel and connects again when it is full, `build_private_rest_client` follows no redirect, and `parse_exact_decimal` refuses a number instead of rounding it.
 - **The log of the crypto adapters shows only the host of a websocket, no longer the whole address**, because an address can contain a key.
+- **New crate `hw-crypto-priv`** for adapters that read the accounts of a crypto exchange: settings, key files, signing, the time of the exchange, one limit for the requests of all logins, and whose account it is. No program uses it yet.
+- `AccountMap` of `hw-accounts` has the new function `accounts`.
 
 ## 0.7.0
 

@@ -199,6 +199,11 @@ impl AccountMap {
         self.accounts.get(&code_type)?.get(code)
     }
 
+    /// All accounts, for further checks of the file at the start.
+    pub fn accounts(&self) -> impl Iterator<Item = &Account> {
+        self.accounts.values().flat_map(BTreeMap::values)
+    }
+
     /// The number of codes.
     #[must_use]
     pub fn code_count(&self) -> usize {
