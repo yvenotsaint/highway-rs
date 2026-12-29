@@ -5,6 +5,8 @@
 //! An administrator writes users, groups and rules into one file. The most specific topic wins,
 //! and what is set for a user goes before what is set for their groups. Private topics (`PRIV.*`
 //! and `PRIVATE.*`) are hidden unless a rule names them.
+//!
+//! [`Store`] is how a program changes the file: one [`Edit`] at a time, with an audit log.
 
 // CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
 // rather than in Cargo.toml because that table would bind the test targets too.
@@ -40,18 +42,22 @@
     )
 )]
 
+mod edit;
 mod error;
 mod file;
 mod policy;
 mod sha256;
+mod store;
 mod topic;
 mod view;
 mod watch;
 
+pub use edit::{Edit, EditError, Setting, Who};
 pub use error::{AccessError, ParseProblem, Subject};
 pub use file::{AccessFile, Admin, Group, Rules, User, Visibility};
 pub use policy::{AccessPolicy, HashError, Identity, TokenHash};
 pub use sha256::sha256_hex;
+pub use store::{new_token, Revision, Store, StoreError};
 pub use topic::{is_protected_path, Topic, TopicError};
-pub use view::{Decision, Reason, View};
+pub use view::{Decision, Reason, Rule, View};
 pub use watch::{Change, Watcher, POLL_INTERVAL};

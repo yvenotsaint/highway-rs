@@ -33,11 +33,11 @@ pub enum Reason {
     PrivateByDefault,
 }
 
+/// One rule of a [`View`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Rule {
+pub struct Rule {
     topic: Topic,
     visibility: Visibility,
-    /// `None` for a rule of the user.
     group: Option<Arc<str>>,
 }
 
@@ -55,6 +55,24 @@ impl Rule {
         };
         let shown = show.iter().map(move |topic| rule(topic, Visibility::Show));
         shown.chain(hide.iter().map(move |topic| rule(topic, Visibility::Hide)))
+    }
+
+    /// What it is about.
+    #[must_use]
+    pub fn topic(&self) -> &Topic {
+        &self.topic
+    }
+
+    /// Whether it shows or hides.
+    #[must_use]
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+
+    /// The group that has it, or `None` for a rule of the user.
+    #[must_use]
+    pub fn group(&self) -> Option<&str> {
+        self.group.as_deref()
     }
 
     fn applies_to(&self, path: &str) -> bool {
@@ -104,12 +122,14 @@ impl View {
         }
     }
 
+    /// The rules in the order in which they are tried. A rule that several groups have comes once.
+    pub fn rules(&self) -> impl Iterator<Item = &Rule> {
+        self.own.iter().chain(&self.groups)
+    }
+
     /// The first rule that covers `path`: own rules before group rules.
     fn rule_for(&self, path: &str) -> Option<&Rule> {
-        self.own
-            .iter()
-            .chain(&self.groups)
-            .find(|rule| rule.applies_to(path))
+        self.rules().find(|rule| rule.applies_to(path))
     }
 
     fn is_shown_without_rule(&self, path: &str) -> bool {
