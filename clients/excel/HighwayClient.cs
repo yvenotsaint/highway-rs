@@ -163,7 +163,9 @@ namespace Highway.Excel
                 keyName = (valueOrKey?.ToString() ?? "VALUE").Trim().ToUpperInvariant();
                 rawObj = maybeValue;
             }
-            if (!double.TryParse(rawObj?.ToString(), System.Globalization.NumberStyles.Float,
+            // Excel passes numbers. In the culture of the system they could get a decimal comma.
+            var text = Convert.ToString(rawObj, System.Globalization.CultureInfo.InvariantCulture);
+            if (!double.TryParse(text, System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out double num) || !double.IsFinite(num))
             {
                 return $"#ERR: non-numeric value '{rawObj}'";
