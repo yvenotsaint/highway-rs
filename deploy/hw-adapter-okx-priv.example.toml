@@ -1,0 +1,26 @@
+# Settings of hw-adapter-okx-priv, which publishes the balances and positions of OKX accounts.
+# All values are examples. See chapter 5 of the guide.
+
+# "mainnet", or "demo" with keys that were made for demo trading.
+network = "demo"
+# Whose account each one is, see hw-adapter-okx-priv.accounts.example.toml.
+accounts = "/etc/highway/hw-adapter-okx-priv.accounts.toml"
+# Set this to true to accept keys that are valid from every address. A stolen key works from
+# everywhere then.
+# allow_unbound_key = false
+# Fewer decimal places for coins of which an account can have more than 92 billion. A change needs
+# a restart.
+# places = { PEPE = 2 }
+
+# One for each account. Without key_file, a single login takes its key from HW_OKX_KEY,
+# HW_OKX_SECRET and HW_OKX_PASSPHRASE.
+[[login]]
+# Only for the log.
+name = "a1"
+# Where the account is registered: "global", "eea" or "us".
+region = "global"
+# See hw-adapter-okx-priv.key.example.toml.
+key_file = "/etc/highway/keys/okx-a1.toml"
+# The same two values as in the config of hw-core. Every login needs its own.
+shm_path = "/dev/shm/hw-in-okx-priv-a1.ring"
+source_id = 201

@@ -272,6 +272,15 @@ async fn a_missing_holding_is_closed_only_after_enough_loads() {
     let corrections = bench.contracts(&[("BTC", 1, 5), ("ETH", 2, 8)]).await;
     assert_eq!(corrections.reopened, 1);
     assert_eq!(bench.see("POS_ETH"), live(8));
+
+    // Opened again by the client.
+    for _ in 0..2 {
+        bench.contracts(&only_btc).await;
+    }
+    assert_eq!(bench.see("POS_ETH"), CLOSED);
+    let corrections = bench.contracts(&[("BTC", 1, 5), ("ETH", 3, 1)]).await;
+    assert_eq!(corrections, Corrections::default());
+    assert_eq!(bench.see("POS_ETH"), live(1));
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,0 +1,15 @@
+# Whose account each one is. The code is the uid that OKX shows for the account. The paths are
+# PRIV.<owner>.<account>..., and every account must begin with OK_.
+# An account that is not in this file is not published.
+
+[[account]]
+code = "700000000000000001"
+owner = "C001"
+account = "OK_1"
+
+# Only balances, no positions.
+[[account]]
+code = "700000000000000002"
+owner = "C002"
+account = "OK_1"
+scope = "limits"

@@ -1,0 +1,537 @@
+//! The whole program against an invented OKX on this computer.
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::time::Duration;
+
+use hw_crypto_priv::test_support::{Asked, FakeExchange, Hub, Reply, Seen};
+use hw_crypto_priv::{Credentials, KeySource};
+use hw_types::complete_load::{CASH, POSITIONS as ALL_POSITIONS};
+use hw_types::keys::{KEY_CASH_CURRENT, KEY_CASH_EQUITY, KEY_POS_CURRENT};
+use serde_json::{json, Value};
+use tokio::task::JoinHandle;
+
+use super::*;
+use crate::api::{BALANCE, CONFIG, FUNDING, INSTRUMENTS, POSITIONS};
+
+/// Everything happens at once, but in the same order as usual.
+const FAST: Pace = Pace {
+    beat: Duration::from_millis(10),
+    check: Duration::from_millis(200),
+    longest_trust: Duration::from_secs(600),
+    trading: Duration::from_millis(700),
+    funding: Duration::from_millis(700),
+    gap: Duration::from_millis(50),
+    start: Duration::from_millis(1),
+};
+const UIDS: [&str; 3] = [
+    "700000000000000001",
+    "700000000000000002",
+    "799999999999999999",
+];
+const UNIT: i64 = 100_000_000;
+
+/// Everything that any test logs.
+struct Log(Mutex<String>);
+
+static LOG: Log = Log(Mutex::new(String::new()));
+
+impl log::Log for Log {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.push_str(&format!("{} {}\n", record.target(), record.args()));
+    }
+
+    fn flush(&self) {}
+}
+
+fn logged(text: &str) -> bool {
+    let all = LOG.0.lock().unwrap_or_else(PoisonError::into_inner);
+    all.contains(text)
+}
+
+/// The account of one key.
+struct Client {
+    config: Value,
+    positions: Vec<Value>,
+    coins: Vec<Value>,
+    funding: Vec<Value>,
+}
+
+struct Okx {
+    clients: Vec<Client>,
+    /// Instead of the answer to this path, for the key with this number.
+    instead: Option<(&'static str, usize, Reply)>,
+    is_demo: bool,
+    asked: Vec<String>,
+    signatures: Vec<String>,
+}
+
+fn reply(code: &str, data: &Value) -> Reply {
+    let body = json!({"code": code, "msg": "HIDDEN text", "data": data}).to_string();
+    Reply { status: 200, body }
+}
+
+fn exchange_ms() -> u64 {
+    // Its clock is 10 s ahead of ours.
+    hw_crypto::now_ns() / 1_000_000 + 10_000
+}
+
+fn position(id: &str, size: &str, time: u64) -> Value {
+    json!({
+        "instType": "SWAP", "instId": id, "mgnMode": "cross", "posSide": "net", "pos": size,
+        "ccy": "USDT", "avgPx": "1", "markPx": "1", "upl": "0", "liqPx": "", "lever": "5",
+        "imr": "1", "margin": "", "mmr": "1", "uTime": time.to_string(),
+    })
+}
+
+fn coin(name: &str, balance: &str) -> Value {
+    json!({
+        "ccy": name, "cashBal": balance, "eq": balance, "availBal": balance, "frozenBal": "0",
+        "liab": "", "interest": "", "imr": "", "mmr": "", "uTime": "1",
+    })
+}
+
+fn client(number: usize) -> Client {
+    Client {
+        config: json!({
+            "uid": UIDS[number], "acctLv": "2", "posMode": "net_mode", "perm": "read_only",
+            "ip": "192.0.2.10", "type": "0", "stgyType": "0", "roleType": "0",
+            "spotRoleType": "0",
+        }),
+        positions: vec![
+            position("BTC-USDT-SWAP", "5", 1),
+            position("ETH-USDT-SWAP", "-7", 1),
+        ],
+        coins: vec![coin("USDT", "100")],
+        funding: vec![json!({"ccy": "ETH", "bal": "2", "availBal": "2", "frozenBal": "0"})],
+    }
+}
+
+/// Whether OKX would accept the request, computed from its own documentation.
+fn is_signed(asked: &Asked, number: usize) -> bool {
+    let time = asked.header("ok-access-timestamp");
+    let folder = Folder::new();
+    let source = KeySource::File(folder.key(number, true));
+    let credentials = Credentials::load(&source, &EXCHANGE).unwrap();
+    let signature = credentials
+        .signer()
+        .sign(&format!("{time}GET{}", asked.path));
+    asked.header("ok-access-key") == credentials.key().expose()
+        && asked.header("ok-access-passphrase") == credentials.passphrase().unwrap().expose()
+        && asked.header("ok-access-sign") == signature.to_base64()
+}
+
+impl Okx {
+    fn answer(&mut self, asked: &Asked) -> Reply {
+        assert_eq!(asked.method, "GET");
+        self.asked.push(format!("{}?{}", asked.path, asked.query));
+        if asked.path == "/api/v5/public/time" {
+            return reply("0", &json!([{"ts": exchange_ms().to_string()}]));
+        }
+        if asked.path == INSTRUMENTS.path {
+            assert_eq!(asked.query, "instType=SWAP");
+            let row = |id| json!({"instType": "SWAP", "instId": id, "tickSz": "0.1"});
+            let rows = ["BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP"].map(row);
+            return reply("0", &json!(rows));
+        }
+        self.signatures
+            .push(asked.header("ok-access-sign").to_string());
+        let is_known = |number: &usize| is_signed(asked, *number);
+        let Some(number) = (0..self.clients.len()).find(is_known) else {
+            return Reply {
+                status: 401,
+                ..reply("50113", &json!([]))
+            };
+        };
+        assert_eq!(asked.header("x-simulated-trading") == "1", self.is_demo);
+        let instead = self.instead.as_ref();
+        if let Some((.., reply)) = instead.filter(|(p, n, _)| (*p, *n) == (&asked.path, number)) {
+            return reply.clone();
+        }
+        let client = &self.clients[number];
+        let data = match &asked.path {
+            path if path == CONFIG.path => json!([client.config]),
+            path if path == POSITIONS.path => json!(client.positions),
+            path if path == FUNDING.path => json!(client.funding),
+            path => {
+                assert_eq!(path, BALANCE.path);
+                let time = exchange_ms().to_string();
+                json!([{"uTime": time, "totalEq": "100", "details": client.coins}])
+            }
+        };
+        reply("0", &data)
+    }
+}
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        static COUNT: Mutex<u32> = Mutex::new(0);
+        let mut count = COUNT.lock().unwrap_or_else(PoisonError::into_inner);
+        *count += 1;
+        let name = format!("hw-okx-priv-{}-{count}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        let mut options = fs::OpenOptions::new();
+        let options = options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options.open(&path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        path
+    }
+
+    /// The words are easy to find in any output.
+    fn key(&self, number: usize, is_right: bool) -> PathBuf {
+        let secret = if is_right {
+            "HIDDEN-SECRET"
+        } else {
+            "HIDDEN-WRONG"
+        };
+        let text = format!(
+            "key = \"HIDDEN-KEY-{number}\"\nsecret = \"{secret}-{number}\"\n\
+             passphrase = \"HIDDEN-PASS-{number}\"\n"
+        );
+        self.write(&format!("key{number}.toml"), &text)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+/// The program with two logins.
+struct World {
+    okx: Arc<Mutex<Okx>>,
+    hubs: [Hub; 2],
+    folder: Folder,
+    server: FakeExchange,
+    program: Option<JoinHandle<Result<()>>>,
+}
+
+impl World {
+    async fn new() -> Self {
+        static LOGGER: Once = Once::new();
+        LOGGER.call_once(|| {
+            log::set_logger(&LOG).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+        let okx = Arc::new(Mutex::new(Okx {
+            clients: vec![client(0), client(1)],
+            instead: None,
+            is_demo: false,
+            asked: Vec::new(),
+            signatures: Vec::new(),
+        }));
+        let state = Arc::clone(&okx);
+        let answer = move |asked: &Asked| state.lock().unwrap().answer(asked);
+        Self {
+            okx,
+            hubs: [201, 202].map(|source| Hub::new(source).unwrap()),
+            folder: Folder::new(),
+            server: FakeExchange::start(answer).await.unwrap(),
+            program: None,
+        }
+    }
+
+    /// Start the program. `keys` says which logins have the right secret.
+    async fn start(&mut self, network: &str, keys: [bool; 2]) {
+        self.stop().await;
+        let account = |number: usize| {
+            let (uid, owner) = (UIDS[number], number + 1);
+            format!("[[account]]\ncode = \"{uid}\"\nowner = \"C{owner}\"\naccount = \"OK_1\"\n")
+        };
+        let accounts = [account(0), account(1)].concat();
+        let accounts = self.folder.write("accounts.toml", &accounts);
+        let accounts = accounts.display();
+        let mut text = format!("network = \"{network}\"\naccounts = \"{accounts}\"\n");
+        for (number, (is_right, hub)) in keys.into_iter().zip(&self.hubs).enumerate() {
+            let key = self.folder.key(number, is_right);
+            text.push_str(&format!(
+                "[[login]]\nname = \"a{number}\"\nregion = \"eea\"\nkey_file = \"{}\"\n\
+                 shm_path = \"{}\"\nsource_id = {}\n",
+                key.display(),
+                hub.path().display(),
+                201 + number
+            ));
+        }
+        let config = self.folder.write("okx.toml", &text);
+        let settings = Settings::load(&config, &EXCHANGE).unwrap();
+        let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
+        let shared = Shared::new(settings, directory).unwrap();
+        let shared = shared.at(self.server.host());
+        self.program = Some(tokio::spawn(run(sessions(shared, &FAST).unwrap())));
+    }
+
+    /// It has given back its rings afterwards.
+    async fn stop(&mut self) {
+        if let Some(program) = self.program.take() {
+            program.abort();
+            assert!(program.await.unwrap_err().is_cancelled());
+        }
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Okx)) {
+        change(&mut self.okx.lock().unwrap());
+    }
+
+    fn see(&mut self, number: usize, item: &str) -> Option<Seen> {
+        let key = match item {
+            "CASH_TOTAL_UTA_USD" => KEY_CASH_EQUITY,
+            _ if item.starts_with("CASH") => KEY_CASH_CURRENT,
+            _ => KEY_POS_CURRENT,
+        };
+        self.hubs[number].drain();
+        let path = format!("PRIV.C{}.OK_1.{item}", number + 1);
+        self.hubs[number].see(&path, key)
+    }
+
+    /// Wait until the hub sees this. Waits long, because the computer can be busy.
+    async fn wait(&mut self, number: usize, item: &str, expected: Option<Seen>) {
+        for _ in 0..1_000 {
+            if self.see(number, item) == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seen = self.see(number, item);
+        panic!("{item} is {seen:?} and not {expected:?}");
+    }
+
+    async fn wait_loaded(&mut self, number: usize) {
+        for _ in 0..1_000 {
+            self.hubs[number].drain();
+            if self.hubs[number].complete() == Some(ALL_POSITIONS | CASH) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("not loaded: {:?}", self.hubs[number].complete());
+    }
+
+    async fn wait_logged(&self, text: &str) {
+        for _ in 0..1_000 {
+            if logged(text) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("`{text}` is not in the log");
+    }
+
+    /// No key, signature, whole account number or text of the exchange may be in the log.
+    fn check_log(&self) {
+        assert!(!logged("HIDDEN"));
+        assert!(UIDS.iter().all(|uid| !logged(uid)));
+        let okx = self.okx.lock().unwrap();
+        assert!(!okx.signatures.is_empty());
+        assert!(okx.signatures.iter().all(|s| s.len() == 44 && !logged(s)));
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if let Some(program) = &self.program {
+            program.abort();
+        }
+    }
+}
+
+fn live(size: i64) -> Option<Seen> {
+    Some(Seen::Live(size * UNIT))
+}
+
+fn stale(size: i64) -> Option<Seen> {
+    Some(Seen::Stale(Some(size * UNIT)))
+}
+
+const CLOSED: Option<Seen> = Some(Seen::Closed);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_accounts_are_loaded_and_followed() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    for number in [0, 1] {
+        world.wait_loaded(number).await;
+        for (item, size) in [
+            ("POS_BTC-USDT-SWAP", 5),
+            ("POS_ETH-USDT-SWAP", -7),
+            ("CASH_UTA_USDT", 100),
+            ("CASH_FUND_ETH", 2),
+            ("CASH_TOTAL_UTA_USD", 100),
+        ] {
+            assert_eq!(world.see(number, item), live(size), "{item}");
+        }
+    }
+    world.change(|okx| {
+        let client = &mut okx.clients[0];
+        client.positions = vec![
+            position("BTC-USDT-SWAP", "6", 2),
+            position("SOL-USDT-SWAP", "1", 2),
+        ];
+        client.coins.clear();
+        client.funding.clear();
+    });
+    world.wait(0, "POS_BTC-USDT-SWAP", live(6)).await;
+    world.wait(0, "POS_SOL-USDT-SWAP", live(1)).await;
+    for gone in ["POS_ETH-USDT-SWAP", "CASH_UTA_USDT", "CASH_FUND_ETH"] {
+        world.wait(0, gone, CLOSED).await;
+        assert_ne!(world.see(1, gone), CLOSED);
+    }
+    // One list was enough for both logins.
+    let okx = world.okx.lock().unwrap();
+    let lists = okx
+        .asked
+        .iter()
+        .filter(|path| path.starts_with(INSTRUMENTS.path));
+    assert_eq!(lists.count(), 1);
+    drop(okx);
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_key_or_an_unknown_account_does_not_disturb_the_other_login() {
+    let mut world = World::new().await;
+    world.start("mainnet", [false, true]).await;
+    world.wait_loaded(1).await;
+    world
+        .wait_logged("does not accept this key here, code 50113")
+        .await;
+    world.hubs[0].drain();
+    assert_eq!(world.hubs[0].holdings().count(), 0);
+
+    world.change(|okx| okx.clients[0].config["uid"] = json!(UIDS[2]));
+    world.start("mainnet", [true, true]).await;
+    world
+        .wait_logged("the accounts file lacks the account of this key")
+        .await;
+    world.hubs[0].drain();
+    assert_eq!(world.hubs[0].holdings().count(), 0);
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_gets_more_rights_is_not_used_any_more() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.wait_loaded(1).await;
+    world.change(|okx| okx.clients[0].config["perm"] = json!("read_only,trade"));
+    world.wait(0, "POS_BTC-USDT-SWAP", stale(5)).await;
+    assert_eq!(world.see(0, "CASH_FUND_ETH"), stale(2));
+    assert_eq!(world.see(1, "POS_BTC-USDT-SWAP"), live(5));
+    assert_eq!(world.hubs[0].complete(), None);
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_never_closes_anything() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let busy = reply("50001", &json!([]));
+    world.change(|okx| {
+        okx.instead = Some((POSITIONS.path, 0, busy));
+        okx.clients[0].positions.clear();
+    });
+    world
+        .wait_logged("account/positions: failed with status 200 and code 50001")
+        .await;
+    // Not older than allowed, so still live.
+    assert_eq!(world.see(0, "POS_BTC-USDT-SWAP"), live(5));
+    // Really empty: gone after two answers.
+    world.change(|okx| okx.instead = None);
+    world.wait(0, "POS_BTC-USDT-SWAP", CLOSED).await;
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_mode_of_the_account_loads_everything_again() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|okx| {
+        okx.clients[0].config["posMode"] = json!("long_short_mode");
+        let mut long = position("BTC-USDT-SWAP", "5", 2);
+        long["posSide"] = json!("long");
+        okx.clients[0].positions = vec![long];
+    });
+    world.wait(0, "POS_BTC-USDT-SWAP_L", live(5)).await;
+    world.wait(0, "POS_BTC-USDT-SWAP", CLOSED).await;
+    world.wait_loaded(0).await;
+    assert!(logged("the mode of the account has changed"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_of_either_side_loses_nothing() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.hubs[0].restart().unwrap();
+    world.wait(0, "POS_BTC-USDT-SWAP", live(5)).await;
+
+    world.stop().await;
+    world.change(|okx| {
+        okx.clients[0].positions.remove(0);
+    });
+    world.hubs[0].restart().unwrap();
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    // Not mentioned, so `hw-core` closes what it has from before.
+    assert_eq!(world.see(0, "POS_BTC-USDT-SWAP"), None);
+    assert_eq!(world.see(0, "POS_ETH-USDT-SWAP"), live(-7));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demo_key_needs_no_address_but_says_that_it_is_one() {
+    let mut world = World::new().await;
+    world.change(|okx| {
+        okx.is_demo = true;
+        okx.clients[0].config["ip"] = json!("");
+    });
+    world.start("demo", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_program_on_the_same_ring_ends() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let first = world.program.take().unwrap();
+    world.start("mainnet", [true, true]).await;
+    let ended = world.program.take().unwrap().await.unwrap();
+    let problem = ended.unwrap_err().to_string();
+    assert!(problem.contains("already writes to its ring"), "{problem}");
+    assert_eq!(world.see(0, "POS_BTC-USDT-SWAP"), live(5));
+    world.program = Some(first);
+}
+
+#[test]
+fn the_examples_can_be_read() {
+    let deploy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+    let settings = Settings::load(&deploy.join("hw-adapter-okx-priv.example.toml"), &EXCHANGE);
+    assert_eq!(settings.unwrap().logins.len(), 1);
+    let accounts = deploy.join("hw-adapter-okx-priv.accounts.example.toml");
+    Directory::load(&accounts, &EXCHANGE).unwrap();
+    // A copy, because git does not keep who may read a file.
+    let key = fs::read_to_string(deploy.join("hw-adapter-okx-priv.key.example.toml")).unwrap();
+    let folder = Folder::new();
+    let source = KeySource::File(folder.write("key.toml", &key));
+    Credentials::load(&source, &EXCHANGE).unwrap();
+}

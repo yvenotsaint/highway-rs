@@ -106,14 +106,16 @@ pub struct Load<H> {
     pub is_whole: bool,
 }
 
-/// What a load has changed that no message had told before.
+/// What a load has changed that no message had told before. An adapter that also gets messages
+/// has lost some then. Without messages this is how every change arrives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Corrections {
     /// Holdings that had another size.
     pub sizes: usize,
     /// Holdings that were gone.
     pub closed: usize,
-    /// Holdings that were closed because loads lacked them, and that are there after all.
+    /// Holdings that were closed because loads lacked them, and that are there after all, without
+    /// any change since.
     pub reopened: usize,
 }
 
@@ -169,7 +171,7 @@ impl Entry {
             // It says the same, so what is known is still true.
             return Some(Corrections::default());
         }
-        let corrections = self.corrections(&body, origin);
+        let corrections = self.corrections(mark, &body, origin);
         self.mark = mark;
         self.told = self.told.max(told);
         self.body = body;
@@ -203,11 +205,12 @@ impl Entry {
     }
 
     /// What a load says that no message has told.
-    fn corrections(&self, body: &Body, origin: Origin) -> Corrections {
+    fn corrections(&self, mark: u64, body: &Body, origin: Origin) -> Corrections {
         let Origin::Load { .. } = origin else {
             return Corrections::default();
         };
-        let was_absent = self.body == Body::Closed(ClosedBy::Absence);
+        // With a newer mark it was opened again.
+        let was_absent = mark == self.mark && self.body == Body::Closed(ClosedBy::Absence);
         let new_size = match body {
             Body::Open(Some(values)) => size_in(values),
             Body::Open(None) | Body::Closed(_) => None,
@@ -349,14 +352,6 @@ impl<H: Holding> Table<H> {
             listed.insert(holding);
         }
         corrections.closed = self.miss(part, &listed, is_whole, asked);
-        if corrections.sizes > 0 || corrections.reopened > 0 {
-            let (sizes, reopened) = (corrections.sizes, corrections.reopened);
-            warn!(
-                "[{}] {part:?}: messages were lost; a load has corrected {sizes} sizes and \
-                 opened {reopened} holdings again",
-                self.login
-            );
-        }
         self.note_progress(part, listed, is_whole);
         self.publish_part(part);
         self.settle();
@@ -405,6 +400,12 @@ impl<H: Holding> Table<H> {
     /// can wait a moment for room.
     pub fn service(&mut self) -> bool {
         self.out.service()
+    }
+
+    /// See [`Publisher::ring_user`].
+    #[must_use]
+    pub fn ring_user(&self) -> Option<u32> {
+        self.out.ring_user()
     }
 
     /// Log a problem once. The text must have no amount and nothing secret.
