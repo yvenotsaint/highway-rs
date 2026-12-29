@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use log::warn;
 
+use crate::accept::Places;
 use crate::store::{Applied, Limits, Store};
 
 /// A number that only grows and that nothing but `/metrics` reads.
@@ -55,7 +56,6 @@ pub(crate) struct Counters {
     unnamed: Counter,
     private: Counter,
     no_room: Counter,
-    pub(crate) clients: Gauge,
     pub(crate) accepted: Counter,
     pub(crate) refused: Counter,
     pub(crate) closed_by_gateway: Counter,
@@ -94,6 +94,7 @@ pub(crate) struct Shared {
     store: RwLock<Arc<Store>>,
     connected: AtomicBool,
     ready: AtomicBool,
+    pub(crate) places: Places,
     pub(crate) counters: Counters,
 }
 
@@ -104,6 +105,7 @@ impl Shared {
             store: RwLock::new(Arc::new(Store::new(limits))),
             connected: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            places: Places::default(),
             counters: Counters::default(),
         }
     }
@@ -157,7 +159,7 @@ impl Shared {
             ("dropped_unnamed_total", "counter", c.unnamed.get()),
             ("dropped_private_paths_total", "counter", c.private.get()),
             ("dropped_no_room_paths_total", "counter", c.no_room.get()),
-            ("clients", "gauge", c.clients.get()),
+            ("clients", "gauge", count(self.places.total())),
             ("connections_accepted_total", "counter", c.accepted.get()),
             ("connections_refused_total", "counter", c.refused.get()),
             (

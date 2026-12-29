@@ -1,13 +1,13 @@
-//! The event loop for all clients: accepts them, reads their requests and sends them changes.
+//! The loop of a client thread: reads the requests of its clients and sends them changes.
 //!
-//! One thread does all of it. It reads the store and the ring of the feed and never makes the
-//! feed wait.
+//! It works in ticks, so that each client gets at most one write in a tick, however many records
+//! came. It reads the store and the ring of the feed and never makes the feed wait.
 
-use std::io::{self, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener as StdListener};
+use std::io;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use ahash::RandomState;
@@ -20,22 +20,24 @@ use hw_types::keys::{
 };
 use hw_types::{BusSlot, InstrumentId, KeyId, RecordKind, SourceId, SourceStatus};
 use log::{info, warn};
-use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Registry, Token};
 
+use crate::accept::Newcomer;
 use crate::access::{self, Access};
 use crate::auth::{Check, Verdict};
 use crate::books::Books;
-use crate::client::{trade_frame, Action, Client, Context, Login};
+use crate::client::{trade_frame, Action, Client, Context, Login, Source};
 use crate::feed::is_set;
+use crate::frames::Frames;
 use crate::shared::Shared;
 use crate::store::Store;
-use crate::wire::{CloseReason, Refusal};
+use crate::subs::Intervals;
+use crate::wire::CloseReason;
 
-const LISTENER: Token = Token(0);
-
-/// Longest wait for events, so changes of the store are looked at at least this often.
+/// Changes, trades and requests wait for this long at most.
 const TICK: Duration = Duration::from_millis(5);
+
+const MAX_EVENTS: usize = 1024;
 
 /// Records handled in one pass, so that a burst does not hold up the clients.
 const MAX_RECORDS: usize = 16 * 1024;
@@ -66,11 +68,28 @@ pub(crate) struct Settings {
     pub(crate) origins: Vec<String>,
     /// Let everybody in without asking the hub.
     pub(crate) allow_anonymous: bool,
+    /// Client threads.
+    pub(crate) threads: usize,
+    pub(crate) intervals: Intervals,
+    /// Users that may have `intervals.fast`. `*` stands for everybody.
+    pub(crate) fast_for: Vec<String>,
 }
 
-/// The questions to `auth` and its answers.
-pub(crate) struct Checks {
+impl Settings {
+    /// The interval for `user` that asks for `throttle_ms`.
+    pub(crate) fn interval(&self, throttle_ms: u32, user: Option<&str>) -> Duration {
+        let mut fast = self.fast_for.iter();
+        let is_fast = fast.any(|name| name == "*" || Some(name.as_str()) == user);
+        self.intervals.grant(throttle_ms, is_fast)
+    }
+}
+
+/// How a client thread is connected with the others.
+pub(crate) struct Lines {
+    pub(crate) newcomers: Receiver<Newcomer>,
+    /// The questions to `auth`, where its answers go, and where they arrive.
     pub(crate) ask: SyncSender<Check>,
+    pub(crate) answer: SyncSender<(usize, Verdict)>,
     pub(crate) verdicts: Receiver<(usize, Verdict)>,
 }
 
@@ -82,35 +101,47 @@ pub(crate) type Index = HashMap<InstrumentId, Vec<usize>, RandomState>;
 pub(crate) struct Server<'a> {
     settings: &'a Settings,
     shared: &'a Shared,
-    checks: Checks,
+    /// Which of the client threads this is.
+    thread: usize,
+    lines: Lines,
     /// The rules of the access file. Without it, the hub is asked about tokens.
     access: Option<Access>,
     store: Arc<Store>,
     reader: BroadcastReader,
     books: Books,
+    frames: Frames,
+    /// What the records of this tick have changed: keys, and whether the book.
+    changed: HashMap<InstrumentId, (u128, bool), RandomState>,
     clients: Clients,
     // INVARIANT: agrees with the subscriptions of the clients.
     index: Index,
-    per_address: HashMap<IpAddr, usize, RandomState>,
     next_token: usize,
 }
 
 impl<'a> Server<'a> {
-    pub(crate) fn new(settings: &'a Settings, shared: &'a Shared, checks: Checks) -> Self {
+    pub(crate) fn new(
+        settings: &'a Settings,
+        shared: &'a Shared,
+        lines: Lines,
+        thread: usize,
+    ) -> Self {
         let store = shared.store();
         let reader = store.ring.reader();
         Self {
             settings,
             shared,
-            checks,
+            thread,
+            lines,
             access: None,
             books: books_of(&store, &reader),
             store,
             reader,
+            frames: Frames::default(),
+            changed: HashMap::with_hasher(RandomState::new()),
             clients: HashMap::with_hasher(RandomState::new()),
             index: HashMap::with_hasher(RandomState::new()),
-            per_address: HashMap::with_hasher(RandomState::new()),
-            next_token: 1,
+            // The numbers of clients differ also between threads.
+            next_token: thread,
         }
     }
 
@@ -121,54 +152,58 @@ impl<'a> Server<'a> {
     }
 
     /// Serve clients until `stop` is set.
-    pub(crate) fn run(mut self, listener: StdListener, stop: &AtomicBool) -> io::Result<()> {
-        listener.set_nonblocking(true)?;
-        let mut listener = TcpListener::from_std(listener);
+    pub(crate) fn run(mut self, stop: &AtomicBool) -> io::Result<()> {
         let mut poll = Poll::new()?;
-        poll.registry()
-            .register(&mut listener, LISTENER, Interest::READABLE)?;
-        let mut events = Events::with_capacity(1024);
+        let mut events = Events::with_capacity(MAX_EVENTS);
         while !is_set(stop) {
-            self.pass(&mut poll, &mut events, Some(&listener))?;
+            self.tick(&mut poll, &mut events)?;
         }
-        drop(listener);
         let ending = Instant::now();
         self.close_all(CloseReason::ShuttingDown, ending);
         while !self.clients.is_empty() && ending.elapsed() < FAREWELL {
-            self.pass(&mut poll, &mut events, None)?;
+            self.tick(&mut poll, &mut events)?;
         }
         Ok(())
     }
 
-    fn pass(
-        &mut self,
-        poll: &mut Poll,
-        events: &mut Events,
-        listener: Option<&TcpListener>,
-    ) -> io::Result<()> {
-        match poll.poll(events, Some(TICK)) {
-            // A signal: look at the stop flag again.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
-            polled => polled?,
-        }
+    /// Do what there is to do, then sleep until the next tick.
+    fn tick(&mut self, poll: &mut Poll, events: &mut Events) -> io::Result<()> {
         let now = Instant::now();
+        self.gather_events(poll, events)?;
         // Before anything else is handled, and while the store is that of the subscriptions.
         self.apply_access(now);
         self.follow_hub(now);
-        for event in &*events {
-            if let Some(client) = self.clients.get_mut(&event.token().0) {
-                client.readable |= event.is_readable();
-            }
-            if let Some(listener) = listener.filter(|_| event.token() == LISTENER) {
-                self.accept(listener, poll.registry(), now);
-            }
+        while let Ok(newcomer) = self.lines.newcomers.try_recv() {
+            self.add_client(newcomer, poll.registry(), now);
         }
         self.serve_clients(now);
         self.take_verdicts(now);
         self.drain_ring(now);
+        self.mark_changes();
         self.flush_clients(now);
-        self.shared.counters.clients.set(self.clients.len());
+        let tick = TICK.min(self.settings.intervals.fast);
+        thread::sleep(tick.saturating_sub(now.elapsed()));
         Ok(())
+    }
+
+    fn gather_events(&mut self, poll: &mut Poll, events: &mut Events) -> io::Result<()> {
+        loop {
+            match poll.poll(events, Some(Duration::ZERO)) {
+                // A signal: look at the stop flag again.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
+                polled => polled?,
+            }
+            let mut count = 0_usize;
+            for event in &*events {
+                count = count.saturating_add(1);
+                if let Some(client) = self.clients.get_mut(&event.token().0) {
+                    client.readable |= event.is_readable();
+                }
+            }
+            if count < MAX_EVENTS {
+                return Ok(());
+            }
+        }
     }
 
     fn apply_access(&mut self, now: Instant) {
@@ -190,6 +225,8 @@ impl<'a> Server<'a> {
         self.index.clear();
         self.reader = store.ring.reader();
         self.books = books_of(&store, &self.reader);
+        self.frames.clear();
+        self.changed.clear();
         self.store = store;
     }
 
@@ -199,52 +236,22 @@ impl<'a> Server<'a> {
         }
     }
 
-    fn accept(&mut self, listener: &TcpListener, registry: &Registry, now: Instant) {
-        loop {
-            match listener.accept() {
-                Ok((stream, peer)) => self.add_client(stream, peer, registry, now),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-                Err(e) => {
-                    warn!("cannot accept a client: {e}");
-                    return;
-                }
-            }
-        }
-    }
-
-    fn add_client(
-        &mut self,
-        mut stream: TcpStream,
-        peer: SocketAddr,
-        registry: &Registry,
-        now: Instant,
-    ) {
-        let counters = &self.shared.counters;
-        let address = peer.ip();
-        let from_address = self.per_address.get(&address).copied().unwrap_or(0);
-        if self.clients.len() >= self.settings.max_clients
-            || from_address >= self.settings.max_per_address
-        {
-            counters.refused.add(1);
-            // As far as possible without waiting: the connection ends in any case.
-            if let Err(e) = stream.write(Refusal::Full.response().as_bytes()) {
-                warn!("no room for a client, and it cannot be told: {e}");
-            }
-            return;
-        }
+    fn add_client(&mut self, newcomer: Newcomer, registry: &Registry, now: Instant) {
+        let Newcomer {
+            mut stream,
+            address,
+        } = newcomer;
         let token = self.next_token;
-        self.next_token = token.wrapping_add(1).max(1);
+        self.next_token = token.wrapping_add(self.settings.threads);
         let interest = Interest::READABLE | Interest::WRITABLE;
         let polled = stream
             .set_nodelay(true)
             .and_then(|()| registry.register(&mut stream, Token(token), interest));
         if let Err(e) = polled {
             warn!("cannot serve a client: {e}");
+            self.shared.places.release(address, self.thread);
             return;
         }
-        counters.accepted.add(1);
-        self.per_address
-            .insert(address, from_address.saturating_add(1));
         // Only for the logs of the client, so the low bits do.
         let id = u32::try_from(token & 0xFFFF_FFFF).unwrap_or(u32::MAX);
         self.clients
@@ -254,7 +261,7 @@ impl<'a> Server<'a> {
     fn serve_clients(&mut self, now: Instant) {
         let cx = Context {
             store: &self.store,
-            origins: &self.settings.origins,
+            settings: self.settings,
             now,
         };
         let (mut gone, mut todo) = (Vec::new(), Vec::new());
@@ -296,8 +303,9 @@ impl<'a> Server<'a> {
                 let check = Check {
                     client: token,
                     token: secret,
+                    answer: self.lines.answer.clone(),
                 };
-                if self.checks.ask.try_send(check).is_err() {
+                if self.lines.ask.try_send(check).is_err() {
                     self.login(token, Err(CloseReason::HubUnavailable), now);
                 }
             }
@@ -317,7 +325,7 @@ impl<'a> Server<'a> {
     }
 
     fn take_verdicts(&mut self, now: Instant) {
-        while let Ok((token, verdict)) = self.checks.verdicts.try_recv() {
+        while let Ok((token, verdict)) = self.lines.verdicts.try_recv() {
             let outcome = match verdict {
                 Verdict::Known => Ok(()),
                 Verdict::Unknown => Err(CloseReason::LoginRefused),
@@ -362,9 +370,21 @@ impl<'a> Server<'a> {
     }
 
     fn changed(&mut self, inst: InstrumentId, keys: u128, book: bool) {
-        for token in self.index.get(&inst).into_iter().flatten() {
-            if let Some(client) = self.clients.get_mut(token) {
-                client.subs.mark(inst, keys, book);
+        if self.index.contains_key(&inst) {
+            let (all, is_book) = self.changed.entry(inst).or_default();
+            *all |= keys;
+            *is_book |= book;
+        }
+        self.frames.forget(inst, book);
+    }
+
+    /// Tell the clients once what changed, however many records did it.
+    fn mark_changes(&mut self) {
+        for (inst, (keys, book)) in self.changed.drain() {
+            for token in self.index.get(&inst).into_iter().flatten() {
+                if let Some(client) = self.clients.get_mut(token) {
+                    client.subs.mark(inst, keys, book);
+                }
             }
         }
     }
@@ -395,6 +415,8 @@ impl<'a> Server<'a> {
         let (source, inst) = (slot.hdr.source, slot.hdr.inst);
         let status = SourceStatus::from_u8(payload.status);
         if inst == 0 {
+            // The feed changes the status of every instrument with a single record.
+            self.frames.clear();
             // With a view, a client hears only of the hub itself: another source may feed
             // nothing but what is hidden. Its own instruments turn stale by their values.
             let is_hub = source == SourceId::System.as_u16();
@@ -408,9 +430,9 @@ impl<'a> Server<'a> {
         for token in self.index.get(&inst).into_iter().flatten() {
             if let Some(client) = self.clients.get_mut(token).filter(|c| c.is_open()) {
                 client.status(source, inst, status);
-                client.subs.mark(inst, STATUS_KEY, false);
             }
         }
+        self.changed(inst, STATUS_KEY, false);
     }
 
     fn registered(&mut self, inst: InstrumentId, now: Instant) {
@@ -429,6 +451,7 @@ impl<'a> Server<'a> {
         warn!("fell behind the feed; sending all values again");
         self.shared.counters.overruns.add(1);
         self.books.skip_to(latest_seq);
+        self.frames.clear();
         for client in self.clients.values_mut().filter(|c| c.is_open()) {
             client.missed_records();
             client.subs.mark_all(u128::MAX, true);
@@ -442,9 +465,14 @@ impl<'a> Server<'a> {
     fn flush_clients(&mut self, now: Instant) {
         let mut gone = Vec::new();
         let mut bytes = 0_usize;
+        let mut source = Source {
+            store: &self.store,
+            books: &self.books,
+            frames: &mut self.frames,
+        };
         for (&token, client) in &mut self.clients {
             if client.is_open() {
-                client.queue_due(&self.store, &self.books, now);
+                client.queue_due(&mut source, now);
             }
             match client.flush(now) {
                 Ok(count) => bytes = bytes.saturating_add(count),
@@ -469,12 +497,7 @@ impl<'a> Server<'a> {
         }
         let instruments: Vec<_> = client.subs.instruments().collect();
         unindex(&mut self.index, token, &instruments);
-        if let Some(count) = self.per_address.get_mut(&client.peer) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.per_address.remove(&client.peer);
-            }
-        }
+        self.shared.places.release(client.peer, self.thread);
     }
 }
 

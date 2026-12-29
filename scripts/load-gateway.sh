@@ -16,7 +16,7 @@
 #   MIX          normal, live, stuck or idle                     (normal)
 #   USERS        users with rules in an access file; they change once in the middle  (0: none)
 #   TARGET       gateway, or hub for clients on hw-core itself   (gateway)
-#   GATEWAY_ARGS more arguments for the gateway
+#   GATEWAY_ARGS more arguments for the gateway, such as --fast-for *, without quotes inside
 #   PORT         the first of three free ports                   (17600)
 
 set -euo pipefail
@@ -108,10 +108,11 @@ T
     pids="$pids $!"
     target=(--addr "$HUB" --tcp)
     if [ "$TARGET" = gateway ]; then
-        # shellcheck disable=SC2086
+        # Words, but no file names for a `*`.
+        read -ra more <<<"${GATEWAY_ARGS:-}"
         "$GATEWAY" --hub "$HUB" --hub-token-file "$dir/gateway.token" --bind "$WS" \
             --admin-bind "$ADMIN" --max-clients-per-address 100000 --max-clients 100000 \
-            "${gateway_args[@]}" ${GATEWAY_ARGS:-} >"$dir/gateway.log" 2>&1 &
+            "${gateway_args[@]}" ${more[@]+"${more[@]}"} >"$dir/gateway.log" 2>&1 &
         pids="$pids $!"
         watch+=(--watch "gateway=$!")
         target=(--addr "$WS")

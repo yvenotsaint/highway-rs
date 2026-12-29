@@ -12,11 +12,31 @@ use hw_types::keys::KEY_SRC_STATUS;
 use hw_types::stream_class::{CLASS_BOOK, CLASS_KV, CLASS_TRADE};
 use hw_types::InstrumentId;
 
-/// Values and books are sent in this interval if a client names none, and never faster or
-/// slower than the other two.
-const DEFAULT_INTERVAL: Duration = Duration::from_millis(100);
-const MIN_INTERVAL: Duration = Duration::from_millis(50);
-const MAX_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const MAX_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often values and books are sent.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Intervals {
+    /// If a client names none.
+    pub(crate) usual: Duration,
+    /// The shortest that a client gets.
+    pub(crate) shortest: Duration,
+    /// The shortest for the users that may have fast data.
+    pub(crate) fast: Duration,
+}
+
+impl Intervals {
+    /// What a client gets that asks for `throttle_ms`.
+    pub(crate) fn grant(&self, throttle_ms: u32, is_fast: bool) -> Duration {
+        let shortest = if is_fast { self.fast } else { self.shortest };
+        match throttle_ms {
+            0 => self.usual,
+            ms => Duration::from_millis(ms.into())
+                .max(shortest)
+                .min(MAX_INTERVAL),
+        }
+    }
+}
 
 pub(crate) const MAX_INSTRUMENTS: usize = 2_000;
 pub(crate) const MAX_REQUESTS: usize = 1_000;
@@ -81,11 +101,7 @@ pub(crate) struct Request {
 
 impl Request {
     /// `pattern` can have a prefix for order books, such as `OB10.`, as at the hub.
-    pub(crate) fn new(id: u32, throttle_ms: u32, keys: u128, classes: u8, pattern: &str) -> Self {
-        let every = match throttle_ms {
-            0 => DEFAULT_INTERVAL,
-            ms => Duration::from_millis(ms.into()).clamp(MIN_INTERVAL, MAX_INTERVAL),
-        };
+    pub(crate) fn new(id: u32, every: Duration, keys: u128, classes: u8, pattern: &str) -> Self {
         let mut wanted = Wanted {
             keys,
             classes,

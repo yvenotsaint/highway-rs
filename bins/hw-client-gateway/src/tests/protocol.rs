@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use hw_types::stream_class::{CLASS_BOOK, CLASS_KV};
 use hw_types::{flags, BookLevelOp, BusSlot, SourceId};
 
+use super::INTERVALS;
 use crate::books::Books;
 use crate::subs::{Changes, Request, SubsError, Subscriptions, MAX_INSTRUMENTS, MAX_REQUESTS};
 use crate::wire::{
@@ -275,7 +276,8 @@ fn requests_are_limited_and_come_back_with_time() {
 }
 
 fn request(id: u32, throttle_ms: u32, keys: u128, classes: u8, pattern: &str) -> Request {
-    Request::new(id, throttle_ms, keys, classes, pattern)
+    let every = INTERVALS.grant(throttle_ms, false);
+    Request::new(id, every, keys, classes, pattern)
 }
 
 fn due(subs: &mut Subscriptions, now: Instant) -> Vec<(u32, u128, bool)> {

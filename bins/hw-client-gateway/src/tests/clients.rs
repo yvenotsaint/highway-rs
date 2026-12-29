@@ -293,10 +293,9 @@ fn a_silent_connection_is_closed() {
 fn foreign_pages_and_too_many_clients_are_refused() {
     let hub = Hub::start("127.0.0.1:0", &[ONE]);
     let settings = Settings {
-        max_clients: 100,
         max_per_address: 2,
-        origins: vec!["https://desk.example".into()],
         allow_anonymous: true,
+        ..settings()
     };
     let program = Program::with(hub.addr, "public", settings);
     wait_for("ready", || program.shared.is_ready());
@@ -316,7 +315,7 @@ fn foreign_pages_and_too_many_clients_are_refused() {
         second.next(),
         ServerMsg::LoginAck { ok: true, .. }
     ));
-    wait_for("both", || program.shared.counters.clients.get() == 2);
+    wait_for("both", || program.shared.places.total() == 2);
     assert!(try_connect(&program, &[]).is_err());
     drop(page);
     wait_for("a free place", || try_connect(&program, &[]).is_ok());
@@ -361,7 +360,7 @@ fn a_client_that_does_not_read_is_closed_and_disturbs_nobody() {
         healthy.wait_for_value(1, KEY_BID, id as i64);
     }
     assert!(program.shared.counters.lost_trades.get() > 0);
-    wait_for("its end", || program.shared.counters.clients.get() == 1);
+    wait_for("its end", || program.shared.places.total() == 1);
 }
 
 #[test]

@@ -40,12 +40,14 @@
     )
 )]
 
+mod accept;
 mod access;
 mod admin;
 mod auth;
 mod books;
 mod client;
 mod feed;
+mod frames;
 mod server;
 mod shared;
 mod store;
@@ -54,12 +56,15 @@ mod subs;
 mod tests;
 mod wire;
 
+use std::any::Any;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use clap::Parser;
@@ -68,11 +73,14 @@ use log::{info, warn};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
+use crate::accept::Newcomer;
 use crate::access::Access;
+use crate::auth::Check;
 use crate::feed::Feed;
-use crate::server::{Checks, Server, Settings};
+use crate::server::{Lines, Server, Settings};
 use crate::shared::{Gauge, Shared};
 use crate::store::Limits;
+use crate::subs::{Intervals, MAX_INTERVAL};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -107,6 +115,22 @@ struct Cli {
     /// changes. Without it, `hw-core` is asked whether it knows a token.
     #[arg(long, conflicts_with = "allow_anonymous")]
     access_file: Option<PathBuf>,
+    /// Threads that serve clients.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=64))]
+    client_threads: u8,
+    /// Values and books are sent this often to clients that name no interval.
+    #[arg(long, default_value_t = 100)]
+    default_interval_ms: u32,
+    /// The shortest interval that a client can name.
+    #[arg(long, default_value_t = 50)]
+    min_interval_ms: u32,
+    /// The shortest interval for the users of `--fast-for`.
+    #[arg(long, default_value_t = 5)]
+    fast_interval_ms: u32,
+    /// A user of the access file, such as a program, that may have `--fast-interval-ms`. Can be
+    /// given several times. `*` stands for all clients.
+    #[arg(long)]
+    fast_for: Vec<String>,
     /// Address of `/healthz`, `/readyz` and `/metrics`. Not meant for clients.
     #[arg(long, default_value = "127.0.0.1:7491")]
     admin_bind: SocketAddr,
@@ -144,6 +168,30 @@ impl Cli {
     }
 }
 
+impl Cli {
+    fn intervals(&self) -> Result<Intervals> {
+        let [fast, shortest, usual] = [
+            self.fast_interval_ms,
+            self.min_interval_ms,
+            self.default_interval_ms,
+        ]
+        .map(|ms| Duration::from_millis(ms.into()));
+        ensure!(
+            !fast.is_zero() && fast <= shortest && shortest <= usual && usual <= MAX_INTERVAL,
+            "the intervals must be: 1 <= fast <= min <= default <= 60000"
+        );
+        ensure!(
+            self.access_file.is_some() || self.fast_for.iter().all(|user| user == "*"),
+            "without --access-file no user has a name, so --fast-for can only be `*`"
+        );
+        Ok(Intervals {
+            usual,
+            shortest,
+            fast,
+        })
+    }
+}
+
 struct StderrLogger;
 
 impl log::Log for StderrLogger {
@@ -166,7 +214,7 @@ fn main() -> Result<()> {
         log::set_max_level(log::LevelFilter::Info);
     }
     let cli = Cli::parse();
-    let limits = cli.limits()?;
+    let (limits, intervals) = (cli.limits()?, cli.intervals()?);
     let token = match &cli.hub_token_file {
         Some(path) => read_token(path)?,
         None => String::new(),
@@ -200,6 +248,9 @@ fn main() -> Result<()> {
             max_per_address: cli.max_clients_per_address,
             origins: cli.allow_origin,
             allow_anonymous: cli.allow_anonymous,
+            threads: cli.client_threads.into(),
+            intervals,
+            fast_for: cli.fast_for,
         },
         access,
     };
@@ -219,8 +270,11 @@ fn open_access(path: &Path) -> Result<Watcher> {
     Watcher::open(path.to_path_buf()).with_context(|| format!("the access file {}", path.display()))
 }
 
-/// Tokens that wait to be checked, and answers that wait to be read.
+/// Tokens that wait to be checked, and for each client thread the answers that wait to be read.
 const MAX_CHECKS: usize = 1024;
+
+/// Clients that wait for their client thread to notice them.
+const MAX_NEWCOMERS: usize = 1024;
 
 /// Run until `stop` is set or one of the parts ends.
 fn run(program: Program, shared: &Shared, stop: &AtomicBool) -> Result<()> {
@@ -231,28 +285,25 @@ fn run(program: Program, shared: &Shared, stop: &AtomicBool) -> Result<()> {
         settings,
         access,
     } = program;
-    let (access, follower) = access.map(Access::follow).unzip();
+    let follow = |watcher| Access::follow(watcher, settings.threads);
+    let (access, follower) = access.map(follow).unzip();
     if follower.is_some() {
         shared.counters.access_file_ok.get_or_init(Gauge::healthy);
     }
-    let feed = &feed;
+    let (feed, settings) = (&feed, &settings);
     let (ask, asked) = mpsc::sync_channel(MAX_CHECKS);
-    let (answer, verdicts) = mpsc::sync_channel(MAX_CHECKS);
-    let checks = Checks { ask, verdicts };
     thread::scope(|scope| {
-        let part = |name: &str| thread::Builder::new().name(name.into());
         let pages = part("admin").spawn_scoped(scope, || {
             let _stop = StopAtEnd(stop);
             admin::run(&admin, shared, stop)
         })?;
-        let server = part("clients").spawn_scoped(scope, move || {
+        let servers = part("accept").spawn_scoped(scope, move || {
             let _stop = StopAtEnd(stop);
-            let server = Server::new(&settings, shared, checks).with_access(access);
-            server.run(clients, stop)
+            serve(clients, access, &ask, settings, shared, stop)
         })?;
         let auth = part("auth").spawn_scoped(scope, move || {
             let _stop = StopAtEnd(stop);
-            auth::run(&feed.addr, &asked, &answer, stop);
+            auth::run(&feed.addr, &asked, stop);
         })?;
         let follower = follower.map(|follower| {
             part("access-file").spawn_scoped(scope, move || {
@@ -265,12 +316,70 @@ fn run(program: Program, shared: &Shared, stop: &AtomicBool) -> Result<()> {
             let _stop = StopAtEnd(stop);
             feed.run(shared, stop);
         }
-        let ended = |_| anyhow!("a thread panicked");
-        follower.map_or(Ok(()), |thread| thread.join().map_err(ended))?;
-        auth.join().map_err(ended)?;
-        server.join().map_err(ended)?.context("serving clients")?;
-        pages.join().map_err(ended)?.context("the admin pages")
+        follower.map_or(Ok(()), |thread| thread.join().map_err(panicked))?;
+        auth.join().map_err(panicked)?;
+        servers.join().map_err(panicked)??;
+        pages.join().map_err(panicked)?.context("the admin pages")
     })
+}
+
+fn part(name: &str) -> thread::Builder {
+    thread::Builder::new().name(name.into())
+}
+
+fn panicked(_: Box<dyn Any + Send>) -> anyhow::Error {
+    anyhow!("a thread panicked")
+}
+
+/// Start the client threads and accept clients for them until `stop` is set. `access` has the
+/// rules for each thread.
+fn serve(
+    listener: TcpListener,
+    access: Option<Vec<Access>>,
+    ask: &SyncSender<Check>,
+    settings: &Settings,
+    shared: &Shared,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let mut access = access.into_iter().flatten();
+    thread::scope(|scope| {
+        let (mut doors, mut threads) = (Vec::new(), Vec::new());
+        for number in 0..settings.threads {
+            let (door, lines) = lines(ask);
+            doors.push(door);
+            let access = access.next();
+            let thread = part("clients").spawn_scoped(scope, move || {
+                let _stop = StopAtEnd(stop);
+                let server = Server::new(settings, shared, lines, number);
+                server.with_access(access).run(stop)
+            });
+            threads.push(thread?);
+        }
+        let accepted = {
+            let _stop = StopAtEnd(stop);
+            accept::run(listener, settings, shared, &doors, stop)
+        };
+        for thread in threads {
+            thread
+                .join()
+                .map_err(panicked)?
+                .context("serving clients")?;
+        }
+        accepted.context("accepting clients")
+    })
+}
+
+/// What connects a client thread with the thread that accepts clients, and with the others.
+fn lines(ask: &SyncSender<Check>) -> (SyncSender<Newcomer>, Lines) {
+    let (door, newcomers) = mpsc::sync_channel(MAX_NEWCOMERS);
+    let (answer, verdicts) = mpsc::sync_channel(MAX_CHECKS);
+    let lines = Lines {
+        newcomers,
+        ask: ask.clone(),
+        answer,
+        verdicts,
+    };
+    (door, lines)
 }
 
 /// Stops the program when the part that holds it ends.
