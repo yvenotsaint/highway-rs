@@ -159,6 +159,7 @@ fn instrument(row: &RawValue) -> Option<(String, Instrument)> {
         "option" => Contracts::Option,
         _ => return None,
     };
+    // ASSUMED: `min_trade_amount` of a linear future is in the unit of `size_currency`.
     let is_linear = match row.instrument_type.as_deref()? {
         "linear" => true,
         "reversed" => false,

@@ -130,8 +130,12 @@ pub(crate) struct Conn {
 
 impl Conn {
     pub(crate) async fn open(url: &str) -> Result<Self, End> {
-        // CANCEL-SAFE: an unfinished connection is dropped and never used.
-        let attempt = tokio::time::timeout(SEND_PATIENCE, connect_async(url)).await;
+        let attempt = tokio::time::timeout(
+            // CANCEL-SAFE: an unfinished connection is dropped and never used.
+            SEND_PATIENCE,
+            connect_async(url),
+        )
+        .await;
         match attempt {
             Ok(Ok((socket, _))) => Ok(Self { socket }),
             Ok(Err(SocketError::Http(answer))) if answer.status() == TOO_MANY_CONNECTIONS => {
@@ -148,8 +152,12 @@ impl Conn {
             "jsonrpc": "2.0", "id": id, "method": method.name(), "params": params,
         });
         let message = Message::Text(request.to_string());
-        // CANCEL-SAFE: after a timeout the connection is given up, with what was half sent.
-        let sent = tokio::time::timeout(SEND_PATIENCE, self.socket.send(message)).await;
+        let sent = tokio::time::timeout(
+            // CANCEL-SAFE: after a timeout the connection is given up, with what was half sent.
+            SEND_PATIENCE,
+            self.socket.send(message),
+        )
+        .await;
         sent.ok()
             .and_then(Result::ok)
             .ok_or_else(|| lost("cannot send"))

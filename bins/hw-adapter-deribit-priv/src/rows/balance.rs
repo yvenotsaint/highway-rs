@@ -242,6 +242,9 @@ fn cross_amounts(row: &Row<'_>, places: u8) -> Result<[Option<i64>; 4], BadNumbe
 /// The one total of a cross account: from the row of USDC, else from the first by name. It is
 /// the same whole amount in every row, so it is never added up. `None` if no row has it;
 /// `Some(None)` if that row is not understood. Also whether the rows differ by more than 0.01 %.
+// ASSUMED: the totals in dollars are the same in every row. A row without the two flags of
+// the margin model does not contradict its name. The three parts of what is blocked do not
+// overlap.
 pub(crate) fn cross_total(coins: &[Coin]) -> Option<(Option<Values>, bool)> {
     let with_total = coins.iter().filter(|coin| coin.cross.is_some());
     let chosen = with_total
@@ -249,9 +252,9 @@ pub(crate) fn cross_total(coins: &[Coin]) -> Option<(Option<Values>, bool)> {
         .find(|coin| coin.name == "USDC")
         .or_else(|| with_total.clone().min_by(|a, b| a.name.cmp(&b.name)))?;
     let Cross { places, amounts } = *chosen.cross.as_ref()?;
-    let differs = amounts.is_some_and(|chosen| {
+    let differs = amounts.is_some_and(|published| {
         let mut all = with_total.filter_map(|coin| coin.cross.as_ref()?.amounts);
-        all.any(|other| chosen.iter().zip(&other).any(|(a, b)| differs(*a, *b)))
+        all.any(|other| published.iter().zip(&other).any(|(a, b)| differs(*a, *b)))
     });
     let values = amounts.map(|[equity, collateral, initial, maintenance]| {
         let mut values = decimals(PLACES, places, places);

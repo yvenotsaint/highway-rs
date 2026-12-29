@@ -187,7 +187,7 @@ fn rows_without_an_item_and_rows_of_spot() {
         position("", "future", "buy", "1"),
         r#"{"instrument_name":7,"user_id":700001}"#.to_string(),
     ] {
-        let all = read_positions(&[row.clone()]);
+        let all = read_positions(std::slice::from_ref(&row));
         assert!(all.is_partial || all.rows.is_empty(), "{row}");
     }
     let spot = read_positions(&[position("BTC_USDC", "spot", "buy", "1")]);
@@ -371,7 +371,7 @@ fn a_row_without_a_plain_currency_is_not_one() {
         r#"{"balance":1}"#.to_string(),
         "7".to_string(),
     ] {
-        let all = read_summaries(&[row.clone()]);
+        let all = read_summaries(std::slice::from_ref(&row));
         assert!(all.is_partial && all.coins.is_empty(), "{row}");
     }
 }

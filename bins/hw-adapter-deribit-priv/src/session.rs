@@ -24,6 +24,7 @@ use crate::client::{end_of, lost, Answer, Conn, End, Incoming, Refusal};
 use crate::holding::{Holding, Part};
 use crate::login::{dial, Api, Ready};
 use crate::rows::{positions, summaries, summary, Lookup};
+use crate::stream::{channels, news, News};
 
 /// Requests of the running connection are numbered from here, above those of a login.
 const FIRST_NUMBER: u64 = 1_000;
@@ -33,105 +34,12 @@ const FAILURES: u32 = 3;
 const RENEW_PERCENT: u32 = 80;
 const TOO_MANY_WAITS: [u64; 5] = [5, 10, 20, 40, 60];
 
-/// How often everything happens.
-#[derive(Debug)]
-pub(crate) struct Pace {
-    /// `hw-core` wants a sign of life at least once per second.
-    pub(crate) beat: Duration,
-    /// The key. The client can change its rights at any time.
-    pub(crate) check: Duration,
-    /// Without a good check for so long, nobody knows what the key may do.
-    pub(crate) longest_trust: Duration,
-    pub(crate) positions: Duration,
-    pub(crate) balances: Duration,
-    /// Between two questions of one kind. Two answers that both lack a position close it.
-    pub(crate) gap: Duration,
-    /// For each answer.
-    pub(crate) patience: Duration,
-    /// Without any message for so long, the connection is dead.
-    pub(crate) silence: Duration,
-    /// Before the next connection: at random between these two, then twice as long each time.
-    pub(crate) retry: [Duration; 2],
-    pub(crate) longest_retry: Duration,
-    /// After a refused key.
-    pub(crate) refused: Duration,
-    /// The time of the exchange.
-    pub(crate) time: Duration,
-    /// Between the starts of two logins.
-    pub(crate) start: Duration,
-}
+mod answers;
+mod link;
+mod notices;
 
-pub(crate) const PACE: Pace = Pace {
-    beat: Duration::from_millis(250),
-    check: Duration::from_secs(60),
-    longest_trust: Duration::from_secs(600),
-    positions: Duration::from_secs(5),
-    balances: Duration::from_secs(10),
-    gap: Duration::from_secs(1),
-    patience: Duration::from_secs(5),
-    silence: Duration::from_secs(45),
-    retry: [Duration::from_secs(1), Duration::from_secs(5)],
-    longest_retry: Duration::from_secs(60),
-    refused: Duration::from_secs(600),
-    time: Duration::from_secs(300),
-    start: Duration::from_millis(500),
-};
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Job {
-    /// The answer to the server's question whether we are there.
-    Test,
-    Time,
-    Check,
-    Locks,
-    Positions,
-    Balances,
-    /// A currency that the list of balances lacks.
-    Proof(String),
-}
-
-impl Job {
-    fn method(&self) -> Method {
-        match self {
-            Self::Test => Method::Test,
-            Self::Time => Method::GetTime,
-            Self::Check => Method::ListApiKeys,
-            Self::Locks => Method::GetUserLocks,
-            Self::Positions => Method::GetPositions,
-            Self::Balances => Method::GetAccountSummaries,
-            Self::Proof(_) => Method::GetAccountSummary,
-        }
-    }
-
-    fn params(&self) -> Value {
-        match self {
-            Self::Positions => json!({"currency": "any"}),
-            Self::Proof(currency) => json!({"currency": currency}),
-            Self::Test | Self::Time | Self::Check | Self::Locks | Self::Balances => json!({}),
-        }
-    }
-}
-
-struct Pending {
-    job: Job,
-    asked: Instant,
-    deadline: Instant,
-}
-
-/// What belongs to one connection.
-struct Link {
-    conn: Conn,
-    uid: String,
-    pending: BTreeMap<u64, Pending>,
-    queue: VecDeque<Job>,
-    schedules: BTreeMap<Job, Schedule>,
-    failures: BTreeMap<Job, u32>,
-    heard: Instant,
-    checked: Instant,
-    renew: Instant,
-    /// The parts that have had a good answer.
-    got: BTreeSet<Part>,
-}
+pub(crate) use link::{Job, Pace, PACE};
+use link::{Link, Pending};
 
 /// Where the values go. Without an account there is no path for them yet.
 enum Output {
@@ -154,6 +62,8 @@ pub(crate) struct Session {
     was_unauthorized: bool,
     /// The number of the last request or message.
     number: u64,
+    /// Sizes that a load has brought and no message had told.
+    untold: usize,
     problem: Option<String>,
 }
 
@@ -180,6 +90,7 @@ impl Session {
             too_many: 0,
             was_unauthorized: false,
             number: FIRST_NUMBER,
+            untold: 0,
             problem: None,
             pace,
         }
@@ -275,8 +186,20 @@ impl Session {
         let Some(link) = &mut self.link else {
             return;
         };
+        let due: Vec<Job> = link
+            .soon
+            .iter()
+            .filter(|(_, soon)| **soon <= now)
+            .map(|(job, _)| job.clone())
+            .collect();
+        for job in due {
+            link.soon.remove(&job);
+            if let Some(schedule) = link.schedules.get_mut(&job) {
+                schedule.hurry();
+            }
+        }
         for (job, schedule) in &mut link.schedules {
-            if schedule.due().is_some_and(|due| due <= now) {
+            if schedule.due().is_some_and(|next| next <= now) {
                 schedule.begin();
                 link.queue.push_back(job.clone());
             }
@@ -323,7 +246,17 @@ impl Session {
         };
         self.number = self.number.saturating_add(1);
         let (id, asked) = (self.number, Instant::now());
-        let (method, params) = (job.method(), job.params());
+        let method = job.method();
+        let params = match job {
+            Job::Subscribe => json!({"channels": link.channels}),
+            Job::Test
+            | Job::Time
+            | Job::Check
+            | Job::Locks
+            | Job::Positions
+            | Job::Balances
+            | Job::Proof(_) => job.params(),
+        };
         let pending = Pending {
             job,
             asked,
@@ -348,203 +281,13 @@ impl Session {
                 self.send(Job::Test).await;
                 Ok(())
             }
-            Ok(Incoming::Notice { .. } | Incoming::Other) => Ok(()),
+            Ok(Incoming::Notice { channel, data }) => self.notice(&channel, &data),
+            Ok(Incoming::Other) => Ok(()),
             Err(end) => Err(end),
         };
         if let Err(end) = outcome {
             self.stop(end);
         }
-    }
-
-    fn answer(&mut self, answer: Answer) -> Result<(), End> {
-        let pending = self
-            .link
-            .as_mut()
-            .and_then(|l| l.pending.remove(&answer.id));
-        let Some(pending) = pending else {
-            warn!(
-                "[{}] an answer without a waiting request; ignored",
-                self.api.name
-            );
-            return Ok(());
-        };
-        let (job, id) = (pending.job, answer.id);
-        match answer.result {
-            Ok(result) => self.take(job, &result, id, pending.asked),
-            Err(error) => self.error(job, &error),
-        }
-    }
-
-    fn error(&mut self, job: Job, error: &Refusal) -> Result<(), End> {
-        let method = job.method();
-        let reason = format!("{} failed with code {}", method.name(), error.code);
-        // For one currency, only the connection matters; the coin stays stale.
-        let is_fatal = !matches!(job, Job::Proof(_)) || action(error.code) != Action::OurFault;
-        match end_of(method, error).filter(|_| is_fatal) {
-            Some(end) => Err(end),
-            None => self.failed(job, &reason),
-        }
-    }
-
-    /// A call has brought no result.
-    fn failed(&mut self, job: Job, reason: &str) -> Result<(), End> {
-        warn!("[{}] {job:?}: {reason}", self.api.name);
-        let Some(link) = &mut self.link else {
-            return Ok(());
-        };
-        if let Some(schedule) = link.schedules.get_mut(&job) {
-            schedule.failed();
-        }
-        let count = link.failures.entry(job.clone()).or_default();
-        *count = count.saturating_add(1);
-        let is_last = *count >= FAILURES;
-        if let Output::Account(table) = &mut self.output {
-            match &job {
-                Job::Positions => self.book.positions_failed(table),
-                Job::Proof(currency) => self.book.prove(table, currency, None, 0),
-                Job::Test | Job::Time | Job::Check | Job::Locks | Job::Balances => {}
-            }
-        }
-        match job {
-            // The last measured time is still good.
-            Job::Test | Job::Time | Job::Locks => Ok(()),
-            _ if is_last => Err(End::Lost(format!(
-                "{job:?} failed {FAILURES} times in a row"
-            ))),
-            _ => Ok(()),
-        }
-    }
-
-    fn succeeded(&mut self, job: &Job) {
-        let used = self.api.shared.budget.used_percent();
-        let Some(link) = &mut self.link else {
-            return;
-        };
-        link.failures.remove(job);
-        if let Some(schedule) = link.schedules.get_mut(job) {
-            schedule.succeeded(used);
-        }
-        let unknown = self.api.shared.directory.unknown_count();
-        if let Output::Account(table) = &mut self.output {
-            table.set_unknown_codes(unknown);
-        }
-    }
-
-    /// A good answer.
-    fn take(&mut self, job: Job, result: &RawValue, id: u64, asked: Instant) -> Result<(), End> {
-        let stamp = Stamp {
-            mark: id,
-            asked,
-            newest: self.number,
-        };
-        let is_understood = match &job {
-            Job::Test => true,
-            Job::Time => self.api.set_time(result, asked).is_ok(),
-            Job::Check => return self.checked(&job, result),
-            Job::Locks => self.locks(result),
-            Job::Positions => self.take_positions(result, stamp)?,
-            Job::Balances => self.take_balances(result, stamp),
-            Job::Proof(currency) => self.take_proof(currency, result, id),
-        };
-        if is_understood {
-            self.succeeded(&job);
-            Ok(())
-        } else {
-            self.failed(job, "the answer is not understood")
-        }
-    }
-
-    fn checked(&mut self, job: &Job, result: &RawValue) -> Result<(), End> {
-        let checked = self.api.check_keys(result);
-        checked.map_err(|problem| End::Refused(problem.to_string()))?;
-        if let Some(link) = &mut self.link {
-            link.checked = Instant::now();
-        }
-        self.succeeded(job);
-        Ok(())
-    }
-
-    /// Locks are only told in the log.
-    fn locks(&mut self, result: &RawValue) -> bool {
-        #[derive(Deserialize)]
-        struct Lock {
-            currency: String,
-            #[serde(alias = "enabled")]
-            locked: bool,
-        }
-        let Ok(locks) = serde_json::from_str::<Vec<Lock>>(result.get()) else {
-            return false;
-        };
-        let is_name = |name: &str| name.bytes().all(|byte| byte.is_ascii_alphanumeric());
-        for lock in locks.iter().filter(|l| l.locked && is_name(&l.currency)) {
-            info!(
-                "[{}] {} is locked at the exchange",
-                self.api.name, lock.currency
-            );
-        }
-        true
-    }
-
-    fn take_positions(&mut self, result: &RawValue, at: Stamp) -> Result<bool, End> {
-        let (Some(link), Output::Account(table)) = (&mut self.link, &mut self.output) else {
-            return Ok(true);
-        };
-        let Ok(rows) = serde_json::from_str::<Vec<&RawValue>>(result.get()) else {
-            return Ok(false);
-        };
-        let parsed = lookup(&self.api, |lookup| positions(&rows, &link.uid, lookup));
-        let parsed = parsed.map_err(|_| lost("a position is about another account"))?;
-        if parsed.has_unknown {
-            self.api.shared.instruments.want();
-        }
-        let corrections = self.book.positions(table, parsed, at);
-        link.got.insert(Part::Positions);
-        let is_unsettled = !table.is_loaded() || table.is_in_doubt(Part::Positions);
-        if is_unsettled {
-            self.hurry(&Job::Positions);
-        }
-        if corrections.reopened > 0 {
-            warn!(
-                "[{}] positions came back after they were closed",
-                self.api.name
-            );
-        }
-        Ok(true)
-    }
-
-    fn take_balances(&mut self, result: &RawValue, at: Stamp) -> bool {
-        #[derive(Deserialize)]
-        struct Answer<'a> {
-            #[serde(borrow)]
-            summaries: Vec<&'a RawValue>,
-        }
-        let (Some(link), Output::Account(table)) = (&mut self.link, &mut self.output) else {
-            return true;
-        };
-        let Ok(answer) = serde_json::from_str::<Answer<'_>>(result.get()) else {
-            return false;
-        };
-        let parsed = lookup(&self.api, |lookup| summaries(&answer.summaries, lookup));
-        let places = self.api.shared.settings.places("USDC");
-        for currency in self.book.balances(table, parsed, at, places) {
-            let job = Job::Proof(currency);
-            let is_asked = link.pending.values().any(|p| p.job == job);
-            if !is_asked && !link.queue.contains(&job) {
-                link.queue.push_back(job);
-            }
-        }
-        link.got.insert(Part::Balances);
-        true
-    }
-
-    fn take_proof(&mut self, currency: &str, result: &RawValue, mark: u64) -> bool {
-        let Output::Account(table) = &mut self.output else {
-            return true;
-        };
-        let coin = lookup(&self.api, |lookup| summary(result, lookup));
-        let is_understood = coin.is_some();
-        self.book.prove(table, currency, coin, mark);
-        is_understood
     }
 
     fn hurry(&mut self, job: &Job) {
@@ -608,12 +351,16 @@ impl Session {
         if ready.account.scope() == Scope::Full {
             schedules.insert(Job::Positions, Schedule::new(pace.positions, pace.gap));
         }
-        let share = ready.lifetime.saturating_mul(RENEW_PERCENT) / 100;
+        let share = ready.lifetime.saturating_mul(RENEW_PERCENT);
+        let share = share.checked_div(100).unwrap_or(share);
         Link {
+            channels: channels(ready.account.scope(), ready.is_main),
+            is_early: false,
+            soon: BTreeMap::new(),
             conn: ready.conn,
             uid: ready.uid,
             pending: BTreeMap::new(),
-            queue: VecDeque::from([Job::Locks]),
+            queue: VecDeque::from([Job::Subscribe, Job::Locks]),
             schedules,
             failures: BTreeMap::new(),
             heard: now,
@@ -681,7 +428,8 @@ impl Session {
 /// Any time up to `longest`. Many logins lose their connections at the same moment.
 fn random(longest: Duration) -> Duration {
     let share = u32::try_from(RandomState::new().hash_one(0_u8) % 1_000).unwrap_or(0);
-    longest.saturating_mul(share) / 1_000
+    let whole = longest.saturating_mul(share);
+    whole.checked_div(1_000).unwrap_or(longest)
 }
 
 fn later(from: Instant, wait: Duration) -> Instant {

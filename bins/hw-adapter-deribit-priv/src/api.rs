@@ -47,6 +47,7 @@ pub(crate) enum Method {
     GetAccountSummary,
     GetPositions,
     GetUserLocks,
+    Subscribe,
 }
 
 impl Method {
@@ -61,6 +62,7 @@ impl Method {
             Self::GetAccountSummary => "private/get_account_summary",
             Self::GetPositions => "private/get_positions",
             Self::GetUserLocks => "private/get_user_locks",
+            Self::Subscribe => "private/subscribe",
         }
     }
 }
@@ -236,7 +238,7 @@ mod tests {
 
     #[test]
     fn the_program_only_reads() {
-        // Exactly the methods of the specification, without the subscription.
+        // Exactly the methods of the specification.
         let all = [
             Method::GetTime,
             Method::Auth,
@@ -247,6 +249,7 @@ mod tests {
             Method::GetAccountSummary,
             Method::GetPositions,
             Method::GetUserLocks,
+            Method::Subscribe,
         ];
         assert_eq!(
             all.map(Method::name),
@@ -260,6 +263,7 @@ mod tests {
                 "private/get_account_summary",
                 "private/get_positions",
                 "private/get_user_locks",
+                "private/subscribe",
             ]
         );
         assert_eq!(

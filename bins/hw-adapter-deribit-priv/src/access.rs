@@ -130,6 +130,7 @@ fn check_key(key: &Key, needs_address: bool, now_ms: u64) -> Result<bool, Refuse
         return Err(Refused::NoKey);
     }
     let scope = key.max_scope.as_deref();
+    // ASSUMED: a group of rights that `max_scope` does not name is a group the key lacks.
     check_words(scope.ok_or(Refused::Unreadable("max_scope"))?)?;
     let addresses = key.ip_whitelist.as_deref().unwrap_or_default();
     if needs_address {
@@ -186,6 +187,7 @@ struct Who<'a> {
 
 /// The answer of `private/get_account_summaries` with `extended`. It has a name and an e-mail
 /// address, so none of it gets into a log.
+// ASSUMED: every answer says in `testnet` which network it is, so a missing one is refused.
 pub(crate) fn check_account(
     result: &RawValue,
     testnet: Option<bool>,

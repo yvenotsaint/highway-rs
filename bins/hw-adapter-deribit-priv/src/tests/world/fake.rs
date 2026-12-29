@@ -45,6 +45,10 @@ pub(super) struct Fake {
     /// The number of the key and the method, for every request.
     pub(super) asked: Vec<(usize, String)>,
     pub(super) signatures: Vec<String>,
+    /// What each key has subscribed to, the newest time.
+    pub(super) channels: BTreeMap<usize, Vec<String>>,
+    /// A channel that is not accepted.
+    pub(super) refused_channel: Option<&'static str>,
     nonces: BTreeSet<String>,
 }
 
@@ -144,6 +148,8 @@ impl Fake {
             connections: BTreeMap::new(),
             asked: Vec::new(),
             signatures: Vec::new(),
+            channels: BTreeMap::new(),
+            refused_channel: None,
             nonces: BTreeSet::new(),
         }
     }
@@ -168,6 +174,8 @@ impl Fake {
         })
     }
 
+    // ASSUMED: the form of the answers without documented examples: locks, the list of accepted
+    // channels and the data of the channels.
     fn result(&mut self, connection: usize, method: &str, params: &Value) -> Result<Value, i64> {
         if method == "public/get_time" {
             return Ok(json!(exchange_ms()));
@@ -188,7 +196,20 @@ impl Fake {
             return Ok(json!({"version": "1"}));
         }
         let number = *self.connections.get(&connection).expect("not logged in");
+        if method == "private/subscribe" {
+            return Ok(self.subscribe(number, params));
+        }
         Ok(self.private(number, method, params))
+    }
+
+    fn subscribe(&mut self, number: usize, params: &Value) -> Value {
+        let channels: Vec<String> = serde_json::from_value(params["channels"].clone()).unwrap();
+        self.channels.insert(number, channels.clone());
+        let refused = self.refused_channel;
+        let accepted = channels
+            .into_iter()
+            .filter(|name| Some(name.as_str()) != refused);
+        json!(accepted.collect::<Vec<_>>())
     }
 
     fn private(&self, number: usize, method: &str, params: &Value) -> Value {

@@ -53,6 +53,7 @@ mod instruments;
 mod login;
 mod rows;
 mod session;
+mod stream;
 #[cfg(test)]
 mod tests;
 

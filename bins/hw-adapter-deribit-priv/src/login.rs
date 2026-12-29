@@ -130,12 +130,12 @@ pub(crate) async fn dial(api: Arc<Api>, patience: Duration) -> Result<Ready, End
     let claimed = api.shared.directory.claim(&api.name, &who.uid);
     let account = claimed.map_err(|problem| End::Refused(problem.to_string()))?;
     let account = account.clone();
-    let params = json!({"interval": HEARTBEAT_SECONDS});
-    dial.call(Method::SetHeartbeat, params).await?;
-    let conn = dial.conn;
+    let beat = json!({"interval": HEARTBEAT_SECONDS});
+    dial.call(Method::SetHeartbeat, beat).await?;
+    let ready = dial.conn;
     load_instruments(&api).await?;
     Ok(Ready {
-        conn,
+        conn: ready,
         account,
         uid: who.uid,
         is_main: who.is_main,

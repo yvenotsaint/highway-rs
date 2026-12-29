@@ -71,6 +71,7 @@ struct Row<'a> {
 }
 
 /// `uid` is the account of the key, as the digits of its number.
+// ASSUMED: a row with size 0 is a closed position. A message has the same fields as a load.
 pub(crate) fn positions(
     rows: &[&RawValue],
     uid: &str,

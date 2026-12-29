@@ -8,7 +8,7 @@ use hw_crypto_priv::{Directory, Settings};
 use hw_types::complete_load::{CASH, POSITIONS};
 use hw_types::keys::{KEY_CASH_CURRENT, KEY_CASH_EQUITY, KEY_POS_CURRENT, KEY_POS_VM};
 use hw_types::KeyId;
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
 use super::Folder;
@@ -17,6 +17,7 @@ use crate::session::Pace;
 
 mod cases;
 mod fake;
+mod messages;
 
 use fake::{coin, key_text, position, Fake, Instead, UIDS};
 
@@ -35,6 +36,7 @@ const FAST: Pace = Pace {
     refused: Duration::from_secs(600),
     time: Duration::from_secs(1),
     start: Duration::from_millis(1),
+    after_news: Duration::from_millis(100),
 };
 const UNIT: i64 = 100_000_000;
 /// How often the tests look, up to 20 s. The computer can be busy.
@@ -177,6 +179,29 @@ impl World {
 
     fn usual(&self) {
         self.change(|fake| fake.instead.clear());
+    }
+
+    /// Send a message of a channel over the connection of a login.
+    fn tell(&self, number: usize, channel: &str, data: Value) {
+        let message = json!({"jsonrpc": "2.0", "method": "subscription",
+            "params": {"channel": channel, "data": data}});
+        let connection = self.connection(number).unwrap();
+        self.socket.send(connection, &message.to_string());
+    }
+
+    /// Wait for the answers that are kept back.
+    async fn wait_held(&self) {
+        until("a kept answer", || {
+            !self.exchange.lock().unwrap().held.is_empty()
+        })
+        .await;
+    }
+
+    fn release(&self) {
+        let held = std::mem::take(&mut self.exchange.lock().unwrap().held);
+        for (connection, answer) in held {
+            self.socket.send(connection, &answer);
+        }
     }
 
     fn path(number: usize, item: &str) -> String {

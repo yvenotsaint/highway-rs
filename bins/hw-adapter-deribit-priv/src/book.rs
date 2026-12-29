@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use hw_crypto_priv::{Corrections, Load, Row, State, Table, Values};
-use hw_types::keys::KEY_CASH_CURRENT;
+use hw_types::keys::{
+    KEY_AMT_DECIMALS, KEY_CASH_BLOCKED, KEY_CASH_CURRENT, KEY_DECIMALS, KEY_QTY_DECIMALS,
+};
+use hw_types::KeyId;
 use tokio::time::Instant;
 
 use crate::holding::{Holding, Part};
@@ -116,6 +119,89 @@ impl Book {
             .collect()
     }
 
+    /// Take the positions of a message. One with size 0 is shown as 0 at once, and closed by
+    /// the next answer, because the message has no order mark.
+    pub(crate) fn position_message(
+        &mut self,
+        table: &mut Table<Holding>,
+        parsed: Positions,
+        mark: u64,
+    ) {
+        for note in parsed.notes {
+            table.report(note);
+        }
+        for position in parsed.rows {
+            let holding = Holding::Position(position.contract);
+            let state = match position.found {
+                Found::Open(values) => {
+                    self.closing.remove(&holding);
+                    State::Open(values)
+                }
+                Found::Flat(values) => {
+                    self.closing.insert(holding.clone(), mark);
+                    State::Open(values)
+                }
+                Found::Unclear => State::Unclear,
+            };
+            table.update(row(holding, mark, state));
+        }
+    }
+
+    /// Take the balances of one currency from a message.
+    pub(crate) fn coin_message(&mut self, table: &mut Table<Holding>, coin: Coin, mark: u64) {
+        if !self.is_published(&coin) {
+            return;
+        }
+        self.seen.insert(coin.name.clone());
+        self.proven.remove(&coin.name);
+        // A message never has all the parts of what is blocked.
+        let values = coin.values.clone().map(|mut values| {
+            values.retain(|(key, _)| *key != KEY_CASH_BLOCKED);
+            values
+        });
+        let holding = Holding::Coin(coin.name.clone());
+        self.touch(table, holding, values, mark);
+        self.total_message(table, coin, mark);
+    }
+
+    fn total_message(&mut self, table: &mut Table<Holding>, coin: Coin, mark: u64) {
+        let own = Holding::CoinTotal(coin.name.clone());
+        match coin.family {
+            Some(Family::Segregated) => {
+                table.doubt(&Holding::CrossTotal);
+                self.touch(table, own, coin.own_total, mark);
+            }
+            Some(Family::Cross) => {
+                let own_totals = self.seen.iter();
+                own_totals.for_each(|name| table.doubt(&Holding::CoinTotal(name.clone())));
+                if let Some((values, _)) = cross_total(std::slice::from_ref(&coin)) {
+                    self.touch(table, Holding::CrossTotal, values, mark);
+                }
+            }
+            None => {
+                table.doubt(&Holding::CrossTotal);
+                table.doubt(&own);
+            }
+        }
+    }
+
+    /// Publish a coin or total of a message, and remember that it is newer than the answers
+    /// that were asked before.
+    fn touch(
+        &mut self,
+        table: &mut Table<Holding>,
+        holding: Holding,
+        values: Option<Values>,
+        mark: u64,
+    ) {
+        self.touched.insert(holding.clone(), mark);
+        self.accepted
+            .entry(holding.clone())
+            .or_insert_with(Instant::now);
+        let state = values.map_or(State::Unclear, State::Open);
+        table.update(row(holding, mark, state));
+    }
+
     /// A load of positions has failed. What the one before lacked is stale then.
     pub(crate) fn positions_failed(&self, table: &mut Table<Holding>) {
         if table.is_in_doubt(Part::Positions) {
@@ -193,8 +279,8 @@ impl Book {
             let holding = Holding::Coin(coin.name.clone());
             rows.push(self.cash_row(holding, coin.values.clone(), coin.blocked, at));
             if family == Some(Family::Segregated) {
-                let holding = Holding::CoinTotal(coin.name.clone());
-                rows.push(self.cash_row(holding, coin.own_total.clone(), None, at));
+                let total = Holding::CoinTotal(coin.name.clone());
+                rows.push(self.cash_row(total, coin.own_total.clone(), None, at));
             }
         }
         rows
@@ -288,8 +374,8 @@ impl Book {
         }
         self.proven.insert(name.to_string());
         table.update(row(holding, mark, State::Open(values)));
-        if let Some(values) = coin.own_total {
-            table.update(row(total, mark, State::Open(values)));
+        if let Some(totals) = coin.own_total {
+            table.update(row(total, mark, State::Open(totals)));
         }
     }
 }
@@ -314,8 +400,7 @@ fn keep(holding: Holding) -> Row<Holding> {
     row(holding, 0, State::Open(Vec::new()))
 }
 
-fn is_blocked_only(key: hw_types::KeyId) -> bool {
-    use hw_types::keys::{KEY_AMT_DECIMALS, KEY_CASH_BLOCKED, KEY_DECIMALS, KEY_QTY_DECIMALS};
+fn is_blocked_only(key: KeyId) -> bool {
     [
         KEY_CASH_BLOCKED,
         KEY_DECIMALS,
@@ -326,6 +411,7 @@ fn is_blocked_only(key: hw_types::KeyId) -> bool {
 }
 
 /// An account without any money still shows one item, so that older ones can be closed.
+// ASSUMED: an account with an empty list holds nothing, so 0 USDC is true of it.
 fn nothing(mark: u64, places: u8) -> Row<Holding> {
     let mut values = crate::rows::decimals(hw_crypto_priv::PLACES, places, places);
     values.push((KEY_CASH_CURRENT, Some(0)));
