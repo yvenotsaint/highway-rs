@@ -1,12 +1,12 @@
 //! The last values received from `hw-core`, by instrument.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hw_proto::ServerMsg;
 use hw_types::keys::{KEY_CONTRIB_ASOF, KEY_DECIMALS, KEY_SEQ, KEY_SRC_STATUS, KEY_UPDATETIME};
-use hw_types::{flags, KeyId};
+use hw_types::{flags, is_private_path, KeyId};
 use serde_json::{Map, Value};
 
 use crate::format::{format_utc_ms, format_utc_secs, key_name, scale_value};
@@ -90,11 +90,15 @@ impl InstEntry {
     }
 }
 
+/// Everything but `PRIV.*`. All users of this program share its login at `hw-core`, so it
+/// cannot tell which of them may see the data of an account.
 #[derive(Debug, Default)]
 pub(crate) struct LvcCache {
     pub(crate) connected: bool,
     by_id: BTreeMap<u32, InstEntry>,
     path_to_id: BTreeMap<String, u32>,
+    /// The instruments with a private path, whose values are dropped.
+    private: BTreeSet<u32>,
 }
 
 impl LvcCache {
@@ -118,6 +122,11 @@ impl LvcCache {
         match msg {
             ServerMsg::PathInfo { inst, path } => {
                 let path = path.to_ascii_uppercase();
+                if is_private_path(&path) {
+                    self.hide(inst);
+                    return;
+                }
+                self.private.remove(&inst);
                 self.path_to_id.insert(path.clone(), inst);
                 self.by_id.entry(inst).or_default().path = path;
             }
@@ -127,6 +136,9 @@ impl LvcCache {
                 flags,
                 pairs,
             } => {
+                if self.private.contains(&inst) {
+                    return;
+                }
                 let entry = self.by_id.entry(inst).or_default();
                 entry.seq = seq;
                 entry.flags = flags;
@@ -142,9 +154,23 @@ impl LvcCache {
         }
     }
 
+    /// Drop what is stored for `inst` and what comes for it from now on.
+    fn hide(&mut self, inst: u32) {
+        if self.private.is_empty() {
+            eprintln!("[hw-http-gateway] hw-core sends private data (PRIV.*); it is left out");
+        }
+        self.private.insert(inst);
+        if let Some(entry) = self.by_id.remove(&inst) {
+            self.path_to_id.remove(&entry.path);
+        }
+    }
+
     /// Store values a user contributed, so that they show before `hw-core` sends them back.
     pub(crate) fn contribute(&mut self, path: &str, pairs: impl Iterator<Item = (KeyId, i64)>) {
         let path = path.trim().to_ascii_uppercase();
+        if is_private_path(&path) {
+            return;
+        }
         let id = match self.path_to_id.get(&path) {
             Some(&known) => known,
             None => {

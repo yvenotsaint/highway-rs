@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`hw-http-gateway` no longer serves private data (`PRIV.*`).** All its users share one login at `hw-core`, so it could not tell who may see which account. **If you read balances or positions over HTTP or in Google Sheets, connect to `hw-core` with a token of your own instead**, for example with `hw-client`.
 - **`hw-adapter-hyperliquid-priv` is new**: balances and positions of a Hyperliquid account under `PRIV.<ENTITY>.<ACCOUNT>.*`, also those on the markets of builders (HIP-3). It is read only and needs the address, no key. Orders and fills are not published. See "Account Data of Hyperliquid" in `docs/05-adapters-and-ops.md`.
 - `hw-publisher` is new. It is the publisher of the ASTS Bridge adapters, moved into a crate of its own so that other adapters can use it. `Publisher::is_loading` is new. `hw_adapter_moex_asts::publisher` still works.
 
