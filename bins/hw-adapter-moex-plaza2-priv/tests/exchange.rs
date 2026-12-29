@@ -6,8 +6,9 @@
 mod support;
 
 use hw_types::keys::{
-    KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_COLLATERAL, KEY_CASH_CURRENT, KEY_CASH_OPEN,
-    KEY_DECIMALS, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN, KEY_POS_VM,
+    KEY_AMT_DECIMALS, KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_COLLATERAL, KEY_CASH_CURRENT,
+    KEY_CASH_OPEN, KEY_DECIMALS, KEY_LIMIT_VALUE, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN,
+    KEY_POS_VM, KEY_QTY_DECIMALS, KEY_STATUS,
 };
 use hw_types::SourceStatus::Online;
 use hw_types::{complete_load, is_private_path, KeyId};
@@ -19,7 +20,7 @@ const POSITIONS: &str = "FORTS_POS_REPL";
 const MONEY_TABLE: Fields<'static> = (
     "part",
     "client_code c7, money_free d26.2, money_blocked d26.2, money_old d26.2, \
-     money_amount d26.2, money_pledge_amount d26.2",
+     money_amount d26.2, money_pledge_amount d26.2, limits_set i1",
 );
 const POSITION_TABLE: Fields<'static> = (
     "position",
@@ -27,6 +28,7 @@ const POSITION_TABLE: Fields<'static> = (
 );
 
 const CASH: &str = "PRIV.C001.MXD_1.CASH_RUB";
+const LIMIT: &str = "PRIV.C001.MXD_1.LIMIT_RUB";
 const POSITION: &str = "PRIV.C001.MXD_1.POS_AAH1";
 const SOURCE_ID: u16 = 200;
 /// One client with one account.
@@ -41,7 +43,8 @@ const MORE_ACCOUNTS: &str = "\
 
 fn money(free: &str) -> Value {
     json!({"client_code": "test001", "money_free": free, "money_blocked": "250.50",
-           "money_old": "900.00", "money_amount": "-1000.25", "money_pledge_amount": "10.00"})
+           "money_old": "900.00", "money_amount": "-1000.25", "money_pledge_amount": "10.00",
+           "limits_set": 1})
 }
 
 /// `row` of another client code.
@@ -195,7 +198,7 @@ fn money_and_positions_are_published_under_private_paths() {
         [Some(-3), Some(4), Some(10_012_345), Some(5)]
     );
     // Nothing else, in particular nothing of the market.
-    assert_eq!(setup.hub.registry.len(), 2);
+    assert_eq!(setup.hub.registry.len(), 3);
 
     setup.hub.records = 0;
     setup.exchange.begin(MONEY);
@@ -206,6 +209,32 @@ fn money_and_positions_are_published_under_private_paths() {
     setup.settle();
     assert_eq!(setup.hub.value(CASH, KEY_CASH_AVAIL), Some(100));
     assert_eq!(setup.hub.records, 1);
+    setup.end();
+}
+
+#[test]
+fn the_limit_says_whether_it_is_set() {
+    let mut setup = Setup::online("limit");
+    let keys = [KEY_LIMIT_VALUE, KEY_STATUS, KEY_AMT_DECIMALS];
+    // With the pledges, unlike `CASH_CURRENT`.
+    assert_eq!(
+        setup.values(LIMIT, &keys),
+        [Some(-100_025), Some(1), Some(2)]
+    );
+    assert_eq!(setup.values(CASH, &[KEY_AMT_DECIMALS]), [Some(2)]);
+    assert_eq!(setup.values(POSITION, &[KEY_QTY_DECIMALS]), [Some(0)]);
+
+    // Not checked by the exchange: a number here would look like a limit.
+    let mut free = money("749.75");
+    free["limits_set"] = 0.into();
+    setup.exchange.rows(MONEY, "part", &[((1, 5), free)]);
+    setup.settle();
+    assert_eq!(setup.values(LIMIT, &keys), [Some(0), Some(0), Some(2)]);
+    assert_eq!(setup.hub.value(CASH, KEY_CASH_CURRENT), Some(-101_025));
+
+    setup.exchange.clear(MONEY, "part", i64::MAX);
+    setup.settle();
+    assert!(setup.hub.is_stale(LIMIT));
     setup.end();
 }
 
@@ -298,7 +327,7 @@ fn a_position_waits_for_the_code_of_its_contract() {
     let rows = [((2, 5), position(11, 8))];
     setup.exchange.rows(POSITIONS, "position", &rows);
     setup.settle();
-    assert_eq!(setup.hub.registry.len(), 2);
+    assert_eq!(setup.hub.registry.len(), 3);
     let stderr = setup.program.stderr();
     assert!(stderr.contains("contract 11 is not published"), "{stderr}");
 
@@ -355,7 +384,7 @@ fn codes_that_look_alike_belong_to_different_owners() {
     }
     assert_eq!(setup.hub.value(CASH, KEY_CASH_AVAIL), Some(74_975));
     assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(-3));
-    assert_eq!(setup.hub.registry.len(), 8);
+    assert_eq!(setup.hub.registry.len(), 12);
     setup.end();
 }
 
@@ -372,7 +401,7 @@ fn a_firm_has_money_and_no_positions() {
     setup.load_again(2, &rows);
     let cash = setup.hub.value("PRIV.FIRM.MXD_1.CASH_RUB", KEY_CASH_AVAIL);
     assert_eq!(cash, Some(500));
-    assert_eq!(setup.hub.registry.len(), 3);
+    assert_eq!(setup.hub.registry.len(), 5);
     assert_eq!(setup.hub.complete, complete_load::POSITIONS);
     let stderr = setup.program.stderr();
     let is_quiet = !stderr.contains("not published") && !stderr.contains("not in the accounts");
@@ -401,7 +430,7 @@ fn nothing_is_published_of_a_code_that_the_file_lacks() {
             setup.exchange.rows(POSITIONS, "position", &rows);
         }
         setup.settle();
-        assert_eq!(setup.hub.registry.len(), 2);
+        assert_eq!(setup.hub.registry.len(), 3);
         let stderr = setup.program.stderr();
         assert_eq!(stderr.matches("WARN").count(), 1, "{stderr}");
         assert!(stderr.contains(shown), "{stderr}");

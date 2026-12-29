@@ -22,6 +22,9 @@ INTERFACE = "EXAMPLE_RISK_INTERFACE"
 accounts = "/etc/highway/hw-adapter-moex-asts-priv.accounts.toml"
 # Accounts that are not in that file are logged shortened. Set this to true to see them in full.
 # log_full_codes = false
+# Which trading day it is. Amounts that are due on that day get the tag T0. Without this line,
+# T0 is the first day that has an amount.
+trade_date = { table = "RESYSTIME", column = "TRADESESSIONDATE" }
 
 # Tables and columns differ between the markets. If a name is wrong, the log lists the
 # columns that the server has.
@@ -35,15 +38,17 @@ item = "CURRCODE"
 settle = { column = "TAG" }
 values = { open = "OPENBAL", current = "CURRENTPOS" }
 
-# What has to be paid and what will come in, for every settlement date. All columns that tell
-# two rows apart must be in the path: rows with the same path make it stale. To add them up
-# instead, for example over all dates, leave those columns out and set sum = true.
+# What has to be paid and what will come in, by day: DUE_T0_<currency>_<type> for the trading
+# day, DUE_T1_... for the next day that has an amount, and so on. DUE_DATE holds the date.
+# Without type, rows that differ only in it have the same path and make it stale; sum = true
+# adds them up.
 [[private.tables]]
 name = "RM_POSN"
-kind = "cash"
+kind = "due"
 account = "BANKACCID"
 item = "ASSET"
-settle = { columns = ["DATE", "RMPOSTYPE"] }
+date = "DATE"
+type = "RMPOSTYPE"
 values = { oblig_buy = "VALUEDEBIT", oblig_sell = "VALUECREDIT" }
 
 [[private.tables]]
@@ -54,3 +59,15 @@ item = "SECCODE"
 settle = { label = "SETTLED" }
 params = { ACCOUNT = "EXAMPLE-ACC1" }
 values = { open = "OPENBAL", current = "CURRENTPOS", planned = "PLANNED" }
+
+# A limit, as LIMIT_<currency>. Look up in the exchange's guide what the column means before
+# you use it. set names a column with Y or N that says whether there is a limit at all.
+# decimals is possible for every table: 2 for money and 0 for positions without it.
+# [[private.tables]]
+# name = "EXAMPLE_LIMITS"
+# kind = "limit"
+# account = "BANKACCID"
+# item = "CURRCODE"
+# set = "EXAMPLE_IS_SET"
+# decimals = 2
+# values = { value = "EXAMPLE_LIMIT" }

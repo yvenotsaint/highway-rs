@@ -130,7 +130,7 @@ fn main() -> Result<()> {
     let currency = path_code(&config.currency).context("the currency has no letters")?;
     // It must fit even with the longest names that the accounts can have.
     InstrumentPath::parse(&format!(
-        "PRIV.OWNER_OWNER_.ACCOUNT_ACCOUNT_.CASH_{currency}"
+        "PRIV.OWNER_OWNER_.ACCOUNT_ACCOUNT_.LIMIT_{currency}"
     ))
     .context("unusable currency")?;
     let accounts = AccountMap::load_clients(&config.accounts)?;

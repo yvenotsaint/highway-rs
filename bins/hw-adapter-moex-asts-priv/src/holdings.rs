@@ -3,191 +3,67 @@
 //! From rows with cash or positions to values under `PRIV.*`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use ahash::RandomState;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use hashbrown::{HashMap, HashSet};
-use hw_accounts::{Account, AccountMap, CodeDisplay, CodeType, Scope, UnknownCodes};
+use hw_accounts::{AccountMap, CodeDisplay, UnknownCodes};
 use hw_adapter_moex_asts::publisher::InstrumentRef;
-use hw_adapter_moex_asts::record::{bad, number, text};
-use hw_adapter_moex_asts::{Absent, Mapper, Publisher, Record, Request, Scale};
-use hw_mtesrl::{BadValue, Value};
-use hw_types::keys as key;
-use hw_types::keys::KeyId;
-use hw_types::{complete_load, InstrumentClass};
+use hw_adapter_moex_asts::record::bad;
+use hw_adapter_moex_asts::{Absent, Mapper, Publisher, Record, Request};
+use hw_mtesrl::BadValue;
+use hw_types::keys::{KeyId, KEY_DUE_DATE};
+use hw_types::InstrumentClass;
 use log::{error, info, warn};
-use serde::de::{Error, IgnoredAny};
-use serde::{Deserialize, Deserializer};
 
-/// The `[private]` part of the configuration.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct HoldingsConfig {
-    /// The file that says whose account each code of the exchange is.
-    accounts: PathBuf,
-    /// Write codes that are not in that file into the log as they are, not shortened.
-    #[serde(default)]
-    log_full_codes: bool,
-    /// The setting of earlier versions, only to say what to do instead.
-    #[serde(default, rename = "entity", deserialize_with = "refuse_entity")]
-    _entity: (),
-    tables: Vec<TableConfig>,
-}
-
-fn refuse_entity<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
-    IgnoredAny::deserialize(deserializer)?;
-    Err(D::Error::custom(
-        "`entity` is no longer used: remove it, and set `accounts` to a file that names the \
-         owner of every account, see deploy/hw-adapter-moex-asts-priv.accounts.example.toml",
-    ))
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TableConfig {
-    name: String,
-    kind: Kind,
-    /// Column with the account.
-    account: String,
-    /// Column with the currency or the security.
-    item: String,
-    settle: Settle,
-    /// Add the rows with the same path up. Without it they make the path stale.
-    #[serde(default)]
-    sum: bool,
-    /// Opening parameters.
-    #[serde(default)]
-    params: BTreeMap<String, String>,
-    /// Which column holds which value.
-    values: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Kind {
-    Cash,
-    Position,
-}
-
-/// The last part of a path.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Settle {
-    Column(String),
-    /// Several columns, joined by `_`.
-    Columns(Vec<String>),
-    /// The same for all rows of the table.
-    Label(String),
-}
-
-/// How a kind of table is published.
-struct Layout {
-    prefix: &'static str,
-    /// Names in the configuration and their keys.
-    values: &'static [(&'static str, KeyId)],
-    scale: Scale,
-    oblig_buy: KeyId,
-    oblig_sell: KeyId,
-    net_oblig: KeyId,
-}
-
-const CASH: Layout = Layout {
-    prefix: "CASH",
-    values: &[
-        ("open", key::KEY_CASH_OPEN),
-        ("current", key::KEY_CASH_CURRENT),
-        ("blocked", key::KEY_CASH_BLOCKED),
-        ("available", key::KEY_CASH_AVAIL),
-        ("collateral", key::KEY_CASH_COLLATERAL),
-        ("oblig_buy", key::KEY_CASH_OBLIG_BUY),
-        ("oblig_sell", key::KEY_CASH_OBLIG_SELL),
-    ],
-    scale: Scale::Digits(2),
-    oblig_buy: key::KEY_CASH_OBLIG_BUY,
-    oblig_sell: key::KEY_CASH_OBLIG_SELL,
-    net_oblig: key::KEY_CASH_NET_OBLIG,
-};
-
-const POSITION: Layout = Layout {
-    prefix: "POS",
-    values: &[
-        ("open", key::KEY_POS_OPEN),
-        ("current", key::KEY_POS_CURRENT),
-        ("planned", key::KEY_POS_PLANNED),
-        ("blocked", key::KEY_POS_BLOCKED),
-        ("oblig_buy", key::KEY_POS_OBLIG_BUY),
-        ("oblig_sell", key::KEY_POS_OBLIG_SELL),
-    ],
-    scale: Scale::Digits(0),
-    oblig_buy: key::KEY_POS_OBLIG_BUY,
-    oblig_sell: key::KEY_POS_OBLIG_SELL,
-    net_oblig: key::KEY_POS_NET_OBLIG,
-};
-
-impl Kind {
-    fn layout(self) -> &'static Layout {
-        match self {
-            Self::Cash => &CASH,
-            Self::Position => &POSITION,
-        }
-    }
-
-    fn code_type(self) -> CodeType {
-        match self {
-            Self::Cash => CodeType::Money,
-            Self::Position => CodeType::Securities,
-        }
-    }
-
-    fn may_publish(self, account: &Account) -> bool {
-        match (self, account.scope()) {
-            (Self::Cash, Scope::Full | Scope::Limits) | (Self::Position, Scope::Full) => true,
-            (Self::Position, Scope::Limits) => false,
-        }
-    }
-
-    fn complete_load(self) -> u64 {
-        match self {
-            Self::Cash => complete_load::CASH,
-            Self::Position => complete_load::POSITIONS,
-        }
-    }
-}
-
-struct Source {
-    table: TableConfig,
-    layout: &'static Layout,
-    columns: Vec<(String, KeyId)>,
-}
+use crate::due;
+use crate::tables::{account_code, day, Due, HoldingsConfig, Source, TradeDate, Values};
 
 /// What a row says.
 struct Holding {
     path: String,
     /// The account of the exchange, as it writes it.
     code: String,
-    values: BTreeMap<KeyId, Option<i64>>,
+    /// For an amount that is due.
+    due: Option<Due>,
+    values: Values,
     /// A value could not be read. Only a whole row, or a new load, makes it good again.
     broken: bool,
 }
 
 /// What is published under one path.
 struct Place {
-    instrument: InstrumentRef,
+    shown: Shown,
     rows: BTreeSet<RowId>,
+}
+
+enum Shown {
+    One(InstrumentRef),
+    /// The amounts of one account and currency that are due: an instrument for every tag and
+    /// type. The path of the place is that of the first tag.
+    Due(BTreeMap<String, InstrumentRef>),
+}
+
+/// The day that the exchange calls today.
+struct Today {
+    source: TradeDate,
+    date: Option<i64>,
+    is_broken: bool,
 }
 
 /// What identifies a row: the number of its table and the key fields. Without key fields it is
 /// the path, and which of the rows with that path it is in a full load.
 type RowId = (usize, Vec<u8>);
 
-fn id_without_key(index: usize, path: &str, count_before: usize) -> RowId {
+fn id_without_key(index: usize, path: &str, due: Option<&Due>, count_before: usize) -> RowId {
     // No path has a `#`.
-    (index, format!("{path}#{count_before}").into_bytes())
+    let day = due.map(|due| format!("{}#{}", due.date, due.kind));
+    let day = day.unwrap_or_default();
+    (index, format!("{path}#{day}#{count_before}").into_bytes())
 }
 
-/// How many rows without a key each path has had so far in a full load.
-type PathCounts = HashMap<String, usize, RandomState>;
+/// How many rows without a key each path and day has had so far in a full load.
+type PathCounts = HashMap<(String, Option<Due>), usize, RandomState>;
 
 pub(crate) struct HoldingsMapper {
     accounts: AccountMap,
@@ -199,12 +75,15 @@ pub(crate) struct HoldingsMapper {
     /// Requests whose rows have come since the last load began.
     loaded: BTreeSet<usize>,
     sources: Vec<Source>,
+    /// Its request comes after those of the sources.
+    today: Option<Today>,
     requests: Vec<Request>,
     holdings: HashMap<RowId, Holding, RandomState>,
     /// The rows of every path.
     places: HashMap<String, Place, RandomState>,
     reported: HashSet<String, RandomState>,
-    /// Since the last load began.
+    /// Since the last load began. Also amounts that are due and could not be published, because
+    /// nobody knows which tags they would have.
     has_unknown_rows: bool,
 }
 
@@ -226,14 +105,27 @@ impl HoldingsMapper {
             .iter()
             .map(|table| Source::new(table).with_context(|| format!("table {}", table.name)))
             .collect::<Result<Vec<_>>>()?;
+        check_sums(&sources)?;
+        let today = config.trade_date.clone().map(|source| Today {
+            source,
+            date: None,
+            is_broken: false,
+        });
+        let mut requests: Vec<Request> = sources.iter().map(Source::request).collect();
+        requests.extend(today.iter().map(|today| Request {
+            table: today.source.table.clone(),
+            columns: vec![today.source.column.clone()],
+            ..Request::default()
+        }));
         Ok(Self {
             accounts,
             unknown: UnknownCodes::new(display),
             hidden: HashSet::with_hasher(RandomState::new()),
             left: Vec::new(),
             loaded: BTreeSet::new(),
-            requests: sources.iter().map(Source::request).collect(),
+            requests,
             sources,
+            today,
             holdings: HashMap::with_hasher(RandomState::new()),
             places: HashMap::with_hasher(RandomState::new()),
             reported: HashSet::with_hasher(RandomState::new()),
@@ -280,9 +172,17 @@ impl HoldingsMapper {
         if holding.broken && !row.is_complete() {
             return Ok(Some(id));
         }
-        match source.read(row) {
-            Ok(values) => {
+        let has_date = |column: &String| !matches!(row.value(column), Ok(None));
+        let is_dated = source.table.date.as_ref().is_some_and(has_date);
+        let due = if is_dated {
+            source.due(row)
+        } else {
+            Ok(holding.due.clone())
+        };
+        match due.and_then(|due| Ok((due, source.read(row)?))) {
+            Ok((due, values)) => {
                 holding.broken = false;
+                holding.due = due;
                 holding.values.extend(values);
             }
             Err(problem) => {
@@ -298,7 +198,7 @@ impl HoldingsMapper {
     fn has_twin(&self, index: usize, id: &RowId) -> bool {
         let holding = self.holdings.get(id);
         holding.is_some_and(|holding| {
-            let second = id_without_key(index, &holding.path, 1);
+            let second = id_without_key(index, &holding.path, holding.due.as_ref(), 1);
             self.holdings.contains_key(&second)
         })
     }
@@ -383,19 +283,26 @@ impl HoldingsMapper {
             self.hidden.extend(key);
             return Ok(None);
         };
+        let due = match self.sources.get(index) {
+            Some(source) => source.due(row)?,
+            None => None,
+        };
         let id = key.unwrap_or_else(|| {
             let count = counts.map(|counts| {
-                let count = counts.entry(path.clone()).or_default();
+                let count = counts.entry((path.clone(), due.clone())).or_default();
                 std::mem::replace(count, count.saturating_add(1))
             });
-            id_without_key(index, &path, count.unwrap_or(0))
+            id_without_key(index, &path, due.as_ref(), count.unwrap_or(0))
         });
         if !self.places.contains_key(&path) {
-            let Some(instrument) = publisher.instrument(&path, InstrumentClass::Unknown) else {
-                return Err(bad("", "a row does not make a valid path"));
+            let shown = if due.is_some() {
+                Shown::Due(BTreeMap::new())
+            } else {
+                let instrument = publisher.instrument(&path, InstrumentClass::Unknown);
+                Shown::One(instrument.ok_or_else(|| bad("", "a row does not make a valid path"))?)
             };
             let rows = BTreeSet::new();
-            self.places.insert(path.clone(), Place { instrument, rows });
+            self.places.insert(path.clone(), Place { shown, rows });
         }
         if let Some(place) = self.places.get_mut(&path) {
             place.rows.insert(id.clone());
@@ -403,6 +310,7 @@ impl HoldingsMapper {
         self.holdings.entry(id.clone()).or_insert_with(|| Holding {
             path,
             code,
+            due,
             values: BTreeMap::new(),
             broken: false,
         });
@@ -429,44 +337,184 @@ impl HoldingsMapper {
         let Some(place) = self.places.get(path) else {
             return;
         };
-        let instrument = place.instrument;
-        let Some((index, _)) = place.rows.first() else {
+        let instrument = match &place.shown {
+            Shown::One(instrument) => *instrument,
+            Shown::Due(_) => return self.publish_due(path, publisher),
+        };
+        if place.rows.is_empty() {
             publisher.delete(instrument);
             self.places.remove(path);
             return;
+        }
+        let rows: Vec<&RowId> = place.rows.iter().collect();
+        match self.add_up(&rows) {
+            Ok(values) => {
+                let pairs: Vec<(KeyId, Option<i64>)> = values.into_iter().collect();
+                publisher.set(instrument, &pairs);
+            }
+            Err(problem) => {
+                publisher.set_stale(instrument);
+                self.report_if_new(problem);
+            }
+        }
+    }
+
+    /// Publish the amounts of one account and currency by day: `T0` is today, `T1` the next day
+    /// that has an amount, and so on.
+    fn publish_due(&mut self, path: &str, publisher: &mut Publisher) {
+        let Some(place) = self.places.get(path) else {
+            return;
         };
-        let sources = || place.rows.iter().filter_map(|id| self.sources.get(id.0));
-        let table = self.sources.get(*index).map(|s| s.table.name.clone());
-        let table = table.unwrap_or_default();
-        if place.rows.len() > 1 && !sources().all(|source| source.table.sum) {
-            publisher.set_stale(instrument);
-            self.report(format!(
-                "{table}: several rows have the same path, which is stale; name more columns \
-                 in settle, or set sum = true"
-            ));
+        let Shown::Due(before) = &place.shown else {
+            return;
+        };
+        let before = before.clone();
+        if place.rows.is_empty() {
+            before.values().for_each(|old| publisher.delete(*old));
+            self.places.remove(path);
             return;
         }
-        let rows = || place.rows.iter().filter_map(|id| self.holdings.get(id));
-        if rows().any(|holding| holding.broken) {
-            publisher.set_stale(instrument);
+        let today = self.today.as_ref().map(|today| today.date);
+        let is_broken = |id: &RowId| self.holdings.get(id).is_none_or(|row| row.broken);
+        let has_broken_row = place.rows.iter().any(is_broken);
+        // Without today's date, or with a row that may be of any day, no tag is certain.
+        if today == Some(None) || has_broken_row {
+            before.values().for_each(|old| publisher.set_stale(*old));
+            // The date can still come in this load.
+            self.has_unknown_rows |= has_broken_row;
             return;
+        }
+        let day_of = |id: &RowId| self.holdings.get(id)?.due.clone();
+        let days: Vec<(Due, RowId)> = place
+            .rows
+            .iter()
+            .filter_map(|id| Some((day_of(id)?, id.clone())))
+            .collect();
+        let plan = due::plan(path, today.flatten(), &days);
+        if plan.has_past {
+            self.report(
+                "amounts that were due before the trading date are not published".to_string(),
+            );
+        }
+        let source = days.first().and_then(|(_, id)| self.sources.get(id.0));
+        let none = source.map(Source::zeros).unwrap_or_default();
+        let shown = self.publish_tags(plan.tags, &none, publisher);
+        let gone = before.iter().filter(|(old, _)| !shown.contains_key(*old));
+        gone.for_each(|(_, old)| publisher.delete(*old));
+        if let Some(changed) = self.places.get_mut(path) {
+            changed.shown = Shown::Due(shown);
+        }
+    }
+
+    fn publish_tags(
+        &mut self,
+        tags: Vec<due::Tag<'_, RowId>>,
+        none: &Values,
+        publisher: &mut Publisher,
+    ) -> BTreeMap<String, InstrumentRef> {
+        let mut shown = BTreeMap::new();
+        for tag in tags {
+            let Some(instrument) = publisher.instrument(&tag.path, InstrumentClass::Unknown) else {
+                self.has_unknown_rows = true;
+                self.report("a type makes the path of an amount too long".to_string());
+                continue;
+            };
+            shown.insert(tag.path, instrument);
+            let values = if tag.rows.is_empty() {
+                Ok(none.clone())
+            } else {
+                self.add_up(&tag.rows)
+            };
+            match values {
+                Ok(mut values) => {
+                    values.insert(KEY_DUE_DATE, Some(tag.date));
+                    let pairs: Vec<(KeyId, Option<i64>)> = values.into_iter().collect();
+                    publisher.set(instrument, &pairs);
+                }
+                Err(problem) => {
+                    publisher.set_stale(instrument);
+                    self.report_if_new(problem);
+                }
+            }
+        }
+        shown
+    }
+
+    /// The values of rows that belong together, or why they have none. The text is empty if
+    /// that was already said.
+    fn add_up(&self, ids: &[&RowId]) -> Result<Values, String> {
+        let sources = || ids.iter().filter_map(|id| self.sources.get(id.0));
+        let table = sources().next().map(|source| source.table.name.clone());
+        let table = table.unwrap_or_default();
+        if ids.len() > 1 && !sources().all(|source| source.table.sum) {
+            return Err(format!(
+                "{table}: several rows have the same path, which is stale; name more columns \
+                 in settle or type, or set sum = true"
+            ));
+        }
+        let rows = || ids.iter().filter_map(|id| self.holdings.get(*id));
+        if rows().any(|holding| holding.broken) {
+            return Err(String::new());
         }
         let Some(mut values) = total(rows()) else {
-            publisher.set_stale(instrument);
-            self.report(format!("{table}: a sum does not fit; the holding is stale"));
-            return;
+            return Err(format!("{table}: a sum does not fit; the holding is stale"));
         };
         if let Some(source) = sources().next() {
             source.add_net(&mut values);
-            // A value that came only from a row that is gone must not stay.
-            for (_, key) in source.layout.values {
-                values.entry(*key).or_default();
-            }
-            values.entry(source.layout.net_oblig).or_default();
+            source.drop_unset_limit(&mut values);
+            source.complete(&mut values);
         }
-        let pairs: Vec<(KeyId, Option<i64>)> = values.into_iter().collect();
-        publisher.set(instrument, &pairs);
+        Ok(values)
     }
+
+    fn report_if_new(&mut self, problem: String) {
+        if !problem.is_empty() {
+            self.report(problem);
+        }
+    }
+
+    /// The exchange says which day it is. Returns whether it is another one than before.
+    fn on_today(&mut self, rows: &[&dyn Record]) -> bool {
+        let Some(today) = &mut self.today else {
+            return false;
+        };
+        let before = today.date;
+        let rows = rows.iter().filter(|row| !row.is_empty());
+        for row in rows {
+            match day(*row, &today.source.column) {
+                Ok(None) => {}
+                Ok(Some(date)) => {
+                    today.date = Some(date);
+                    today.is_broken = false;
+                }
+                Err(_) => {
+                    today.date = None;
+                    today.is_broken = true;
+                }
+            }
+        }
+        let (now, table) = (today.date, today.source.table.clone());
+        if now.is_none() {
+            self.report(format!(
+                "{table}: no trading date; all amounts that are due are stale"
+            ));
+        }
+        now != before
+    }
+}
+
+/// Rows of several tables can be added up under one path, which has only one number of
+/// decimal places.
+fn check_sums(sources: &[Source]) -> Result<()> {
+    for source in sources.iter().filter(|source| source.table.sum) {
+        let same = sources.iter().filter(|other| other.table.sum);
+        let mut same = same.filter(|other| other.table.kind == source.table.kind);
+        ensure!(
+            same.all(|other| other.decimals == source.decimals),
+            "tables of one kind with sum = true must have the same decimals"
+        );
+    }
+    Ok(())
 }
 
 impl Mapper for HoldingsMapper {
@@ -476,7 +524,11 @@ impl Mapper for HoldingsMapper {
 
     fn absent(&self) -> Absent {
         // With an unknown row in between, a holding that seems to be gone may be that row.
-        if self.has_unknown_rows {
+        let has_no_date = self
+            .today
+            .as_ref()
+            .is_some_and(|today| today.date.is_none());
+        if self.has_unknown_rows || has_no_date {
             return Absent::StayStale;
         }
         let kinds = self.sources.iter().map(|source| source.table.kind);
@@ -492,6 +544,10 @@ impl Mapper for HoldingsMapper {
         self.loaded.clear();
         self.reported.clear();
         self.has_unknown_rows = false;
+        if let Some(today) = &mut self.today {
+            today.date = None;
+            today.is_broken = false;
+        }
     }
 
     fn apply(
@@ -501,6 +557,15 @@ impl Mapper for HoldingsMapper {
         replaces: bool,
         publisher: &mut Publisher,
     ) {
+        if request == self.sources.len() {
+            if self.on_today(rows) {
+                let is_due = |place: &Place| matches!(place.shown, Shown::Due(_));
+                let due = self.places.iter().filter(|(_, place)| is_due(place));
+                let paths: BTreeSet<String> = due.map(|(path, _)| path.clone()).collect();
+                paths.iter().for_each(|path| self.publish(path, publisher));
+            }
+            return;
+        }
         let mut present = HashSet::new();
         let mut changed = BTreeSet::new();
         let mut all_known = true;
@@ -534,7 +599,10 @@ impl Mapper for HoldingsMapper {
 
     fn damaged(&self) -> Vec<usize> {
         let broken = self.holdings.iter().filter(|(_, holding)| holding.broken);
-        let requests: BTreeSet<usize> = broken.map(|((request, _), _)| *request).collect();
+        let mut requests: BTreeSet<usize> = broken.map(|((request, _), _)| *request).collect();
+        if self.today.as_ref().is_some_and(|today| today.is_broken) {
+            requests.insert(self.sources.len());
+        }
         requests.into_iter().collect()
     }
 
@@ -551,91 +619,9 @@ impl Mapper for HoldingsMapper {
     }
 }
 
-impl Source {
-    fn new(table: &TableConfig) -> Result<Self> {
-        let layout = table.kind.layout();
-        ensure!(!table.values.is_empty(), "no values");
-        if let Settle::Columns(columns) = &table.settle {
-            ensure!(!columns.is_empty(), "settle: no columns");
-        }
-        let mut columns = Vec::new();
-        for (name, column) in &table.values {
-            let Some((_, key)) = layout.values.iter().find(|(known, _)| known == name) else {
-                let names: Vec<&str> = layout.values.iter().map(|(known, _)| *known).collect();
-                bail!("unknown value {name}; possible are {}", names.join(", "));
-            };
-            columns.push((column.clone(), *key));
-        }
-        Ok(Self {
-            table: table.clone(),
-            layout,
-            columns,
-        })
-    }
-
-    fn request(&self) -> Request {
-        let mut columns = vec![self.table.account.clone(), self.table.item.clone()];
-        match &self.table.settle {
-            Settle::Column(column) => columns.push(column.clone()),
-            Settle::Columns(names) => columns.extend(names.iter().cloned()),
-            Settle::Label(_) => {}
-        }
-        columns.extend(self.columns.iter().map(|(column, _)| column.clone()));
-        Request {
-            table: self.table.name.clone(),
-            params: self.table.params.clone().into_iter().collect(),
-            columns,
-            in_parts: false,
-        }
-    }
-
-    fn path(&self, account: &Account, row: &dyn Record) -> Result<String, BadValue> {
-        let item = segment(row, &self.table.item)?;
-        let settle = match &self.table.settle {
-            Settle::Column(column) => segment(row, column)?,
-            Settle::Columns(columns) => {
-                let parts: Result<Vec<String>, BadValue> =
-                    columns.iter().map(|column| segment(row, column)).collect();
-                parts?.join("_")
-            }
-            Settle::Label(label) => label.clone(),
-        };
-        let prefix = self.layout.prefix;
-        match account.path(&format!("{prefix}_{item}_{settle}")) {
-            Ok(path) => Ok(path.as_str().to_string()),
-            Err(_) => Err(bad(&self.table.item, "does not make a valid path")),
-        }
-    }
-
-    /// The values that a row has.
-    fn read(&self, row: &dyn Record) -> Result<Vec<(KeyId, Option<i64>)>, BadValue> {
-        let mut pairs = Vec::new();
-        for (column, key) in &self.columns {
-            if let Some(value) = number(row, column, self.layout.scale, None)? {
-                pairs.push((*key, value));
-            }
-        }
-        Ok(pairs)
-    }
-
-    /// Add the net obligation if both sides are known.
-    fn add_net(&self, values: &mut BTreeMap<KeyId, Option<i64>>) {
-        let layout = self.layout;
-        let side = |key| values.get(&key).copied().flatten();
-        if let Some((buy, sell)) = side(layout.oblig_buy).zip(side(layout.oblig_sell)) {
-            // A purchase brings securities and costs cash.
-            let net = match self.table.kind {
-                Kind::Cash => sell.checked_sub(buy),
-                Kind::Position => buy.checked_sub(sell),
-            };
-            values.insert(layout.net_oblig, net);
-        }
-    }
-}
-
 /// The values of all rows together. `None` if a sum does not fit.
-fn total<'a>(rows: impl Iterator<Item = &'a Holding>) -> Option<BTreeMap<KeyId, Option<i64>>> {
-    let mut total: BTreeMap<KeyId, Option<i64>> = BTreeMap::new();
+fn total<'a>(rows: impl Iterator<Item = &'a Holding>) -> Option<Values> {
+    let mut total = Values::new();
     for (key, value) in rows.flat_map(|row| &row.values) {
         let sum = total.entry(*key).or_default();
         *sum = match (*sum, *value) {
@@ -644,33 +630,4 @@ fn total<'a>(rows: impl Iterator<Item = &'a Holding>) -> Option<BTreeMap<KeyId, 
         };
     }
     Some(total)
-}
-
-/// An account as the exchange writes it, without the blanks that fill the column up.
-fn account_code(row: &dyn Record, column: &str) -> Result<String, BadValue> {
-    match row.value(column)? {
-        Some(Value::Number(number)) if number.scale == 0 => Ok(number.mantissa.to_string()),
-        _ => text(row, column)?
-            .map(str::to_string)
-            .ok_or_else(|| bad(column, "no value, but it says whose row it is")),
-    }
-}
-
-/// A column as a part of a path. Characters that a path cannot have become `_`, and a plus
-/// becomes `__`.
-fn segment(row: &dyn Record, column: &str) -> Result<String, BadValue> {
-    let clean = |text: &str| {
-        let letters = text.chars().map(|c| match c {
-            '+' => "__".to_string(),
-            c if c.is_ascii_alphanumeric() => c.to_string(),
-            _ => "_".to_string(),
-        });
-        letters.collect()
-    };
-    match row.value(column)? {
-        Some(Value::Number(number)) if number.scale == 0 => Ok(number.mantissa.to_string()),
-        _ => text(row, column)?
-            .map(clean)
-            .ok_or_else(|| bad(column, "no value, but it is part of the path")),
-    }
 }
