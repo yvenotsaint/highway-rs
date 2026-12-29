@@ -4,13 +4,14 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
 use std::sync::mpsc::Receiver;
-use std::thread;
 use std::time::Duration;
 
 use hw_access::sha256_hex;
 use serde_json::{json, Value};
 
-use super::access::{hub, listed, raw, request, rules, wait_until, AccessFile, HIDDEN, PATHS};
+use super::access::{
+    hub, last_of_hub, listed, raw, request, rules, wait_until, AccessFile, HIDDEN, PATHS,
+};
 use super::{Gateway, WAIT};
 
 const OPS: &str = "ops-token";
@@ -53,11 +54,7 @@ impl Panel {
             .split_once("admin page on http://")
             .and_then(|(_, address)| address.parse().ok())
             .expect("admin address");
-        wait_until("no data from hw-core", || {
-            let paths = listed(&gateway, Some("alice-token")).1;
-            paths.iter().any(|path| path == "SIM.SPOT.AAA")
-        });
-        thread::sleep(Duration::from_millis(100));
+        gateway.wait_for(&last_of_hub());
         Self {
             gateway,
             admin,
