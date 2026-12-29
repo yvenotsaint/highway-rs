@@ -1,0 +1,18 @@
+[package]
+name = "hw-access"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Who sees which topics: users, groups and visibility rules for highway-rs"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+hw-types  = { workspace = true }
+serde     = { workspace = true }
+thiserror = { workspace = true }
+toml      = { workspace = true }

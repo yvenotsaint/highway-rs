@@ -1,0 +1,161 @@
+//! What one user sees.
+
+use std::cmp::Reverse;
+use std::sync::Arc;
+
+use crate::file::Visibility;
+use crate::topic::{is_protected_path, Topic};
+
+/// The answer of [`View::explain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    /// Whether the path is seen.
+    pub is_shown: bool,
+    /// What decided it.
+    pub reason: Reason,
+}
+
+/// What decided whether a path is seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason {
+    /// A rule of the user, or of `[anonymous]`.
+    OwnRule(Topic),
+    /// A rule of a group of the user.
+    GroupRule {
+        /// The group.
+        group: String,
+        /// The topic of the rule.
+        topic: Topic,
+    },
+    /// No rule mentions the market path, so the file's `default` holds.
+    Default,
+    /// No rule mentions the private path.
+    PrivateByDefault,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Rule {
+    topic: Topic,
+    visibility: Visibility,
+    /// `None` for a rule of the user.
+    group: Option<Arc<str>>,
+}
+
+impl Rule {
+    /// The rules of one `show` and `hide` pair.
+    pub(crate) fn list<'a>(
+        show: &'a [Topic],
+        hide: &'a [Topic],
+        group: Option<&'a Arc<str>>,
+    ) -> impl Iterator<Item = Self> + 'a {
+        let rule = move |topic: &Topic, visibility| Self {
+            topic: topic.clone(),
+            visibility,
+            group: group.cloned(),
+        };
+        let shown = show.iter().map(move |topic| rule(topic, Visibility::Show));
+        shown.chain(hide.iter().map(move |topic| rule(topic, Visibility::Hide)))
+    }
+
+    fn applies_to(&self, path: &str) -> bool {
+        // Nobody gives away accounts with a star.
+        let is_star_for_private = self.visibility == Visibility::Show
+            && self.topic.is_everything()
+            && is_protected_path(path);
+        !is_star_for_private && self.topic.covers(path)
+    }
+}
+
+/// The more specific topic first, then a whole path, then `hide`. The rest only makes the order,
+/// and with it equality, independent of how the file lists things.
+fn sort_rules(rules: &mut Vec<Rule>) {
+    rules.sort_by(|left, right| {
+        let key = |rule: &Rule| {
+            (
+                Reverse(rule.topic.length()),
+                rule.topic.is_parent(),
+                rule.visibility == Visibility::Show,
+            )
+        };
+        key(left)
+            .cmp(&key(right))
+            .then_with(|| left.topic.cmp(&right.topic))
+            .then_with(|| left.group.cmp(&right.group))
+    });
+    rules.dedup_by(|next, kept| next.topic == kept.topic && next.visibility == kept.visibility);
+}
+
+/// What one user sees. Equal views show the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    default: Visibility,
+    own: Vec<Rule>,
+    groups: Vec<Rule>,
+}
+
+impl View {
+    pub(crate) fn new(default: Visibility, mut own: Vec<Rule>, mut groups: Vec<Rule>) -> Self {
+        sort_rules(&mut own);
+        sort_rules(&mut groups);
+        Self {
+            default,
+            own,
+            groups,
+        }
+    }
+
+    /// The first rule that covers `path`: own rules before group rules.
+    fn rule_for(&self, path: &str) -> Option<&Rule> {
+        self.own
+            .iter()
+            .chain(&self.groups)
+            .find(|rule| rule.applies_to(path))
+    }
+
+    fn is_shown_without_rule(&self, path: &str) -> bool {
+        !is_protected_path(path) && self.default == Visibility::Show
+    }
+
+    /// Whether `path` is seen. Ignores case and does not allocate.
+    #[must_use]
+    pub fn shows(&self, path: &str) -> bool {
+        self.rule_for(path).map_or_else(
+            || self.is_shown_without_rule(path),
+            |rule| rule.visibility == Visibility::Show,
+        )
+    }
+
+    /// Whether `path` is seen, and why.
+    #[must_use]
+    pub fn explain(&self, path: &str) -> Decision {
+        let reason = match self.rule_for(path) {
+            Some(Rule {
+                topic,
+                group: Some(group),
+                ..
+            }) => Reason::GroupRule {
+                group: group.to_string(),
+                topic: topic.clone(),
+            },
+            Some(rule) => Reason::OwnRule(rule.topic.clone()),
+            None if is_protected_path(path) => Reason::PrivateByDefault,
+            None => Reason::Default,
+        };
+        Decision {
+            is_shown: self.shows(path),
+            reason,
+        }
+    }
+
+    /// Whether every market path is shown. `false` when in doubt.
+    #[must_use]
+    pub fn shows_all_market_data(&self) -> bool {
+        let mut rules = self.own.iter().chain(&self.groups);
+        let hides_market_data = rules
+            .clone()
+            .any(|rule| rule.visibility == Visibility::Hide && !rule.topic.is_private());
+        // A `hide` of `*` is caught above, so a `*` found here is a `show`.
+        !hides_market_data
+            && (self.default == Visibility::Show || rules.any(|rule| rule.topic.is_everything()))
+    }
+}

@@ -11,6 +11,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 HOT_PATH_CRATES=(
   hw-types
+  hw-access
   hw-ring
   hw-lvc
   hw-proto
