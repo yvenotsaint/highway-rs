@@ -31,8 +31,9 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 - Live fan-out filters fields in a single bitwise AND (`changed_mask & sub.key_mask`).
 - If `throttle_ms > 0` or a session's output buffer exceeds `HIGH_WATERMARK_BYTES` (768 KB, capped at 1 MB), state updates (`KvUpdate`, `BookDelta`) are folded into per-session dirty bitsets and flushed from the LVC on the next interval.
 - If there is no room for the starting values of a subscription, they follow once there is.
-- A client that does not read is slowed down, then disconnected. While 1 MB of output is queued for a session, the gateway leaves its further requests unread. If the queue grows past 2 MB plus 76 bytes per instrument of capacity, it closes the connection.
-- `CLASS_TRADE` events are **never conflated**; buffer overflow emits explicit `SlowConsumer` + `Gap` status frames.
+- A client that does not read is slowed down, then disconnected. While 1 MB of output is queued for a session, the gateway leaves its further requests unread. If the queue grows past 2 MB plus 76 bytes per instrument of capacity, it closes the connection. It also closes it when output has waited for 30 seconds and the client took none of it.
+- A connection without an accepted `Login` is closed after 10 seconds. The time starts again when a later login of a session is rejected.
+- `CLASS_TRADE` events are **never conflated**; trades that find no room are lost. Once there is room, and before the next trade of the instrument, the client gets one `SlowConsumer` and one `Gap` status frame for it, however many trades it missed.
 
 ## Websockets (`hw-client-gateway`)
 
@@ -63,4 +64,6 @@ When the gateway closes a connection it says why:
 
 - Market-data paths (`EXCHANGE.BOARD.SYMBOL`) remain open with zero per-tick authorization overhead.
 - Private paths (`PRIV.<ENTITY>.<ACCOUNT>.<ITEM>`) are checked once at `SUBSCRIBE` against SHA-256-hashed bearer tokens and role `allow` / `deny` glob rules (explicit denies win), and for an instrument that comes later once when it is registered.
+- `hw-core` does not start if a token is empty or missing, if a `token_sha256` is not 64 hexadecimal digits, or if a token has a role that does not exist.
+- Only account feeds write private paths. `hw-adapter-contrib` refuses a contributed value under `PRIV.*` with `400`, also through `hw-http-gateway`, and at its start leaves out stored ones. Contributed values may use `PRIVATE.*`, which `scope_contrib_reads` protects.
 - Unauthorized paths are silently excluded from `SubAck`, `PathInfo`, and the reverse subscription index — ensuring zero existence leakage and zero hot-path overhead.

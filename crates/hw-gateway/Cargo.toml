@@ -22,3 +22,4 @@ log       = { workspace = true }
 mio       = { workspace = true }
 serde     = { workspace = true }
 smallvec  = { workspace = true }
+thiserror = { workspace = true }

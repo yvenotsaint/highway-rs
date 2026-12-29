@@ -12,7 +12,6 @@ use std::io::Write;
 use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
-use hw_types::keys::KEY_SRC_STATUS;
 use hw_types::{Seq, SourceId, SourceStatus};
 use thiserror::Error;
 use xxhash_rust::xxh3::xxh3_64;
@@ -130,9 +129,7 @@ pub fn load_snapshot(
         // Live market feeds must start STALE until the adapter reconnects;
         // CONTRIB paths remain ONLINE.
         if rec.source != SourceId::Contrib.as_u16() {
-            let stale = SourceStatus::Stale.as_u8();
-            rec.status = stale;
-            rec.set_slot(KEY_SRC_STATUS, i64::from(stale));
+            rec.set_source_status(SourceStatus::Stale);
         }
         lvc.restore_record(rec.inst, rec);
     }

@@ -78,6 +78,8 @@ const MAX_REDIS_REQUESTS: usize = 16;
 pub enum ContribError {
     #[error("invalid path: {0}")]
     InvalidPath(#[from] hw_types::PathError),
+    #[error("{0} is private account data, which cannot be contributed")]
+    PrivatePath(String),
     #[error("store error: {0}")]
     Store(String),
     #[error("SHM ring full while publishing contrib path {0}")]
@@ -101,7 +103,7 @@ pub struct ContribRecord {
 pub struct Replay {
     /// Number of records sent.
     pub sent: usize,
-    /// Paths of the records that are not valid, which were left out.
+    /// Paths of the records that were left out, because they are not valid or are private.
     pub skipped: Vec<String>,
 }
 
@@ -285,6 +287,18 @@ impl ContribStore for FileContribStore {
     }
 }
 
+/// The path of a value that a user may contribute.
+///
+/// `hw-core` keeps one record per path, whoever sends it. A contributed value under `PRIV.*`
+/// would replace the real balance or position of an account.
+fn contributable_path(raw: &str) -> Result<InstrumentPath, ContribError> {
+    let path = InstrumentPath::parse(raw)?;
+    if path.is_private() {
+        return Err(ContribError::PrivatePath(path.as_str().to_owned()));
+    }
+    Ok(path)
+}
+
 fn now_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -345,8 +359,9 @@ impl<S: ContribStore> ContribPublisher<S> {
     pub fn replay_all(&mut self) -> Result<Replay, ContribError> {
         let mut replay = Replay::default();
         for rec in self.store.list_all()? {
-            // Only a store that was edited by hand has a path that `contribute` refuses.
-            if InstrumentPath::parse(&rec.path).is_ok_and(|path| path.as_str() == rec.path) {
+            // A store that was edited by hand, or written by a version that still took private
+            // paths, can have a path that `contribute` refuses.
+            if contributable_path(&rec.path).is_ok_and(|path| path.as_str() == rec.path) {
                 self.push_to_ring(&rec, flags::SNAPSHOT)?;
                 replay.sent = replay.sent.saturating_add(1);
             } else {
@@ -357,6 +372,10 @@ impl<S: ContribStore> ContribPublisher<S> {
     }
 
     /// Validate, persist last value to store, and push atomically (`LAST_IN_TXN`) to `hw-core`.
+    ///
+    /// # Errors
+    ///
+    /// If the path is invalid or private (`PRIV.*`), the store fails or the ring stays full.
     pub fn contribute(
         &mut self,
         raw_path: &str,
@@ -364,7 +383,7 @@ impl<S: ContribStore> ContribPublisher<S> {
         updated_by: impl Into<String>,
         pairs: Vec<(KeyId, i64)>,
     ) -> Result<ContribRecord, ContribError> {
-        let parsed = InstrumentPath::parse(raw_path)?;
+        let parsed = contributable_path(raw_path)?;
         let path = parsed.as_str().to_string();
         let prev_ver = self
             .store
@@ -646,6 +665,71 @@ mod tests {
         assert_eq!((replay.sent, replay.skipped), (2, vec!["acme rate".into()]));
         let sent = std::iter::from_fn(|| hub.pop()).count();
         assert_eq!(sent, 4, "a registration and the values of two records");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn private_paths_are_neither_stored_nor_published() {
+        let dir = std::env::temp_dir().join(format!("hw-contrib-private-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ring = dir.join("ring");
+        let mut hub = ShmSpscConsumer::create(&ring, 32, SourceId::Contrib.as_u16()).unwrap();
+        let store = FileContribStore::open(dir.join("store.json")).unwrap();
+        let mut publisher = ContribPublisher::new(store, ShmSpscProducer::open(&ring).unwrap());
+        for path in [
+            "PRIV.OWNER1.ACC01.CASH_USD",
+            "priv.owner1.acc01.cash_usd",
+            " Priv.Owner1.Acc01.Pos_X\n",
+            // Read as exchange, board and symbol, but still in the private part of the tree.
+            "PRIV.OWNER1.CASH",
+        ] {
+            let pairs = vec![(KEY_CONTRIB_VALUE, 1)];
+            let refused = publisher.contribute(path, InstrumentClass::Curve, "t", pairs);
+            assert!(refused.is_err(), "{path:?}: {refused:?}");
+        }
+        assert_eq!(publisher.store().list_all().unwrap(), []);
+        assert!(hub.pop().is_none());
+
+        // `PRIVATE.*` is for contributed values.
+        let pairs = vec![(KEY_CONTRIB_VALUE, 1)];
+        publisher
+            .contribute("PRIVATE.CURVE.A", InstrumentClass::Curve, "t", pairs)
+            .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stored_private_path_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("hw-contrib-old-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ring = dir.join("ring");
+        let mut hub = ShmSpscConsumer::create(&ring, 32, SourceId::Contrib.as_u16()).unwrap();
+        let store = FileContribStore::open(dir.join("store.json")).unwrap();
+        let private = "PRIV.OWNER1.ACC01.CASH_USD";
+        for path in ["ACME.RATE.A", private, "priv.owner1.acc01.cash_eur"] {
+            let rec = ContribRecord {
+                path: path.into(),
+                class: InstrumentClass::Curve.as_u8(),
+                version: 1,
+                as_of_ns: 1,
+                updated_by: "x".into(),
+                pairs: vec![(KEY_CONTRIB_VALUE, 1)],
+            };
+            store.put_latest(&rec).unwrap();
+        }
+        let mut publisher = ContribPublisher::new(store, ShmSpscProducer::open(&ring).unwrap());
+        let at_start = publisher.replay_all().unwrap();
+        let after_restart = publisher
+            .reattach(ShmSpscProducer::open(&ring).unwrap())
+            .unwrap();
+        for replay in [at_start, after_restart] {
+            assert_eq!(replay.sent, 1);
+            assert_eq!(replay.skipped, [private, "priv.owner1.acc01.cash_eur"]);
+        }
+        let paths: Vec<_> = std::iter::from_fn(|| hub.pop())
+            .filter_map(|slot| Some(slot.as_path_reg()?.path_str()?.to_owned()))
+            .collect();
+        assert_eq!(paths, ["ACME.RATE.A", "ACME.RATE.A"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -38,6 +38,15 @@ pub mod flags {
     pub const DELETED: u8 = 1 << 3;
 }
 
+/// Bits of `StatusPayload::detail` in a `ResyncEnd` for the whole source: the kinds of holdings
+/// that the load has brought without a gap. One that it did not mention is gone.
+pub mod complete_load {
+    /// `PRIV.*.*.POS_*`
+    pub const POSITIONS: u64 = 1 << 0;
+    /// `PRIV.*.*.CASH_*`
+    pub const CASH: u64 = 1 << 1;
+}
+
 /// Identifies the producing adapter / source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, NoUninit)]
 #[repr(u16)]
@@ -267,6 +276,7 @@ pub struct StatusPayload {
     pub scope: u8,
     pub _pad0: [u8; 6],
     pub epoch: u64,
+    /// With `ResyncEnd`: see [`complete_load`]. 0 otherwise.
     pub detail: u64,
     pub _pad1: [u64; 9],
 }
@@ -444,6 +454,18 @@ impl BusSlot {
             },
             payload: bytemuck::cast(payload),
         }
+    }
+
+    /// The end of a full load of the whole source. `complete` has the bits of
+    /// [`complete_load`].
+    #[inline]
+    #[must_use]
+    pub fn load_end(source: SourceId, complete: u64, epoch: u64, ts_recv: Ts) -> Self {
+        let mut slot = Self::status(source, 0, SourceStatus::ResyncEnd, 0, epoch, ts_recv);
+        let mut payload: StatusPayload = bytemuck::cast(slot.payload);
+        payload.detail = complete;
+        slot.payload = bytemuck::cast(payload);
+        slot
     }
 
     #[inline]
