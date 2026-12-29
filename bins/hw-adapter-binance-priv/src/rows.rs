@@ -6,6 +6,7 @@
 pub(crate) mod futures;
 pub(crate) mod margin;
 pub(crate) mod options;
+pub(crate) mod pm;
 pub(crate) mod spot;
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -66,8 +66,16 @@ pub(crate) const PACE: Pace = Pace {
     ],
 };
 
+const OUTSIDE_TOTALS: &str =
+    "USD-M: positions settled in other coins than USDT are not in the totals";
+
 /// So many regular intervals without a whole answer make a wallet stale.
 const LONGEST_AGE_INTERVALS: u32 = 3;
+
+/// Whether the classic USD-M wallet has a position that its totals do not count.
+fn is_outside_totals(wallet: Wallet, listed: &Listed) -> bool {
+    wallet == Wallet::Usdm && listed.part == Part::UsdmPositions && outside_totals(listed)
+}
 
 /// Why nothing may be published any more.
 #[derive(Debug, Error)]
@@ -317,6 +325,8 @@ impl Session {
         if let Output::Account(table) = &mut self.output {
             table.begin();
         }
+        // Portfolio margin has its positions in the parts of the futures.
+        let loaded: BTreeSet<Part> = wallets.iter().flat_map(|w| w.parts()).copied().collect();
         for wallet in Wallet::ALL {
             if wallets.contains(&wallet) {
                 let schedule = Schedule::new(self.interval(wallet), self.pace.gap);
@@ -328,7 +338,7 @@ impl Session {
                 };
                 self.seen.insert(wallet, seen);
             } else {
-                self.without(wallet);
+                self.without(wallet, &loaded);
             }
         }
         Ok(())
@@ -336,11 +346,11 @@ impl Session {
 
     /// The account has no such wallet, so nothing is in it. Unless something was in it a moment
     /// ago: then nobody knows what has happened.
-    fn without(&mut self, wallet: Wallet) {
+    fn without(&mut self, wallet: Wallet, loaded: &BTreeSet<Part>) {
         let Output::Account(table) = &mut self.output else {
             return;
         };
-        for part in wallet.parts() {
+        for part in wallet.parts().iter().filter(|p| !loaded.contains(p)) {
             let is_whole = table.missing(*part, &BTreeSet::new()).is_empty();
             for _ in 0..part.looks() {
                 let load = Load {
@@ -370,10 +380,8 @@ impl Session {
         let mut in_doubt = false;
         let mut is_different = false;
         for mut part in listed {
-            if part.part == Part::UsdmPositions && is_single_asset && outside_totals(&part) {
-                let note =
-                    "USD-M: positions settled in other coins than USDT are not in the totals";
-                table.report(note.to_string());
+            if is_single_asset && is_outside_totals(wallet, &part) {
+                table.report(OUTSIDE_TOTALS.to_string());
             }
             let mark = part.mark.unwrap_or(self.marks);
             if part.mark.is_none() {

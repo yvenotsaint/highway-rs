@@ -94,9 +94,21 @@ pub(crate) fn products(body: &Value) -> Result<Products, Refused> {
     })
 }
 
-/// Whether the account is a classic one. `portfolio` is the answer of `portfolio/account`, or
-/// `None` if Binance has said that it is not a portfolio margin account.
-pub(crate) fn account_kind(products: Products, portfolio: Option<&Value>) -> Result<(), Refused> {
+/// Which calls an account needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountKind {
+    Classic,
+    /// Portfolio margin, `PM_2`.
+    Portfolio,
+}
+
+/// Which kind of account it is. `portfolio` is the answer of `portfolio/account`, or `None` if
+/// Binance has said that it is not a portfolio margin account. Only a classic account and a
+/// `PM_2` account are read; PM Pro, SPAN and every contradiction are refused.
+pub(crate) fn account_kind(
+    products: Products,
+    portfolio: Option<&Value>,
+) -> Result<AccountKind, Refused> {
     let kind = match portfolio {
         None => None,
         Some(body) => {
@@ -105,9 +117,18 @@ pub(crate) fn account_kind(products: Products, portfolio: Option<&Value>) -> Res
         }
     };
     match (products.portfolio, kind) {
-        (false, None) => Ok(()),
+        (false, None) => Ok(AccountKind::Classic),
+        (true, Some("PM_2")) => Ok(AccountKind::Portfolio),
         _ => Err(Refused::AccountKind),
     }
+}
+
+/// Read the position mode of portfolio margin, which has no mode of margin assets.
+pub(crate) fn portfolio_modes(body: &Value) -> Result<Modes, Refused> {
+    Ok(Modes {
+        hedge: flag(body, "dualSidePosition")?,
+        multi_assets: false,
+    })
 }
 
 /// Read the answer of `accountConfig` of the futures.

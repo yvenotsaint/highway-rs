@@ -25,6 +25,14 @@ fn the_program_only_reads() {
             "/sapi/v1/margin/isolated/account",
             "/eapi/v1/marginAccount",
             "/eapi/v1/position",
+            "/papi/v1/account",
+            "/papi/v1/balance",
+            "/papi/v1/um/positionRisk",
+            "/papi/v1/cm/positionRisk",
+            "/papi/v2/um/account",
+            "/papi/v1/cm/account",
+            "/papi/v1/um/accountConfig",
+            "/fapi/v1/exchangeInfo",
         ]
     );
     for endpoint in CALLS {

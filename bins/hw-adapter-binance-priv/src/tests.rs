@@ -16,7 +16,10 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use self::fake::{reply, um_position, Bench, Setup, UIDS};
-use crate::api::{INFO, PERMISSIONS, SPOT, UM_CONFIG, UM_POSITIONS};
+use crate::api::{
+    CM_ACCOUNT, CROSS, INFO, ISOLATED, PERMISSIONS, PORTFOLIO, SPOT, UM_ACCOUNT, UM_CONFIG,
+    UM_POSITIONS,
+};
 
 const UNIT: i64 = 100_000_000;
 /// Longer than every limit of age in these tests.
@@ -344,4 +347,50 @@ async fn margin_and_options_are_published_and_never_complete() {
         .wait(0, option, KEY_POS_CURRENT, stale(3 * UNIT / 10))
         .await;
     bench.assert_no_secrets();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn portfolio_margin_is_read_by_its_own_calls_only() {
+    let mut setup = Setup::default();
+    setup.accounts[0].info["isPortfolioMarginRetailEnabled"] = json!(true);
+    setup.accounts[0].info["isMarginEnabled"] = json!(true);
+    setup.accounts[0].portfolio = json!({"accountType": "PM_2"});
+    let mut bench = Bench::start(setup).await;
+    let items = [
+        ("CASH_PM_USDT", KEY_CASH_CURRENT, 120 * UNIT),
+        ("CASH_TOTAL_PM_USD", KEY_CASH_EQUITY, 1_000 * UNIT),
+        ("CASH_SPOT_BTC", KEY_CASH_CURRENT, 2 * UNIT),
+        ("POS_ETHUSDT", KEY_POS_CURRENT, -250_000_000),
+    ];
+    for (item, key, value) in items {
+        bench.wait(0, item, key, live(value)).await;
+    }
+    bench.settle(LONG).await;
+    assert_eq!(
+        bench.see(0, "POS_ETHUSDT", KEY_POS_CURRENT),
+        live(-250_000_000)
+    );
+    for path in [UM_ACCOUNT, UM_POSITIONS, CM_ACCOUNT, CROSS, ISOLATED] {
+        assert_eq!(bench.count(path.call.path), 0, "{}", path.call.path);
+    }
+    // Both answers lack it: after two of them it is closed.
+    bench.change(|state| state.accounts[0].um_positions.clear());
+    bench
+        .wait(0, "POS_ETHUSDT", KEY_POS_CURRENT, Some(Seen::Closed))
+        .await;
+    bench.assert_no_secrets();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pm_pro_and_span_accounts_are_refused() {
+    for kind in ["PM_1", "PM_3"] {
+        let mut setup = Setup::default();
+        setup.accounts[0].info["isPortfolioMarginRetailEnabled"] = json!(false);
+        setup.accounts[0].portfolio = json!({"accountType": kind});
+        let mut bench = Bench::start(setup).await;
+        bench.wait_asked(PORTFOLIO.call.path, 1).await;
+        bench.settle(Duration::from_millis(500)).await;
+        assert_eq!(bench.hubs[0].holdings().count(), 0, "{kind}");
+        assert_eq!(bench.count(SPOT.call.path), 0, "{kind}");
+    }
 }

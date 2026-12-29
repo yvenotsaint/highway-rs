@@ -79,7 +79,7 @@ pub(super) fn um_position(symbol: &str, side: &str, amount: &str) -> Value {
         "symbol": symbol, "positionSide": side, "positionAmt": amount, "entryPrice": "3100.10",
         "markPrice": "3101.34", "unRealizedProfit": "-3.1", "liquidationPrice": "4200.5",
         "notional": "-7753.35", "marginAsset": "USDT", "positionInitialMargin": "775.33",
-        "maintMargin": "31.01", "updateTime": 0,
+        "maintMargin": "31.01", "updateTime": 0, "leverage": "20", "maxNotionalValue": "1000000",
     })
 }
 
@@ -114,6 +114,8 @@ pub(super) struct Account {
     pub(super) isolated: Value,
     pub(super) options: Value,
     pub(super) option_positions: Value,
+    /// The answer of `portfolio/account`. Null: not a portfolio margin account.
+    pub(super) portfolio: Value,
 }
 
 impl Account {
@@ -133,6 +135,7 @@ impl Account {
             ],
             um_positions: vec![um_position("ETHUSDT", "BOTH", "-2.500")],
             cm_positions: vec![cm_position("BTCUSD_PERP", "40")],
+            portfolio: Value::Null,
             cross: json!({
                 "userAssets": [{"asset": "BNB", "free": "3", "locked": "0", "borrowed": "1",
                                 "interest": "0", "netAsset": "2"}],
@@ -276,6 +279,13 @@ impl State {
         if asked.path == "/api/v3/time" {
             return reply(200, &json!({"serverTime": exchange_ms()}));
         }
+        if asked.path == api::UM_INFO.call.path {
+            assert_eq!(asked.header("x-mbx-apikey"), "");
+            return reply(
+                200,
+                &json!({"symbols": [{"symbol": "ETHUSDT", "marginAsset": "USDT"}]}),
+            );
+        }
         if asked.path == api::CM_CONTRACTS.call.path {
             assert_eq!(asked.header("x-mbx-apikey"), "");
             return reply(
@@ -301,9 +311,27 @@ impl State {
         let body = match path {
             _ if path == api::PERMISSIONS.call.path => account.rights.clone(),
             _ if path == api::INFO.call.path => account.info.clone(),
-            _ if path == api::PORTFOLIO.call.path => {
+            _ if path == api::PORTFOLIO.call.path && account.portfolio.is_null() => {
                 return reply(400, &json!({"code": -21001, "msg": "HIDDEN text"}));
             }
+            _ if path == api::PORTFOLIO.call.path => account.portfolio.clone(),
+            _ if path == api::PM_ACCOUNT.call.path => json!({
+                "actualEquity": "1000", "accountEquity": "950", "totalAvailableBalance": "800",
+                "accountInitialMargin": "100", "accountMaintMargin": "10",
+            }),
+            _ if path == api::PM_BALANCE.call.path => json!([{
+                "asset": "USDT", "totalWalletBalance": "120", "crossMarginFree": "90",
+                "crossMarginLocked": "0", "crossMarginBorrowed": "0", "crossMarginInterest": "0",
+            }]),
+            _ if path == api::PM_UM_CONFIG.call.path => account.config.clone(),
+            _ if path == api::PM_UM_RISK.call.path => values(&account.um_positions),
+            _ if path == api::PM_UM_ACCOUNT.call.path => json!({"positions": [{
+                "symbol": "ETHUSDT", "positionSide": "BOTH",
+                "positionAmt": account.um_positions.first().map_or("0", |_| "-2.500"),
+                "initialMargin": "775", "maintMargin": "31",
+            }]}),
+            _ if path == api::PM_CM_RISK.call.path => json!([]),
+            _ if path == api::PM_CM_ACCOUNT.call.path => json!({"positions": []}),
             _ if path == api::SPOT.call.path => json!({
                 "uid": account.uid, "canTrade": true, "canWithdraw": true,
                 "updateTime": 1, "balances": account.spot,

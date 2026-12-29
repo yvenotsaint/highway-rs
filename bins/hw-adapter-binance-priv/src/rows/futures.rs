@@ -115,7 +115,7 @@ impl Usdm<'_> {
         listed.push(total(other), State::Closed);
     }
 
-    fn positions(&self, places: Places<'_>) -> (Listed, Listed) {
+    pub(super) fn positions(&self, places: Places<'_>) -> (Listed, Listed) {
         let part = Part::UsdmPositions;
         let (Some(rows), Some(symbols)) = (list(self.positions, None), list(self.symbols, None))
         else {
@@ -257,14 +257,14 @@ fn holding(part: Part, symbol: &str, slot: Slot, currency: Label) -> Holding {
 }
 
 /// Which row of a symbol this is.
-struct Side<'a> {
-    symbol: &'a str,
+pub(super) struct Side<'a> {
+    pub(super) symbol: &'a str,
     /// `None` for an empty row of the other position mode, which says nothing.
-    slot: Option<Slot>,
+    pub(super) slot: Option<Slot>,
 }
 
 /// `None` if nobody can say which position the row is.
-fn side(row: &Value, hedge: bool) -> Option<Side<'_>> {
+pub(super) fn side(row: &Value, hedge: bool) -> Option<Side<'_>> {
     let symbol = code(row, "symbol")?;
     let slot = match text(row, "positionSide")? {
         "BOTH" => Slot::Net,

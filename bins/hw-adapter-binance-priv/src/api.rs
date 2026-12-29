@@ -40,14 +40,17 @@ pub(crate) enum Venue {
     Coinm,
     /// Options, `/eapi`. Demo has none.
     Options,
+    /// Portfolio margin, `/papi`. Demo has none.
+    Portfolio,
 }
 
-pub(crate) const VENUES: [Venue; 5] = [
+pub(crate) const VENUES: [Venue; 6] = [
     Venue::Spot,
     Venue::Sapi,
     Venue::Usdm,
     Venue::Coinm,
     Venue::Options,
+    Venue::Portfolio,
 ];
 
 /// What Binance counts together.
@@ -57,13 +60,15 @@ pub(crate) enum PoolName {
     Sapi,
     Futures,
     Options,
+    Portfolio,
 }
 
-const POOLS: [PoolName; 4] = [
+const POOLS: [PoolName; 5] = [
     PoolName::Api,
     PoolName::Sapi,
     PoolName::Futures,
     PoolName::Options,
+    PoolName::Portfolio,
 ];
 
 impl PoolName {
@@ -74,6 +79,7 @@ impl PoolName {
             Self::Sapi => 12_000,
             Self::Futures => 2_400,
             Self::Options => 400,
+            Self::Portfolio => 6_000,
         }
     }
 
@@ -85,6 +91,7 @@ impl PoolName {
             Self::Sapi => 6_000,
             Self::Futures => 1_400,
             Self::Options => 240,
+            Self::Portfolio => 3_000,
         }
     }
 }
@@ -96,6 +103,7 @@ impl Venue {
             Self::Sapi => PoolName::Sapi,
             Self::Usdm | Self::Coinm => PoolName::Futures,
             Self::Options => PoolName::Options,
+            Self::Portfolio => PoolName::Portfolio,
         }
     }
 
@@ -109,7 +117,8 @@ impl Venue {
             (Self::Coinm, false) => "dapi.binance.com",
             (Self::Coinm, true) => "demo-dapi.binance.com",
             (Self::Options, false) => "eapi.binance.com",
-            (Self::Options, true) => return None,
+            (Self::Portfolio, false) => "papi.binance.com",
+            (Self::Options | Self::Portfolio, true) => return None,
         }))
     }
 }
@@ -175,10 +184,19 @@ pub(crate) const CROSS: Endpoint = at(Venue::Sapi, "/sapi/v1/margin/account", 10
 pub(crate) const ISOLATED: Endpoint = at(Venue::Sapi, "/sapi/v1/margin/isolated/account", 10);
 pub(crate) const OPT_ACCOUNT: Endpoint = at(Venue::Options, "/eapi/v1/marginAccount", 3);
 pub(crate) const OPT_POSITIONS: Endpoint = at(Venue::Options, "/eapi/v1/position", 5);
+pub(crate) const PM_ACCOUNT: Endpoint = at(Venue::Portfolio, "/papi/v1/account", 20);
+pub(crate) const PM_BALANCE: Endpoint = at(Venue::Portfolio, "/papi/v1/balance", 20);
+pub(crate) const PM_UM_RISK: Endpoint = at(Venue::Portfolio, "/papi/v1/um/positionRisk", 5);
+pub(crate) const PM_CM_RISK: Endpoint = at(Venue::Portfolio, "/papi/v1/cm/positionRisk", 1);
+pub(crate) const PM_UM_ACCOUNT: Endpoint = at(Venue::Portfolio, "/papi/v2/um/account", 5);
+pub(crate) const PM_CM_ACCOUNT: Endpoint = at(Venue::Portfolio, "/papi/v1/cm/account", 5);
+pub(crate) const PM_UM_CONFIG: Endpoint = at(Venue::Portfolio, "/papi/v1/um/accountConfig", 5);
+/// Public: the coin of the margin of each USD-M contract.
+pub(crate) const UM_INFO: Endpoint = at(Venue::Usdm, "/fapi/v1/exchangeInfo", 1);
 
 /// Everything that the program can ask. All of it only reads.
 #[cfg(test)]
-pub(crate) const CALLS: [Endpoint; 16] = [
+pub(crate) const CALLS: [Endpoint; 24] = [
     TIME,
     PERMISSIONS,
     INFO,
@@ -195,6 +213,14 @@ pub(crate) const CALLS: [Endpoint; 16] = [
     ISOLATED,
     OPT_ACCOUNT,
     OPT_POSITIONS,
+    PM_ACCOUNT,
+    PM_BALANCE,
+    PM_UM_RISK,
+    PM_CM_RISK,
+    PM_UM_ACCOUNT,
+    PM_CM_ACCOUNT,
+    PM_UM_CONFIG,
+    UM_INFO,
 ];
 
 const WINDOW: Duration = Duration::from_secs(60);

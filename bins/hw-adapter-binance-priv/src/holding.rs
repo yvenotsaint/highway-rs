@@ -21,9 +21,11 @@ pub(crate) enum Part {
     Isolated,
     OptionCoins,
     OptionPositions,
+    /// The coins and totals of portfolio margin. Its positions are in the parts of the futures.
+    PmCoins,
 }
 
-pub(crate) const PARTS: [Part; 10] = [
+pub(crate) const PARTS: [Part; 11] = [
     Part::Spot,
     Part::UsdmCoins,
     Part::UsdmPositions,
@@ -34,6 +36,7 @@ pub(crate) const PARTS: [Part; 10] = [
     Part::Isolated,
     Part::OptionCoins,
     Part::OptionPositions,
+    Part::PmCoins,
 ];
 
 impl Part {
@@ -46,6 +49,7 @@ impl Part {
             Self::Cross => "CROSS",
             Self::Isolated => "ISO",
             Self::OptionCoins | Self::OptionPositions => "OPT",
+            Self::PmCoins => "PM",
         }
     }
 }
@@ -60,7 +64,8 @@ impl hw_crypto_priv::Part for Part {
             | Self::CoinmCoins
             | Self::Cross
             | Self::Isolated
-            | Self::OptionCoins => Kind::Cash,
+            | Self::OptionCoins
+            | Self::PmCoins => Kind::Cash,
         }
     }
 
@@ -76,7 +81,8 @@ impl hw_crypto_priv::Part for Part {
             | Self::CoinmCoins
             | Self::Cross
             | Self::Isolated
-            | Self::OptionCoins => 1,
+            | Self::OptionCoins
+            | Self::PmCoins => 1,
         }
     }
 
@@ -239,6 +245,7 @@ mod tests {
             (coin(Part::CoinmCoins), "CASH_COINM_USDT"),
             (total, "CASH_TOTAL_USDM_USD"),
             (coin(Part::Cross), "CASH_CROSS_USDT"),
+            (coin(Part::PmCoins), "CASH_PM_USDT"),
             (coin(Part::OptionCoins), "CASH_OPT_USDT"),
             (
                 Holding::Isolated {
