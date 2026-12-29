@@ -4,6 +4,8 @@
 //! A missing field means that the form of the answer has changed.
 
 pub(crate) mod futures;
+pub(crate) mod margin;
+pub(crate) mod options;
 pub(crate) mod spot;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +44,10 @@ impl Unproven {
                 Holding::Position { symbol, slot, .. } => {
                     symbols.contains(symbol) && (*slot != Slot::Net) == *hedge
                 }
-                Holding::Limit { .. } | Holding::Coin { .. } | Holding::Total { .. } => false,
+                Holding::Limit { .. }
+                | Holding::Coin { .. }
+                | Holding::Isolated { .. }
+                | Holding::Total { .. } => false,
             },
         }
     }
@@ -56,8 +61,9 @@ pub(crate) struct Listed {
     /// Not if there is a row and nobody knows which holding it is.
     pub(crate) is_whole: bool,
     pub(crate) unproven: Unproven,
-    /// Whether the rows carry the exchange's time of the change. Else the session numbers them.
-    pub(crate) is_timed: bool,
+    /// The order mark of the answer if its rows carry times of the exchange. Else the session
+    /// numbers them.
+    pub(crate) mark: Option<u64>,
     /// Problems for the log, without amounts.
     pub(crate) notes: Vec<String>,
 }
@@ -69,7 +75,7 @@ impl Listed {
             rows: Vec::new(),
             is_whole: true,
             unproven: Unproven::Nothing,
-            is_timed: false,
+            mark: None,
             notes: Vec::new(),
         }
     }

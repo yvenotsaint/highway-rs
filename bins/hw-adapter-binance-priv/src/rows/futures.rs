@@ -201,7 +201,10 @@ pub(crate) fn outside_totals(listed: &Listed) -> bool {
         Holding::Position { currency, .. } => {
             row.state != State::Closed && !currency.0.is_empty() && currency.0 != "USDT"
         }
-        Holding::Limit { .. } | Holding::Coin { .. } | Holding::Total { .. } => false,
+        Holding::Limit { .. }
+        | Holding::Coin { .. }
+        | Holding::Isolated { .. }
+        | Holding::Total { .. } => false,
     })
 }
 

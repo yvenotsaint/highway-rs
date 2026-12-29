@@ -1,5 +1,7 @@
 use std::net::SocketAddr;
 
+use hw_crypto_priv::{Secret, Signer};
+
 use super::*;
 
 #[test]
@@ -19,6 +21,10 @@ fn the_program_only_reads() {
             "/dapi/v1/account",
             "/dapi/v1/positionRisk",
             "/dapi/v1/exchangeInfo",
+            "/sapi/v1/margin/account",
+            "/sapi/v1/margin/isolated/account",
+            "/eapi/v1/marginAccount",
+            "/eapi/v1/position",
         ]
     );
     for endpoint in CALLS {
@@ -30,18 +36,38 @@ fn the_program_only_reads() {
 fn the_rights_are_never_skipped_on_the_mainnet() {
     let loopback = Host::Loopback(SocketAddr::from(([127, 0, 0, 1], 1)));
     for venue in VENUES {
-        let real = venue.host(false);
+        let real = venue.host(false).unwrap();
         for network in [Network::Mainnet, Network::Testnet, Network::Demo] {
             assert!(!can_skip_rights(network, [real]), "{venue:?}");
             // One real host among demo hosts is enough.
-            let mixed = [venue.host(true), real];
+            let mixed = [loopback, real];
             assert!(!can_skip_rights(network, mixed), "{venue:?}");
         }
-        for host in [venue.host(true), loopback] {
+        for host in venue.host(true).into_iter().chain([loopback]) {
             assert!(!can_skip_rights(Network::Mainnet, [host]), "{venue:?}");
             assert!(can_skip_rights(Network::Demo, [host]), "{venue:?}");
         }
     }
+}
+
+#[test]
+fn options_have_no_demo_host() {
+    assert_eq!(Venue::Options.host(true), None);
+    assert!(stream_url(true).contains("demo-ws-api"));
+    assert!(!stream_url(false).contains("demo"));
+}
+
+/// The example of the documentation of the signature.
+#[test]
+fn a_subscription_is_signed_over_sorted_parameters() {
+    let secret = Secret::from("INVENTEDSECRET0001".to_string());
+    let text =
+        format!("apiKey=INVENTEDKEY0001&filter={FILTER}&recvWindow=5000&timestamp=1798700000000");
+    let signature = Signer::hmac_sha256(&secret).sign(&text).to_hex();
+    assert_eq!(
+        signature,
+        "7b9cbd4a45471f0b115c9052507648dd89a86bf7e65a0c11bb029b816a1e4123"
+    );
 }
 
 #[test]

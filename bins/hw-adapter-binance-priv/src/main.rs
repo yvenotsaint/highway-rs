@@ -49,6 +49,7 @@ mod api;
 mod holding;
 mod rows;
 mod session;
+mod stream;
 #[cfg(test)]
 mod tests;
 

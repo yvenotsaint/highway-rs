@@ -1,6 +1,7 @@
 //! The invented Binance, which checks signatures, keys and times, and the bench around the
 //! program.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use hw_crypto_priv::test_support::{Asked, FakeExchange, Hub, Reply, Seen};
+use hw_crypto_priv::test_support::{Asked, FakeExchange, FakeStream, Hub, Reply, Seen};
 use hw_crypto_priv::{Credentials, Directory, KeySource, Settings};
 use hw_types::KeyId;
 use serde_json::{json, Value};
@@ -32,6 +33,13 @@ static FAST: Pace = Pace {
     load: Duration::from_millis(500),
     gap: Duration::from_millis(50),
     start: Duration::from_millis(1),
+    followed: Duration::from_millis(1_500),
+    settle: Duration::from_millis(20),
+    stream_retry: [
+        Duration::from_millis(100),
+        Duration::from_millis(400),
+        Duration::from_millis(900),
+    ],
 };
 
 pub(super) const UIDS: [u64; 3] = [100_200_301, 100_200_302, 100_200_399];
@@ -101,6 +109,11 @@ pub(super) struct Account {
     pub(super) spot: Vec<Value>,
     pub(super) um_positions: Vec<Value>,
     pub(super) cm_positions: Vec<Value>,
+    /// The margin accounts and options, which only some tests give.
+    pub(super) cross: Value,
+    pub(super) isolated: Value,
+    pub(super) options: Value,
+    pub(super) option_positions: Value,
 }
 
 impl Account {
@@ -120,6 +133,27 @@ impl Account {
             ],
             um_positions: vec![um_position("ETHUSDT", "BOTH", "-2.500")],
             cm_positions: vec![cm_position("BTCUSD_PERP", "40")],
+            cross: json!({
+                "userAssets": [{"asset": "BNB", "free": "3", "locked": "0", "borrowed": "1",
+                                "interest": "0", "netAsset": "2"}],
+                "totalNetAssetOfBtc": "0.5", "totalLiabilityOfBtc": "0.1",
+                "TotalCollateralValueInUSDT": "900",
+            }),
+            isolated: json!({"assets": [{
+                "symbol": "ETHBTC",
+                "baseAsset": {"asset": "ETH", "free": "2", "locked": "0", "borrowed": "0",
+                              "interest": "0", "netAsset": "2"},
+                "quoteAsset": {"asset": "BTC", "free": "0", "locked": "0", "borrowed": "0",
+                               "interest": "0", "netAsset": "0"},
+            }]}),
+            options: json!({"asset": [{
+                "asset": "USDT", "marginBalance": "70", "equity": "71", "available": "60",
+                "initialMargin": "5", "maintMargin": "1", "unrealizedPNL": "1",
+            }]}),
+            option_positions: json!([{
+                "symbol": "BTC-270326-100000-C", "side": "LONG", "quantity": "0.30",
+                "entryPrice": "1500", "markPrice": "1600", "unrealizedPNL": "30",
+            }]),
         }
     }
 }
@@ -132,6 +166,16 @@ pub(super) struct Setup {
     pub(super) instead: Vec<(&'static str, usize, Reply)>,
     pub(super) is_demo: bool,
     pub(super) is_ed25519: bool,
+    pub(super) stream: StreamAnswer,
+}
+
+/// What the invented stream does with a subscription.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum StreamAnswer {
+    Accepted,
+    Refused,
+    /// It takes no filter.
+    NoFilter,
 }
 
 impl Default for Setup {
@@ -141,6 +185,7 @@ impl Default for Setup {
             instead: Vec::new(),
             is_demo: false,
             is_ed25519: false,
+            stream: StreamAnswer::Accepted,
         }
     }
 }
@@ -167,6 +212,9 @@ pub(super) struct State {
     folder: PathBuf,
     asked: Vec<String>,
     signatures: Vec<String>,
+    subscriptions: Vec<Value>,
+    /// The connection of each key, by its number.
+    connections: BTreeMap<usize, usize>,
 }
 
 impl std::ops::Deref for State {
@@ -275,6 +323,10 @@ impl State {
                 "assets": [futures_coin("BTC", "0.5")],
                 "positions": account.cm_positions,
             }),
+            _ if path == api::CROSS.call.path => account.cross.clone(),
+            _ if path == api::ISOLATED.call.path => account.isolated.clone(),
+            _ if path == api::OPT_ACCOUNT.call.path => account.options.clone(),
+            _ if path == api::OPT_POSITIONS.call.path => account.option_positions.clone(),
             _ if path == api::CM_RISK.call.path => json!([{
                 "symbol": "BTCUSD_PERP", "positionSide": "BOTH", "markPrice": "101000",
                 "liquidationPrice": "0",
@@ -282,6 +334,50 @@ impl State {
             _ => return reply(404, &json!({"code": -1000})),
         };
         reply(200, &body)
+    }
+}
+
+impl State {
+    /// The answer to a subscription, whose signature is over all parameters, sorted.
+    fn subscribe(&mut self, connection: usize, text: &str) -> Vec<String> {
+        let request: Value = serde_json::from_str(text).unwrap();
+        self.subscriptions.push(request.clone());
+        assert_eq!(request["method"], "userDataStream.subscribe.signature");
+        let params = &request["params"];
+        let key = params["apiKey"].as_str().unwrap();
+        let number = KEYS.iter().position(|known| *known == key).unwrap();
+        // ASSUMED: a filter in the signed text is written as it is in the request.
+        let filter = params
+            .get("filter")
+            .map_or_else(String::new, |filter| format!("&filter={filter}"));
+        let signed = format!(
+            "apiKey={key}{filter}&recvWindow={}&timestamp={}",
+            params["recvWindow"], params["timestamp"]
+        );
+        let expected = self.credentials(number).signer().sign(&signed);
+        let expected = if self.is_ed25519 {
+            expected.to_base64()
+        } else {
+            expected.to_hex()
+        };
+        let signature = params["signature"].as_str().unwrap();
+        assert_eq!(signature, expected);
+        self.signatures.push(signature.to_string());
+        let age = exchange_ms().abs_diff(params["timestamp"].as_u64().unwrap());
+        assert!(age < 4_000, "{age}");
+        let answer = match self.stream {
+            StreamAnswer::Refused => {
+                json!({"id": "1", "status": 401, "error": {"code": -2015, "msg": "HIDDEN"}})
+            }
+            StreamAnswer::NoFilter if params.get("filter").is_some() => {
+                json!({"id": "1", "status": 400, "error": {"code": -1104, "msg": "HIDDEN"}})
+            }
+            StreamAnswer::Accepted | StreamAnswer::NoFilter => {
+                self.connections.insert(number, connection);
+                json!({"id": "1", "status": 200, "result": {"subscriptionId": 0}})
+            }
+        };
+        vec![answer.to_string()]
     }
 }
 
@@ -360,6 +456,7 @@ pub(super) struct Bench {
     state: Arc<Mutex<State>>,
     program: JoinHandle<anyhow::Result<()>>,
     folder: PathBuf,
+    stream: FakeStream,
     _exchange: FakeExchange,
 }
 
@@ -387,19 +484,25 @@ impl Bench {
             folder: folder.clone(),
             asked: Vec::new(),
             signatures: Vec::new(),
+            subscriptions: Vec::new(),
+            connections: BTreeMap::new(),
         }));
         let answers = Arc::clone(&state);
         let exchange = FakeExchange::start(move |asked| lock(&answers).answer(asked));
         let exchange = exchange.await.unwrap();
+        let answers = Arc::clone(&state);
+        let stream = FakeStream::start(move |number, text| lock(&answers).subscribe(number, text));
+        let stream = stream.await.unwrap();
         let settings = Settings::load(&folder.join("settings.toml"), &EXCHANGE).unwrap();
         let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
-        let shared = Shared::at(settings, directory, exchange.host()).unwrap();
+        let shared = Shared::at(settings, directory, exchange.host(), stream.address()).unwrap();
         let program = tokio::spawn(run(sessions(shared, &FAST).unwrap()));
         Self {
             hubs,
             state,
             program,
             folder,
+            stream,
             _exchange: exchange,
         }
     }
@@ -410,6 +513,40 @@ impl Bench {
 
     pub(super) fn asked(&self) -> usize {
         lock(&self.state).asked.len()
+    }
+
+    /// How often a subscription was sent, and the last one.
+    pub(super) fn subscriptions(&self) -> (usize, Option<Value>) {
+        let state = lock(&self.state);
+        (
+            state.subscriptions.len(),
+            state.subscriptions.last().cloned(),
+        )
+    }
+
+    pub(super) async fn wait_subscriptions(&mut self, times: usize) {
+        let end = deadline();
+        while self.subscriptions().0 < times {
+            assert!(Instant::now() < end, "{times} subscriptions");
+            self.hubs.iter_mut().for_each(Hub::drain);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Send an event on the connection of the first key.
+    pub(super) fn send(&self, event: &Value) {
+        let connection = lock(&self.state).connections[&0];
+        let message = json!({"subscriptionId": 0, "event": event}).to_string();
+        self.stream.send(connection, &message);
+    }
+
+    pub(super) fn cut(&self) {
+        let connection = lock(&self.state).connections[&0];
+        self.stream.cut(connection);
+    }
+
+    pub(super) fn now_ms() -> u64 {
+        exchange_ms()
     }
 
     /// How often a path was asked.

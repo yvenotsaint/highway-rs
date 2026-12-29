@@ -17,15 +17,23 @@ pub(crate) enum Part {
     UsdmLimits,
     CoinmCoins,
     CoinmPositions,
+    Cross,
+    Isolated,
+    OptionCoins,
+    OptionPositions,
 }
 
-pub(crate) const PARTS: [Part; 6] = [
+pub(crate) const PARTS: [Part; 10] = [
     Part::Spot,
     Part::UsdmCoins,
     Part::UsdmPositions,
     Part::UsdmLimits,
     Part::CoinmCoins,
     Part::CoinmPositions,
+    Part::Cross,
+    Part::Isolated,
+    Part::OptionCoins,
+    Part::OptionPositions,
 ];
 
 impl Part {
@@ -35,6 +43,9 @@ impl Part {
             Self::Spot => "SPOT",
             Self::UsdmCoins | Self::UsdmPositions | Self::UsdmLimits => "USDM",
             Self::CoinmCoins | Self::CoinmPositions => "COINM",
+            Self::Cross => "CROSS",
+            Self::Isolated => "ISO",
+            Self::OptionCoins | Self::OptionPositions => "OPT",
         }
     }
 }
@@ -42,17 +53,30 @@ impl Part {
 impl hw_crypto_priv::Part for Part {
     fn kind(self) -> Kind {
         match self {
-            Self::UsdmPositions | Self::CoinmPositions => Kind::Position,
+            Self::UsdmPositions | Self::CoinmPositions | Self::OptionPositions => Kind::Position,
             Self::UsdmLimits => Kind::Limit,
-            Self::Spot | Self::UsdmCoins | Self::CoinmCoins => Kind::Cash,
+            Self::Spot
+            | Self::UsdmCoins
+            | Self::CoinmCoins
+            | Self::Cross
+            | Self::Isolated
+            | Self::OptionCoins => Kind::Cash,
         }
     }
 
     /// Binance demands two answers before a missing position counts as closed.
     fn looks(self) -> u32 {
         match self {
-            Self::UsdmPositions | Self::UsdmLimits | Self::CoinmPositions => 2,
-            Self::Spot | Self::UsdmCoins | Self::CoinmCoins => 1,
+            Self::UsdmPositions
+            | Self::UsdmLimits
+            | Self::CoinmPositions
+            | Self::OptionPositions => 2,
+            Self::Spot
+            | Self::UsdmCoins
+            | Self::CoinmCoins
+            | Self::Cross
+            | Self::Isolated
+            | Self::OptionCoins => 1,
         }
     }
 
@@ -105,6 +129,11 @@ pub(crate) enum Holding {
         part: Part,
         coin: String,
     },
+    /// A coin in the isolated margin of one pair.
+    Isolated {
+        symbol: String,
+        coin: String,
+    },
     /// The totals of a margin wallet in one unit.
     Total {
         part: Part,
@@ -121,6 +150,7 @@ impl hw_crypto_priv::Holding for Holding {
                 *part
             }
             Self::Limit { .. } => Part::UsdmLimits,
+            Self::Isolated { .. } => Part::Isolated,
         }
     }
 
@@ -132,6 +162,9 @@ impl hw_crypto_priv::Holding for Holding {
             Self::Limit { symbol, .. } => position_limit_item(symbol),
             Self::Coin { part, coin } => balance_item(part.wallet(), coin),
             Self::Total { part, unit } => total_item(part.wallet(), unit),
+            Self::Isolated { symbol, coin } => {
+                balance_item(Part::Isolated.wallet(), &format!("{symbol}_{coin}"))
+            }
         }
     }
 
@@ -143,7 +176,9 @@ impl hw_crypto_priv::Holding for Holding {
                 currency,
                 ..
             } => {
-                let unit = if *part == Part::CoinmPositions {
+                let is_counted_in_contracts =
+                    matches!(part, Part::CoinmPositions | Part::OptionPositions);
+                let unit = if is_counted_in_contracts {
                     "contract"
                 } else {
                     ""
@@ -153,6 +188,7 @@ impl hw_crypto_priv::Holding for Holding {
             Self::Limit { symbol, currency } => (symbol.as_str(), currency.0.as_str(), ""),
             Self::Coin { coin, .. } => (coin.as_str(), coin.as_str(), ""),
             Self::Total { unit, .. } => ("", unit.as_str(), ""),
+            Self::Isolated { symbol, coin } => (symbol.as_str(), coin.as_str(), ""),
         };
         Names {
             code: code.to_string(),
@@ -202,6 +238,15 @@ mod tests {
             (coin(Part::UsdmCoins), "CASH_USDM_USDT"),
             (coin(Part::CoinmCoins), "CASH_COINM_USDT"),
             (total, "CASH_TOTAL_USDM_USD"),
+            (coin(Part::Cross), "CASH_CROSS_USDT"),
+            (coin(Part::OptionCoins), "CASH_OPT_USDT"),
+            (
+                Holding::Isolated {
+                    symbol: "BTCUSDT".into(),
+                    coin: "BTC".into(),
+                },
+                "CASH_ISO_BTCUSDT_BTC",
+            ),
         ] {
             assert_eq!(holding.item(), item);
         }

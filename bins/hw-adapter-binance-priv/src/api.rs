@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+use hw_crypto::ws::ConnectPace;
 use hw_crypto::Network;
 use hw_crypto_priv::{
     Answer, Budget, Call, ClockError, Credentials, Directory, Exchange, ExchangeClock, Host,
@@ -37,9 +38,17 @@ pub(crate) enum Venue {
     Usdm,
     /// COIN-M futures, `/dapi`.
     Coinm,
+    /// Options, `/eapi`. Demo has none.
+    Options,
 }
 
-pub(crate) const VENUES: [Venue; 4] = [Venue::Spot, Venue::Sapi, Venue::Usdm, Venue::Coinm];
+pub(crate) const VENUES: [Venue; 5] = [
+    Venue::Spot,
+    Venue::Sapi,
+    Venue::Usdm,
+    Venue::Coinm,
+    Venue::Options,
+];
 
 /// What Binance counts together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,9 +56,15 @@ pub(crate) enum PoolName {
     Api,
     Sapi,
     Futures,
+    Options,
 }
 
-const POOLS: [PoolName; 3] = [PoolName::Api, PoolName::Sapi, PoolName::Futures];
+const POOLS: [PoolName; 4] = [
+    PoolName::Api,
+    PoolName::Sapi,
+    PoolName::Futures,
+    PoolName::Options,
+];
 
 impl PoolName {
     /// The limit of Binance in a minute.
@@ -58,6 +73,7 @@ impl PoolName {
             Self::Api => 6_000,
             Self::Sapi => 12_000,
             Self::Futures => 2_400,
+            Self::Options => 400,
         }
     }
 
@@ -68,6 +84,7 @@ impl PoolName {
             Self::Api => 3_000,
             Self::Sapi => 6_000,
             Self::Futures => 1_400,
+            Self::Options => 240,
         }
     }
 }
@@ -78,19 +95,22 @@ impl Venue {
             Self::Spot => PoolName::Api,
             Self::Sapi => PoolName::Sapi,
             Self::Usdm | Self::Coinm => PoolName::Futures,
+            Self::Options => PoolName::Options,
         }
     }
 
     /// The only hosts that the program asks. Demo has hosts of its own.
-    fn host(self, is_demo: bool) -> Host {
-        Host::Exchange(match (self, is_demo) {
+    fn host(self, is_demo: bool) -> Option<Host> {
+        Some(Host::Exchange(match (self, is_demo) {
             (Self::Spot | Self::Sapi, false) => "api.binance.com",
             (Self::Spot | Self::Sapi, true) => "demo-api.binance.com",
             (Self::Usdm, false) => "fapi.binance.com",
             (Self::Usdm, true) => "demo-fapi.binance.com",
             (Self::Coinm, false) => "dapi.binance.com",
             (Self::Coinm, true) => "demo-dapi.binance.com",
-        })
+            (Self::Options, false) => "eapi.binance.com",
+            (Self::Options, true) => return None,
+        }))
     }
 }
 
@@ -101,6 +121,21 @@ const DEMO_HOSTS: [&str; 3] = [
     "demo-fapi.binance.com",
     "demo-dapi.binance.com",
 ];
+
+/// Where the stream of the spot wallet is.
+fn stream_url(is_demo: bool) -> &'static str {
+    if is_demo {
+        "wss://demo-ws-api.binance.com/ws-api/v3"
+    } else {
+        "wss://ws-api.binance.com:443/ws-api/v3"
+    }
+}
+
+/// Binance takes 300 new connections in 5 minutes from one address.
+const CONNECT_GAP: Duration = Duration::from_secs(1);
+/// The events that are asked for. Orders and fills are left out at the exchange.
+const FILTER: &str = r#"{"e":["balanceUpdate","externalLockUpdate","outboundAccountPosition"]}"#;
+const SUBSCRIBE: &str = "userDataStream.subscribe.signature";
 
 /// Only the demo network, and only its hosts, can do without the check. A host on this computer
 /// is a stand-in of a test.
@@ -136,10 +171,14 @@ pub(crate) const UM_CONFIG: Endpoint = at(Venue::Usdm, "/fapi/v1/accountConfig",
 pub(crate) const CM_ACCOUNT: Endpoint = at(Venue::Coinm, "/dapi/v1/account", 5);
 pub(crate) const CM_RISK: Endpoint = at(Venue::Coinm, "/dapi/v1/positionRisk", 1);
 pub(crate) const CM_CONTRACTS: Endpoint = at(Venue::Coinm, "/dapi/v1/exchangeInfo", 1);
+pub(crate) const CROSS: Endpoint = at(Venue::Sapi, "/sapi/v1/margin/account", 10);
+pub(crate) const ISOLATED: Endpoint = at(Venue::Sapi, "/sapi/v1/margin/isolated/account", 10);
+pub(crate) const OPT_ACCOUNT: Endpoint = at(Venue::Options, "/eapi/v1/marginAccount", 3);
+pub(crate) const OPT_POSITIONS: Endpoint = at(Venue::Options, "/eapi/v1/position", 5);
 
 /// Everything that the program can ask. All of it only reads.
 #[cfg(test)]
-pub(crate) const CALLS: [Endpoint; 12] = [
+pub(crate) const CALLS: [Endpoint; 16] = [
     TIME,
     PERMISSIONS,
     INFO,
@@ -152,6 +191,10 @@ pub(crate) const CALLS: [Endpoint; 12] = [
     CM_ACCOUNT,
     CM_RISK,
     CM_CONTRACTS,
+    CROSS,
+    ISOLATED,
+    OPT_ACCOUNT,
+    OPT_POSITIONS,
 ];
 
 const WINDOW: Duration = Duration::from_secs(60);
@@ -255,6 +298,9 @@ pub(crate) struct Shared {
     hosts: BTreeMap<Venue, Host>,
     clock: Clock,
     public: Cache,
+    pub(crate) stream_url: String,
+    /// Keeps the starts of all streams apart.
+    pub(crate) connects: ConnectPace,
 }
 
 impl Shared {
@@ -263,8 +309,11 @@ impl Shared {
             bail!("the testnet of Binance is not supported; use network = \"demo\"");
         }
         let is_demo = settings.network == Network::Demo;
-        let hosts = VENUES.map(|venue| (venue, venue.host(is_demo)));
-        Self::with_hosts(settings, directory, hosts.into())
+        let host = |venue: Venue| Some((venue, venue.host(is_demo)?));
+        let hosts = VENUES.into_iter().filter_map(host).collect();
+        let mut shared = Self::with_hosts(settings, directory, hosts)?;
+        shared.stream_url = stream_url(is_demo).to_string();
+        Ok(shared)
     }
 
     fn with_hosts(
@@ -297,14 +346,24 @@ impl Shared {
             hosts,
             clock: Clock::default(),
             public: Cache::default(),
+            stream_url: String::new(),
+            connects: ConnectPace::new(CONNECT_GAP),
         })
     }
 
     /// With all venues at one stand-in.
     #[cfg(test)]
-    pub(crate) fn at(settings: Settings, directory: Directory, host: Host) -> Result<Self> {
+    pub(crate) fn at(
+        settings: Settings,
+        directory: Directory,
+        host: Host,
+        stream: std::net::SocketAddr,
+    ) -> Result<Self> {
         let hosts = VENUES.map(|venue| (venue, host));
-        Self::with_hosts(settings, directory, hosts.into())
+        let mut shared = Self::with_hosts(settings, directory, hosts.into())?;
+        shared.stream_url = format!("ws://{stream}/ws-api/v3");
+        shared.connects = ConnectPace::new(Duration::ZERO);
+        Ok(shared)
     }
 
     pub(crate) fn is_demo(&self) -> bool {
@@ -354,9 +413,9 @@ impl Shared {
             return;
         };
         let percent = used.saturating_mul(100).checked_div(name.limit());
+        let percent = percent.unwrap_or(100);
         // ORDERING: only a number for the pace of the loads.
-        pool.reported
-            .store(percent.unwrap_or(100), Ordering::Relaxed);
+        pool.reported.store(percent, Ordering::Relaxed);
     }
 
     /// Ask for the time if that is due. It is known afterwards.
@@ -397,7 +456,7 @@ impl Shared {
     }
 
     /// Binance has refused a time. Ask for it again, but not for every refusal.
-    async fn distrust_time(&self) {
+    pub(crate) async fn distrust_time(&self) {
         let mut plan = self.clock.plan.lock().await;
         let now = Instant::now();
         let earliest = plan.asked.map_or(now, |asked| later(asked, MEASURE_RETRY));
@@ -518,6 +577,40 @@ impl Api {
         let answer = rest.get(&endpoint.call, || Ok(Request::default())).await?;
         let body = shared.read(endpoint.venue.pool(), endpoint.call.path, &answer)?;
         Ok(shared.public.put(endpoint, body).await)
+    }
+
+    /// The time of the exchange in milliseconds when `asked`.
+    pub(crate) fn exchange_ms(&self, asked: Instant) -> Result<u64, ApiError> {
+        let now = self.shared.clock.time.now_ms()?;
+        let since = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(now.saturating_sub(since))
+    }
+
+    /// The message that asks for the events of the spot wallet, signed now. Its signature is
+    /// over all parameters, sorted by name.
+    pub(crate) async fn subscription(&self, with_filter: bool) -> Result<String, ApiError> {
+        self.shared.measure().await?;
+        let time = self.shared.clock.time.now_ms()?;
+        let key = self.credentials.key().expose();
+        let filter = if with_filter {
+            format!("&filter={FILTER}")
+        } else {
+            String::new()
+        };
+        let text = format!("apiKey={key}{filter}&recvWindow={RECV_WINDOW_MS}&timestamp={time}");
+        let signature = self.signature(&text, false);
+        // Written by hand so that the key stays in no structure of another crate.
+        let member = if with_filter {
+            format!(r#""filter":{FILTER},"#)
+        } else {
+            String::new()
+        };
+        let key = Value::from(key).to_string();
+        let signature = Value::from(signature).to_string();
+        let request = format!(
+            r#"{{"id":"1","method":"{SUBSCRIBE}","params":{{"apiKey":{key},{member}"recvWindow":{RECV_WINDOW_MS},"timestamp":{time},"signature":{signature}}}}}"#
+        );
+        Ok(request.to_string())
     }
 
     /// The query of a signed request. The signature comes last.

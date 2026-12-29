@@ -1,7 +1,9 @@
 //! One login: checks its key, loads its wallets again and again, and publishes them.
 //!
-//! The loads decide what is shown. A wallet whose loads fail for too long is stale.
+//! The loads decide what is shown. The stream of the spot wallet only makes it faster, and while
+//! it runs that wallet is loaded less often. A wallet whose loads fail for too long is stale.
 
+mod follow;
 mod jobs;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,12 +18,14 @@ use thiserror::Error;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
+use self::follow::Follow;
 use self::jobs::{run_job, Checked, Done, Found, Job, Problem, Wallet};
 use crate::access::Refused;
 use crate::api::{Api, ApiError};
 use crate::holding::{Holding, Part, PARTS};
 use crate::rows::futures::outside_totals;
 use crate::rows::Listed;
+use crate::stream::{End, News};
 
 /// How often everything happens.
 #[derive(Debug)]
@@ -38,6 +42,12 @@ pub(crate) struct Pace {
     pub(crate) gap: Duration,
     /// Between the starts of two logins.
     pub(crate) start: Duration,
+    /// Between the loads of the spot wallet while its stream runs.
+    pub(crate) followed: Duration,
+    /// So long after a difference, its matching event has come.
+    pub(crate) settle: Duration,
+    /// Before the stream is tried again: at first, at most, and if Binance refuses it.
+    pub(crate) stream_retry: [Duration; 3],
 }
 
 pub(crate) const PACE: Pace = Pace {
@@ -47,6 +57,13 @@ pub(crate) const PACE: Pace = Pace {
     load: Duration::from_secs(30),
     gap: Duration::from_secs(3),
     start: Duration::from_millis(500),
+    followed: Duration::from_secs(300),
+    settle: Duration::from_millis(500),
+    stream_retry: [
+        Duration::from_secs(2),
+        Duration::from_secs(60),
+        Duration::from_secs(600),
+    ],
 };
 
 /// So many regular intervals without a whole answer make a wallet stale.
@@ -69,9 +86,9 @@ enum Output {
     Account(Table<Holding>),
 }
 
-/// The last answers about one wallet.
+/// How long the answers about one wallet are good.
 struct Seen {
-    at: Instant,
+    until: Instant,
     is_stale: bool,
 }
 
@@ -88,6 +105,7 @@ pub(crate) struct Session {
     schedules: BTreeMap<Job, Schedule>,
     jobs: JoinSet<Done>,
     seen: BTreeMap<Wallet, Seen>,
+    follow: Follow,
     /// Numbers the loads, so that each is newer than the one before.
     marks: u64,
     /// What was last logged, so that it is not repeated.
@@ -109,6 +127,7 @@ impl Session {
             schedules: BTreeMap::from([(Job::Check, Schedule::new(pace.check, pace.gap))]),
             jobs: JoinSet::new(),
             seen: BTreeMap::new(),
+            follow: Follow::new(pace),
             marks: 0,
             problems: BTreeMap::new(),
             pace,
@@ -121,9 +140,13 @@ impl Session {
         beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                // CANCEL-SAFE: `tick` and `join_next` lose nothing when the other one wins.
-                _ = beat.tick() => self.start_jobs(),
+                // CANCEL-SAFE: `tick`, `join_next` and `next` lose nothing when another one wins.
+                _ = beat.tick() => {
+                    self.watch_stream();
+                    self.start_jobs();
+                }
                 Some(done) = self.jobs.join_next() => self.finish(done)?,
+                news = self.follow.next() => self.take(news)?,
             }
             // It may wait a moment for room in the ring.
             tokio::task::block_in_place(|| self.service())?;
@@ -171,19 +194,9 @@ impl Session {
 
     /// Make the wallets stale whose loads have failed for too long.
     fn watch_age(&mut self) {
-        let mut old = Vec::new();
-        for (wallet, seen) in &self.seen {
-            let stretch = self
-                .schedules
-                .get(&Job::Load(*wallet))
-                .map_or(1, Schedule::stretch);
-            let longest = self
-                .interval(*wallet)
-                .saturating_mul(LONGEST_AGE_INTERVALS.saturating_mul(stretch));
-            if !seen.is_stale && seen.at.elapsed() > longest {
-                old.push(*wallet);
-            }
-        }
+        let now = Instant::now();
+        let is_old = |(_, seen): &(&Wallet, &Seen)| !seen.is_stale && now > seen.until;
+        let old: Vec<Wallet> = self.seen.iter().filter(is_old).map(|(w, _)| *w).collect();
         for wallet in old {
             warn!("[{}] no news of {wallet:?}; it is stale", self.api.name);
             self.gap(wallet);
@@ -191,6 +204,17 @@ impl Session {
                 seen.is_stale = true;
             }
         }
+    }
+
+    /// Until when an answer of now about `wallet` is good.
+    fn good_until(&self, wallet: Wallet) -> Instant {
+        let schedule = self.schedules.get(&Job::Load(wallet));
+        let stretch = schedule.map_or(1, Schedule::stretch);
+        let intervals = LONGEST_AGE_INTERVALS.saturating_mul(stretch);
+        later(
+            Instant::now(),
+            self.interval(wallet).saturating_mul(intervals),
+        )
     }
 
     /// Nothing of this wallet is known any more. What it holds is stale.
@@ -209,9 +233,14 @@ impl Session {
     }
 
     /// The interval of the regular loads: the shortest step at which all logins together stay
-    /// below 45 percent of the limit of Binance.
+    /// below 45 percent of the limit of Binance. Longer while a stream tells the changes.
     fn interval(&self, wallet: Wallet) -> Duration {
-        regular_interval(self.pace.load, wallet, self.logins)
+        let regular = regular_interval(self.pace.load, wallet, self.logins);
+        if wallet == Wallet::Spot && self.follow.is_ready() {
+            regular.max(self.pace.followed)
+        } else {
+            regular
+        }
     }
 
     fn finish(&mut self, done: Result<Done, JoinError>) -> Result<()> {
@@ -264,6 +293,7 @@ impl Session {
             self.output = Output::Account(Table::new(name, account, out, &PARTS));
         }
         self.trusted = Instant::now();
+        self.follow.has_checked();
         let is_same = self
             .checked
             .as_ref()
@@ -291,9 +321,9 @@ impl Session {
             if wallets.contains(&wallet) {
                 let schedule = Schedule::new(self.interval(wallet), self.pace.gap);
                 self.schedules.insert(Job::Load(wallet), schedule);
-                let at = Instant::now();
+                let until = self.good_until(wallet);
                 let seen = Seen {
-                    at,
+                    until,
                     is_stale: false,
                 };
                 self.seen.insert(wallet, seen);
@@ -333,37 +363,44 @@ impl Session {
             .as_ref()
             .and_then(|checked| checked.modes)
             .is_some_and(|modes| !modes.multi_assets);
+        let until = self.good_until(wallet);
         let Output::Account(table) = &mut self.output else {
             return;
         };
         let mut in_doubt = false;
+        let mut is_different = false;
         for mut part in listed {
             if part.part == Part::UsdmPositions && is_single_asset && outside_totals(&part) {
                 let note =
                     "USD-M: positions settled in other coins than USDT are not in the totals";
                 table.report(note.to_string());
             }
-            if !part.is_timed {
-                let mark = Some(self.marks);
-                part.rows.iter_mut().for_each(|row| row.mark = mark);
+            let mark = part.mark.unwrap_or(self.marks);
+            if part.mark.is_none() {
+                part.rows.iter_mut().for_each(|row| row.mark = Some(mark));
             }
-            keep_unproven(table, &mut part, self.marks);
+            keep_unproven(table, &mut part, mark);
             part.notes.into_iter().for_each(|note| table.report(note));
             let load = Load {
                 asked,
                 rows: part.rows,
                 is_whole: part.is_whole,
             };
-            table.load(part.part, load);
+            let corrections = table.load(part.part, load);
+            is_different |= corrections.sizes > 0;
             in_doubt |= table.is_in_doubt(part.part);
         }
         let is_loaded = table.is_loaded();
         if let Some(seen) = self.seen.get_mut(&wallet) {
-            seen.at = Instant::now();
+            seen.until = until;
             seen.is_stale = false;
         }
         if in_doubt || !is_loaded {
             self.hurry(job);
+        }
+        if wallet == Wallet::Spot && self.follow.has_lost(asked, is_different) {
+            let reason = "a load shows another balance than the stream".to_string();
+            self.end_stream(End::Lost(reason));
         }
     }
 
@@ -381,9 +418,71 @@ impl Session {
         }
         self.gap(wallet);
         if let Some(seen) = self.seen.get_mut(&wallet) {
-            seen.at = Instant::now();
             seen.is_stale = true;
         }
+    }
+
+    /// Start the stream of the spot wallet if that is due, and load the wallet as often as the
+    /// stream makes right.
+    fn watch_stream(&mut self) {
+        let spot = Job::Load(Wallet::Spot);
+        if !self.schedules.contains_key(&spot) {
+            return;
+        }
+        let interval = self.interval(Wallet::Spot);
+        if let Some(schedule) = self.schedules.get_mut(&spot) {
+            schedule.set_interval(interval);
+        }
+        if self.follow.take_trigger() {
+            self.hurry(spot);
+        }
+        if self.checked.is_some() {
+            self.follow.start(&self.api);
+        }
+    }
+
+    fn take(&mut self, news: Option<News>) -> Result<()> {
+        match news {
+            Some(News::Ready) => {
+                info!("[{}] follows the stream", self.api.name);
+                self.follow.ready();
+                // What changed before the stream was there.
+                self.hurry(Job::Load(Wallet::Spot));
+            }
+            Some(News::Rows(listed)) => self.update(listed),
+            Some(News::Changed) => self.follow.changed(),
+            Some(News::Unknown(name)) => {
+                if let Output::Account(table) = &mut self.output {
+                    table.report(format!("the stream sends an unknown event: {name}"));
+                }
+            }
+            Some(News::Ended(end)) => self.end_stream(end),
+            None => bail!("the task of the stream has ended"),
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, listed: Listed) {
+        let Output::Account(table) = &mut self.output else {
+            return;
+        };
+        listed.notes.into_iter().for_each(|note| table.report(note));
+        listed.rows.into_iter().for_each(|row| table.update(row));
+    }
+
+    /// What is published stays. The loads begin at once, and come as often as without a stream.
+    fn end_stream(&mut self, end: End) {
+        if let Some(problem) = self.follow.end(end) {
+            let name = &self.api.name;
+            warn!("[{name}] no stream: {problem}; loading more often until it is back");
+        }
+        let until = self.good_until(Wallet::Spot);
+        if let Some(seen) = self.seen.get_mut(&Wallet::Spot) {
+            seen.until = seen.until.min(until);
+        }
+        // The key may have changed.
+        self.hurry(Job::Check);
+        self.hurry(Job::Load(Wallet::Spot));
     }
 
     fn hurry(&mut self, job: Job) {
@@ -444,6 +543,7 @@ impl Session {
     /// Their answers are thrown away. A running check is as well, and comes again.
     fn stop_loads(&mut self) {
         self.jobs = JoinSet::new();
+        self.follow.stop();
         self.seen.clear();
         self.schedules.retain(|job, _| *job == Job::Check);
         if let Some(check) = self.schedules.get_mut(&Job::Check) {

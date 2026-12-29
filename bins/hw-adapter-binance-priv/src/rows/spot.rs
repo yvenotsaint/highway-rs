@@ -38,13 +38,26 @@ pub(crate) fn balance(row: &Value, name: &str, fields: [&str; 2], places: u8) ->
     }
 }
 
-/// The answer of `/api/v3/account`.
-pub(crate) fn account(body: &Value, places: Places<'_>) -> Listed {
+/// An answer can lack what happened this long before it was asked for, and no longer.
+const LONGEST_LAG_MS: u64 = 10_000;
+
+/// The order mark of a change that the exchange dates with `u`.
+pub(crate) fn event_mark(row: &Value) -> Option<u64> {
+    row.get("u")?.as_u64()
+}
+
+/// The answer of `/api/v3/account`, which was asked for at `asked_ms` of the exchange. It
+/// speaks for the account up to its time of the last change.
+pub(crate) fn account(body: &Value, asked_ms: u64, places: Places<'_>) -> Listed {
     let Some(balances) = list(body, Some("balances")) else {
         return Listed::unreadable(Part::Spot, "spot: the answer has no balances".to_string());
     };
     let mut listed = Listed::new(Part::Spot);
     listed.unproven = Unproven::All;
+    let updated = body.get("updateTime").and_then(Value::as_u64);
+    let settled = asked_ms.saturating_sub(LONGEST_LAG_MS);
+    let mark = updated.unwrap_or(0).max(settled);
+    listed.mark = Some(mark);
     for row in balances {
         let Some(name) = code(row, "asset") else {
             listed.gap("spot: a balance of an unknown coin");
@@ -59,7 +72,24 @@ pub(crate) fn account(body: &Value, places: Places<'_>) -> Listed {
         let state = balance(&zeros, CASH_COIN, ["free", "locked"], places(CASH_COIN));
         listed.push(coin(CASH_COIN), state);
     }
+    listed.rows.iter_mut().for_each(|row| row.mark = Some(mark));
     listed
+}
+
+/// The coins of an event `outboundAccountPosition`. `None` if it is not of the known form.
+pub(crate) fn event(body: &Value, places: Places<'_>) -> Option<Listed> {
+    let mark = event_mark(body)?;
+    let mut listed = Listed::new(Part::Spot);
+    for row in list(body, Some("B"))? {
+        let Some(name) = code(row, "a") else {
+            listed.gap("spot: an event names an unknown coin");
+            continue;
+        };
+        let state = balance(row, name, ["f", "l"], places(name));
+        listed.push(coin(name), state);
+    }
+    listed.rows.iter_mut().for_each(|row| row.mark = Some(mark));
+    Some(listed)
 }
 
 #[cfg(test)]
@@ -86,7 +116,7 @@ mod tests {
             {"asset": "LDBTC", "free": "1", "locked": "0"},
             {"asset": "LDO", "free": "0", "locked": "0"},
         ]});
-        let listed = account(&body, &|_| 8);
+        let listed = account(&body, 0, &|_| 8);
         assert!(listed.is_whole);
         assert_eq!(listed.rows.len(), 4);
         assert_eq!(
@@ -101,6 +131,32 @@ mod tests {
         // The fixed item, although Binance has not listed it.
         assert_eq!(listed.rows[3].holding, coin("USDT"));
         assert_eq!(values(&listed.rows[3].state), [Some(0); 3]);
+    }
+
+    #[test]
+    fn an_answer_is_as_new_as_its_account_and_never_older_than_ten_seconds() {
+        let body = json!({"updateTime": 5_000_000, "balances": []});
+        assert_eq!(account(&body, 5_001_000, &|_| 8).mark, Some(5_000_000));
+        assert_eq!(account(&body, 5_100_000, &|_| 8).mark, Some(5_090_000));
+    }
+
+    #[test]
+    fn an_event_has_the_new_values_of_its_coins() {
+        let body = json!({"e": "outboundAccountPosition", "u": 7, "B": [
+            {"a": "BTC", "f": "1.25", "l": "0.05"}, {"a": "ETH", "f": "0", "l": "0"},
+        ]});
+        let listed = event(&body, &|_| 8).unwrap();
+        assert_eq!(listed.rows[0].mark, Some(7));
+        assert_eq!(
+            values(&listed.rows[0].state),
+            [
+                Some(13 * UNIT / 10),
+                Some(125 * UNIT / 100),
+                Some(5 * UNIT / 100)
+            ]
+        );
+        assert_eq!(listed.rows[1].state, State::Closed);
+        assert!(event(&json!({"B": []}), &|_| 8).is_none());
     }
 
     #[test]
@@ -119,10 +175,10 @@ mod tests {
     #[test]
     fn an_answer_without_balances_closes_nothing() {
         for body in [json!({}), json!([]), json!({"balances": null})] {
-            let listed = account(&body, &|_| 8);
+            let listed = account(&body, 0, &|_| 8);
             assert!(!listed.is_whole && listed.rows.is_empty(), "{body}");
         }
-        let listed = account(&json!({"balances": [{"free": "1"}]}), &|_| 8);
+        let listed = account(&json!({"balances": [{"free": "1"}]}), 0, &|_| 8);
         assert!(!listed.is_whole && listed.rows.is_empty());
     }
 }

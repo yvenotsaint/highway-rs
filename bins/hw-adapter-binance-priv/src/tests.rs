@@ -1,13 +1,15 @@
 //! The whole program against an invented Binance on this computer.
 
 mod fake;
+mod stream;
 
 use std::time::Duration;
 
 use hw_crypto_priv::test_support::Seen;
 use hw_types::complete_load::{CASH, LIMITS, POSITIONS};
 use hw_types::keys::{
-    KEY_CASH_CURRENT, KEY_CASH_EQUITY, KEY_LIMIT_VALUE, KEY_POS_CURRENT, KEY_POS_LEVERAGE,
+    KEY_CASH_COLLATERAL, KEY_CASH_CURRENT, KEY_CASH_DEBT, KEY_CASH_EQUITY, KEY_LIMIT_VALUE,
+    KEY_POS_CURRENT, KEY_POS_LEVERAGE,
 };
 use hw_types::Names;
 use serde_json::{json, Value};
@@ -308,4 +310,38 @@ fn deadline() -> Instant {
 
 fn values(rows: &[Value]) -> Value {
     Value::Array(rows.to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn margin_and_options_are_published_and_never_complete() {
+    let mut setup = Setup::default();
+    setup.accounts[0].info["isMarginEnabled"] = json!(true);
+    setup.accounts[0].info["isOptionsEnabled"] = json!(true);
+    let mut bench = Bench::start(setup).await;
+    let option = "POS_BTC-270326-100000-C";
+    let items = [
+        ("CASH_CROSS_BNB", KEY_CASH_DEBT, UNIT),
+        ("CASH_TOTAL_CROSS_BTC", KEY_CASH_EQUITY, UNIT / 2),
+        ("CASH_TOTAL_CROSS_USDT", KEY_CASH_COLLATERAL, 900 * UNIT),
+        ("CASH_ISO_ETHBTC_ETH", KEY_CASH_CURRENT, 2 * UNIT),
+        ("CASH_OPT_USDT", KEY_CASH_CURRENT, 70 * UNIT),
+        ("CASH_TOTAL_OPT_USDT", KEY_CASH_EQUITY, 71 * UNIT),
+        (option, KEY_POS_CURRENT, 3 * UNIT / 10),
+    ];
+    for (item, key, value) in items {
+        bench.wait(0, item, key, live(value)).await;
+    }
+    bench.wait_complete(0, LIMITS).await;
+    bench.change(|state| {
+        state.accounts[0].cross["userAssets"] = json!([]);
+        state.accounts[0].option_positions = json!([]);
+    });
+    // A missing row proves nothing here.
+    bench
+        .wait(0, "CASH_CROSS_BNB", KEY_CASH_DEBT, stale(UNIT))
+        .await;
+    bench
+        .wait(0, option, KEY_POS_CURRENT, stale(3 * UNIT / 10))
+        .await;
+    bench.assert_no_secrets();
 }

@@ -9,12 +9,13 @@ use tokio::time::Instant;
 
 use crate::access::{account_kind, modes, products, rights, Modes, Products, Refused};
 use crate::api::{
-    Api, ApiError, Endpoint, PoolName, CM_ACCOUNT, CM_CONTRACTS, CM_RISK, INFO, PERMISSIONS,
-    PORTFOLIO, SPOT, UM_ACCOUNT, UM_CONFIG, UM_POSITIONS, UM_SYMBOLS,
+    Api, ApiError, Endpoint, PoolName, CM_ACCOUNT, CM_CONTRACTS, CM_RISK, CROSS, INFO, ISOLATED,
+    OPT_ACCOUNT, OPT_POSITIONS, PERMISSIONS, PORTFOLIO, SPOT, UM_ACCOUNT, UM_CONFIG, UM_POSITIONS,
+    UM_SYMBOLS,
 };
 use crate::holding::Part;
 use crate::rows::futures::{Coinm, Usdm};
-use crate::rows::{spot, Listed};
+use crate::rows::{margin, options, spot, Listed, Places};
 
 /// Settings of symbols change seldom.
 const SYMBOLS_AGE: Duration = Duration::from_secs(300);
@@ -27,16 +28,29 @@ pub(crate) enum Wallet {
     Spot,
     Usdm,
     Coinm,
+    Cross,
+    Isolated,
+    Options,
 }
 
 impl Wallet {
-    pub(crate) const ALL: [Self; 3] = [Self::Spot, Self::Usdm, Self::Coinm];
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Spot,
+        Self::Usdm,
+        Self::Coinm,
+        Self::Cross,
+        Self::Isolated,
+        Self::Options,
+    ];
 
     pub(crate) fn parts(self) -> &'static [Part] {
         match self {
             Self::Spot => &[Part::Spot],
             Self::Usdm => &[Part::UsdmCoins, Part::UsdmPositions, Part::UsdmLimits],
             Self::Coinm => &[Part::CoinmCoins, Part::CoinmPositions],
+            Self::Cross => &[Part::Cross],
+            Self::Isolated => &[Part::Isolated],
+            Self::Options => &[Part::OptionCoins, Part::OptionPositions],
         }
     }
 
@@ -44,6 +58,8 @@ impl Wallet {
         match self {
             Self::Spot => PoolName::Api,
             Self::Usdm | Self::Coinm => PoolName::Futures,
+            Self::Cross | Self::Isolated => PoolName::Sapi,
+            Self::Options => PoolName::Options,
         }
     }
 
@@ -52,6 +68,8 @@ impl Wallet {
         let calls: &[Endpoint] = match self {
             Self::Spot => &[SPOT],
             Self::Usdm | Self::Coinm => &[UM_ACCOUNT, UM_POSITIONS, CM_ACCOUNT, CM_RISK],
+            Self::Cross | Self::Isolated => &[CROSS, ISOLATED],
+            Self::Options => &[OPT_ACCOUNT, OPT_POSITIONS],
         };
         calls
             .iter()
@@ -62,6 +80,7 @@ impl Wallet {
     pub(crate) fn slowness(self) -> u32 {
         match self {
             Self::Spot | Self::Usdm | Self::Coinm => 1,
+            Self::Cross | Self::Isolated | Self::Options => 2,
         }
     }
 }
@@ -139,6 +158,12 @@ async fn check(api: &Api) -> Result<Checked, Problem> {
         ..Checked::default()
     };
     checked.wallets.insert(Wallet::Spot);
+    if products.margin {
+        checked.wallets.extend([Wallet::Cross, Wallet::Isolated]);
+    }
+    if products.options {
+        checked.wallets.insert(Wallet::Options);
+    }
     if products.futures {
         checked.wallets.extend([Wallet::Usdm, Wallet::Coinm]);
         match api.ask(&UM_CONFIG).await {
@@ -187,6 +212,9 @@ async fn load(api: &Api, wallet: Wallet, modes: Option<Modes>) -> Result<Found, 
             Some(modes) => coinm_load(api, modes).await,
             None => return Ok(unknown_modes()),
         },
+        Wallet::Cross => margin_load(api, &CROSS, margin::cross).await,
+        Wallet::Isolated => margin_load(api, &ISOLATED, margin::isolated).await,
+        Wallet::Options => options_load(api).await,
     };
     match found {
         Err(Problem::Api(problem)) if is_refused(&problem) => Ok(Found::Left {
@@ -206,7 +234,9 @@ fn unknown_modes() -> Found {
 async fn spot_load(api: &Api) -> Result<Found, Problem> {
     let reply = api.ask(&SPOT).await?;
     let uid = uid_of(&reply.body).ok_or(Refused::Unreadable("uid"))?;
-    let listed = spot::account(&reply.body, &|coin| api.shared.settings.places(coin));
+    let asked_ms = api.exchange_ms(reply.asked)?;
+    let places = |coin: &str| api.shared.settings.places(coin);
+    let listed = spot::account(&reply.body, asked_ms, &places);
     Ok(Found::Loaded {
         asked: reply.asked,
         uid: Some(uid),
@@ -245,5 +275,30 @@ async fn coinm_load(api: &Api, modes: Modes) -> Result<Found, Problem> {
         asked: account.asked,
         uid: None,
         listed: answers.read(&|coin| api.shared.settings.places(coin)),
+    })
+}
+
+async fn margin_load(
+    api: &Api,
+    endpoint: &Endpoint,
+    read: fn(&Value, Places<'_>) -> Listed,
+) -> Result<Found, Problem> {
+    let reply = api.ask(endpoint).await?;
+    let places = |coin: &str| api.shared.settings.places(coin);
+    Ok(Found::Loaded {
+        asked: reply.asked,
+        uid: None,
+        listed: vec![read(&reply.body, &places)],
+    })
+}
+
+async fn options_load(api: &Api) -> Result<Found, Problem> {
+    let account = api.ask(&OPT_ACCOUNT).await?;
+    let positions = api.ask(&OPT_POSITIONS).await?;
+    let places = |coin: &str| api.shared.settings.places(coin);
+    Ok(Found::Loaded {
+        asked: account.asked,
+        uid: None,
+        listed: options::read(&account.body, &positions.body, &places),
     })
 }
