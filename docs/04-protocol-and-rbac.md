@@ -36,7 +36,7 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 
 ## Websockets (`hw-client-gateway`)
 
-`ws://<host>:7480/v2/stream` with the subprotocol `highway.v1`. The protocol is new and may still change. Each binary message holds one or more of the frames above, whole. Differences from TCP:
+`ws://<host>:7492/v2/stream` with the subprotocol `highway.v1`. The protocol is new and may still change. Each binary message holds one or more of the frames above, whole. Differences from TCP:
 
 - **Login:** a `Login` frame first, within 5 seconds, or the header `Authorization: Bearer <token>`. Never put a token into the address. A web page may only connect if the gateway was started with its origin in `--allow-origin`. Browsers only tell the page that the connection failed; the log of the gateway names the refused origin.
 - **Values and books** come at an interval that `throttle_ms` sets for each subscription: 50 ms to 60 s, and 100 ms for 0. Only the latest state is sent. Books always come whole, as `BookSnap`, and not in the middle of an update. If an adapter does not mark the end of its updates, a book waits up to 50 ms.
@@ -51,13 +51,13 @@ When the gateway closes a connection it says why:
 |---|---|
 | 1001 | The gateway is shutting down |
 | 1002, 1003, 1009 | Malformed, not binary, too big |
-| 1012 | `hw-core` was restarted. Instrument numbers may differ, so connect and subscribe again, after a random wait of a few seconds |
-| 1013 | `hw-core` cannot be asked about the token. Try again later |
 | 4001 | The token was refused |
 | 4002 | No login in time, a request before it, or a second one |
 | 4007 | No message for 60 seconds |
 | 4008 | The client took none of its waiting output for 10 seconds |
 | 4009, 4010 | Too many instruments, too many requests |
+| 4012 | `hw-core` was restarted. Instrument numbers may differ, so connect and subscribe again, after a random wait of a few seconds |
+| 4013 | `hw-core` cannot be asked about the token. Try again later |
 
 ## Zero-Per-Tick Path RBAC (`hw-gateway::rbac`)
 

@@ -85,7 +85,7 @@ struct Cli {
     #[arg(long)]
     hub_token_file: Option<PathBuf>,
     /// Address of the websockets, which are at `/v2/stream`. They are not encrypted.
-    #[arg(long, default_value = "127.0.0.1:7480")]
+    #[arg(long, default_value = "127.0.0.1:7492")]
     bind: SocketAddr,
     /// Clients at the same time.
     #[arg(long, default_value_t = 2_500)]

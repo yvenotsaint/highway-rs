@@ -381,7 +381,7 @@ You need your own agreements with an exchange, and its terms decide what you may
 - **Client gateway (new, its protocol may still change):** `hw-client-gateway` is a TCP client of `hw-core`, keeps a copy of all public values and books, and serves them to many websocket clients, so that none of them can disturb the hub. See "Websockets" in `docs/04-protocol-and-rbac.md`.
   - `--hub-token-file` names the file with its token, which must not allow private data; paths under `PRIV.` and `PRIVATE.` are dropped in any case. `--instrument-capacity` must be at least the `instrument_capacity` of `hw-core`, and `--book-depth` its `book_depth`.
   - Clients need a token that `hw-core` has in its list. With `mode = "open"` it has none, and then only `--allow-anonymous` lets clients in, all of them.
-  - It listens on `127.0.0.1:7480` and does not encrypt. For other computers set `--bind` and put a TLS proxy in front. Behind a proxy all clients have one address, so raise `--max-clients-per-address` (100 by default).
+  - It listens on `127.0.0.1:7492` and does not encrypt. For other computers set `--bind` and put a TLS proxy in front. Behind a proxy all clients have one address, so raise `--max-clients-per-address` (100 by default).
   - Each client needs an open file. Raise the limit of the system (`ulimit -n`) above `--max-clients` (2,500 by default).
   - `/healthz`, `/readyz` (200 once the state of the hub has arrived) and `/metrics` are on `127.0.0.1:7491` without a login.
 - **Full rings:** If `hw-core` does not empty a ring in time, the crypto adapters keep up to 65,536 records and send them later in order. If that is not enough, they start over once `hw-core` reads again, so books and values are right again. The trades that found no room are lost.
