@@ -307,6 +307,7 @@ fn foreign_pages_and_too_many_clients_are_refused() {
         Ok(_) => panic!("not refused"),
     };
     assert_eq!(refused(&[("Origin", "https://evil.example")]), 403);
+    wait_for("its place", || program.shared.places.total() == 0);
     let (page, _) = try_connect(&program, &[("Origin", "https://desk.example")]).unwrap();
     // Without a check at the hub.
     let mut second = Ws::connect(&program);
