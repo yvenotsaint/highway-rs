@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+hw-access  = { workspace = true }
 hw-types   = { workspace = true }
 hw-proto   = { workspace = true }
 anyhow     = { workspace = true }

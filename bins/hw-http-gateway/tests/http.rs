@@ -1,5 +1,7 @@
 //! A running gateway between a fake `hw-core`, a fake contrib adapter and HTTP clients.
 
+mod access;
+
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -115,6 +117,19 @@ impl Gateway {
 
     /// `core` must send two instruments.
     fn with_core(core: SocketAddr, args: &[&str], answer: String) -> Self {
+        let (gateway, _log) = Self::spawn(core, args, answer);
+        let give_up = Instant::now() + WAIT;
+        while gateway.get("/health").1["instruments"] != 2 {
+            assert!(Instant::now() < give_up, "no data from hw-core");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The last frame follows the last path at once.
+        thread::sleep(Duration::from_millis(100));
+        gateway
+    }
+
+    /// The gateway and what it writes to its log after the first line.
+    fn spawn(core: SocketAddr, args: &[&str], answer: String) -> (Self, Receiver<String>) {
         let (contrib, forwarded) = fake_contrib(answer);
         let mut process = Command::new(env!("CARGO_BIN_EXE_hw-http-gateway"))
             .args(["--http-bind", "127.0.0.1:0"])
@@ -132,20 +147,20 @@ impl Gateway {
             .and_then(|(_, rest)| rest.split(' ').next())
             .and_then(|addr| addr.parse().ok())
             .expect("address in the first line");
-        thread::spawn(move || std::io::copy(&mut log, &mut std::io::stderr()));
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in log.lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                // Most tests do not read the log.
+                drop(tx.send(line));
+            }
+        });
         let gateway = Self {
             process,
             addr,
             forwarded,
         };
-        let give_up = Instant::now() + WAIT;
-        while gateway.get("/health").1["instruments"] != 2 {
-            assert!(Instant::now() < give_up, "no data from hw-core");
-            thread::sleep(Duration::from_millis(5));
-        }
-        // The last frame follows the last path at once.
-        thread::sleep(Duration::from_millis(100));
-        gateway
+        (gateway, lines)
     }
 
     fn connect(&self) -> TcpStream {
