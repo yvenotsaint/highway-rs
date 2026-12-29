@@ -211,9 +211,9 @@ test("after a restart of the hub everything is asked for again, with new numbers
   client.subscribe({ pattern: "TEST.BOARD.ONE", keys: [KEYS.BID], trades: true }, handlers);
   first.receive(path(1, "TEST.BOARD.ONE"), values(1, 0, [[KEYS.BID, 5]]));
   take();
-  first.onclose!({ code: 1012, reason: "data source restarted" });
+  first.onclose!({ code: 4012, reason: "data source restarted" });
   assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", true]]);
-  assert.deepEqual(states.at(-1), ["waiting", "data source restarted (1012)"]);
+  assert.deepEqual(states.at(-1), ["waiting", "data source restarted (4012)"]);
   mock.timers.tick(5_000);
   await settle();
   const second = opened();
@@ -381,7 +381,7 @@ capacity = 4096
     hub.kill();
     await new Promise((done) => hub.once("exit", done));
     startHub();
-    await until("the end of the old connection", () => states.some(([, reason]) => reason.includes("1012")));
+    await until("the end of the old connection", () => states.some(([, reason]) => reason.includes("4012")));
     seen.clear();
     [books, trades] = [0, 0];
     await until("data again", all);

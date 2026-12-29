@@ -392,7 +392,7 @@ const FIRST_DELAY_MS = 1_000;
 const MAX_DELAY_MS = 30_000;
 /** After a restart of the hub all clients come back, but not all at once. */
 const RESTART_SPREAD_MS = 5_000;
-const CODE_RESTART = 1012;
+const CODE_RESTART = 4012;
 
 /** Codes of the gateway after which another attempt would end the same way. */
 const FINAL_CODES = new Set([1002, 1003, 1009, 4001, 4009, 4010]);
