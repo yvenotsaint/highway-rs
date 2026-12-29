@@ -1,42 +1,75 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
-- **`hw-adapter-moex-asts-priv` publishes amounts that are due by day**, as `DUE_T0_RUB`, `DUE_T1_RUB` and so on, with the date in the new key `DUE_DATE` (121). Before, the example config put the date into the path, which used up new paths of `hw-core` every day. **To upgrade:** change such a table to `kind = "due"`, `date` and `type`, and set `trade_date`, see `deploy/hw-adapter-moex-asts-priv.example.toml`.
-- **Limits**: `hw-adapter-moex-plaza2-priv` publishes the trading limit as `LIMIT_<CURRENCY>`, and `hw-adapter-moex-asts-priv` can read limits from a table (`kind = "limit"`). `STATUS` says whether a limit is set.
-- Both adapters publish the decimal places of private data in `AMT_DECIMALS` and `QTY_DECIMALS`. **An amount of money, a limit or a position with more places than that makes the holding stale. Before, it was rounded.** `POS_VM` is still rounded to 2 places. `hw-adapter-moex-asts-priv` takes `decimals` for every table.
-- `hw-core` also closes what is due and limits after a full load that does not have them any more. `hw-types`: `complete_load::DUE` and `complete_load::LIMITS` are new. An older `hw-core` leaves them stale.
-- **`hw-adapter-moex-plaza2-priv` needs a file that names the owner of every client code, and its paths change** from `PRIV.<ENTITY>.<CLIENT_CODE>.*` to `PRIV.<OWNER>.<ACCOUNT>.*`. Before, codes that differed only in the case of a letter shared a path, so one client could get the values of another. **To upgrade:** write the file (`deploy/moex-plaza2-priv.accounts.example.toml`), set `accounts` instead of `entity`, and give the new paths to the roles of `hw-core`. The program does not start with an old config. The old paths stay in `hw-core` as stale. Nothing is published of a code that is not in the file.
-- `hw-adapter-moex-plaza2-priv`: if the exchange has several rows for one holding, it is stale and the log says so. Before, one of the rows was published without a word.
-- **`hw-adapter-moex-asts-priv` needs a file that names the owner of every account, and its paths change** from `PRIV.<ENTITY>.<ACCOUNT_OF_THE_EXCHANGE>.*` to `PRIV.<OWNER>.<ACCOUNT>.*`. Before, all accounts of a login had one owner, and accounts that differed only in a special character other than `+` shared a path. **To upgrade:** write the file (`deploy/hw-adapter-moex-asts-priv.accounts.example.toml`), set `accounts` instead of `entity` in `[private]`, and give the new paths to the roles of `hw-core`. The program does not start with an old config. The old paths stay in `hw-core` as stale. Nothing is published of an account that is not in the file.
-- `hw-adapter-moex-asts-priv`: in a table without key fields, several rows of one load with the same path are now stale, or added up with `sum = true`. Before, the last row was published without a word. The log names the key fields of every table after the login.
-- The example config of `hw-adapter-moex-asts-priv` calls the balance of securities `SETTLED`, no longer `T0`.
-- **`hw-http-gateway` no longer serves private data (`PRIV.*`).** All its users share one login at `hw-core`, so it could not tell who may see which account. **If you read balances or positions over HTTP or in Google Sheets, connect to `hw-core` with a token of your own instead**, for example with `hw-client`.
-- **A position that was closed while its adapter was down no longer stays with its old size.** After a restart of `hw-adapter-moex-asts-priv` or `hw-adapter-moex-plaza2-priv`, `hw-core` marks their old holdings stale at once, and after a full load it sets those that the exchange no longer lists to 0 with the `DELETED` flag. Before, such a position looked live after a crash with a quick restart. **Replace `hw-core` and the adapters together**: with an old adapter the holdings only become stale. See "Holdings After a Restart" in `docs/05-adapters-and-ops.md`, also before you change the login or the tables of an adapter.
-- The `DELETED` flag now also comes with the values that a client gets when it subscribes.
-- `hw-adapter-moex-asts-priv`: after a load with a row that cannot be read, missing holdings are stale. Before they were deleted, although one of them could be that row.
-- `hw-publisher`: `Absent::AreDeleted` has the field `complete`. `hw-lvc`: read the status of a `KvRecord` with `source_status`, because `status` now also holds whether the instrument is closed.
+Rules for who sees which topics, a websocket gateway for many clients, account data of many clients on one login of MOEX, and account data of Hyperliquid. It also closes security gaps in `hw-core`. **Existing setups need changes before the upgrade, see below.**
+
+Why 0.7.0: private paths, configs and public functions of several crates changed.
+
+**Not yet tried on real systems:** the account adapters for MOEX have never run against the exchange. `hw-client-gateway` and the access rules have not run with many clients on a real network.
+
+### Upgrading
+
+- **Replace `hw-core` and all account adapters together.** With an old one of either, a position that was closed while its adapter was down keeps its old size.
+- Look for a `token_sha256` that begins with `e3b0c442` in your config of `hw-core`: it is an empty token, and `hw-core` refuses to start with it. It also refuses a token with a wrong hash or an unknown role.
+- Clients must log in within 10 seconds.
+- `hw-http-gateway` and the functions for Google Sheets no longer give out `PRIV.*`, also with an access file. Read private data from `hw-core` with a token.
+- `hw-adapter-moex-asts-priv` and `hw-adapter-moex-plaza2-priv` need a file with the owner of every account. Their paths change, so give the new ones to the roles of `hw-core`.
+- Replace `hw-adapter-contrib` too: the old one accepts contributed values for private paths.
+- `hw-http-gateway --admin-bind` does not encrypt and does not limit wrong logins. Keep it on `127.0.0.1` or behind a proxy with TLS.
+
+### Security
+
 - **Security: `hw-core` no longer starts with an empty token.** `deploy/highway.baremetal.toml` had the SHA-256 of an empty text as its example token. Whoever used it unchanged gave `PRIV.DESK1.*` to every client that logged in without a token. **Check your own config for a `token_sha256` that begins with `e3b0c442`.** The example now has a placeholder that `hw-core` refuses.
 - `hw-core` also refuses to start if a token has a `token_sha256` that is not 64 hexadecimal digits, has neither `token` nor `token_sha256`, or has a role that does not exist. Before, such a token had fewer rights than intended, without a message. This also holds with `mode = "open"`.
-- `hw-gateway`: `RbacPolicy::from_config` returns a `Result` now, with the new `RbacConfigError`.
 - `hw-core` gives up on stuck clients sooner and holds less for them. **Clients must log in within 10 seconds** and are disconnected when they take none of their waiting output for 30 seconds. Until now, connections that never logged in stayed for good and could use up `max_sessions`.
 - `hw-core` reports lost trades with one `SlowConsumer` and one `Gap` for each instrument once the client reads again, no longer with two for every trade. Those notices alone could take up 22 MB for one stuck client at the default capacity.
 - **Contributed values can no longer replace private account data.** `hw-contrib` took paths under `PRIV.*`, so a value sent to `POST /v1/contrib`, also through `hw-http-gateway`, could replace the balance or position that an account feed had published. Such a path is now refused with `400` and the new `ContribError::PrivatePath`, in upper or lower case. Private paths that are already in the Redis or file store are left out at the start and named in the log. To upgrade, replace `hw-adapter-contrib`. If a private path was ever contributed, restart the account feed too, so that it sends the real values again.
-- **`hw-adapter-hyperliquid-priv` is new**: balances and positions of a Hyperliquid account under `PRIV.<ENTITY>.<ACCOUNT>.*`, also those on the markets of builders (HIP-3). It is read only and needs the address, no key. Orders and fills are not published. See "Account Data of Hyperliquid" in `docs/05-adapters-and-ops.md`.
-- **`HighwayClient.ContributeOnEnter` in `clients/excel` refused numbers with decimals** (`#ERR: non-numeric value '13,75'`) on systems with a decimal comma. Numbers are now read the same way everywhere. A text must still have a decimal point.
-- `hw-publisher` is new. It is the publisher of the ASTS Bridge adapters, moved into a crate of its own so that other adapters can use it. `Publisher::is_loading` is new. `hw_adapter_moex_asts::publisher` still works.
-- `hw-accounts` is new. It reads a file that says which client and account each code of an exchange belongs to, for logins that see many clients, and counts the codes that the file lacks.
-- `hw-core`: a `LoginAck` ends with a number that changes with every start of the hub, and says whether the token is in the hub's list. A `BookDelta` carries the flags of its record, so a client can tell when a book is complete. Clients that do not know this are not affected. See `docs/04-protocol-and-rbac.md`.
-- **`hw-client-gateway` is new**: it keeps a copy of the public data of `hw-core` and serves it to many clients over websockets, with limits against slow and faulty ones. Its protocol may still change. See "Websockets" in `docs/04-protocol-and-rbac.md` and "Production Operations" in `docs/05-adapters-and-ops.md`.
-- **`HighwaySocket`** in `clients/web-ts/highwayClient.ts` is a client for it: it connects again by itself, subscribes again, and marks data that may be old.
+
+### Who sees what
+
 - **`hw-access-admin` is new**: it creates and changes `access.toml`, the file that says which user and which group sees which topics. A rule for a parent topic such as `MOEX.*` holds for everything below it, except where a more specific rule says otherwise. See "Who Sees What" in `docs/05-adapters-and-ops.md`.
 - `hw-access` is new: the rules of that file as a library, with checked changes and an audit log.
-- **`hw-http-gateway --access-file`**: every request logs in as a user of `access.toml` and gets only the topics that the rules show. A hidden path is answered like one that does not exist, and a change holds from the next request. `POST /v1/contrib` then needs `contribute = true` for the user and a path that they see. Without the option nothing changes.
-- `hw-http-gateway`: when a new `hw-core` gives the number of one instrument to another, the old path no longer shows the values of the new one. The built-in page always has its field for a token.
 - **`hw-core` can take its access rules from `access.toml`**: `access_file` under `[rbac]`. Market data can then be hidden too, per user and per group, by parent topic. A change of the file applies within about half a second, also to connected clients: hidden instruments end with a last stale notice, new ones arrive for earlier subscriptions, and a removed user is disconnected. Without `access_file` nothing changes. See "Access file" in `docs/04-protocol-and-rbac.md` and `deploy/access.example.toml`.
-- `hw-gateway`: `GatewayServer::with_policy_updates` and `RbacPolicy::from_access` are new, and `RbacConfig` has the field `access_file`.
-- **`hw-client-gateway --access-file`**: the gateway reads `access.toml` itself, decides each login at once without asking `hw-core`, and shows each user only what the rules allow, also while the file changes. The new close code 4014 means that access has changed and the client should connect again at once; `HighwaySocket` does. `/metrics` has `access_file_ok` and `access_changes_total`. Without the option it still accepts only tokens of users who see all market data.
+- **`hw-http-gateway --access-file`**: every request logs in as a user of `access.toml` and gets only the topics that the rules show. A hidden path is answered like one that does not exist, and a change holds from the next request. `POST /v1/contrib` then needs `contribute = true` for the user and a path that they see. Without the option nothing changes.
 - **`hw-http-gateway --admin-bind` opens a page for administrators**: it shows the topics as a tree with the number of instruments that a user, a group or an unknown token sees, and changes rules, users, groups, members and tokens. It is off unless you name an address, needs `--access-file`, and lets in only the tokens of admins. See "The Page for Administrators" in `docs/05-adapters-and-ops.md`.
+- **`hw-client-gateway --access-file`**: the gateway reads `access.toml` itself, decides each login at once without asking `hw-core`, and shows each user only what the rules allow, also while the file changes. The new close code 4014 means that access has changed and the client should connect again at once; `HighwaySocket` does. `/metrics` has `access_file_ok` and `access_changes_total`. Without the option it still accepts only tokens of users who see all market data.
+
+### Gateways and clients
+
+- **`hw-http-gateway` no longer serves private data (`PRIV.*`).** All its users share one login at `hw-core`, so it could not tell who may see which account. **If you read balances or positions over HTTP or in Google Sheets, connect to `hw-core` with a token of your own instead**, for example with `hw-client`.
+- `hw-http-gateway`: when a new `hw-core` gives the number of one instrument to another, the old path no longer shows the values of the new one. The built-in page always has its field for a token.
+- **`hw-client-gateway` is new**: it keeps a copy of the public data of `hw-core` and serves it to many clients over websockets, with limits against slow and faulty ones. Its protocol may still change. See "Websockets" in `docs/04-protocol-and-rbac.md` and "Production Operations" in `docs/05-adapters-and-ops.md`.
+- **`HighwaySocket`** in `clients/web-ts/highwayClient.ts` is a client for it: it connects again by itself, subscribes again, and marks data that may be old.
+- `hw-core`: a `LoginAck` ends with a number that changes with every start of the hub, and says whether the token is in the hub's list. A `BookDelta` carries the flags of its record, so a client can tell when a book is complete. Clients that do not know this are not affected. See `docs/04-protocol-and-rbac.md`.
+- **`HighwayClient.ContributeOnEnter` in `clients/excel` refused numbers with decimals** (`#ERR: non-numeric value '13,75'`) on systems with a decimal comma. Numbers are now read the same way everywhere. A text must still have a decimal point.
+
+### Account data
+
+- **A position that was closed while its adapter was down no longer stays with its old size.** After a restart of `hw-adapter-moex-asts-priv` or `hw-adapter-moex-plaza2-priv`, `hw-core` marks their old holdings stale at once, and after a full load it sets those that the exchange no longer lists to 0 with the `DELETED` flag. Before, such a position looked live after a crash with a quick restart. **Replace `hw-core` and the adapters together**: with an old adapter the holdings only become stale. See "Holdings After a Restart" in `docs/05-adapters-and-ops.md`, also before you change the login or the tables of an adapter.
+- The `DELETED` flag now also comes with the values that a client gets when it subscribes.
+- `hw-core` also closes what is due and limits after a full load that does not have them any more. `hw-types`: `complete_load::DUE` and `complete_load::LIMITS` are new. An older `hw-core` leaves them stale.
+- Both adapters publish the decimal places of private data in `AMT_DECIMALS` and `QTY_DECIMALS`. **An amount of money, a limit or a position with more places than that makes the holding stale. Before, it was rounded.** `POS_VM` is still rounded to 2 places. `hw-adapter-moex-asts-priv` takes `decimals` for every table.
+- **Limits**: `hw-adapter-moex-plaza2-priv` publishes the trading limit as `LIMIT_<CURRENCY>`, and `hw-adapter-moex-asts-priv` can read limits from a table (`kind = "limit"`). `STATUS` says whether a limit is set.
+- **`hw-adapter-hyperliquid-priv` is new**: balances and positions of a Hyperliquid account under `PRIV.<ENTITY>.<ACCOUNT>.*`, also those on the markets of builders (HIP-3). It is read only and needs the address, no key. Orders and fills are not published. See "Account Data of Hyperliquid" in `docs/05-adapters-and-ops.md`.
+
+### Account data of MOEX
+
+- **`hw-adapter-moex-asts-priv` needs a file that names the owner of every account, and its paths change** from `PRIV.<ENTITY>.<ACCOUNT_OF_THE_EXCHANGE>.*` to `PRIV.<OWNER>.<ACCOUNT>.*`. Before, all accounts of a login had one owner, and accounts that differed only in a special character other than `+` shared a path. **To upgrade:** write the file (`deploy/hw-adapter-moex-asts-priv.accounts.example.toml`), set `accounts` instead of `entity` in `[private]`, and give the new paths to the roles of `hw-core`. The program does not start with an old config. The old paths stay in `hw-core` as stale. Nothing is published of an account that is not in the file.
+- **`hw-adapter-moex-asts-priv` publishes amounts that are due by day**, as `DUE_T0_RUB`, `DUE_T1_RUB` and so on, with the date in the new key `DUE_DATE` (121). Before, the example config put the date into the path, which used up new paths of `hw-core` every day. **To upgrade:** change such a table to `kind = "due"`, `date` and `type`, and set `trade_date`, see `deploy/hw-adapter-moex-asts-priv.example.toml`.
+- `hw-adapter-moex-asts-priv`: in a table without key fields, several rows of one load with the same path are now stale, or added up with `sum = true`. Before, the last row was published without a word. The log names the key fields of every table after the login.
+- `hw-adapter-moex-asts-priv`: after a load with a row that cannot be read, missing holdings are stale. Before they were deleted, although one of them could be that row.
+- The example config of `hw-adapter-moex-asts-priv` calls the balance of securities `SETTLED`, no longer `T0`.
+- **`hw-adapter-moex-plaza2-priv` needs a file that names the owner of every client code, and its paths change** from `PRIV.<ENTITY>.<CLIENT_CODE>.*` to `PRIV.<OWNER>.<ACCOUNT>.*`. Before, codes that differed only in the case of a letter shared a path, so one client could get the values of another. **To upgrade:** write the file (`deploy/moex-plaza2-priv.accounts.example.toml`), set `accounts` instead of `entity`, and give the new paths to the roles of `hw-core`. The program does not start with an old config. The old paths stay in `hw-core` as stale. Nothing is published of a code that is not in the file.
+- `hw-adapter-moex-plaza2-priv`: if the exchange has several rows for one holding, it is stale and the log says so. Before, one of the rows was published without a word.
+
+### Libraries
+
+- `hw-publisher` is new. It is the publisher of the ASTS Bridge adapters, moved into a crate of its own so that other adapters can use it. `Publisher::is_loading` is new. `hw_adapter_moex_asts::publisher` still works.
+- `hw-accounts` is new. It reads a file that says which client and account each code of an exchange belongs to, for logins that see many clients, and counts the codes that the file lacks.
+- `hw-publisher`: `Absent::AreDeleted` has the field `complete`. `hw-lvc`: read the status of a `KvRecord` with `source_status`, because `status` now also holds whether the instrument is closed.
+- `hw-gateway`: `RbacPolicy::from_config` returns a `Result` now, with the new `RbacConfigError`.
+- `hw-gateway`: `GatewayServer::with_policy_updates` and `RbacPolicy::from_access` are new, and `RbacConfig` has the field `access_file`.
 
 ## 0.6.1
 
