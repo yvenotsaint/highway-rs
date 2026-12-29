@@ -79,6 +79,16 @@ fn a_subscription_is_signed_over_sorted_parameters() {
 }
 
 #[test]
+fn a_query_is_signed_as_the_documented_example() {
+    let secret = Secret::from("INVENTEDSECRET0001".to_string());
+    let signature = Signer::hmac_sha256(&secret).sign("recvWindow=5000&timestamp=1798700000000");
+    assert_eq!(
+        signature.to_hex(),
+        "e11e43ac857937a401f353311bf8fdf53effd091e88a1b3d04b8780a99411179"
+    );
+}
+
+#[test]
 fn a_signature_of_base64_is_percent_encoded() {
     assert_eq!(percent_encoded("ab+c/d=="), "ab%2Bc%2Fd%3D%3D");
 }
