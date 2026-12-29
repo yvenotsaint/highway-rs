@@ -250,7 +250,9 @@ impl Session {
             return true;
         };
         let coin = lookup(&self.api, |lookup| summary(result, lookup));
-        let is_understood = coin.is_some();
+        let is_understood = coin
+            .as_ref()
+            .is_some_and(|coin| coin.name == currency && coin.values.is_some());
         self.book.prove(table, currency, coin, mark);
         is_understood
     }

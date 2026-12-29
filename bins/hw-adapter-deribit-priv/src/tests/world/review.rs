@@ -80,6 +80,24 @@ async fn an_empty_list_for_an_account_with_money_proves_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_currency_whose_answer_cannot_be_read_is_asked_for_less_often() {
+    let mut world = World::started().await;
+    world.change(|fake| {
+        fake.clients[0].summaries.remove(0);
+        let mut row = coin("BTC", 7, "segregated_sm");
+        row["balance"] = json!("many");
+        fake.clients[0].single.insert("BTC".into(), row);
+    });
+    world.wait(0, "CASH_MAIN_BTC", stale(2)).await;
+    let proofs = world.asked(0, "private/get_account_summary");
+    world
+        .wait_asked(0, "private/get_account_summaries", 8)
+        .await;
+    assert!(world.asked(0, "private/get_account_summary") <= proofs + 6);
+    assert_eq!(world.asked(0, "public/auth"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn blocked_money_of_an_answer_that_is_older_than_a_message() {
     let mut world = World::new().await;
     world.is_limited = true;

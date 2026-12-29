@@ -379,8 +379,10 @@ impl Book {
         blocked: Option<i64>,
         at: Stamp,
     ) -> Row<Holding> {
+        // Older than what is known, so it changes nothing; and if there is no such holding yet,
+        // it is one that nobody knows the values of.
         if self.is_unknown_since(&holding, at.mark) {
-            return keep(holding);
+            return row(holding, 0, State::Unclear);
         }
         let is_newer = self
             .touched
