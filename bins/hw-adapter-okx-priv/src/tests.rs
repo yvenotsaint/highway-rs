@@ -658,24 +658,49 @@ async fn an_error_never_closes_anything() {
     world.check_log();
 }
 
+/// The new positions come long before the program can know of the new mode. Each row says itself
+/// what it is, so everything is right already.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_mode_of_the_account_loads_everything_again() {
     let mut world = World::new().await;
     world.start("mainnet", [true, true]).await;
     world.wait_loaded(0).await;
+    let first = world.wait_connected(0, None).await;
+    let side = |id, side: &str, size| {
+        let mut row = position(id, size, 2);
+        row["posSide"] = json!(side);
+        row
+    };
+    let busy = reply("50001", &json!([]));
     world.change(|okx| {
+        okx.instead = Some((CONFIG.path, 0, busy));
         okx.clients[0].config["posMode"] = json!("long_short_mode");
-        let mut long = position("BTC-USDT-SWAP", "5", 2);
-        long["posSide"] = json!("long");
-        okx.clients[0].positions = vec![long];
+        okx.clients[0].positions = vec![
+            side("BTC-USDT-SWAP", "long", "5"),
+            side("BTC-USDT-SWAP", "short", "3"),
+        ];
     });
-    // The stream can be faster than the check of the account.
-    world
-        .wait_logged("the mode of the account has changed")
-        .await;
-    world.wait(0, "POS_BTC-USDT-SWAP_L", live(5)).await;
-    world.wait(0, "POS_BTC-USDT-SWAP", CLOSED).await;
-    world.wait_loaded(0).await;
+    let expected = [
+        ("POS_BTC-USDT-SWAP_L", live(5)),
+        ("POS_BTC-USDT-SWAP_S", live(-3)),
+        ("POS_BTC-USDT-SWAP", CLOSED),
+        ("POS_ETH-USDT-SWAP", CLOSED),
+        ("CASH_UTA_USDT", live(100)),
+    ];
+    for (item, seen) in expected {
+        world.wait(0, item, seen).await;
+    }
+    let notice = "the mode of the account has changed";
+    assert!(!logged(notice));
+
+    // Now it hears of the mode, and begins anew with a new connection.
+    world.change(|okx| okx.instead = None);
+    world.wait_logged(notice).await;
+    world.wait_connected(0, Some(first)).await;
+    for (item, seen) in expected {
+        world.wait(0, item, seen).await;
+    }
+    assert_eq!(world.see(1, "POS_BTC-USDT-SWAP"), live(5));
 }
 
 #[tokio::test(flavor = "multi_thread")]
