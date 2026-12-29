@@ -248,6 +248,43 @@ A Binance contract without trades can lack all five until the exchange sends its
 
 `hw-core`, `hw-tap` and the clients must know the five keys by name. Upgrade them together with the adapters.
 
+## Account Data of Hyperliquid
+
+`hw-adapter-hyperliquid-priv` publishes the balances and positions of one account. Hyperliquid shows every account to everyone, so it needs only the address. It has no key and cannot send orders. Orders and fills are not published.
+
+```toml
+# In the config of hw-core
+[[adapters]]
+name = "hyperliquid-priv"
+source_id = 101
+shm_path = "/dev/shm/hw-in-hyperliquid-priv.ring"
+capacity = 4096
+```
+
+```bash
+hw-adapter-hyperliquid-priv --network mainnet --source-id 101 \
+  --shm-path /dev/shm/hw-in-hyperliquid-priv.ring \
+  --address 0x0000000000000000000000000000000000000001 \
+  --entity DESK1 --account HL_1 --known-file /var/lib/highway/hl_1.known
+```
+
+| Path | Values |
+|---|---|
+| `PRIV.<ENTITY>.<ACCOUNT>.POS_<COIN>`, such as `POS_BTC` or `POS_XYZ_TSLA` | `POS_CURRENT` (negative if short), `POS_AVG_PRICE`, `POS_VM` (unrealised profit), `POS_LIQ_PRICE` (0 if there is none), `POS_LEVERAGE`, `POS_IM` (margin used) |
+| `PRIV.<ENTITY>.<ACCOUNT>.CASH_PERP`, and `CASH_PERP_<BUILDER>` for each market of a builder that is used | `CASH_EQUITY`, `CASH_AVAIL` (can be withdrawn), `CASH_BLOCKED` (margin used) |
+| `PRIV.<ENTITY>.<ACCOUNT>.CASH_SPOT_<TOKEN>` | `CASH_CURRENT`, `CASH_BLOCKED` (on hold), `CASH_AVAIL` (the difference) |
+
+All of them have 8 decimal places.
+
+- **Use `mode = "enforced"` under `[rbac]`** in the config of `hw-core`. With `open` every client can read `PRIV.*`.
+- **One program for each account**, with a `source_id` and a ring of its own. Hyperliquid allows 10 accounts for all programs behind one address. For a sub-account or a vault give its own address. An API wallet (agent) has an address too, but no balances.
+- **Unified accounts and portfolio margin.** There the spot balances are all the money, and the margin accounts only show parts of it. So `CASH_PERP` is not published, or is 0 if it was published before. The program asks for the mode of the account every minute. Until it knows the mode, `CASH_PERP` is not published or `STALE`. For up to a minute after a change of the mode the values can still be those of the old one.
+- **The unit of `CASH_PERP_<BUILDER>`** is the collateral token of that market, which is not always USDC. The program does not tell which one it is.
+- **How fresh the values are.** Hyperliquid sends the whole account about every 5 seconds, not after every trade. Do not use them for the risk check of an order.
+- **A closed position is 0**, and so is a balance that is gone. The exchange leaves both out, so the program compares the values of the positions with their total first. If that does not fit, what is missing becomes `STALE` and keeps its size.
+- **`--known-file`** remembers what was published. `hw-core` restores old values from its snapshot, and without the file a position that was closed while the program was down would stay there with its old size, marked `STALE`. The file has names, but no sizes and no address. Give each account its own.
+- **`STALE`** is everything while the connection is lost, one half (positions and margin, or spot) if Hyperliquid has sent nothing new for it for 30 seconds, and a value that is not understood or does not fit into 64 bits. The log says why.
+
 ## Databento
 
 `hw-adapter-databento` publishes any dataset of Databento, live or from files.

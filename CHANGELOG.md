@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **`hw-adapter-hyperliquid-priv` is new**: balances and positions of a Hyperliquid account under `PRIV.<ENTITY>.<ACCOUNT>.*`, also those on the markets of builders (HIP-3). It is read only and needs the address, no key. Orders and fills are not published. See "Account Data of Hyperliquid" in `docs/05-adapters-and-ops.md`.
+- `hw-publisher` is new. It is the publisher of the ASTS Bridge adapters, moved into a crate of its own so that other adapters can use it. `Publisher::is_loading` is new. `hw_adapter_moex_asts::publisher` still works.
+
 ## 0.6.1
 
 Fixes the time of live values in `hw-http-gateway`, which stood still in 0.6.0. **Upgrade if you use the HTTP gateway of 0.6.0.** The other programs did not change.

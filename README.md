@@ -43,6 +43,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-client-c` | C ABI (`include/highway.h`) for C/C++/Python/.NET/Excel RTD |
 | `hw-fast` | Pure-Rust, zero-`tokio` FIX/FAST 1.1 XML template loader, decoder, A/B feed arbiter, `mio` UDP multicast |
 | `hw-contrib` | User-contributed last-value persistence (`FileContribStore` + `RedisContribStore`) & SHM publisher |
+| `hw-publisher` | Keeps the latest state of every instrument and sends `hw-core` what it lacks, also after a restart. For adapters with whole states |
 | `hw-crypto` | Shared crypto exchange WS/REST book synchronization & fixed-point decimal engine |
 | `hw-cgate` | Safe, read-only wrapper around the MOEX CGate library, which is loaded at run time and not included |
 | `hw-plaza2` | What the two MOEX Plaza2 adapters share: tables, transactions, reconnect, ring output, file replay |
@@ -60,6 +61,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-adapter-binance` | Binance Spot / USD-M / COIN-M / options public market-data adapter |
 | `hw-adapter-bybit` | Bybit Spot / Linear / Inverse / Options public adapter |
 | `hw-adapter-hyperliquid` | Hyperliquid Perp / Spot public adapter |
+| `hw-adapter-hyperliquid-priv` | Balances and positions of a Hyperliquid account, read only. Needs the address, no key |
 | `hw-adapter-okx` | OKX Spot / Swap / Derivatives public adapter |
 | `hw-adapter-bitget` | Bitget Spot / Futures public adapter |
 | `hw-adapter-deribit` | Deribit Derivatives / Options public adapter |

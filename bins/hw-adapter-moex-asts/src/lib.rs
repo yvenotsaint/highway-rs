@@ -47,15 +47,15 @@
 
 pub mod config;
 mod logger;
-pub mod publisher;
 pub mod record;
 pub mod replay;
 pub mod session;
 mod stop;
 
 pub use config::SessionConfig;
+pub use hw_publisher as publisher;
+pub use hw_publisher::{Absent, Level, Publisher, Trade};
 pub use logger::log_to_stderr;
-pub use publisher::{Absent, Level, Publisher, Trade};
 pub use record::{Record, Scale};
 pub use session::{Mapper, Request};
 pub use stop::Stop;
