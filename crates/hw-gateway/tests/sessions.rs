@@ -469,7 +469,8 @@ fn restricted_gateway() -> (Gateway, InstrumentId) {
             token("desk", vec!["private".into()]),
             token("guest", vec![]),
         ],
-    });
+    })
+    .unwrap();
     let gateway = Gateway::with_policy(16, 1024, policy);
     let private = gateway
         .registry

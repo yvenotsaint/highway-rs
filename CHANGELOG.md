@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Security: `hw-core` no longer starts with an empty token.** `deploy/highway.baremetal.toml` had the SHA-256 of an empty text as its example token. Whoever used it unchanged gave `PRIV.DESK1.*` to every client that logged in without a token. **Check your own config for a `token_sha256` that begins with `e3b0c442`.** The example now has a placeholder that `hw-core` refuses.
+- `hw-core` also refuses to start if a token has a `token_sha256` that is not 64 hexadecimal digits, has neither `token` nor `token_sha256`, or has a role that does not exist. Before, such a token had fewer rights than intended, without a message. This also holds with `mode = "open"`.
+- `hw-gateway`: `RbacPolicy::from_config` returns a `Result` now, with the new `RbacConfigError`.
 - **`hw-adapter-hyperliquid-priv` is new**: balances and positions of a Hyperliquid account under `PRIV.<ENTITY>.<ACCOUNT>.*`, also those on the markets of builders (HIP-3). It is read only and needs the address, no key. Orders and fills are not published. See "Account Data of Hyperliquid" in `docs/05-adapters-and-ops.md`.
 - `hw-publisher` is new. It is the publisher of the ASTS Bridge adapters, moved into a crate of its own so that other adapters can use it. `Publisher::is_loading` is new. `hw_adapter_moex_asts::publisher` still works.
 
