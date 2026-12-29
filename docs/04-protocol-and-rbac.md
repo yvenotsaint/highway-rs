@@ -45,6 +45,22 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 - **Pings:** answer those of the gateway, as browsers do by themselves. After 60 seconds without any message it closes the connection.
 - **Limits:** 2,000 instruments and 1,000 subscriptions for each client; 500 frames at once and 50 a second over time, where a pattern with `*` counts as 51 and an `Unsubscribe` as 11; messages up to 64 KB.
 
+For browsers and Node there is `HighwaySocket` in `clients/web-ts/highwayClient.ts`, one file without dependencies. It logs in, keeps to the limits, and after a lost connection connects and subscribes again:
+
+```ts
+const highway = new HighwaySocket({ url: "wss://host/v2/stream", token: getToken });
+const sub = highway.subscribe(
+  { pattern: "MOEX.TQBR.SBER", keys: [KEYS.BID, KEYS.OFFER], book: 10, trades: true },
+  {
+    onValues: (i) => show(formatScaledPx(i.values.get(KEYS.BID) ?? 0n, i.decimals)),
+    onBook: (i, book) => draw(book),
+    onTrade: (i, trade) => add(trade),
+    onStale: (i) => grey(i.stale), // the data may be old
+    onGap: () => reload(), // trades may be missing
+  },
+);
+```
+
 When the gateway closes a connection it says why:
 
 | Code | Reason |

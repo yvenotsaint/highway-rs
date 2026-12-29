@@ -78,7 +78,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 
 - **C / C++:** [`crates/hw-client-c/include/highway.h`](crates/hw-client-c/include/highway.h)
 - **.NET / Excel RTD:** [`clients/excel/HighwayClient.cs`](clients/excel/HighwayClient.cs)
-- **TypeScript / Web:** [`clients/web-ts/highwayClient.ts`](clients/web-ts/highwayClient.ts)
+- **TypeScript / Web:** [`clients/web-ts/highwayClient.ts`](clients/web-ts/highwayClient.ts), over the websockets of `hw-client-gateway`
 
 ## Quick Start (60 Seconds, Zero External Dependencies)
 
