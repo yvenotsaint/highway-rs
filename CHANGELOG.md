@@ -16,6 +16,7 @@
 - **`hw-adapter-hyperliquid-priv` is new**: balances and positions of a Hyperliquid account under `PRIV.<ENTITY>.<ACCOUNT>.*`, also those on the markets of builders (HIP-3). It is read only and needs the address, no key. Orders and fills are not published. See "Account Data of Hyperliquid" in `docs/05-adapters-and-ops.md`.
 - `hw-publisher` is new. It is the publisher of the ASTS Bridge adapters, moved into a crate of its own so that other adapters can use it. `Publisher::is_loading` is new. `hw_adapter_moex_asts::publisher` still works.
 - `hw-core`: a `LoginAck` ends with a number that changes with every start of the hub, and says whether the token is in the hub's list. A `BookDelta` carries the flags of its record, so a client can tell when a book is complete. Clients that do not know this are not affected. See `docs/04-protocol-and-rbac.md`.
+- `hw-client-gateway` is new and unfinished. It keeps a copy of the public data of `hw-core` for many clients, which cannot connect yet. See "Production Operations" in `docs/05-adapters-and-ops.md`.
 
 ## 0.6.1
 

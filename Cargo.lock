@@ -1220,6 +1220,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-client-gateway"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hw-gateway",
+ "hw-lvc",
+ "hw-proto",
+ "hw-ring",
+ "hw-types",
+ "log",
+ "signal-hook",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "hw-contrib"
 version = "0.6.1"
 dependencies = [
