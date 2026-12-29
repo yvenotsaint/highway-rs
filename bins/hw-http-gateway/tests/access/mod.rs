@@ -12,7 +12,7 @@ use hw_proto::{encode_kv_batch, encode_path_info};
 use hw_types::keys::{KEY_BID, KEY_UPDATETIME};
 use serde_json::{json, Value};
 
-use super::{post, serve_frames, Gateway, GET_HEALTH, WAIT};
+use super::{last_bid, post, serve_frames, Gateway, GET_HEALTH, WAIT};
 
 const ENTERED: i64 = 1_767_225_600_000_000_000;
 /// Shown to nobody who only has the group `desk`.
@@ -90,6 +90,11 @@ pub(super) fn hub(paths: &[&str]) -> std::net::SocketAddr {
     serve_frames(frames)
 }
 
+/// For `Gateway::wait_for`. Every list of paths for `hub` ends with this one.
+pub(super) fn last_of_hub() -> (String, i64) {
+    last_bid("SIM.SPOT.AAA", "alice-token", 9)
+}
+
 pub(super) fn request(target: &str, token: Option<&str>) -> String {
     let login = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
     format!("GET {target} HTTP/1.1\r\nHost: x\r\n{login}\r\n")
@@ -152,12 +157,7 @@ fn start(paths: &[&str], file: &AccessFile) -> (Gateway, Receiver<String>) {
     let record = json!({"path": "SIM.SPOT.NEW", "pairs": [[KEY_BID, 5]]});
     let answer = format!("{RECORD}{record}");
     let (gateway, log) = Gateway::spawn(hub(paths), &["--access-file", file.path()], answer);
-    wait_until("no data from hw-core", || {
-        let (_, paths) = listed(&gateway, Some("alice-token"));
-        paths.iter().any(|path| path == "SIM.SPOT.AAA")
-    });
-    // The last values follow the last path at once.
-    thread::sleep(Duration::from_millis(100));
+    gateway.wait_for(&last_of_hub());
     (gateway, log)
 }
 
@@ -406,10 +406,6 @@ fn a_number_given_to_another_instrument_keeps_no_old_name() {
     let file = AccessFile::new(&rules(false));
     let args = ["--access-file", file.path()];
     let (gateway, _log) = Gateway::spawn(serve_frames(frames), &args, String::new());
-    wait_until("no data", || {
-        listed(&gateway, Some("alice-token"))
-            .1
-            .contains(&"SIM.SPOT.AAA".to_owned())
-    });
+    gateway.wait_for(&last_of_hub());
     assert_eq!(listed(&gateway, Some("alice-token")).1, ["SIM.SPOT.AAA"]);
 }
