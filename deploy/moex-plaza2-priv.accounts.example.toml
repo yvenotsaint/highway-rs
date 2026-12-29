@@ -1,0 +1,23 @@
+# Whose account each client code of the exchange is, for hw-adapter-moex-plaza2-priv.
+# All values are invented. The adapter reads the file once, at its start, and does not start if
+# anything in it is wrong. Only the adapter should be able to read it.
+#
+# Nothing is published of a code that is not here. The log says that there is one.
+
+[[account]]
+code = "ab001"      # exactly as the exchange sends it: upper and lower case count
+owner = "C001"      # the client, 2 to 12 letters, digits or _
+account = "MXD_1"   # 1 to 16 letters, digits or _
+
+# Another client, although the code differs only in the case of its letters.
+[[account]]
+code = "AB001"
+owner = "C002"
+account = "MXD_1"
+
+# The firm's own row adds up its clients: publish its money, but no positions.
+[[account]]
+code = "FIRM"
+owner = "FIRM"
+account = "MXD_1"
+scope = "limits"

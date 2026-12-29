@@ -99,13 +99,13 @@ An adapter for account data knows only what the exchange lists now. So `hw-core`
 
 A holding stays stale, with its old size, if nobody can know that it is gone:
 
-- The load had a row that could not be read, or an open position in a contract without a code.
+- The load had a row that could not be read, an open position in a contract without a code, or several rows for one position.
 - It is the money of a derivatives account (`hw-adapter-moex-plaza2-priv`). No row does not mean no money.
 - The load mentions nothing at all of the owner (`<ENTITY>`).
 - Another ring has the same `source_id`. **Give every adapter for account data a `source_id` of its own.**
 - The adapter is `hw-adapter-hyperliquid-priv`, which has `--known-file` for this.
 
-**Before you take a table or an account out of the config of an adapter, or use another login**, think of the holdings that it no longer lists. For the same owner they become 0, although they may still exist.
+**Before you take a table or an account out of the config or the accounts file of an adapter, or use another login**, think of the holdings that it no longer lists. For the same owner they become 0, although they may still exist.
 
 ### Changing the password of a MOEX login
 
@@ -154,7 +154,7 @@ It keeps the library's log off, because that would hold both passwords. If you c
 | Program | Publishes | Example config |
 |---|---|---|
 | `hw-adapter-moex-plaza2` | `MOEX.RFUD.<CODE>` (futures) and `MOEX.ROPT.<CODE>` (options): contract data, session state, statistics, aggregated books, and if configured trades, volatility and `MOEX.INDEX.<NAME>` | `deploy/moex-plaza2.example.toml` |
-| `hw-adapter-moex-plaza2-priv` | `PRIV.<ENTITY>.<CLIENT>.CASH_<CCY>` and `PRIV.<ENTITY>.<CLIENT>.POS_<CODE>`: money, positions, and if configured variation margin | `deploy/moex-plaza2-priv.example.toml` |
+| `hw-adapter-moex-plaza2-priv` | `PRIV.<OWNER>.<ACCOUNT>.CASH_<CCY>` and `PRIV.<OWNER>.<ACCOUNT>.POS_<CODE>`: money, positions, and if configured variation margin | `deploy/moex-plaza2-priv.example.toml` and `deploy/moex-plaza2-priv.accounts.example.toml` |
 
 Neither can send orders. `hw-cgate` declares no function that sends a message.
 
@@ -168,6 +168,15 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 4. Do not run `hw-adapter-moex-plaza2` and `hw-adapter-moex-fast --market spectra-forts` into the same `hw-core`. Both publish futures and options under the same paths and would overwrite each other.
 5. Start with `--config <file>`. `--replay <file>` plays a file of JSON lines instead of connecting; `bins/hw-adapter-moex-plaza2/tests/example.jsonl` is an example.
 
+**Accounts.** One login can see many clients. The file named by `accounts` says which owner and account each client code belongs to.
+
+- **A code that is not in the file is not published.** The log says so once for each code, with the last two characters only. `log_full_codes = true` shows the whole code.
+- Codes count exactly as the exchange sends them, so `ab001` and `AB001` can belong to two clients.
+- `scope = "limits"` is for the row of the firm itself: its money is published, its positions are not.
+- With any mistake in the file the adapter does not start. A change needs a restart of the adapter.
+- **Give the clients roles in `hw-core` with `mode = "enforced"`** (see `docs/04-protocol-and-rbac.md`). The file only decides the paths, not who may read them.
+- If several rows of the exchange claim to be the same holding, it is marked `STALE`, because nobody can know which one is right. The log names the path.
+
 **What to expect.**
 
 - Nothing is published until all streams of the config are online. Then everything is sent once, and after that only what changes, and only when the exchange has committed the transaction.
@@ -178,7 +187,7 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 - The price step, step price and lot of an option are those of its series.
 - Trades start with the program. Those made while the connection is lost are missing. Negotiated and technical trades are left out.
 - `CASH_CURRENT` is without pledges, which are in `CASH_COLLATERAL`. `CASH_OPEN` still has them, because the exchange does not say how much of it was pledged.
-- In a code or account every special character becomes `_` in the path, and other letters than A to Z become `U` and their number. If two contracts of a session still have the same path, one is published and the log says so.
+- In the code of a contract every special character becomes `_` in the path, and other letters than A to Z become `U` and their number. If two contracts of a session still have the same path, one is published and the log says so.
 - A value that the exchange no longer sends becomes 0, because `hw-core` cannot forget a value. A closed position is 0. Money whose row is gone is marked `STALE`.
 - If the exchange clears the table of positions, it can send them again later without saying when it is done. `hw-adapter-moex-plaza2-priv` then marks everything `STALE`, keeps the old values and loads the stream of positions again.
 
