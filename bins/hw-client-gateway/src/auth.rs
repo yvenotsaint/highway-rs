@@ -40,6 +40,7 @@ pub(crate) fn run(
 ) {
     while !is_set(stop) {
         let check = match checks.recv_timeout(TICK) {
+            // CANCEL-SAFE: a wait that times out took no check.
             Ok(check) => check,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
@@ -59,6 +60,7 @@ fn ask(hub: &str, token: &str) -> io::Result<Verdict> {
     let mut stream = connect(hub, CHECK_TIMEOUT)?;
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(CHECK_TIMEOUT))?;
+    // CANCEL-SAFE: a write that times out ends the check and its connection.
     let mut login = Vec::new();
     encode_login(&mut login, token, "hw-client-gateway token check");
     stream.write_all(&login)?;

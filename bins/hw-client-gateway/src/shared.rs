@@ -30,9 +30,9 @@ pub(crate) struct Gauge(AtomicU64);
 
 impl Gauge {
     pub(crate) fn set(&self, value: usize) {
+        let value = u64::try_from(value).unwrap_or(u64::MAX);
         // ORDERING: a statistic that guards no other data.
-        self.0
-            .store(u64::try_from(value).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.0.store(value, Ordering::Relaxed);
     }
 
     pub(crate) fn get(&self) -> u64 {
