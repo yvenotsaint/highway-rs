@@ -162,6 +162,7 @@ fn empty_texts_leave_tags_out_and_no_price_of_liquidation_is_zero() {
     assert_eq!(values(&row)[&KEY_POS_LIQ_PRICE], None);
 }
 
+// ASSUMED: a row of size 0 with isolated margin left is a position that is still there.
 #[test]
 fn a_size_of_zero_closes_unless_isolated_margin_is_left() {
     let zero = [("total", json!("0")), ("available", json!("0"))];
@@ -184,6 +185,7 @@ fn a_coin_margined_position_has_no_size() {
     assert_eq!(row.state, State::Unclear);
 }
 
+// ASSUMED: `ended` comes with size 0, `opening` with another size, and no other status.
 #[test]
 fn stream_rows_have_other_names_and_no_category() {
     let row = one(stream_position(), Source::Stream);
@@ -298,6 +300,8 @@ fn changed_coin(changes: &[(&str, &str)]) -> Listed {
     read_account(&data, Level::Advanced)
 }
 
+// ASSUMED: `balanceOriginal` below 0, or a loan smaller than what is missing in the equity,
+// means that more than the loan is owed.
 #[test]
 fn no_debt_is_published_when_more_may_be_owed_than_the_loans() {
     for changes in [
@@ -346,6 +350,7 @@ fn coins_that_are_empty_wrong_or_too_large() {
     assert_eq!(usdt[&KEY_CASH_AVAIL], Some(UNIT + 1));
 }
 
+// ASSUMED: `accountEquity` is the sum of `usdValue` within a thousandth, or 1 USD.
 #[test]
 fn coins_that_do_not_add_up_to_the_total_hide_something() {
     let mut data = assets();

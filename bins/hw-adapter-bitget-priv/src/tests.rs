@@ -195,6 +195,7 @@ fn value_of<'a>(query: &'a str, name: &str) -> Option<&'a str> {
 
 impl Bitget {
     fn answer(&mut self, asked: &Asked) -> Reply {
+        // ASSUMED: nothing else than this header tells a demo request from a real one.
         let header = asked.header("paptrading");
         if asked.method != "GET" || (header == "1") != self.is_demo {
             self.faults.push(format!("{} {header}", asked.method));
@@ -231,6 +232,7 @@ impl Bitget {
         match path {
             path if path == INFO.path => client.info.clone(),
             path if path == SETTINGS.path => client.settings.clone(),
+            // ASSUMED: asked for one symbol, the list has only its rows, and none when it is closed.
             path if path == POSITIONS.path => {
                 let is_asked = |row: &&Value| {
                     row["category"].as_str() == value_of(query, "category")
@@ -239,12 +241,14 @@ impl Bitget {
                 let rows: Vec<&Value> = client.positions.iter().filter(is_asked).collect();
                 json!({"list": rows})
             }
+            // ASSUMED: asked for one coin, the list has only that coin, and none when it is gone.
             path if path == FUNDING.path => {
                 let is_asked =
                     |row: &&Value| value_of(query, "coin").is_none_or(|coin| row["coin"] == coin);
                 let rows: Vec<&Value> = client.funding.iter().filter(is_asked).collect();
                 json!(rows)
             }
+            // ASSUMED: the list of loans names every coin that owes something, in this shape.
             path if path == LOANS.path => {
                 let debt = |coin: &&str| json!({"coin": coin, "debt": "1"});
                 json!({"debtCoinList": client.loans.iter().map(debt).collect::<Vec<_>>()})
@@ -279,6 +283,7 @@ impl Bitget {
         if command["op"] == "login" {
             return self.log_in(connection, &command["args"][0]);
         }
+        // ASSUMED: every subscription is accepted by an answer of its own that repeats it.
         assert_eq!(command["op"], "subscribe");
         let args = command["args"].as_array().unwrap();
         let (_, topics) = self.streams.get_mut(&connection).unwrap();
@@ -306,6 +311,7 @@ impl Bitget {
         let text = format!("{time}GET/user/verify");
         let sent = ["apiKey", "passphrase", "sign"].map(of);
         let number = (0..self.clients.len()).find(|number| sent == signed(*number, &text));
+        // ASSUMED: a refused login is an `error` event with the code, as a text or a number.
         let refusal = self.stream_code.or(number.is_none().then_some("30015"));
         if let Some(code) = refusal {
             return vec![json!({"event": "error", "code": code, "msg": "HIDDEN"}).to_string()];
@@ -984,6 +990,8 @@ fn the_examples_can_be_read() {
     Credentials::load(&source, &EXCHANGE).unwrap();
 }
 
+// ASSUMED: `updatedTime` means the same in the lists and in the stream, so that the two
+// can be put in order. A turn of a one-way position does not end later than it opens.
 fn streamed(symbol: &str, side: &str, size: &str, time: u64) -> Value {
     let status = if size == "0" { "ended" } else { "opening" };
     json!({
