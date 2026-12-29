@@ -124,7 +124,9 @@ fn report(replay: &Replay) {
     let sent = replay.sent;
     eprintln!("[hw-adapter-contrib] replayed {sent} latest contrib records into SHM");
     for path in &replay.skipped {
-        eprintln!("[hw-adapter-contrib] the store has the invalid path {path:?}; left out");
+        eprintln!(
+            "[hw-adapter-contrib] the store has the invalid or private path {path:?}; left out"
+        );
     }
 }
 

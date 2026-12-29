@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Contributed values can no longer replace private account data.** `hw-contrib` took paths under `PRIV.*`, so a value sent to `POST /v1/contrib`, also through `hw-http-gateway`, could replace the balance or position that an account feed had published. Such a path is now refused with `400` and the new `ContribError::PrivatePath`, in upper or lower case. Private paths that are already in the Redis or file store are left out at the start and named in the log. To upgrade, replace `hw-adapter-contrib`. If a private path was ever contributed, restart the account feed too, so that it sends the real values again.
 - **`hw-adapter-hyperliquid-priv` is new**: balances and positions of a Hyperliquid account under `PRIV.<ENTITY>.<ACCOUNT>.*`, also those on the markets of builders (HIP-3). It is read only and needs the address, no key. Orders and fills are not published. See "Account Data of Hyperliquid" in `docs/05-adapters-and-ops.md`.
 - `hw-publisher` is new. It is the publisher of the ASTS Bridge adapters, moved into a crate of its own so that other adapters can use it. `Publisher::is_loading` is new. `hw_adapter_moex_asts::publisher` still works.
 
