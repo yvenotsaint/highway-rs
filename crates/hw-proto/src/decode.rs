@@ -2,7 +2,7 @@
 
 use hw_types::{stream_class, BookLevelOp, KeyId, SourceStatus};
 
-use crate::{ClientMsg, MsgType, ProtoError, ServerMsg, FRAME_HEADER_LEN, MAX_FRAME_LEN};
+use crate::{ClientMsg, HubInfo, MsgType, ProtoError, ServerMsg, FRAME_HEADER_LEN, MAX_FRAME_LEN};
 
 /// The unread rest of a frame's payload. Reading past its end is `MalformedPayload`.
 struct Payload<'a>(&'a [u8]);
@@ -221,6 +221,16 @@ pub fn decode_server_msg(buf: &[u8]) -> Result<(usize, ServerMsg), ProtoError> {
         }
     };
     Ok((consumed, msg))
+}
+
+/// What the hub says about itself in the payload of a `LoginAck`. `None` if it is an older hub.
+#[must_use]
+pub fn decode_hub_info(login_ack_payload: &[u8]) -> Option<HubInfo> {
+    let mut p = Payload(login_ack_payload.get(9..)?);
+    Some(HubInfo {
+        run_id: p.u64().ok()?,
+        known_token: p.u8().ok()? != 0,
+    })
 }
 
 fn kv_batch(p: &mut Payload<'_>, flags: u8) -> Result<ServerMsg, ProtoError> {

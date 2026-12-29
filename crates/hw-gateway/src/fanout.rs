@@ -3,7 +3,7 @@
 //! The per-record functions are `inline(always)`: with plain `inline` each record costs about
 //! 10% more, because the compiler leaves calls in the drain loop.
 
-use hw_proto::{encode_book_delta, encode_kv_batch, encode_status, encode_trade};
+use hw_proto::{encode_book_delta_flagged, encode_kv_batch, encode_status, encode_trade};
 use hw_ring::ReadOutcome;
 use hw_types::keys::{
     KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH, KEY_QTY, KEY_SRC_STATUS, KEY_TIME,
@@ -289,10 +289,11 @@ fn send_book_delta(sess: &mut Session, hdr: &Hdr, delta: &BookDeltaPayload, dept
         }
         clipped.get(..kept).unwrap_or(&clipped)
     };
-    encode_book_delta(
+    encode_book_delta_flagged(
         &mut sess.out_buf,
         hdr.inst,
         hdr.seq,
+        hdr.flags,
         delta.rpt_seq,
         delta.decimals,
         ops,

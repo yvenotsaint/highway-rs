@@ -129,6 +129,33 @@ fn frame_bytes_are_pinned() {
     );
 }
 
+#[test]
+fn additions_reach_new_clients_and_do_not_disturb_old_ones() {
+    let hub = HubInfo {
+        run_id: 0x0102,
+        known_token: true,
+    };
+    let old = encoded(|b| encode_login_ack(b, 1, 2, true));
+    let new = encoded(|b| encode_login_ack_with_hub(b, 1, 2, true, hub));
+    assert_eq!(new[FRAME_HEADER_LEN + 9..], [2, 1, 0, 0, 0, 0, 0, 0, 1]);
+    let message = |frame: &[u8]| decode_server_msg(frame).unwrap().1;
+    assert_eq!(message(&old), message(&new));
+    let info = |frame: &[u8]| decode_hub_info(peek_frame(frame).unwrap().3);
+    assert_eq!((info(&old), info(&new)), (None, Some(hub)));
+    for cut in 1..=9 {
+        assert_eq!(
+            decode_hub_info(&new[FRAME_HEADER_LEN..new.len() - cut]),
+            None
+        );
+    }
+
+    let plain = encoded(|b| encode_book_delta(b, 1, 2, 3, 4, &[OP]));
+    let last = encoded(|b| encode_book_delta_flagged(b, 1, 2, 2, 3, 4, &[OP]));
+    let flags = |frame: &[u8]| peek_frame(frame).unwrap().2;
+    assert_eq!((flags(&plain), flags(&last)), (0, 2));
+    assert_eq!(message(&plain), message(&last));
+}
+
 /// Regression test for the CR-003 waiver: every positional argument lands in its field.
 #[test]
 fn encode_trade_keeps_its_argument_order() {

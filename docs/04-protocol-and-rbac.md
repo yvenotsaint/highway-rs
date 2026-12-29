@@ -17,6 +17,10 @@ Every TCP frame starts with a 6-byte little-endian header:
 
 **Instruments that come later.** A `Subscribe` also covers instruments that are registered after it, for a pattern such as `BYBIT.OPT.*` as well as for a full name that does not exist yet. The session then gets a `PathInfo` for the new instrument, its stored values if there are any, and from then on its data. There is no second `SubAck`, whose count is that of the moment of the `Subscribe`. So a `PathInfo` can arrive at any time. A session can have 4,096 different subscriptions of this kind; any further ones cover only what exists when they arrive, and the log of `hw-core` says so.
 
+**Restarts of the hub.** Behind its documented fields, a `LoginAck` has a `u64` that is another number after each start of `hw-core`, and one byte that is 1 if the token is in the hub's list. Numbers of instruments can differ between two runs. Hubs before this addition do not send these 9 bytes. `decode_hub_info` reads them.
+
+**Books in parts.** The flags of a `BookDelta` are those of the record: `SNAPSHOT` (1), `LAST_IN_TXN` (2) on the last part of an update, and `STALE` (4). A book is complete only after the last part. Not every adapter marks it. A subscription with a depth, such as `OB10.`, gets no frame for a part that lies wholly below that depth, so it can miss the mark. Older hubs always send 0.
+
 **Ending a subscription.** `Unsubscribe` names the `req_id` of a `Subscribe` and ends what that request asked for. There is no answer, and frames that were already queued still arrive. What other requests of the session ask for goes on. A client that asks for the same instrument more than 8 times can end only the last 7 requests one by one.
 
 A session must log in before it can subscribe. Until a `Login` is accepted, every `Subscribe` gets a `SubAck` with a resolved count of 0 and the session receives no data or `Status` frames. A client may send `Subscribe` right behind `Login` without waiting for the `LoginAck`. A later `Login` on the same connection replaces the access rights: subscriptions the new login does not cover end, and a rejected one ends them all.
