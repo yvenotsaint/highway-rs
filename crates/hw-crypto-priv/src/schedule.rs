@@ -58,6 +58,15 @@ impl Schedule {
         self.due = later(now, self.interval.saturating_mul(self.stretch));
     }
 
+    /// Load more or less often from now on, for example because a stream has begun or ended.
+    pub fn set_interval(&mut self, interval: Duration) {
+        self.interval = interval;
+        if let Some(last) = self.last {
+            let regular = later(last, interval.saturating_mul(self.stretch));
+            self.due = self.due.min(regular);
+        }
+    }
+
     /// Something has happened that only a load can tell. While one is running, another one
     /// follows, because the answer can be older than that.
     pub fn hurry(&mut self) {
@@ -149,6 +158,22 @@ mod tests {
         tokio::time::advance(seconds(5)).await;
         schedule.hurry();
         assert_eq!(wait(&schedule), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shorter_interval_counts_at_once() {
+        let mut schedule = Schedule::new(seconds(60), seconds(2));
+        schedule.begin();
+        schedule.succeeded(0);
+        assert_eq!(wait(&schedule), seconds(60));
+        schedule.set_interval(seconds(10));
+        assert_eq!(wait(&schedule), seconds(10));
+        // The next one keeps its time.
+        schedule.set_interval(seconds(60));
+        assert_eq!(wait(&schedule), seconds(10));
+        schedule.begin();
+        schedule.succeeded(0);
+        assert_eq!(wait(&schedule), seconds(60));
     }
 
     #[tokio::test(start_paused = true)]

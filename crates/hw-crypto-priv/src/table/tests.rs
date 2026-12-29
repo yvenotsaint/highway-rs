@@ -504,3 +504,21 @@ async fn a_restarted_hub_gets_everything_again() {
     assert_eq!(bench.see("POS_ETH"), CLOSED);
     assert_eq!(bench.hub.complete(), Some(POSITIONS | CASH));
 }
+
+#[tokio::test(start_paused = true)]
+async fn it_tells_what_a_stream_lacks_and_what_a_load_leaves_open() {
+    let mut bench = Bench::loaded().await;
+    bench.contracts(&[("BTC", 2, 5), ("ETH", 2, 7)]).await;
+    let listed = BTreeSet::from([position("BTC")]);
+    let missing = bench.table.missing(Wallet::Contracts, &listed);
+    assert_eq!(missing, BTreeSet::from([position("ETH")]));
+    bench.table.doubt(&position("ETH"));
+    bench.serve();
+    assert!(matches!(bench.see("POS_ETH"), Some(Seen::Stale(_))));
+    assert!(!bench.table.is_in_doubt(Wallet::Contracts));
+    bench.contracts(&[("BTC", 2, 5)]).await;
+    assert!(bench.table.is_in_doubt(Wallet::Contracts));
+    bench.contracts(&[("BTC", 2, 5)]).await;
+    assert!(!bench.table.is_in_doubt(Wallet::Contracts));
+    assert!(bench.table.missing(Wallet::Contracts, &listed).is_empty());
+}

@@ -27,7 +27,7 @@ pub(crate) struct Listed {
 }
 
 impl Listed {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             rows: Vec::new(),
             is_whole: true,
@@ -227,18 +227,21 @@ fn position_values(
     Ok(State::Open(values))
 }
 
-/// The answer of `account/balance`. `None` if it is not one whole account.
-pub(crate) fn balance(data: &[Value], lookup: &Lookup<'_>) -> Option<Listed> {
+/// The answer of `account/balance`, or a message about the account. `None` if it is not about one
+/// account. If it `needs_total` and has none, the total is stale; otherwise it stays as it was.
+pub(crate) fn balance(data: &[Value], needs_total: bool, lookup: &Lookup<'_>) -> Option<Listed> {
     let [account] = data else {
         return None;
     };
     let coins = account.get("details")?.as_array()?;
     let mut listed = Listed::new();
-    listed.rows.push(Row {
-        holding: Holding::Total,
-        mark: mark(account),
-        state: state_of(total(account)),
-    });
+    if needs_total || code(account, "totalEq").is_some() {
+        listed.rows.push(Row {
+            holding: Holding::Total,
+            mark: mark(account),
+            state: state_of(total(account)),
+        });
+    }
     for row in coins {
         let Some(coin) = code(row, "ccy") else {
             listed.is_whole = false;

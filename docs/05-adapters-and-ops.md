@@ -380,7 +380,7 @@ All of them have 8 decimal places.
 
 ## Account Data of OKX
 
-`hw-adapter-okx-priv` publishes the balances and positions of any number of OKX accounts. Every account needs an API key of its own that **can only read**. The program refuses every other key, and it can send nothing but six requests that read. Orders and fills are not published.
+`hw-adapter-okx-priv` publishes the balances and positions of any number of OKX accounts. Every account needs an API key of its own that **can only read**. The program refuses every other key, and it can send nothing but six requests that read, and on its stream a login and a subscription to balances and positions. Orders and fills are not published.
 
 > **It has never run with a real key.** Its tests use an invented exchange on the same computer. Try it with a demo account first, and compare what it shows with the page of OKX.
 
@@ -408,6 +408,8 @@ Examples of all three files are in `deploy/`: `hw-adapter-okx-priv.example.toml`
 - A sub-account needs a key of its own. The key of the main account does not show it.
 - The program asks every minute what the key can do. If it got more rights, or OKX refuses it, all holdings of the account become `STALE`, the other accounts go on, and it checks again after 10 minutes.
 
+**The connections.** Each login keeps one connection to the stream, on port 443: `ws.okx.com`, `wseea.okx.com` or `wsus.okx.com`, for the demo `wspap.okx.com`, `wseeapap.okx.com` or `wsuspap.okx.com`. OKX allows 30 for each account, with those of other programs, and three new ones in a second from one address. The program starts at most two in a second, so 100 logins need about 50 seconds after a start. The loads do not wait for that.
+
 **The accounts file** says whose account each one is, by the `uid` that OKX itself reports for the key. So a key in the wrong place never shows a client the data of another. An account that is not in the file is not published. All account names begin with `OK_`.
 
 | Path | Values |
@@ -424,8 +426,10 @@ Examples of all three files are in `deploy/`: `hw-adapter-okx-priv.example.toml`
 - **Decimal places** are in `DECIMALS` for prices, `QTY_DECIMALS` for sizes and `AMT_DECIMALS` for amounts. Usually they are 8. With 8 places an amount ends at 92 billion. For coins of which an account has more, set `places = { PEPE = 2 }`. Otherwise that balance is `STALE`.
 - **`POS_VM` is in the currency of the margin**, such as USDT or BTC, and not always in dollars. `NameInfo` has it.
 - **A value of 0 can mean "not given".** OKX leaves out some values, depending on the mode of the account. The field is then missing, or 0 if it had a value before. **`POS_LIQ_PRICE` 0 or missing does not mean that a position cannot be liquidated.**
-- **How fresh the values are.** Positions and the trading account are loaded every 10 seconds, the funding account every 30 seconds. Without a good answer they become `STALE` after 30 and 120 seconds. When more than 70 percent of the request limit is used, both get longer. Do not use the values for the risk check of an order.
-- **A closed holding becomes 0** after two answers in a row lack it, so after up to 20 seconds. In the funding account one answer is enough. An error never closes anything.
+- **How fresh the values are.** A stream brings every change of a position or of the trading account at once, and prices, profits and margins about every 5 seconds. Everything is also loaded every 60 seconds, as a check. Do not use the values for the risk check of an order.
+- **Without the stream nothing becomes stale at once.** Positions and the trading account are then loaded every 10 seconds until it is back. If the loads fail as well, they become `STALE` after 30 seconds. The program gives the stream up and starts a new one if its regular messages stay away for 20 seconds, or if two loads in a row show other sizes.
+- **The funding account has no stream.** It is loaded every 30 seconds, and is `STALE` after 120 seconds without a good answer. When more than 70 percent of the request limit is used, all loads become slower, and these times longer.
+- **A closed holding becomes 0** as soon as the stream says so. OKX says nothing when an option or a future expires. Then two loads in a row must lack it, which takes up to about 20 seconds. If the loads fail meanwhile, it becomes `STALE` after 90 seconds. In the funding account one load is enough. An error never closes anything.
 
 **Not shown**
 

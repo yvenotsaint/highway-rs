@@ -1,6 +1,10 @@
-//! One login: checks its key, loads its account again and again, and publishes it.
+//! One login: checks its key, follows the stream of its account, loads everything again and again,
+//! and publishes it.
+//!
+//! The loads alone are enough. The stream makes it faster, and while it runs they come less often.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,10 +18,12 @@ use thiserror::Error;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::access::{check, Modes, Refused};
+use crate::access::{check, Access, Refused};
 use crate::api::{Api, ApiError, Reply, BALANCE, CONFIG, FUNDING, POSITIONS};
+use crate::follow::Follow;
 use crate::holding::{Holding, Part};
-use crate::rows::{balance, funding, instruments_of, positions, Listed, Lookup};
+use crate::rows::{balance, funding, instruments_of, positions, Listed};
+use crate::stream::{End, News, Rows, Stream};
 
 /// How often everything happens.
 #[derive(Debug)]
@@ -28,8 +34,17 @@ pub(crate) struct Pace {
     pub(crate) check: Duration,
     /// Without a good answer for so long, nobody knows what the key may do.
     pub(crate) longest_trust: Duration,
+    /// Positions and the trading account, without a stream.
     pub(crate) trading: Duration,
+    /// The same while the stream sends its snapshots.
+    pub(crate) followed: Duration,
     pub(crate) funding: Duration,
+    /// Between two snapshots of the stream. Usually there are 5 s.
+    pub(crate) longest_gap: Duration,
+    /// So long after the last load, what the stream does not list is stale.
+    pub(crate) longest_unseen: Duration,
+    /// Before the stream is tried again: at first, at most, and if OKX refuses it.
+    pub(crate) stream_retry: [Duration; 3],
     /// Between two loads of one part. Two that both lack a holding close it, and OKX does not say
     /// how old an answer can be.
     pub(crate) gap: Duration,
@@ -42,7 +57,15 @@ pub(crate) const PACE: Pace = Pace {
     check: Duration::from_secs(60),
     longest_trust: Duration::from_secs(600),
     trading: Duration::from_secs(10),
+    followed: Duration::from_secs(60),
     funding: Duration::from_secs(30),
+    longest_gap: Duration::from_secs(20),
+    longest_unseen: Duration::from_secs(90),
+    stream_retry: [
+        Duration::from_secs(2),
+        Duration::from_secs(60),
+        Duration::from_secs(600),
+    ],
     gap: Duration::from_secs(5),
     start: Duration::from_millis(500),
 };
@@ -54,6 +77,8 @@ enum Job {
 }
 
 const PARTS: [Part; 3] = [Part::Positions, Part::Trading, Part::Funding];
+/// Those that the stream has.
+const STREAMED: [Part; 2] = [Part::Positions, Part::Trading];
 
 struct Done {
     job: Job,
@@ -88,12 +113,21 @@ pub(crate) struct Session {
     api: Arc<Api>,
     pace: &'static Pace,
     output: Output,
-    /// Those of the last check. `None` while the key is not trusted.
-    modes: Option<Modes>,
+    /// The last check. `None` while the key is not trusted.
+    access: Option<Access>,
     checked: Instant,
     starts: Instant,
     schedules: BTreeMap<Job, Schedule>,
     jobs: JoinSet<Done>,
+    stream: Option<Stream>,
+    /// `None` until the stream is ready.
+    follow: Option<Follow>,
+    /// When to start the next one, and the wait after that.
+    stream_due: Instant,
+    stream_wait: Duration,
+    stream_end: Option<End>,
+    /// When the last good load of each part was asked for.
+    loaded: BTreeMap<Part, Instant>,
     /// What was last logged, so that it is not repeated.
     problems: BTreeMap<Job, String>,
 }
@@ -105,13 +139,17 @@ impl Session {
         Self {
             api: Arc::new(api),
             output: Output::Waiting(Some(out)),
-            modes: None,
+            access: None,
             checked: now,
-            starts: now
-                .checked_add(pace.start.saturating_mul(number))
-                .unwrap_or(now),
+            starts: later(now, pace.start.saturating_mul(number)),
             schedules: BTreeMap::from([(Job::Check, Schedule::new(pace.check, pace.gap))]),
             jobs: JoinSet::new(),
+            stream: None,
+            follow: None,
+            stream_due: now,
+            stream_wait: first_wait(pace),
+            stream_end: None,
+            loaded: BTreeMap::new(),
             problems: BTreeMap::new(),
             pace,
         }
@@ -123,9 +161,13 @@ impl Session {
         beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                // CANCEL-SAFE: `tick` and `join_next` lose nothing when the other one wins.
-                _ = beat.tick() => self.start_jobs(),
+                // CANCEL-SAFE: `tick`, `join_next` and `next` lose nothing when another one wins.
+                _ = beat.tick() => {
+                    self.watch_stream();
+                    self.start_jobs();
+                }
                 Some(done) = self.jobs.join_next() => self.finish(done)?,
+                news = next_news(&mut self.stream) => self.take(news)?,
             }
             // It may wait a moment for room in the ring.
             tokio::task::block_in_place(|| self.service())?;
@@ -154,7 +196,7 @@ impl Session {
         if now < self.starts {
             return;
         }
-        if self.modes.is_some() && self.checked.elapsed() > self.pace.longest_trust {
+        if self.access.is_some() && self.checked.elapsed() > self.pace.longest_trust {
             warn!(
                 "[{}] the key could not be checked for too long",
                 self.api.name
@@ -215,17 +257,19 @@ impl Session {
             self.output = Output::Account(Table::new(name, account, out, &parts));
         }
         self.checked = Instant::now();
-        if self.modes == Some(access.modes) {
+        let known = self.access.as_ref().map(|last| last.modes);
+        if known == Some(access.modes) {
             return Ok(());
         }
-        if self.modes.is_some() {
+        if known.is_some() {
             warn!("[{name}] the mode of the account has changed; loading it again");
         }
-        self.modes = Some(access.modes);
+        let copies_trades = access.copies_trades;
+        self.access = Some(access);
         let Output::Account(table) = &mut self.output else {
             return Ok(());
         };
-        if access.copies_trades {
+        if copies_trades {
             let note = "the account copies or leads trades, and those positions are not shown";
             table.report(note.to_string());
         }
@@ -255,8 +299,8 @@ impl Session {
             table.report(note);
         }
         let (rows, is_whole) = (listed.rows, listed.is_whole);
-        // Without messages, a load is how every change arrives.
-        table.load(
+        self.loaded.insert(part, asked);
+        let corrections = table.load(
             part,
             Load {
                 asked,
@@ -264,10 +308,131 @@ impl Session {
                 is_whole,
             },
         );
-        if !table.is_loaded() {
-            if let Some(schedule) = self.schedules.get_mut(&job) {
-                schedule.hurry();
+        if !table.is_loaded() || table.is_in_doubt(part) {
+            self.hurry(job);
+        }
+        // Without a stream, this is how every change arrives.
+        let is_different = corrections.sizes > 0;
+        let follow = self.follow.as_mut();
+        if follow.is_some_and(|follow| follow.compare(part, asked, is_different)) {
+            let reason = format!("two loads of {part:?} differ from the stream");
+            self.end_stream(End::Lost(reason));
+        }
+    }
+
+    fn hurry(&mut self, job: Job) {
+        if let Some(schedule) = self.schedules.get_mut(&job) {
+            schedule.hurry();
+        }
+    }
+
+    /// Start the stream if that is due, end it if its snapshots stay away, and load less often
+    /// while they come.
+    fn watch_stream(&mut self) {
+        let Output::Account(table) = &self.output else {
+            return;
+        };
+        let longest = self.pace.longest_gap;
+        let mut silent = None;
+        for part in STREAMED {
+            let Some(schedule) = self.schedules.get_mut(&Job::Load(part)) else {
+                continue;
+            };
+            let follow = self.follow.as_ref();
+            let is_regular = follow.is_some_and(|follow| follow.is_regular(part, longest));
+            schedule.set_interval(if is_regular {
+                self.pace.followed
+            } else {
+                self.pace.trading
+            });
+            // The total is there in an empty account too.
+            let has_holdings = !table
+                .missing(part, &BTreeSet::from([Holding::Total]))
+                .is_empty();
+            if follow.is_some_and(|follow| follow.is_overdue(part, longest, has_holdings)) {
+                silent = Some(part);
             }
+        }
+        if let Some(part) = silent {
+            self.end_stream(End::Lost(format!("the stream has no news of {part:?}")));
+        }
+        let Some(access) = &self.access else {
+            return;
+        };
+        if self.stream.is_none() && self.stream_due <= Instant::now() {
+            let has_positions = self.schedules.contains_key(&Job::Load(Part::Positions));
+            let api = Arc::clone(&self.api);
+            self.stream = Some(Stream::start(api, access.uid.clone(), has_positions));
+        }
+    }
+
+    fn take(&mut self, news: Option<News>) -> Result<()> {
+        match news {
+            Some(News::Ready) => {
+                info!("[{}] follows the stream", self.api.name);
+                self.follow = Some(Follow::new());
+            }
+            Some(News::Rows(rows)) => self.take_rows(rows),
+            Some(News::Ended(end)) => self.end_stream(end),
+            None => bail!("the task of the stream has ended"),
+        }
+        Ok(())
+    }
+
+    fn take_rows(&mut self, message: Rows) {
+        let Output::Account(table) = &mut self.output else {
+            return;
+        };
+        let part = message.part;
+        for note in message.notes {
+            table.report(note);
+        }
+        for row in message.rows {
+            table.update(row);
+        }
+        let Some(snapshot) = message.snapshot else {
+            return;
+        };
+        table.hear(part);
+        let missing = snapshot.listed.map(|listed| table.missing(part, &listed));
+        let loaded = self.loaded.get(&part);
+        let schedule = self.schedules.get(&Job::Load(part));
+        let stretch = schedule.map_or(1, Schedule::stretch);
+        let longest = self.pace.longest_unseen.saturating_mul(stretch);
+        if loaded.is_none_or(|at| at.elapsed() > longest) {
+            // Only a load can tell whether they are gone, and there is none.
+            missing.iter().flatten().for_each(|h| table.doubt(h));
+        }
+        let follow = self.follow.as_mut();
+        if follow.is_some_and(|follow| follow.snapshot(part, missing)) {
+            self.hurry(Job::Load(part));
+        }
+    }
+
+    /// What is published stays: the loads begin at once, and make it stale if they fail as well.
+    fn end_stream(&mut self, end: End) {
+        self.stream = None;
+        let lasted = self.follow.take().map(|follow| follow.since().elapsed());
+        let [_, longest, refused] = self.pace.stream_retry;
+        if lasted.is_some_and(|lasted| lasted >= longest) {
+            self.stream_wait = first_wait(self.pace);
+            self.stream_end = None;
+        }
+        let wait = match &end {
+            End::Lost(_) => spread(self.stream_wait),
+            End::Refused(_) => refused,
+        };
+        self.stream_due = later(Instant::now(), wait);
+        self.stream_wait = self.stream_wait.saturating_mul(2).min(longest);
+        if self.stream_end.as_ref() != Some(&end) {
+            let name = &self.api.name;
+            warn!("[{name}] no stream: {end}; loading every few seconds until it is back");
+            self.stream_end = Some(end);
+        }
+        // The key may have changed.
+        self.hurry(Job::Check);
+        for part in STREAMED {
+            self.hurry(Job::Load(part));
         }
     }
 
@@ -310,7 +475,7 @@ impl Session {
     }
 
     fn distrust(&mut self) {
-        self.modes = None;
+        self.access = None;
         self.stop_loads();
         if let Output::Account(table) = &mut self.output {
             table.lose();
@@ -320,6 +485,9 @@ impl Session {
     /// Their answers are thrown away. A running check is as well, and comes again.
     fn stop_loads(&mut self) {
         self.jobs = JoinSet::new();
+        // Its messages also mean something else after a change of the mode.
+        self.stream = None;
+        self.follow = None;
         self.schedules.retain(|job, _| *job == Job::Check);
         if let Some(check) = self.schedules.get_mut(&Job::Check) {
             check.cancelled();
@@ -332,6 +500,32 @@ impl Session {
             self.problems.insert(job, problem);
         }
     }
+}
+
+/// Never ends without a stream. It can be cancelled without a loss.
+async fn next_news(stream: &mut Option<Stream>) -> Option<News> {
+    match stream {
+        Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn first_wait(pace: &Pace) -> Duration {
+    let [first, ..] = pace.stream_retry;
+    first
+}
+
+/// Between half of `wait` and all of it. Many logins lose their streams at the same moment.
+fn spread(wait: Duration) -> Duration {
+    // Every one of these has other keys.
+    let random = u32::try_from(RandomState::new().hash_one(0_u8) % 1_000).unwrap_or(0);
+    let half = wait.checked_div(2).unwrap_or(wait);
+    let part = half.saturating_mul(random).checked_div(1_000);
+    half.saturating_add(part.unwrap_or_default())
+}
+
+fn later(from: Instant, wait: Duration) -> Instant {
+    from.checked_add(wait).unwrap_or(from)
 }
 
 async fn run_job(api: Arc<Api>, job: Job) -> Done {
@@ -354,19 +548,13 @@ async fn find(api: &Api, job: Job) -> Result<Found, ApiError> {
         asked,
         asked_ms,
     } = api.ask(call).await?;
-    let shared = &api.shared;
     if part == Part::Positions {
-        let needed = instruments_of(&data);
-        shared.instruments.learn(&api.public, &needed).await;
+        api.learn(&instruments_of(&data)).await;
     }
-    let lookup = Lookup {
-        instrument: &|id| shared.instruments.get(id),
-        places: &|coin| shared.settings.places(coin),
-    };
-    let listed = match part {
-        Part::Positions => Some(positions(&data, &lookup)),
-        Part::Trading => balance(&data, &lookup),
-        Part::Funding => Some(funding(&data, asked_ms, &lookup)),
-    };
+    let listed = api.lookup(|lookup| match part {
+        Part::Positions => Some(positions(&data, lookup)),
+        Part::Trading => balance(&data, true, lookup),
+        Part::Funding => Some(funding(&data, asked_ms, lookup)),
+    });
     Ok(Found::Rows(asked, listed))
 }

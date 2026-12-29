@@ -385,6 +385,33 @@ impl<H: Holding> Table<H> {
         true
     }
 
+    /// The holdings of `part` that are not closed and not `listed`, for example by a stream.
+    #[must_use]
+    pub fn missing(&self, part: H::Part, listed: &BTreeSet<H>) -> BTreeSet<H> {
+        let open = self.entries.iter().filter(|(_, entry)| entry.is_open());
+        let of_part = open.map(|(h, _)| h).filter(|h| h.part() == part);
+        of_part.filter(|h| !listed.contains(*h)).cloned().collect()
+    }
+
+    /// Nobody can say whether `holding` is still true, although there is news of its part. It is
+    /// stale until a row of it comes.
+    pub fn doubt(&mut self, holding: &H) {
+        let entry = self.entries.get_mut(holding);
+        let Some(entry) = entry.filter(|entry| entry.is_open() && !entry.is_doubtful) else {
+            return;
+        };
+        entry.is_doubtful = true;
+        self.publish(&holding.item());
+    }
+
+    /// Whether the last load of `part` lacked a holding, and only another one can tell whether it
+    /// is closed.
+    #[must_use]
+    pub fn is_in_doubt(&self, part: H::Part) -> bool {
+        let mut of_part = self.entries.iter().filter(|(h, _)| h.part() == part);
+        of_part.any(|(_, entry)| entry.is_open() && entry.missed > 0)
+    }
+
     /// Whether everything has been loaded, as far as the exchange's answers allow it.
     #[must_use]
     pub fn is_loaded(&self) -> bool {
