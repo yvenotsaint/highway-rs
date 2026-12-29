@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use hw_lvc::{InstrumentMeta, InstrumentRegistry};
 use hw_proto::{
     decode_client_msg, encode_heartbeat, encode_login_ack_with_hub, encode_path_info,
     encode_sub_ack, ClientMsg, HubInfo, ProtoError,
@@ -9,8 +10,9 @@ use hw_proto::{
 use hw_types::{is_private_path, stream_class, InstrumentId};
 use log::{debug, info, warn};
 
+use crate::rbac::Credential;
 use crate::server::GatewayServer;
-use crate::session::{Pattern, Session, Sessions, SubEntry};
+use crate::session::{Login, Pattern, Session, Sessions, SubEntry};
 use crate::{parse_ob_prefix, table_index};
 
 /// What a `Subscribe` asks for on each instrument its pattern matches.
@@ -32,6 +34,19 @@ impl Request {
             class_mask: self.class_mask,
             book_depth: self.book_depth,
         }
+    }
+}
+
+/// Whether `pattern` names the instrument of `meta`.
+pub(crate) fn pattern_covers(
+    registry: &InstrumentRegistry,
+    meta: &InstrumentMeta,
+    pattern: &Pattern,
+) -> bool {
+    match pattern.text.strip_suffix('*') {
+        Some(prefix) => meta.path.starts_with(prefix),
+        // The alias of an instrument is registered together with it.
+        None => registry.resolve(&pattern.text) == Some(meta.id),
     }
 }
 
@@ -93,12 +108,13 @@ impl GatewayServer {
     }
 
     /// The last ring record that is part of the snapshots sent now.
-    fn snapshot_seq(&self) -> u64 {
+    pub(crate) fn snapshot_seq(&self) -> u64 {
         self.reader.next_seq().saturating_sub(1)
     }
 
     fn login(&mut self, tok: usize, sess: &mut Session, token: &str, client_name: &str) {
-        let acl = self.cfg.rbac.authenticate(token, client_name);
+        let credential = Credential::of(token);
+        let acl = self.cfg.rbac.login(&credential, client_name);
         let accepted = acl.is_some();
         if let Some(acl) = acl {
             info!(
@@ -113,6 +129,10 @@ impl GatewayServer {
             sess.logged_out_since = Instant::now();
         }
         sess.authenticated = accepted;
+        sess.login = accepted.then(|| Login {
+            token: credential,
+            client_name: client_name.to_owned(),
+        });
         if !accepted {
             sess.patterns.clear();
         }
@@ -199,11 +219,7 @@ impl GatewayServer {
             else {
                 continue;
             };
-            // The alias of an instrument is registered together with it.
-            let matches = |pattern: &Pattern| match pattern.text.strip_suffix('*') {
-                Some(prefix) => meta.path.starts_with(prefix),
-                None => self.registry.resolve(&pattern.text) == Some(meta.id),
-            };
+            let matches = |pattern: &Pattern| pattern_covers(&self.registry, &meta, pattern);
             let mut added = Vec::new();
             for (&tok, sess) in sessions.iter_mut() {
                 if sess.authenticated && sess.acl.allows_path(&meta.path) {
@@ -246,16 +262,12 @@ impl GatewayServer {
         let mut wanted = request.entry();
         wanted.book_depth = sess.add_sub(inst, request.id, wanted).book_depth;
 
-        if let Some(list) = self.sub_index.get_mut(table_index(inst)) {
-            if !list.contains(&tok) {
-                list.push(tok);
-            }
-        }
+        self.index(tok, inst);
         self.send_start(sess, inst, wanted);
     }
 
     /// Send the path of `inst` and its stored state, as far as `wanted`.
-    fn send_start(&self, sess: &mut Session, inst: InstrumentId, wanted: SubEntry) {
+    pub(crate) fn send_start(&self, sess: &mut Session, inst: InstrumentId, wanted: SubEntry) {
         if let Some(meta) = self.registry.meta_for(inst) {
             encode_path_info(&mut sess.out_buf, inst, &meta.path);
         }

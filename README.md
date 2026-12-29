@@ -44,6 +44,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-fast` | Pure-Rust, zero-`tokio` FIX/FAST 1.1 XML template loader, decoder, A/B feed arbiter, `mio` UDP multicast |
 | `hw-contrib` | User-contributed last-value persistence (`FileContribStore` + `RedisContribStore`) & SHM publisher |
 | `hw-publisher` | Keeps the latest state of every instrument and sends `hw-core` what it lacks, also after a restart. For adapters with whole states |
+| `hw-access` | Who sees which topics: users, groups and rules in one file, `access.toml` |
 | `hw-accounts` | Reads the file that says which client and account a code of the exchange belongs to. For adapters whose login sees many clients |
 | `hw-crypto` | Shared crypto exchange WS/REST book synchronization & fixed-point decimal engine |
 | `hw-cgate` | Safe, read-only wrapper around the MOEX CGate library, which is loaded at run time and not included |
@@ -55,6 +56,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | Binary | Role |
 |---|---|
 | `hw-core` | Core hub daemon (SHM ingest → sequencer → Seqlock LVC + BroadcastRing → `mio` gateway + snapshotter) |
+| `hw-access-admin` | Creates and changes `access.toml`: users, groups, rules and tokens |
 | `hw-tap` | Live binary stream CLI inspector |
 | `hw-client-gateway` | Serves the public data of `hw-core` to many clients over websockets |
 | `hw-eod-marks` | End-of-day LVC closing-mark dumper |

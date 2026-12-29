@@ -393,6 +393,10 @@ const MAX_DELAY_MS = 30_000;
 /** After a restart of the hub all clients come back, but not all at once. */
 const RESTART_SPREAD_MS = 5_000;
 const CODE_RESTART = 4012;
+/** The rights of the token have changed and the gateway could not say what is new. */
+const CODE_ACCESS = 4014;
+/** A second such close within this time waits as after any lost connection. */
+const ACCESS_AGAIN_MS = 10_000;
 
 /** Codes of the gateway after which another attempt would end the same way. */
 const FINAL_CODES = new Set([1002, 1003, 1009, 4001, 4009, 4010]);
@@ -476,6 +480,8 @@ export class HighwaySocket {
   #state: SocketState = "connecting";
   #attempts = 0;
   #nextId = 1;
+  /** When the connection was last closed because the rights changed. */
+  #accessAt = Number.NEGATIVE_INFINITY;
   #lastMessage = 0;
   #retry: ReturnType<typeof setTimeout> | undefined;
   #watch: ReturnType<typeof setInterval> | undefined;
@@ -578,10 +584,14 @@ export class HighwaySocket {
     if (state === "waiting") {
       const delay = Math.min(FIRST_DELAY_MS * 2 ** this.#attempts, MAX_DELAY_MS);
       this.#attempts += 1;
+      // At once, but not over and over.
+      const isAtOnce = code === CODE_ACCESS && Date.now() - this.#accessAt >= ACCESS_AGAIN_MS;
+      if (code === CODE_ACCESS) this.#accessAt = Date.now();
       // At random, so that clients that were cut off together do not come back together.
-      const wait = code === CODE_RESTART
+      const usual = code === CODE_RESTART
         ? Math.random() * RESTART_SPREAD_MS
         : delay * (0.5 + Math.random() / 2);
+      const wait = isAtOnce ? 0 : usual;
       this.#retry = setTimeout(() => void this.#connect(), wait);
     }
     this.#setState(state, reason);

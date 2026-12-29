@@ -548,6 +548,7 @@ fn restricted_gateway() -> (Gateway, InstrumentId) {
         mode: RbacMode::Enforced,
         allow_anonymous_market_data: false,
         scope_contrib_reads: true,
+        access_file: None,
         roles: vec![RoleConfig {
             name: "private".into(),
             allow: vec!["PRIV.*".into()],

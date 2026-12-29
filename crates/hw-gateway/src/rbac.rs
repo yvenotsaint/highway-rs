@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! RBAC policy engine for Highway private data (`PRIV.*`).
+//! RBAC policy engine: who may read which paths.
 //!
-//! Design:
+//! The rules come either from `[rbac]` in the config, described here, or from an access file
+//! (`hw-access`), where each user has a view that also covers market data.
+//!
+//! Design of `[rbac]`:
 //! - Market data (all paths outside `PRIV.*`, e.g. `MOEX.*`, `OB.*`, `DB.*`, `ACME.*`)
 //!   is ALWAYS open to authenticated sessions — zero RBAC overhead on market-data ticks.
 //! - Private paths (`PRIV.<ENTITY>.<ACCOUNT>.<ITEM>`) are authorized once at `SUBSCRIBE`
@@ -10,11 +13,17 @@
 //! - Unauthorized paths are silently excluded from `SubAck`, `PathInfo`, and `sub_index`
 //!   so there is zero existence leakage and zero per-tick RBAC cost during live fan-out.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 use ahash::RandomState;
 use hashbrown::HashMap;
+use hw_access::{is_protected_path, AccessPolicy, Differences, TokenHash, View};
 use hw_types::is_private_path;
 use serde::Deserialize;
 use thiserror::Error;
+
+pub use hw_access::sha256_hex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,6 +51,35 @@ pub struct RbacConfig {
     pub roles: Vec<RoleConfig>,
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
+    /// A file with users, groups and rules, which replaces the settings above.
+    #[serde(default)]
+    pub access_file: Option<PathBuf>,
+}
+
+impl RbacConfig {
+    /// The access file, if one is named.
+    ///
+    /// # Errors
+    /// If it is named together with a setting that it replaces.
+    pub fn access_file(&self) -> Result<Option<&Path>, RbacConfigError> {
+        let Some(path) = &self.access_file else {
+            return Ok(None);
+        };
+        let conflicts = [
+            (self.mode == RbacMode::Open, "mode = \"open\""),
+            (!self.roles.is_empty(), "roles"),
+            (!self.tokens.is_empty(), "tokens"),
+            (self.scope_contrib_reads, "scope_contrib_reads = true"),
+            (
+                !self.allow_anonymous_market_data,
+                "allow_anonymous_market_data = false",
+            ),
+        ];
+        match conflicts.iter().find(|(is_set, _)| *is_set) {
+            Some(&(_, setting)) => Err(RbacConfigError::AccessFileConflict { setting }),
+            None => Ok(Some(path)),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -82,6 +120,10 @@ pub enum RbacConfigError {
     InvalidHash { principal: String },
     #[error("{principal:?} has the role {role:?}, which does not exist")]
     UnknownRole { principal: String, role: String },
+    #[error("access_file is set, so the rules come from that file and not from these settings")]
+    AccessFileSet,
+    #[error("access_file cannot be used together with {setting}")]
+    AccessFileConflict { setting: &'static str },
 }
 
 impl TokenConfig {
@@ -112,54 +154,55 @@ impl TokenConfig {
     }
 }
 
-/// Per-session resolved ACL bound at `LOGIN`.
+/// A token as the rules look it up. The token itself is not kept.
 #[derive(Debug, Clone)]
-pub struct SessionAcl {
-    pub principal: String,
-    pub mode: RbacMode,
-    pub scope_contrib_reads: bool,
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
+pub(crate) struct Credential {
+    /// Of the exact text, as `[rbac]` hashes it.
+    hash: TokenHash,
+    is_blank: bool,
 }
 
-impl SessionAcl {
-    pub fn open(principal: impl Into<String>) -> Self {
+impl Credential {
+    pub(crate) fn of(token: &str) -> Self {
+        // `parse` refuses only the hash of the empty text, which `of` gives.
+        let hash =
+            TokenHash::parse(&sha256_hex(token.as_bytes())).unwrap_or_else(|_| TokenHash::of(""));
         Self {
-            principal: principal.into(),
-            mode: RbacMode::Open,
-            scope_contrib_reads: false,
-            allow: Vec::new(),
-            deny: Vec::new(),
+            hash,
+            is_blank: token.trim().is_empty(),
+        }
+    }
+}
+
+/// What a session may read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Rights {
+    /// Everything.
+    Open,
+    /// Market data, and private paths as the roles say.
+    Roles(RoleRights),
+    /// What the view of the access file shows.
+    View(Arc<View>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoleRights {
+    scope_contrib_reads: bool,
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
+impl RoleRights {
+    fn is_protected(&self, path: &str) -> bool {
+        if self.scope_contrib_reads {
+            is_protected_path(path)
+        } else {
+            is_private_path(path)
         }
     }
 
-    pub fn market_only(principal: impl Into<String>, scope_contrib_reads: bool) -> Self {
-        Self {
-            principal: principal.into(),
-            mode: RbacMode::Enforced,
-            scope_contrib_reads,
-            allow: Vec::new(),
-            deny: Vec::new(),
-        }
-    }
-
-    #[inline]
-    pub fn is_protected(&self, path: &str) -> bool {
-        if is_private_path(path) {
-            return true;
-        }
-        self.scope_contrib_reads
-            // As bytes, because byte 8 may lie inside a multi-byte character.
-            && path
-                .as_bytes()
-                .get(..8)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"PRIVATE."))
-    }
-
-    /// Returns `true` if this session is authorized to read `path`.
-    #[inline]
-    pub fn allows_path(&self, path: &str) -> bool {
-        if self.mode == RbacMode::Open || !self.is_protected(path) {
+    fn allows_path(&self, path: &str) -> bool {
+        if !self.is_protected(path) {
             return true;
         }
         let upper = path.to_ascii_uppercase();
@@ -170,14 +213,161 @@ impl SessionAcl {
     }
 }
 
+/// Per-session resolved ACL bound at `LOGIN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionAcl {
+    pub principal: String,
+    rights: Rights,
+}
+
+impl SessionAcl {
+    pub fn open(principal: impl Into<String>) -> Self {
+        Self {
+            principal: principal.into(),
+            rights: Rights::Open,
+        }
+    }
+
+    pub fn market_only(principal: impl Into<String>, scope_contrib_reads: bool) -> Self {
+        Self {
+            principal: principal.into(),
+            rights: Rights::Roles(RoleRights {
+                scope_contrib_reads,
+                allow: Vec::new(),
+                deny: Vec::new(),
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn is_protected(&self, path: &str) -> bool {
+        match &self.rights {
+            Rights::Open => is_private_path(path),
+            Rights::Roles(roles) => roles.is_protected(path),
+            Rights::View(_) => is_protected_path(path),
+        }
+    }
+
+    /// Returns `true` if this session is authorized to read `path`.
+    #[inline]
+    pub fn allows_path(&self, path: &str) -> bool {
+        match &self.rights {
+            Rights::Open => true,
+            Rights::Roles(roles) => roles.allows_path(path),
+            Rights::View(view) => view.shows(path),
+        }
+    }
+
+    /// Whether both may read the same paths, whoever they are.
+    pub(crate) fn same_rights(&self, other: &Self) -> bool {
+        self.rights == other.rights
+    }
+
+    /// Where `other` may allow other paths than this.
+    pub(crate) fn differences(&self, other: &Self) -> Differences {
+        match (&self.rights, &other.rights) {
+            (Rights::View(ours), Rights::View(theirs)) => ours.differences(theirs),
+            _ => Differences::everywhere(),
+        }
+    }
+
+    /// Whether market data may be hidden from this session.
+    pub(crate) fn has_view(&self) -> bool {
+        matches!(self.rights, Rights::View(_))
+    }
+}
+
 /// Compiled RBAC policy store held by `GatewayServer`.
 #[derive(Debug, Clone)]
 pub struct RbacPolicy {
+    source: Source,
+}
+
+#[derive(Debug, Clone)]
+enum Source {
+    Config(ConfigRules),
+    Access(Arc<AccessPolicy>),
+}
+
+/// The rules of `[rbac]`.
+#[derive(Debug, Clone)]
+struct ConfigRules {
     mode: RbacMode,
     allow_anonymous_market_data: bool,
     scope_contrib_reads: bool,
-    /// `sha256_hex(token) -> SessionAcl`
-    by_token_hash: HashMap<String, SessionAcl, RandomState>,
+    by_token_hash: HashMap<TokenHash, SessionAcl, RandomState>,
+}
+
+impl ConfigRules {
+    fn login(&self, token: &Credential, client_name: &str) -> Option<SessionAcl> {
+        if self.mode == RbacMode::Open {
+            return Some(SessionAcl::open(client_name));
+        }
+        if let Some(acl) = self.by_token_hash.get(&token.hash) {
+            return Some(acl.clone());
+        }
+        self.allow_anonymous_market_data.then(|| {
+            SessionAcl::market_only(format!("anon:{client_name}"), self.scope_contrib_reads)
+        })
+    }
+}
+
+/// The session of a user, or of an unknown token, under the access file.
+fn login_by_file(
+    policy: &AccessPolicy,
+    token: &Credential,
+    client_name: &str,
+) -> Option<SessionAcl> {
+    // A blank token never logs in as a user.
+    let identity = if token.is_blank {
+        policy.login(&TokenHash::of(""))
+    } else {
+        policy.login(&token.hash)
+    }?;
+    let principal = identity
+        .user
+        .map_or_else(|| format!("anon:{client_name}"), |user| user.to_string());
+    Some(SessionAcl {
+        principal,
+        rights: Rights::View(identity.view),
+    })
+}
+
+/// The tokens of `[rbac]` with the rights of their roles.
+fn acls_by_token(
+    cfg: &RbacConfig,
+) -> Result<HashMap<TokenHash, SessionAcl, RandomState>, RbacConfigError> {
+    let mut roles: HashMap<&str, &RoleConfig, RandomState> =
+        HashMap::with_hasher(RandomState::new());
+    for r in &cfg.roles {
+        roles.insert(r.name.as_str(), r);
+    }
+    let mut by_token_hash = HashMap::with_hasher(RandomState::new());
+    for t in &cfg.tokens {
+        let hash = TokenHash::parse(&t.hash()?).map_err(|_| RbacConfigError::InvalidHash {
+            principal: t.principal.clone(),
+        })?;
+        let mut allow = Vec::new();
+        let mut deny = Vec::new();
+        for role_name in &t.roles {
+            let Some(role) = roles.get(role_name.as_str()) else {
+                return Err(RbacConfigError::UnknownRole {
+                    principal: t.principal.clone(),
+                    role: role_name.clone(),
+                });
+            };
+            allow.extend(role.allow.iter().map(|s| s.trim().to_ascii_uppercase()));
+            deny.extend(role.deny.iter().map(|s| s.trim().to_ascii_uppercase()));
+        }
+        let rights = Rights::Roles(RoleRights {
+            scope_contrib_reads: cfg.scope_contrib_reads,
+            allow,
+            deny,
+        });
+        let principal = t.principal.clone();
+        by_token_hash.insert(hash, SessionAcl { principal, rights });
+    }
+    Ok(by_token_hash)
 }
 
 impl Default for RbacPolicy {
@@ -189,85 +379,71 @@ impl Default for RbacPolicy {
 impl RbacPolicy {
     pub fn open() -> Self {
         Self {
-            mode: RbacMode::Open,
-            allow_anonymous_market_data: true,
-            scope_contrib_reads: false,
-            by_token_hash: HashMap::with_hasher(RandomState::new()),
+            source: Source::Config(ConfigRules {
+                mode: RbacMode::Open,
+                allow_anonymous_market_data: true,
+                scope_contrib_reads: false,
+                by_token_hash: HashMap::with_hasher(RandomState::new()),
+            }),
         }
     }
 
     /// Check the access rules and prepare them for logins.
     ///
     /// # Errors
-    /// If a token is empty or missing, a hash is not one, or a token has a role that does not
-    /// exist. This does not depend on the mode.
+    /// If a token is empty or missing, a hash is not one, a token has a role that does not
+    /// exist, or an access file is named. This does not depend on the mode.
     pub fn from_config(cfg: &RbacConfig) -> Result<Self, RbacConfigError> {
-        let mut roles: HashMap<String, (&[String], &[String]), RandomState> =
-            HashMap::with_hasher(RandomState::new());
-        for r in &cfg.roles {
-            roles.insert(r.name.clone(), (r.allow.as_slice(), r.deny.as_slice()));
+        if cfg.access_file.is_some() {
+            return Err(RbacConfigError::AccessFileSet);
         }
-
-        let mut by_token_hash = HashMap::with_hasher(RandomState::new());
-        for t in &cfg.tokens {
-            let hash = t.hash()?;
-            let mut allow = Vec::new();
-            let mut deny = Vec::new();
-            for role_name in &t.roles {
-                let Some(&(a, d)) = roles.get(role_name) else {
-                    return Err(RbacConfigError::UnknownRole {
-                        principal: t.principal.clone(),
-                        role: role_name.clone(),
-                    });
-                };
-                allow.extend(a.iter().map(|s| s.trim().to_ascii_uppercase()));
-                deny.extend(d.iter().map(|s| s.trim().to_ascii_uppercase()));
-            }
-            by_token_hash.insert(
-                hash,
-                SessionAcl {
-                    principal: t.principal.clone(),
-                    mode: cfg.mode,
-                    scope_contrib_reads: cfg.scope_contrib_reads,
-                    allow,
-                    deny,
-                },
-            );
-        }
-
         Ok(Self {
-            mode: cfg.mode,
-            allow_anonymous_market_data: cfg.allow_anonymous_market_data,
-            scope_contrib_reads: cfg.scope_contrib_reads,
-            by_token_hash,
+            source: Source::Config(ConfigRules {
+                mode: cfg.mode,
+                allow_anonymous_market_data: cfg.allow_anonymous_market_data,
+                scope_contrib_reads: cfg.scope_contrib_reads,
+                by_token_hash: acls_by_token(cfg)?,
+            }),
         })
     }
 
-    /// Whether `token` is one of the configured tokens. Always `false` in open mode, where no
-    /// token means anything.
+    /// The rules of a checked access file.
+    #[must_use]
+    pub fn from_access(policy: Arc<AccessPolicy>) -> Self {
+        Self {
+            source: Source::Access(policy),
+        }
+    }
+
+    /// Whether `token` may be trusted with all market data: with `[rbac]` one of the
+    /// configured tokens, never in open mode; with an access file the token of a user who
+    /// sees every market path.
     pub fn knows_token(&self, token: &str) -> bool {
-        self.mode == RbacMode::Enforced
-            && self
-                .by_token_hash
-                .contains_key(&sha256_hex(token.as_bytes()))
+        let token = Credential::of(token);
+        match &self.source {
+            Source::Config(rules) => {
+                rules.mode == RbacMode::Enforced && rules.by_token_hash.contains_key(&token.hash)
+            }
+            Source::Access(policy) => {
+                !token.is_blank
+                    && policy.login(&token.hash).is_some_and(|identity| {
+                        identity.user.is_some() && identity.view.shows_all_market_data()
+                    })
+            }
+        }
     }
 
     /// Authenticate a bearer token at `LOGIN`, returning `Some(SessionAcl)` or `None` (reject).
     pub fn authenticate(&self, token: &str, client_name: &str) -> Option<SessionAcl> {
-        if self.mode == RbacMode::Open {
-            return Some(SessionAcl::open(client_name));
+        self.login(&Credential::of(token), client_name)
+    }
+
+    /// What `LOGIN` and a later change of the rules both go by.
+    pub(crate) fn login(&self, token: &Credential, client_name: &str) -> Option<SessionAcl> {
+        match &self.source {
+            Source::Config(rules) => rules.login(token, client_name),
+            Source::Access(policy) => login_by_file(policy, token, client_name),
         }
-        let hash = sha256_hex(token.as_bytes());
-        if let Some(acl) = self.by_token_hash.get(&hash) {
-            return Some(acl.clone());
-        }
-        if self.allow_anonymous_market_data {
-            return Some(SessionAcl::market_only(
-                format!("anon:{client_name}"),
-                self.scope_contrib_reads,
-            ));
-        }
-        None
     }
 }
 
@@ -301,110 +477,9 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pattern.iter().all(|&b| b == b'*')
 }
 
-const SHA256_ROUND_CONSTANTS: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-const SHA256_INITIAL_STATE: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
-
-/// Pure-Rust SHA-256 returning lowercase 64-char hex digest (zero external deps).
-pub fn sha256_hex(data: &[u8]) -> String {
-    let byte_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-    let mut msg = Vec::with_capacity(data.len().saturating_add(72));
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&byte_len.wrapping_mul(8).to_be_bytes());
-
-    let mut state = SHA256_INITIAL_STATE;
-    for block in msg.as_chunks::<64>().0 {
-        sha256_compress(&mut state, block);
-    }
-    state.iter().map(|word| format!("{word:08x}")).collect()
-}
-
-fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    // The next 16 words of the message schedule.
-    let mut window = [0u32; 16];
-    for (word, bytes) in window.iter_mut().zip(block.as_chunks::<4>().0) {
-        *word = u32::from_be_bytes(*bytes);
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for k in SHA256_ROUND_CONSTANTS {
-        let [word, w1, .., w9, _, _, _, _, w14, _] = window;
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let t1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(k)
-            .wrapping_add(word);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = s0.wrapping_add(maj);
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t1);
-        d = c;
-        c = b;
-        b = a;
-        a = t1.wrapping_add(t2);
-
-        window.rotate_left(1);
-        window[15] = word
-            .wrapping_add(w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3))
-            .wrapping_add(w9)
-            .wrapping_add(w14.rotate_right(17) ^ w14.rotate_right(19) ^ (w14 >> 10));
-    }
-    for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-        *slot = slot.wrapping_add(delta);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sha256_matches_rfc6234_vector() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn sha256_pads_messages_of_every_length() {
-        let two_blocks = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
-        for (message, digest) in [
-            (
-                &b""[..],
-                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            ),
-            (
-                two_blocks,
-                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
-            ),
-            (
-                &[b'a'; 1_000_000],
-                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
-            ),
-        ] {
-            assert_eq!(sha256_hex(message), digest);
-        }
-    }
 
     #[test]
     fn glob_backtracks_over_repeated_text() {
@@ -442,6 +517,7 @@ mod tests {
             mode: RbacMode::Enforced,
             allow_anonymous_market_data: true,
             scope_contrib_reads: false,
+            access_file: None,
             roles: vec![
                 RoleConfig {
                     name: "treasury_desk1".into(),
@@ -560,6 +636,78 @@ mod tests {
                 "{token:?} {hash:?} {role}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn an_access_file_excludes_the_settings_it_replaces() {
+        let good: RbacConfig = RbacConfig {
+            mode: RbacMode::Enforced,
+            allow_anonymous_market_data: true,
+            access_file: Some("access.toml".into()),
+            ..RbacConfig::default()
+        };
+        assert_eq!(good.access_file(), Ok(Some(Path::new("access.toml"))));
+        assert_eq!(RbacConfig::default().access_file(), Ok(None));
+        assert_eq!(
+            RbacPolicy::from_config(&good).map(|_| ()),
+            Err(RbacConfigError::AccessFileSet)
+        );
+        let role = RoleConfig {
+            name: "desk".into(),
+            allow: vec![],
+            deny: vec![],
+        };
+        let token = TokenConfig {
+            token: Some("example".into()),
+            token_sha256: None,
+            principal: "demo".into(),
+            roles: vec![],
+        };
+        type Change = fn(&mut RbacConfig, RoleConfig, TokenConfig);
+        let changes: [(Change, &str); 5] = [
+            (|c, _, _| c.mode = RbacMode::Open, "mode"),
+            (|c, role, _| c.roles.push(role), "roles"),
+            (|c, _, token| c.tokens.push(token), "tokens"),
+            (
+                |c, _, _| c.scope_contrib_reads = true,
+                "scope_contrib_reads",
+            ),
+            (
+                |c, _, _| c.allow_anonymous_market_data = false,
+                "allow_anonymous_market_data",
+            ),
+        ];
+        for (change, name) in changes {
+            let mut cfg = good.clone();
+            change(&mut cfg, role.clone(), token.clone());
+            let error = cfg.access_file().unwrap_err().to_string();
+            assert!(error.contains(name), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_token_of_spaces_keeps_its_own_hash_with_roles_only() {
+        let cfg = RbacConfig {
+            mode: RbacMode::Enforced,
+            allow_anonymous_market_data: false,
+            tokens: vec![TokenConfig {
+                token: None,
+                token_sha256: Some(sha256_hex(b"  ")),
+                principal: "blank".into(),
+                roles: vec![],
+            }],
+            ..RbacConfig::default()
+        };
+        let roles = RbacPolicy::from_config(&cfg).unwrap();
+        assert!(roles.authenticate("  ", "c").is_some());
+        assert!(roles.authenticate("", "c").is_none());
+        let file = format!(
+            "version = 1\ndefault = 'show'\n[[user]]\nname = 'blank'\ntoken_sha256 = ['{}']",
+            sha256_hex(b"  ")
+        );
+        let by_file = RbacPolicy::from_access(Arc::new(AccessPolicy::from_text(&file).unwrap()));
+        assert!(by_file.authenticate("  ", "c").is_none());
+        assert!(!by_file.knows_token("  "));
     }
 
     #[test]

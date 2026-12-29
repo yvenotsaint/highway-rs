@@ -101,7 +101,7 @@ An adapter for account data knows only what the exchange lists now. So `hw-core`
 
 A holding stays stale, with its old size, if nobody can know that it is gone:
 
-- The load had a row that could not be read, or an open position in a contract without a code.
+- The load had a row that could not be read, an open position in a contract without a code, or several rows for one position.
 - It is the money of a derivatives account (`hw-adapter-moex-plaza2-priv`). No row does not mean no money.
 - The load mentions nothing at all of the owner (`<ENTITY>`).
 - Another ring has the same `source_id`. **Give every adapter for account data a `source_id` of its own.**
@@ -156,7 +156,7 @@ It keeps the library's log off, because that would hold both passwords. If you c
 | Program | Publishes | Example config |
 |---|---|---|
 | `hw-adapter-moex-plaza2` | `MOEX.RFUD.<CODE>` (futures) and `MOEX.ROPT.<CODE>` (options): contract data, session state, statistics, aggregated books, and if configured trades, volatility and `MOEX.INDEX.<NAME>` | `deploy/moex-plaza2.example.toml` |
-| `hw-adapter-moex-plaza2-priv` | `PRIV.<ENTITY>.<CLIENT>.CASH_<CCY>` and `PRIV.<ENTITY>.<CLIENT>.POS_<CODE>`: money, positions, and if configured variation margin | `deploy/moex-plaza2-priv.example.toml` |
+| `hw-adapter-moex-plaza2-priv` | `PRIV.<OWNER>.<ACCOUNT>.CASH_<CCY>` and `PRIV.<OWNER>.<ACCOUNT>.POS_<CODE>`: money, positions, and if configured variation margin | `deploy/moex-plaza2-priv.example.toml` and `deploy/moex-plaza2-priv.accounts.example.toml` |
 
 Neither can send orders. `hw-cgate` declares no function that sends a message.
 
@@ -170,6 +170,15 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 4. Do not run `hw-adapter-moex-plaza2` and `hw-adapter-moex-fast --market spectra-forts` into the same `hw-core`. Both publish futures and options under the same paths and would overwrite each other.
 5. Start with `--config <file>`. `--replay <file>` plays a file of JSON lines instead of connecting; `bins/hw-adapter-moex-plaza2/tests/example.jsonl` is an example.
 
+**Accounts.** One login can see many clients. The file named by `accounts` says which owner and account each client code belongs to.
+
+- **A code that is not in the file is not published.** The log says so once for each code, with the last two characters only. `log_full_codes = true` shows the whole code.
+- Codes count exactly as the exchange sends them, so `ab001` and `AB001` can belong to two clients.
+- `scope = "limits"` is for the row of the firm itself: its money is published, its positions are not.
+- With any mistake in the file the adapter does not start. A change needs a restart of the adapter.
+- **Give the clients roles in `hw-core` with `mode = "enforced"`** (see `docs/04-protocol-and-rbac.md`). The file only decides the paths, not who may read them.
+- If several rows of the exchange claim to be the same holding, it is marked `STALE`, because nobody can know which one is right. The log names the path.
+
 **What to expect.**
 
 - Nothing is published until all streams of the config are online. Then everything is sent once, and after that only what changes, and only when the exchange has committed the transaction.
@@ -180,7 +189,7 @@ Neither can send orders. `hw-cgate` declares no function that sends a message.
 - The price step, step price and lot of an option are those of its series.
 - Trades start with the program. Those made while the connection is lost are missing. Negotiated and technical trades are left out.
 - `CASH_CURRENT` is without pledges, which are in `CASH_COLLATERAL`. `CASH_OPEN` still has them, because the exchange does not say how much of it was pledged.
-- In a code or account every special character becomes `_` in the path, and other letters than A to Z become `U` and their number. If two contracts of a session still have the same path, one is published and the log says so.
+- In the code of a contract every special character becomes `_` in the path, and other letters than A to Z become `U` and their number. If two contracts of a session still have the same path, one is published and the log says so.
 - A value that the exchange no longer sends becomes 0, because `hw-core` cannot forget a value. A closed position is 0. Money whose row is gone is marked `STALE`.
 - If the exchange clears the table of positions, it can send them again later without saying when it is done. `hw-adapter-moex-plaza2-priv` then marks everything `STALE`, keeps the old values and loads the stream of positions again.
 
@@ -389,6 +398,75 @@ The definitions give `DECIMALS`, `MINSTEP`, `LOTSIZE` (contract multiplier or ro
 
 A file with one JSON object per line also works, as before, in a format of the adapter's own: `definition`, `mbp-1`, `trades` and `statistics` with prices as whole numbers of 10^-9. It knows CME (`CME.FUT`, `CME.OPT`, `CME.SPREAD`) and US stocks (always `US.EQ`).
 
+## Who Sees What
+
+`access.toml` holds users, groups and visibility rules. `hw-access-admin` changes it. You can also edit it by hand, but the program writes it anew, so your comments are lost then.
+
+A rule names a whole path (`MOEX.TQBR.SBER`) or a parent topic ending in `*` (`MOEX.TQBR.*`). The user's own rules go first, then the rules of their groups; in each step the most specific topic wins, and on the same topic `hide` wins. If no rule fits, `default` holds. `PRIV.*` and `PRIVATE.*` are hidden unless a rule names them, and `show *` does not.
+
+### Setting it up
+
+```bash
+alias access='hw-access-admin --file access.toml'
+access init --default hide          # a new file, never over an old one
+access group add equities
+access set group:equities 'MOEX.*' show
+access set group:equities 'MOEX.RFUD.*' hide
+access user add alice
+access member add equities alice
+access set user:alice 'PRIV.C001.*' show
+access user token alice --out alice.token
+access check
+```
+
+### Everyday Commands
+
+| Command | What it does |
+|---|---|
+| `show`, `show alice` | The whole file; the rules of one user in the order in which they are tried |
+| `explain alice MOEX.TQBR.SBER` | Shown or hidden, and why |
+| `set user:alice\|group:equities\|anonymous TOPIC show\|hide\|inherit` | Set or remove one rule |
+| `group add\|remove NAME` | A group with members cannot be removed |
+| `member add\|remove GROUP USER` | Who is in a group |
+| `user add\|remove\|enable\|disable NAME` | A disabled user is refused but keeps the settings |
+| `user contribute NAME on\|off` | May the user write contributed values |
+| `admin add NAME --out FILE`, `admin remove NAME` | Who may administer; an admin token opens no data |
+| `default show\|hide`, `anonymous on\|off` | What holds without a rule; whether unknown tokens get in |
+
+### Tokens
+
+`user token NAME --out FILE` makes a new token, writes it to a new file that only you can read (mode 0600) and puts only its hash in `access.toml`. The token is never printed. Hand the file over and delete it. The old tokens stop working, unless you add `--keep-old` while the user changes over; run the command again without it afterwards.
+
+### Changes and the Audit Log
+
+- A change is written to `access.toml.new` and renamed over the old file, so a reader never sees half a file. The owner, group and mode of the file are kept, and a symbolic link stays. Run the program as the user that owns the file, or as `root`. Programs that run as other users read the file through its group and mode `0640`.
+- If the owner cannot be kept, or a group that may read the file, nothing is changed.
+- `access.toml.new` is also the lock. If the program says that another one is writing and none is, delete that file.
+- Each change adds one line to `access.toml.audit.log`: time (UTC), who (`cli:` and your user name) and what, for tokens only their number. A line with `failed:` means that the change before it was not made. `init` is not logged.
+
+### The Page for Administrators
+
+`hw-http-gateway --access-file access.toml --admin-bind 127.0.0.1:7493` also opens a page at `http://127.0.0.1:7493/`. It is off without `--admin-bind`. Make the first admin with `access admin add ops --out ops.token` and type that token into the page. The browser keeps it until the tab is closed or you log out.
+
+The page shows who sees what, as a tree of topics, and changes users, groups, members, rules, the default and `[anonymous]`. It can make a new token for a user and shows it once. Admins and token hashes are changed with `hw-access-admin` only, so a stolen admin token cannot make itself permanent. It can still add users and tokens, so after a theft remove the admin, then check the users and the audit log.
+
+In the tree, `3 of 5 seen` counts the instruments below a topic that the gateway has now and how many of them the chosen one sees. A parent topic is shown as a whole if both numbers are equal. The line below the counts tells what holds for the topic itself, which is what holds below it where no more specific rule does. A group is shown as a user who is in that group only. The gateway has no `PRIV.*` data, so private topics are listed only if a rule names them; type others into the field above the tree.
+
+- Every request but the page needs `Authorization: Bearer <admin token>`. A token in the address is not read. Without it the answer is `401`. A user's token opens nothing here, and an admin token opens no data on the normal listener.
+- It does not encrypt. To use it from another computer, use an SSH tunnel or a TLS proxy.
+- A request from another web page is refused, also with `--allow-origin`. On a loopback address the `Host` header must name `localhost` or a loopback address, so a proxy on the same computer must send such a `Host`.
+- Each change is checked against the file that the page last read. If the file has changed, or another program is writing it, the answer is `409` and nothing is changed. A change holds on the normal listener at once. The audit log names the admin as `admin:NAME`.
+
+| Request | Answer |
+|---|---|
+| `GET /v1/access` | `{revision, default, anonymous, groups, users, admins}`, with the number of tokens of each user |
+| `POST /v1/access` `{revision, edit}` | `{revision}`. `400` faulty edit, `403` `add_admin`, `remove_admin` and `set_tokens`, `409` changed meanwhile or busy, `500` cannot write |
+| `POST /v1/access/token` `{revision, user, keep_old}` | `{revision, token}`, the only time the token is sent |
+| `GET /v1/topics?who=user:alice&under=MOEX.` | The next level: `[{topic, name, instruments, shown, setting, reason}]`. `who` is `user:NAME`, `group:NAME` or `anonymous` |
+| `GET /v1/explain?user=alice&path=MOEX.TQBR.SBER` | `{shown, reason}` |
+
+An `edit` is, for example, `{"op":"set_topic","who":{"user":"alice"},"topic":"MOEX.*","visibility":"hide"}`. `op` is one of `add_group`, `remove_group`, `add_user`, `remove_user`, `set_member`, `set_topic`, `set_disabled`, `set_contribute`, `set_default` or `set_anonymous`.
+
 ## Terms of the Exchanges
 
 You need your own agreements with an exchange, and its terms decide what you may do with its software and its data. For example, the Moscow Exchange treats automatic processing for algorithmic trading or risk management as non-display use, which needs an agreement of its own; see [its page on market data](https://www.moex.com/s3503) for the rules in force. See also `DISCLAIMER.md` in the repository.
@@ -397,7 +475,14 @@ You need your own agreements with an exchange, and its terms decide what you may
 
 - **Stopping `hw-core`:** `SIGTERM` or Ctrl+C saves a snapshot and ends it. A second signal ends it at once. If it cannot open its port, or if the gateway fails later, it ends with an error. The check for the port comes first, so a second `hw-core` by mistake does not take the rings of the first.
 - **HTTP gateway:** `hw-http-gateway` listens on `127.0.0.1:7490`. To reach it from other computers, set `--http-bind` and always a token: `--api-token-file <file>` reads it from a file, which only the user of the gateway should be able to read. `--api-token <token>` also works, but shows the token in the list of processes. An empty file and both options together are refused. Other web pages than its own are refused unless you name one with `--allow-origin`. It does not encrypt, so put a TLS proxy in front of it outside a private network. It never serves `PRIV.*`, because all its users share one login at `hw-core`.
-- **Client gateway (new, its protocol may still change):** `hw-client-gateway` is a TCP client of `hw-core`, keeps a copy of all public values and books, and serves them to many websocket clients, so that none of them can disturb the hub. See "Websockets" in `docs/04-protocol-and-rbac.md`.
+  - **Users of their own:** `--access-file <file>` names a file with users, groups and what each of them sees. It cannot be given with `--api-token` or `--api-token-file`. Every request logs in with its own token, sent as before (the last word of `Authorization`, or `?token=`). Without a known token a request gets `401`, unless the file has `[anonymous]`. A disabled user always gets `401`.
+  - **Page for administrators:** `--admin-bind <address>` changes the file from a browser. See "The Page for Administrators" above. An admin token gets `401` on the normal listener, also with `[anonymous]`.
+  - The gateway does not start with a faulty file. It reads changes by itself, and they hold from the next request. While the file is faulty the last good rules stay. The log says once when that begins and once when it ends.
+  - `/v1/catalog` and `/v1/lvc` answer for a hidden path as for one that does not exist, and `count` and `sources` cover only what the user sees. `/health` then leaves out the number of instruments. `MOEX.ROPD.*` follows the rules of `MOEX.ROPT.*`.
+  - `POST /v1/contrib` needs `contribute = true` and a path that the user sees. Otherwise it answers `403`, whether the path exists or not. The body must be a JSON object with a `path`.
+  - The gateway's own token (`--hw-token`) must see at `hw-core` everything that the gateway should serve, including any `PRIVATE.*` paths. `PRIV.*` is never served.
+  - A user can still guess from gaps in `seq` that there is other traffic, but not which.
+- **Client gateway (new, its protocol may still change):** `hw-client-gateway` is a TCP client of `hw-core`, keeps a copy of all public values and books, and serves them to many websocket clients, so that none of them can disturb the hub. With `--access-file` it shows each user only what the access file allows; on another computer it needs a copy of the file, written with a rename at the end. See "Websockets" in `docs/04-protocol-and-rbac.md`.
   - `--hub-token-file` names the file with its token, which must not allow private data; paths under `PRIV.` and `PRIVATE.` are dropped in any case. `--instrument-capacity` must be at least the `instrument_capacity` of `hw-core`, and `--book-depth` its `book_depth`.
   - Clients need a token that `hw-core` has in its list. With `mode = "open"` it has none, and then only `--allow-anonymous` lets clients in, all of them.
   - It listens on `127.0.0.1:7492` and does not encrypt. For other computers set `--bind` and put a TLS proxy in front. Behind a proxy all clients have one address, so raise `--max-clients-per-address` (100 by default).

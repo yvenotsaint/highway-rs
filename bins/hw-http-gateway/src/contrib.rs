@@ -4,8 +4,10 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use hw_access::Identity;
 use hw_types::keys::KEY_CONTRIB_ASOF;
-use hw_types::KeyId;
+use hw_types::{InstrumentPath, KeyId};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::cache::SharedCache;
@@ -16,7 +18,31 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 /// Largest answer read from the adapter.
 const MAX_ANSWER_BYTES: u64 = 1024 * 1024;
 
-/// Send `body` to the adapter, and store what it reply.
+/// The path of a contribution, read as `hw-adapter-contrib` reads it: the same reader, which
+/// also refuses a second `path`.
+#[derive(Deserialize)]
+struct Target {
+    path: String,
+}
+
+/// Why `user` may not send `body` to the adapter, or `None` if they may.
+pub(crate) fn refusal(user: &Identity, body: &str) -> Option<Response> {
+    // One answer for a missing right and a hidden path, whether the path exists or not.
+    let forbidden = || Response::error("403 Forbidden", "not allowed to contribute this value");
+    if !user.can_contribute {
+        return Some(forbidden());
+    }
+    let Ok(target) = serde_json::from_str::<Target>(body) else {
+        let message = "expected a JSON object with a path";
+        return Some(Response::error("400 Bad Request", message));
+    };
+    let Ok(path) = InstrumentPath::parse(&target.path) else {
+        return Some(Response::error("400 Bad Request", "invalid path"));
+    };
+    (!user.view.shows(path.as_str())).then(forbidden)
+}
+
+/// Send `body` to the adapter, and store what it replies.
 pub(crate) fn forward(contrib_addr: &str, body: &str, cache: &SharedCache) -> Response {
     let Ok(mut stream) = connect(contrib_addr) else {
         return Response::error("502 Bad Gateway", "hw-adapter-contrib unreachable");

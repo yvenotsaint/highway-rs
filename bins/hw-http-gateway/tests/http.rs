@@ -1,5 +1,8 @@
 //! A running gateway between a fake `hw-core`, a fake contrib adapter and HTTP clients.
 
+mod access;
+mod admin;
+
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -51,6 +54,15 @@ fn fake_core() -> SocketAddr {
     ];
     encode_kv_batch(&mut frames, 2, 8, flags::STALE, &pairs);
     serve_frames(frames)
+}
+
+fn last_of_fake_core(token: &str) -> (String, i64) {
+    last_bid("OKX.PERP.BTCUSDT", token, 9)
+}
+
+/// For `Gateway::wait_for`: the bid of `path`, which must be the last value of the hub.
+fn last_bid(path: &str, token: &str, raw: i64) -> (String, i64) {
+    (format!("/v1/lvc?path={path}&key=BID&token={token}"), raw)
 }
 
 fn serve_frames(frames: Vec<u8>) -> SocketAddr {
@@ -110,11 +122,28 @@ impl Gateway {
     }
 
     fn with_contrib(token: &str, answer: String) -> Self {
-        Self::with_core(fake_core(), &["--api-token", token], answer)
+        let args = ["--api-token", token];
+        Self::with_core(fake_core(), &args, answer, &last_of_fake_core(token))
     }
 
-    /// `core` must send two instruments.
-    fn with_core(core: SocketAddr, args: &[&str], answer: String) -> Self {
+    /// `last` is a request for the last value that `core` sends, and that value.
+    fn with_core(core: SocketAddr, args: &[&str], answer: String, last: &(String, i64)) -> Self {
+        let (gateway, _log) = Self::spawn(core, args, answer);
+        gateway.wait_for(last);
+        gateway
+    }
+
+    /// Wait until the value is there. A path alone is not enough: its values come later.
+    fn wait_for(&self, (target, raw): &(String, i64)) {
+        let give_up = Instant::now() + WAIT;
+        while self.get(target).1["raw"] != *raw {
+            assert!(Instant::now() < give_up, "no data from hw-core");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The gateway and what it writes to its log after the first line.
+    fn spawn(core: SocketAddr, args: &[&str], answer: String) -> (Self, Receiver<String>) {
         let (contrib, forwarded) = fake_contrib(answer);
         let mut process = Command::new(env!("CARGO_BIN_EXE_hw-http-gateway"))
             .args(["--http-bind", "127.0.0.1:0"])
@@ -132,20 +161,20 @@ impl Gateway {
             .and_then(|(_, rest)| rest.split(' ').next())
             .and_then(|addr| addr.parse().ok())
             .expect("address in the first line");
-        thread::spawn(move || std::io::copy(&mut log, &mut std::io::stderr()));
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in log.lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                // Most tests do not read the log.
+                drop(tx.send(line));
+            }
+        });
         let gateway = Self {
             process,
             addr,
             forwarded,
         };
-        let give_up = Instant::now() + WAIT;
-        while gateway.get("/health").1["instruments"] != 2 {
-            assert!(Instant::now() < give_up, "no data from hw-core");
-            thread::sleep(Duration::from_millis(5));
-        }
-        // The last frame follows the last path at once.
-        thread::sleep(Duration::from_millis(100));
-        gateway
+        (gateway, lines)
     }
 
     fn connect(&self) -> TcpStream {
@@ -252,7 +281,8 @@ fn a_replayed_contribution_keeps_its_time_of_entry() {
     let record = json!({"path": "CONTRIB.RATE.DEMO", "as_of_ns": ENTERED_AGAIN,
         "pairs": [[KEY_CONTRIB_VALUE, 71_500]]});
     let answer = format!("HTTP/1.1 200 OK\r\n\r\n{record}");
-    let gateway = Gateway::with_core(serve_frames(frames), &[], answer);
+    let last = last_bid("DEMO.SPOT.AAA", "", 9);
+    let gateway = Gateway::with_core(serve_frames(frames), &[], answer, &last);
 
     let as_of = |target: &str| gateway.get(target).1["as_of"].clone();
     let contributed = "/v1/lvc?path=CONTRIB.RATE.DEMO";
@@ -288,7 +318,8 @@ fn as_of_follows_live_updates() {
     // Live updates have only the keys that changed. The second one says that no more come.
     encode_kv_batch(&mut frames, 2, 8, flags::STALE, &[(KEY_SRC_STATUS, 2)]);
     encode_kv_batch(&mut frames, 1, 9, 0, &[(KEY_BID, 10)]);
-    let gateway = Gateway::with_core(serve_frames(frames), &[], String::new());
+    let last = last_bid("DEMO.SPOT.AAA", "", 10);
+    let gateway = Gateway::with_core(serve_frames(frames), &[], String::new(), &last);
 
     let live = gateway.get("/v1/lvc?path=DEMO.SPOT.AAA").1;
     assert!(live["as_of"].as_str() > Some("2026-01-01T00:00:00Z"));
@@ -316,12 +347,14 @@ fn private_data_is_never_served() {
     // A new hub can give a number to something else, in both directions.
     send(4, "DEMO.SPOT.OLD", 777_003);
     send(4, "PRIV.DEMO.A1.POS_LATER", 777_004);
-    send(3, "DEMO.SPOT.BBB", 10);
     // Without a new path it still belongs to the private instrument.
     encode_kv_batch(&mut frames, 2, 8, 0, &[(KEY_BID, 777_005)]);
+    encode_path_info(&mut frames, 3, "DEMO.SPOT.BBB");
+    encode_kv_batch(&mut frames, 3, 7, 0, &[(KEY_BID, 10)]);
     let record = json!({"path": "priv.demo.a1.cash_usd", "pairs": [[KEY_BID, 777_006]]});
     let answer = format!("HTTP/1.1 200 OK\r\n\r\n{record}");
-    let gateway = Gateway::with_core(serve_frames(frames), &[], answer);
+    let last = last_bid("DEMO.SPOT.BBB", "", 10);
+    let gateway = Gateway::with_core(serve_frames(frames), &[], answer, &last);
 
     // The adapter for contributed values takes the path, but nobody can read it here.
     assert_eq!(gateway.post("{}").0, 200);
@@ -408,7 +441,9 @@ fn reads_the_token_from_a_file() {
     let file = std::env::temp_dir().join(format!("hw-gateway-token-{}", std::process::id()));
     let path = file.to_str().expect("text");
     std::fs::write(&file, "Secret\n").expect("token file");
-    let gateway = Gateway::with_core(fake_core(), &["--api-token-file", path], String::new());
+    let args = ["--api-token-file", path];
+    let last = last_of_fake_core("Secret");
+    let gateway = Gateway::with_core(fake_core(), &args, String::new(), &last);
     assert_eq!(gateway.get("/v1/catalog").0, 401);
     assert_eq!(gateway.get("/v1/catalog?token=Secret").0, 200);
 

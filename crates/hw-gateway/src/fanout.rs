@@ -198,10 +198,28 @@ impl GatewayServer {
             if status == SourceStatus::Stale {
                 self.sync_stale(sess);
             }
-            if sess.has_room() {
+            if sess.has_room() && self.may_hear_of(sess, source) {
                 encode_status(&mut sess.out_buf, source, 0, status);
             }
         }
+    }
+
+    /// Whether a session may learn of the status of a whole source. With a view it learns only
+    /// of sources that feed something it subscribes to, so that hidden ones stay unknown.
+    fn may_hear_of(&self, sess: &Session, source: u16) -> bool {
+        // The record first: it has source ids that the registry knows as unknown only, and
+        // reading it does not allocate.
+        !sess.acl.has_view()
+            || source == SourceId::System.as_u16()
+            || sess
+                .subs
+                .keys()
+                .any(|&inst| self.lvc.read(inst).is_some_and(|rec| rec.source == source))
+            || sess.subs.keys().any(|&inst| {
+                self.registry
+                    .meta_for(inst)
+                    .is_some_and(|meta| meta.source == source)
+            })
     }
 
     /// Tell a session which of its instruments are stale now.
@@ -223,7 +241,7 @@ impl GatewayServer {
 }
 
 impl SubEntry {
-    fn wants_status(self) -> bool {
+    pub(crate) fn wants_status(self) -> bool {
         self.key_mask & STATUS_MASK != 0 && self.wants(stream_class::CLASS_KV)
     }
 }

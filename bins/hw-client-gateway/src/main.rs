@@ -40,6 +40,7 @@
     )
 )]
 
+mod access;
 mod admin;
 mod auth;
 mod books;
@@ -62,13 +63,15 @@ use std::thread;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use clap::Parser;
+use hw_access::Watcher;
 use log::{info, warn};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
+use crate::access::Access;
 use crate::feed::Feed;
 use crate::server::{Checks, Server, Settings};
-use crate::shared::Shared;
+use crate::shared::{Gauge, Shared};
 use crate::store::Limits;
 
 #[derive(Parser, Debug)]
@@ -100,6 +103,10 @@ struct Cli {
     /// Let clients in without a token that `hw-core` knows.
     #[arg(long)]
     allow_anonymous: bool,
+    /// File that says who may log in and what each user sees. It is read again when it
+    /// changes. Without it, `hw-core` is asked whether it knows a token.
+    #[arg(long, conflicts_with = "allow_anonymous")]
+    access_file: Option<PathBuf>,
     /// Address of `/healthz`, `/readyz` and `/metrics`. Not meant for clients.
     #[arg(long, default_value = "127.0.0.1:7491")]
     admin_bind: SocketAddr,
@@ -164,6 +171,7 @@ fn main() -> Result<()> {
         Some(path) => read_token(path)?,
         None => String::new(),
     };
+    let access = cli.access_file.as_deref().map(open_access).transpose()?;
     let admin = TcpListener::bind(cli.admin_bind)
         .with_context(|| format!("bind the admin address {}", cli.admin_bind))?;
     info!("admin pages on http://{}", admin.local_addr()?);
@@ -193,6 +201,7 @@ fn main() -> Result<()> {
             origins: cli.allow_origin,
             allow_anonymous: cli.allow_anonymous,
         },
+        access,
     };
     run(program, &Shared::new(limits), &stop)
 }
@@ -202,6 +211,12 @@ struct Program {
     admin: TcpListener,
     clients: TcpListener,
     settings: Settings,
+    /// The access file, if there is one.
+    access: Option<Watcher>,
+}
+
+fn open_access(path: &Path) -> Result<Watcher> {
+    Watcher::open(path.to_path_buf()).with_context(|| format!("the access file {}", path.display()))
 }
 
 /// Tokens that wait to be checked, and answers that wait to be read.
@@ -214,30 +229,44 @@ fn run(program: Program, shared: &Shared, stop: &AtomicBool) -> Result<()> {
         admin,
         clients,
         settings,
-    } = &program;
+        access,
+    } = program;
+    let (access, follower) = access.map(Access::follow).unzip();
+    if follower.is_some() {
+        shared.counters.access_file_ok.get_or_init(Gauge::healthy);
+    }
+    let feed = &feed;
     let (ask, asked) = mpsc::sync_channel(MAX_CHECKS);
     let (answer, verdicts) = mpsc::sync_channel(MAX_CHECKS);
     let checks = Checks { ask, verdicts };
-    let clients = clients.try_clone()?;
     thread::scope(|scope| {
         let part = |name: &str| thread::Builder::new().name(name.into());
         let pages = part("admin").spawn_scoped(scope, || {
             let _stop = StopAtEnd(stop);
-            admin::run(admin, shared, stop)
+            admin::run(&admin, shared, stop)
         })?;
         let server = part("clients").spawn_scoped(scope, move || {
             let _stop = StopAtEnd(stop);
-            Server::new(settings, shared, checks).run(clients, stop)
+            let server = Server::new(&settings, shared, checks).with_access(access);
+            server.run(clients, stop)
         })?;
         let auth = part("auth").spawn_scoped(scope, move || {
             let _stop = StopAtEnd(stop);
             auth::run(&feed.addr, &asked, &answer, stop);
         })?;
+        let follower = follower.map(|follower| {
+            part("access-file").spawn_scoped(scope, move || {
+                let _stop = StopAtEnd(stop);
+                follower.run(shared, stop);
+            })
+        });
+        let follower = follower.transpose()?;
         {
             let _stop = StopAtEnd(stop);
             feed.run(shared, stop);
         }
         let ended = |_| anyhow!("a thread panicked");
+        follower.map_or(Ok(()), |thread| thread.join().map_err(ended))?;
         auth.join().map_err(ended)?;
         server.join().map_err(ended)?.context("serving clients")?;
         pages.join().map_err(ended)?.context("the admin pages")

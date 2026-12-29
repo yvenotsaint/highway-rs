@@ -42,6 +42,7 @@
     )
 )]
 
+mod access;
 mod client;
 mod fanout;
 pub mod rbac;

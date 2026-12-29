@@ -5,8 +5,11 @@
 ring = "/dev/shm/hw-in-moex-plaza2-priv.ring"
 source_id = 200
 
-# PRIV.<entity>.<client code>.CASH_<currency> and PRIV.<entity>.<client code>.POS_<contract>
-entity = "DEMO"
+# Whose account each client code is, see moex-plaza2-priv.accounts.example.toml. It gives the
+# paths PRIV.<owner>.<account>.CASH_<currency> and PRIV.<owner>.<account>.POS_<contract>.
+accounts = "/etc/highway/moex-plaza2-priv.accounts.toml"
+# Codes that are not in that file are logged shortened. Set this to true to see them in full.
+# log_full_codes = false
 currency = "RUB"
 
 [cgate]

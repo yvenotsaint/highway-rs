@@ -127,6 +127,7 @@ impl LvcCache {
                     return;
                 }
                 self.private.remove(&inst);
+                self.forget_renamed(inst, &path);
                 self.path_to_id.insert(path.clone(), inst);
                 self.by_id.entry(inst).or_default().path = path;
             }
@@ -151,6 +152,23 @@ impl LvcCache {
             | ServerMsg::Trade { .. }
             | ServerMsg::Status { .. }
             | ServerMsg::Heartbeat { .. } => {}
+        }
+    }
+
+    /// A new `hw-core` can give the number of one instrument to another. What is stored for
+    /// the number must then not be served under the old path, which may be seen by others.
+    fn forget_renamed(&mut self, inst: u32, path: &str) {
+        let is_renamed = self
+            .by_id
+            .get(&inst)
+            .is_some_and(|entry| !entry.path.is_empty() && entry.path != path);
+        if !is_renamed {
+            return;
+        }
+        if let Some(old) = self.by_id.remove(&inst) {
+            if self.path_to_id.get(&old.path) == Some(&inst) {
+                self.path_to_id.remove(&old.path);
+            }
         }
     }
 
