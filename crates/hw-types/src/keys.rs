@@ -207,6 +207,10 @@ pub const KEY_COUNT: KeyId = 122;
 pub const KEY_UPDATE_NO: KeyId = 123;
 /// When the adapter last loaded everything.
 pub const KEY_LOADED_AT: KeyId = 124;
+/// Everything that is owed in `PRIV.*.*.CASH_*`, with interest, and never negative. It stands
+/// beside `CASH_CURRENT` and must not be subtracted from it: whether a loan is part of the balance
+/// depends on the exchange and on the kind of debt.
+pub const KEY_CASH_DEBT: KeyId = 125;
 
 /// Static canonical key dictionary.
 pub static KEY_DICT: &[KeyDef] = &[
@@ -342,6 +346,7 @@ pub static KEY_DICT: &[KeyDef] = &[
     KeyDef { id: KEY_COUNT, name: "COUNT", aliases: &[], class: KeyClass::Live, value_type: ValueType::Int },
     KeyDef { id: KEY_UPDATE_NO, name: "UPDATE_NO", aliases: &[], class: KeyClass::Live, value_type: ValueType::Int },
     KeyDef { id: KEY_LOADED_AT, name: "LOADED_AT", aliases: &[], class: KeyClass::Live, value_type: ValueType::Ts },
+    KeyDef { id: KEY_CASH_DEBT, name: "CASH_DEBT", aliases: &[], class: KeyClass::Live, value_type: ValueType::Amt },
 ];
 
 /// Look up a canonical `KeyId` by name or alias (case-insensitive).
@@ -401,6 +406,7 @@ mod tests {
         assert_eq!(lookup_key("ASK"), Some(KEY_OFFER));
         assert_eq!(lookup_key("best_bid"), Some(KEY_BID));
         assert_eq!(lookup_key("OI"), Some(KEY_OPENPOSITION));
+        assert_eq!(lookup_key("cash_debt"), Some(KEY_CASH_DEBT));
         assert_eq!(lookup_key("UNKNOWN_KEY"), None);
     }
 }
