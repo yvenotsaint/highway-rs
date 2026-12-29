@@ -43,6 +43,7 @@
 
 mod config;
 mod core;
+mod holdings;
 mod logger;
 mod sequencer;
 

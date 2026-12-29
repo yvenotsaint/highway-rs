@@ -1,5 +1,6 @@
 //! The rows of one table, kept as the exchange holds them.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use hw_cgate::{Row, Scheme};
@@ -47,6 +48,8 @@ pub struct Replica<C: Columns> {
     bind: fn(&Binder<'_>) -> Result<C, SchemeError>,
     bound: Option<Bound<C>>,
     rows: BTreeMap<i64, (i64, C::Record)>,
+    /// Whether a row could not be read since the last [`Replica::reset`].
+    has_unread_rows: Cell<bool>,
 }
 
 impl<C: Columns> Replica<C> {
@@ -57,6 +60,7 @@ impl<C: Columns> Replica<C> {
             bind,
             bound: None,
             rows: BTreeMap::new(),
+            has_unread_rows: Cell::new(false),
         }
     }
 
@@ -84,6 +88,13 @@ impl<C: Columns> Replica<C> {
         self.bound.is_some()
     }
 
+    /// Whether the rows are all that the exchange has sent, so that what is not among them is
+    /// not there. After an unreadable row this needs a new load.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.is_bound() && !self.has_unread_rows.get()
+    }
+
     /// `None` if the row is of another table.
     #[must_use]
     pub fn decode(&self, row: &Row<'_>) -> Option<Write<C::Record>> {
@@ -93,6 +104,7 @@ impl<C: Columns> Replica<C> {
         }
         let Some(id) = bound.id.get(row) else {
             warn!("{}: a row without a number is ignored", self.name);
+            self.has_unread_rows.set(true);
             return None;
         };
         let record = if bound.deleted.get(row).is_some_and(|act| act != 0) {
@@ -101,6 +113,7 @@ impl<C: Columns> Replica<C> {
             let record = bound.columns.decode(row);
             if record.is_none() {
                 warn!("{}: the row {id} is incomplete and left out", self.name);
+                self.has_unread_rows.set(true);
             }
             record
         };
@@ -143,6 +156,7 @@ impl<C: Columns> Replica<C> {
 
     /// Remove all rows.
     pub fn reset(&mut self, mut on: impl FnMut(i64, &C::Record, bool)) {
+        self.has_unread_rows.set(false);
         for (id, (_, record)) in std::mem::take(&mut self.rows) {
             on(id, &record, false);
         }

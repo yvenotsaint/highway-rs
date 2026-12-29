@@ -240,6 +240,28 @@ mod tests {
     }
 
     #[test]
+    fn a_private_path_is_refused() {
+        let post = |path: &str| format!(r#"{{"path":"{path}","values":{{"VALUE":1}}}}"#);
+        let (upper, lower) = (
+            post("PRIV.OWNER1.ACC01.CASH_USD"),
+            post("priv.owner1.acc01.cash_usd"),
+        );
+        let got = answers(
+            "private",
+            &[
+                ("POST /v1/contrib", &upper),
+                ("POST /v1/contrib", &lower),
+                ("GET /v1/contrib", ""),
+            ],
+        );
+        let error =
+            "PRIV.OWNER1.ACC01.CASH_USD is private account data, which cannot be contributed";
+        assert_eq!(got[0], (BAD_REQUEST, json!({ "error": error })));
+        assert_eq!(got[1], got[0]);
+        assert_eq!(got[2], ("200 OK", json!([])));
+    }
+
+    #[test]
     fn refusals_are_valid_json() {
         let got = answers(
             "refuse",

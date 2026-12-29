@@ -1,5 +1,7 @@
 //! Handling of the frames clients send.
 
+use std::time::Instant;
+
 use hw_proto::{
     decode_client_msg, encode_heartbeat, encode_login_ack, encode_path_info, encode_sub_ack,
     ClientMsg, ProtoError,
@@ -106,6 +108,9 @@ impl GatewayServer {
             sess.acl = acl;
         } else {
             warn!("session={} login rejected client={client_name}", sess.id);
+        }
+        if sess.authenticated && !accepted {
+            sess.logged_out_since = Instant::now();
         }
         sess.authenticated = accepted;
         if !accepted {
