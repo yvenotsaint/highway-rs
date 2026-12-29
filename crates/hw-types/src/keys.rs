@@ -200,6 +200,13 @@ pub const KEY_VOL24H: KeyId = 119;
 pub const KEY_VAL24H: KeyId = 120;
 /// The day on which the amounts of `PRIV.*.*.DUE_*` are due, as `YYYYMMDD`.
 pub const KEY_DUE_DATE: KeyId = 121;
+/// In `PRIV.*.*.ACCOUNT` the holdings that are up to date, in `PRIV.OPS.*.FEED` the codes of the
+/// exchange that the accounts file lacks.
+pub const KEY_COUNT: KeyId = 122;
+/// Odd while the holdings of an account are changing, see [`crate::account`].
+pub const KEY_UPDATE_NO: KeyId = 123;
+/// When the adapter last loaded everything.
+pub const KEY_LOADED_AT: KeyId = 124;
 
 /// Static canonical key dictionary.
 pub static KEY_DICT: &[KeyDef] = &[
@@ -332,6 +339,9 @@ pub static KEY_DICT: &[KeyDef] = &[
     KeyDef { id: KEY_VOL24H, name: "VOL24H", aliases: &[], class: KeyClass::Live, value_type: ValueType::Qty },
     KeyDef { id: KEY_VAL24H, name: "VAL24H", aliases: &[], class: KeyClass::Live, value_type: ValueType::Amt },
     KeyDef { id: KEY_DUE_DATE, name: "DUE_DATE", aliases: &[], class: KeyClass::Live, value_type: ValueType::Date },
+    KeyDef { id: KEY_COUNT, name: "COUNT", aliases: &[], class: KeyClass::Live, value_type: ValueType::Int },
+    KeyDef { id: KEY_UPDATE_NO, name: "UPDATE_NO", aliases: &[], class: KeyClass::Live, value_type: ValueType::Int },
+    KeyDef { id: KEY_LOADED_AT, name: "LOADED_AT", aliases: &[], class: KeyClass::Live, value_type: ValueType::Ts },
 ];
 
 /// Look up a canonical `KeyId` by name or alias (case-insensitive).

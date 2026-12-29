@@ -114,6 +114,24 @@ A holding stays stale, with its old size, if nobody can know that it is gone:
 
 **Before you take a table or an account out of the config or the accounts file of an adapter, or use another login**, think of the holdings that it no longer lists. For the same owner they become 0, although they may still exist.
 
+### The State of an Account
+
+Every adapter for account data publishes one record for each account, and one for itself:
+
+| Path | Fields |
+|---|---|
+| `PRIV.<OWNER>.<ACCOUNT>.ACCOUNT` | `STATUS`, `COUNT`, `LOADED_AT`, `UPDATE_NO` |
+| `PRIV.OPS.SOURCE_<SOURCE_ID>.FEED` | `STATUS`, `COUNT`, `LOADED_AT` |
+
+- **`STATUS` of an account** is 1 while everything is loaded, 2 if it is complete, and 3 if something of it is missing or not up to date. The log says what. When the connection is lost, the record is `STALE` like all others.
+- **`hw-adapter-moex-asts-priv` often cannot say which account is incomplete.** After a row that belongs to no holding, and while the trading date is missing, all accounts of the adapter have `STATUS` 3.
+- **`COUNT` of an account** is the number of holdings that are neither `STALE` nor `DELETED`. Those with an amount of 0 count too. **If a client sees fewer, `hw-core` has refused some**, for example because it has no room for more instruments.
+- **`LOADED_AT`** is when the adapter last finished loading everything, in nanoseconds since 1970. Changes since then do not move it.
+- **`UPDATE_NO`** tells whether all holdings are from one moment, see "All holdings of an account from one moment" in [chapter 4](04-protocol-and-rbac.md).
+- **`FEED` is for operators.** `COUNT` is the number of codes that the exchange has sent since the start and that the accounts file lacks. Set an alert on more than 0. The codes themselves are only in the log. `STATUS` is 3 if any account has 3. Give only operators the right to read `PRIV.OPS.*`.
+- **No client can have the owner `OPS`.** The adapters do not start with it.
+- An account has its record from its first holding on. Clients that read `PRIV.*` see these paths too, and each takes one instrument of `max_instruments`.
+
 ### Changing the password of a MOEX login
 
 The exchange gives a new login a first password that must be changed before the login is used. The adapters cannot do that. Change it once by hand, as follows, and do not start an adapter before.

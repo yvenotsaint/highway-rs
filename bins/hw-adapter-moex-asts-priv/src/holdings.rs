@@ -540,6 +540,14 @@ fn check_sums(sources: &[Source]) -> Result<()> {
     Ok(())
 }
 
+impl HoldingsMapper {
+    /// Whether something could not be published that may belong to any account.
+    fn lacks_something(&self) -> bool {
+        let today = self.today.as_ref();
+        self.has_unknown_rows || today.is_some_and(|today| today.date.is_none())
+    }
+}
+
 impl Mapper for HoldingsMapper {
     fn requests(&self) -> &[Request] {
         &self.requests
@@ -547,11 +555,7 @@ impl Mapper for HoldingsMapper {
 
     fn absent(&self) -> Absent {
         // With an unknown row in between, a holding that seems to be gone may be that row.
-        let has_no_date = self
-            .today
-            .as_ref()
-            .is_some_and(|today| today.date.is_none());
-        if self.has_unknown_rows || has_no_date {
+        if self.lacks_something() {
             return Absent::StayStale;
         }
         let kinds = self.sources.iter().map(|source| source.table.kind);
@@ -580,6 +584,7 @@ impl Mapper for HoldingsMapper {
         replaces: bool,
         publisher: &mut Publisher,
     ) {
+        publisher.set_unknown_codes(self.unknown.count());
         if request == self.sources.len() {
             if self.on_today(rows) {
                 let is_due = |place: &Place| matches!(place.shown, Shown::Due(_));
@@ -587,6 +592,7 @@ impl Mapper for HoldingsMapper {
                 let paths: BTreeSet<String> = due.map(|(path, _)| path.clone()).collect();
                 paths.iter().for_each(|path| self.publish(path, publisher));
             }
+            publisher.set_unsure(self.lacks_something());
             return;
         }
         let mut present = HashSet::new();
@@ -618,6 +624,8 @@ impl Mapper for HoldingsMapper {
         for path in &changed {
             self.publish(path, publisher);
         }
+        publisher.set_unsure(self.lacks_something());
+        publisher.set_unknown_codes(self.unknown.count());
     }
 
     fn damaged(&self) -> Vec<usize> {

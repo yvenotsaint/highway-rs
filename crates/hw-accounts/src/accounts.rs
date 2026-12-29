@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+use hw_types::account::OPERATOR;
 use hw_types::{InstrumentPath, PathError};
 use serde::Deserialize;
 use toml::Spanned;
@@ -172,6 +173,9 @@ impl AccountMap {
                 return Err(AccountsError::WrongType { line, expected });
             }
             let account = Account::new(&entry).map_err(|_| AccountsError::BadName { line })?;
+            if account.owner == OPERATOR {
+                return Err(AccountsError::ReservedOwner { line });
+            }
             if let Some(first) = code_lines.insert((code_type, code.clone()), line) {
                 let second = line;
                 return Err(AccountsError::RepeatedCode { first, second });

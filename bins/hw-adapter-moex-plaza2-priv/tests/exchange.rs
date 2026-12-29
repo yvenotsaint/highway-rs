@@ -5,10 +5,11 @@
 #[path = "../../../crates/hw-plaza2/tests/support/mod.rs"]
 mod support;
 
+use hw_types::account::account_status;
 use hw_types::keys::{
     KEY_AMT_DECIMALS, KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_COLLATERAL, KEY_CASH_CURRENT,
-    KEY_CASH_OPEN, KEY_DECIMALS, KEY_LIMIT_VALUE, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN,
-    KEY_POS_VM, KEY_QTY_DECIMALS, KEY_STATUS,
+    KEY_CASH_OPEN, KEY_COUNT, KEY_DECIMALS, KEY_LIMIT_VALUE, KEY_LOADED_AT, KEY_POS_AVG_PRICE,
+    KEY_POS_CURRENT, KEY_POS_OPEN, KEY_POS_VM, KEY_QTY_DECIMALS, KEY_STATUS, KEY_UPDATE_NO,
 };
 use hw_types::SourceStatus::Online;
 use hw_types::{complete_load, is_private_path, KeyId, Names};
@@ -29,8 +30,10 @@ const POSITION_TABLE: Fields<'static> = (
 
 const CASH: &str = "PRIV.C001.MXD_1.CASH_RUB";
 const LIMIT: &str = "PRIV.C001.MXD_1.LIMIT_RUB";
+const ACCOUNT: &str = "PRIV.C001.MXD_1.ACCOUNT";
 const POSITION: &str = "PRIV.C001.MXD_1.POS_AAH1";
 const SOURCE_ID: u16 = 200;
+const FEED: &str = "PRIV.OPS.SOURCE_200.FEED";
 /// One client with one account.
 const ACCOUNTS: &str = "[[account]]\ncode = \"test001\"\nowner = \"C001\"\naccount = \"MXD_1\"\n";
 /// Two more codes that differ from the first one only in a letter's case or a sign, and the
@@ -56,6 +59,21 @@ fn of(code: &str, mut row: Value) -> Value {
 fn position(isin_id: i64, current: i64) -> Value {
     json!({"client_code": "test001", "isin_id": isin_id, "xpos": current, "xopen_qty": 4,
            "waprice": "100.12345"})
+}
+
+/// The number of holdings, without the records about accounts and the adapter.
+fn holdings(hub: &Hub) -> usize {
+    let all = hub.registry.match_pattern("*").into_iter();
+    let paths = all.filter_map(|id| hub.registry.meta_for(id));
+    let is_record = |path: &str| path.ends_with(".ACCOUNT") || path.ends_with(".FEED");
+    paths.filter(|meta| !is_record(&meta.path)).count()
+}
+
+/// The state of the account, and how many of its holdings are up to date.
+fn account(setup: &Setup) -> [Option<i64>; 2] {
+    let number = setup.hub.value(ACCOUNT, KEY_UPDATE_NO);
+    assert_eq!(number.map(|number| number % 2), Some(0));
+    [KEY_STATUS, KEY_COUNT].map(|key| setup.hub.value(ACCOUNT, key))
 }
 
 struct Setup {
@@ -198,7 +216,7 @@ fn money_and_positions_are_published_under_private_paths() {
         [Some(-3), Some(4), Some(10_012_345), Some(5)]
     );
     // Nothing else, in particular nothing of the market.
-    assert_eq!(setup.hub.registry.len(), 3);
+    assert_eq!(holdings(&setup.hub), 3);
 
     setup.hub.records = 0;
     setup.exchange.begin(MONEY);
@@ -208,7 +226,8 @@ fn money_and_positions_are_published_under_private_paths() {
     setup.exchange.commit(MONEY);
     setup.settle();
     assert_eq!(setup.hub.value(CASH, KEY_CASH_AVAIL), Some(100));
-    assert_eq!(setup.hub.records, 1);
+    // The value, between the two numbers of its account.
+    assert_eq!(setup.hub.records, 3);
     setup.end();
 }
 
@@ -327,15 +346,17 @@ fn a_position_waits_for_the_code_of_its_contract() {
     let rows = [((2, 5), position(11, 8))];
     setup.exchange.rows(POSITIONS, "position", &rows);
     setup.settle();
-    assert_eq!(setup.hub.registry.len(), 3);
+    assert_eq!(holdings(&setup.hub), 3);
     let stderr = setup.program.stderr();
     assert!(stderr.contains("contract 11 is not published"), "{stderr}");
+    assert_eq!(account(&setup), [Some(account_status::INCOMPLETE), Some(3)]);
 
     let rows = [((2, 5), future(11, 7, "BBH1"))];
     setup.exchange.rows(CONTRACTS, "fut_sess_contents", &rows);
     setup.settle();
     let path = "PRIV.C001.MXD_1.POS_BBH1";
     assert_eq!(setup.hub.value(path, KEY_POS_CURRENT), Some(8));
+    assert_eq!(account(&setup), [Some(account_status::COMPLETE), Some(4)]);
     setup.end();
 }
 
@@ -369,13 +390,13 @@ fn codes_that_look_alike_belong_to_different_owners() {
     let mut setup = Setup::with_accounts("alike", &(ACCOUNTS.to_owned() + MORE_ACCOUNTS), "");
     let codes = ["TEST001", "TST-001", "TST_001"];
     let mut rows = Vec::new();
-    let mut holdings = Vec::new();
+    let mut positions = Vec::new();
     for (code, number) in codes.iter().zip(2..) {
         rows.push(((number, 5), of(code, money(&format!("{number}.00")))));
-        holdings.push(((number, 5), of(code, position(10, number * 10))));
+        positions.push(((number, 5), of(code, position(10, number * 10))));
     }
     setup.exchange.rows(MONEY, "part", &rows);
-    setup.exchange.rows(POSITIONS, "position", &holdings);
+    setup.exchange.rows(POSITIONS, "position", &positions);
     setup.settle();
     for (owner, number) in [("C002", 2), ("C003", 3), ("C004", 4)] {
         let value = |item, key| setup.hub.value(&format!("PRIV.{owner}.MXD_1.{item}"), key);
@@ -384,7 +405,7 @@ fn codes_that_look_alike_belong_to_different_owners() {
     }
     assert_eq!(setup.hub.value(CASH, KEY_CASH_AVAIL), Some(74_975));
     assert_eq!(setup.hub.value(POSITION, KEY_POS_CURRENT), Some(-3));
-    assert_eq!(setup.hub.registry.len(), 12);
+    assert_eq!(holdings(&setup.hub), 12);
     setup.end();
 }
 
@@ -401,7 +422,7 @@ fn a_firm_has_money_and_no_positions() {
     setup.load_again(2, &rows);
     let cash = setup.hub.value("PRIV.FIRM.MXD_1.CASH_RUB", KEY_CASH_AVAIL);
     assert_eq!(cash, Some(500));
-    assert_eq!(setup.hub.registry.len(), 5);
+    assert_eq!(holdings(&setup.hub), 5);
     assert_eq!(setup.hub.complete, complete_load::POSITIONS);
     let stderr = setup.program.stderr();
     let is_quiet = !stderr.contains("not published") && !stderr.contains("not in the accounts");
@@ -430,9 +451,10 @@ fn nothing_is_published_of_a_code_that_the_file_lacks() {
             setup.exchange.rows(POSITIONS, "position", &rows);
         }
         setup.settle();
-        assert_eq!(setup.hub.registry.len(), 3);
+        assert_eq!(holdings(&setup.hub), 3);
         let stderr = setup.program.stderr();
         assert_eq!(stderr.matches("WARN").count(), 1, "{stderr}");
+        assert_eq!(setup.hub.value(FEED, KEY_COUNT), Some(1));
         assert!(stderr.contains(shown), "{stderr}");
         assert_eq!(stderr.contains("XYZ9977"), !setting.is_empty(), "{stderr}");
         assert!(stderr.contains("unknown codes so far: 1"), "{stderr}");
@@ -576,6 +598,45 @@ fn the_example_files_fit() {
     assert!(map.code_count() > 1);
     let config = std::fs::read_to_string(deploy.join("moex-plaza2-priv.example.toml")).unwrap();
     assert!(config.contains("\naccounts = ") && !config.contains("\nentity"));
+}
+
+#[test]
+fn the_record_of_an_account_says_whether_it_is_complete() {
+    let mut setup = Setup::online("record");
+    let complete = [Some(account_status::COMPLETE), Some(3)];
+    assert_eq!(account(&setup), complete);
+    let loaded_at = setup.hub.value(ACCOUNT, KEY_LOADED_AT);
+    assert!(loaded_at.is_some_and(|time| time > 0));
+    assert_eq!(setup.hub.value(FEED, KEY_COUNT), Some(0));
+    let status = |setup: &Setup| setup.hub.value(FEED, KEY_STATUS);
+    assert_eq!(status(&setup), Some(account_status::COMPLETE));
+
+    // A second row for the money: nobody knows which one is right.
+    setup
+        .exchange
+        .rows(MONEY, "part", &[((2, 5), money("5.00"))]);
+    setup.settle();
+    assert_eq!(account(&setup), [Some(account_status::INCOMPLETE), Some(1)]);
+    assert_eq!(status(&setup), Some(account_status::INCOMPLETE));
+    assert_eq!(setup.hub.value(ACCOUNT, KEY_LOADED_AT), loaded_at);
+
+    // It goes stale with the holdings, and a load brings it back.
+    setup.exchange.script.play("drop\n");
+    setup.hub.wait("the mark", |hub| {
+        hub.is_stale(ACCOUNT) && hub.is_stale(FEED)
+    });
+    setup.load(2);
+    setup.settle();
+    assert_eq!(account(&setup), complete);
+    assert!(setup.hub.value(ACCOUNT, KEY_LOADED_AT) > loaded_at);
+
+    // A new hub gets it too.
+    setup.hub.restart();
+    let state = |hub: &Hub| hub.source_states.last() == Some(&Online);
+    setup.hub.wait("everything", state);
+    setup.settle();
+    assert_eq!(account(&setup), complete);
+    setup.end();
 }
 
 #[test]

@@ -37,6 +37,7 @@
 )]
 
 pub mod keys;
+pub mod account;
 pub mod names;
 pub mod num;
 pub mod path;

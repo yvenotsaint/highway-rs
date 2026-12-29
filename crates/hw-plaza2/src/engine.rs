@@ -287,7 +287,10 @@ impl<M: Model> Engine<M> {
         let mut usable = self.streams.iter().filter(is_usable).peekable();
         let ready = usable.peek().is_some() && usable.all(|s| s.phase == Phase::Online);
         match (self.live, ready) {
-            (true, true) => self.model.publish(&mut self.out, false),
+            (true, true) => {
+                self.model.publish(&mut self.out, false);
+                self.out.end_updates();
+            }
             (false, true) => {
                 self.live = true;
                 self.publish_all();
@@ -306,6 +309,7 @@ impl<M: Model> Engine<M> {
     fn publish_all(&mut self) {
         let stopped = self.streams.iter().any(|s| s.phase == Phase::Stopped);
         self.out.set_incomplete(stopped);
+        self.out.begin_load();
         self.model.publish(&mut self.out, true);
         let complete = if stopped {
             0
@@ -318,6 +322,8 @@ impl<M: Model> Engine<M> {
         } else {
             SourceStatus::Online
         });
+        // Last, because `hw-core` closes left over holdings at the end of the load.
+        self.out.end_updates();
     }
 
     /// Heartbeat, and everything again if `hw-core` needs it. Call it often.

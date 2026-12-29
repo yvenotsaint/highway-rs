@@ -5,6 +5,7 @@ mod support;
 
 use hw_mtesrl_fake::wire::{char, date, decimal, fixed, int, table, Row, Table};
 use hw_mtesrl_fake::{Refresh, Scenario};
+use hw_types::account::account_status;
 use hw_types::keys as key;
 use hw_types::SourceStatus::{ResyncBegin, ResyncEnd, Stale};
 use hw_types::{complete_load, flags, BusSlot, Names, StatusPayload};
@@ -15,6 +16,8 @@ const ROUBLES: &str = "PRIV.C001.MXS_1.CASH_RUB_T0";
 const DOLLARS: &str = "PRIV.C001.MXS_1.CASH_USD_T1";
 const SHARES: &str = "PRIV.C001.MXS_1.POS_DEMO_T0";
 /// Money and securities of one client share an account.
+const FEED: &str = "PRIV.OPS.SOURCE_100.FEED";
+
 const ACCOUNTS: &str = "
     account = [
         { code = 'ACC-1', type = 'money', owner = 'C001', account = 'MXS_1' },
@@ -130,7 +133,7 @@ fn is_deleted(hub: &Hub, path: &str) -> bool {
 fn cash_and_positions_come_under_private_paths() {
     let stage = started("priv-first");
     let hub = &stage.hub;
-    assert_eq!(hub.ids.len(), 4, "{:?}", hub.ids);
+    assert_eq!(holdings(hub).len(), 4, "{:?}", hub.ids);
     for (path, key, value) in [
         (ROUBLES, key::KEY_CASH_CURRENT, 123_456),
         (ROUBLES, key::KEY_CASH_OBLIG_BUY, 10_000),
@@ -255,6 +258,25 @@ fn vouched(hub: &Hub) -> u64 {
     last.unwrap().detail
 }
 
+/// The paths of holdings, without the records about accounts and the adapter.
+fn holdings(hub: &Hub) -> Vec<&str> {
+    let is_record = |path: &&str| path.ends_with(".ACCOUNT") || path.ends_with(".FEED");
+    let paths = hub.ids.keys().map(String::as_str);
+    let mut paths: Vec<&str> = paths.filter(|path| !is_record(path)).collect();
+    paths.sort_unstable();
+    paths
+}
+
+/// The state of the account, and how many of its holdings are up to date.
+fn account(hub: &Hub) -> (Option<i64>, Option<i64>) {
+    let of = |key| hub.value("PRIV.C001.MXS_1.ACCOUNT", key);
+    (of(key::KEY_STATUS), of(key::KEY_COUNT))
+}
+
+fn is_complete(hub: &Hub) -> bool {
+    account(hub).0 == Some(account_status::COMPLETE)
+}
+
 #[test]
 fn a_load_vouches_for_its_kinds_unless_a_row_is_unknown() {
     let both = complete_load::CASH | complete_load::POSITIONS;
@@ -267,6 +289,8 @@ fn a_load_vouches_for_its_kinds_unless_a_row_is_unknown() {
     stage.exchange.refresh(&Refresh::new().fail(-5)).unwrap();
     stage.hub.wait("the second load", is_loaded);
     assert_eq!(vouched(&stage.hub), 0);
+    let incomplete = |h: &Hub| account(h).0 == Some(account_status::INCOMPLETE);
+    stage.hub.wait("the state", incomplete);
     assert!(stage.hub.is_stale(DOLLARS) && !is_deleted(&stage.hub, DOLLARS));
 
     stage.hub.marks.clear();
@@ -274,11 +298,21 @@ fn a_load_vouches_for_its_kinds_unless_a_row_is_unknown() {
     stage.exchange.refresh(&Refresh::new().fail(-5)).unwrap();
     stage.hub.wait("the third load", is_loaded);
     assert_eq!(vouched(&stage.hub), both);
+    stage.hub.wait("the state", is_complete);
+    assert_eq!(account(&stage.hub).1, Some(4));
     assert!(!stage.hub.is_stale(DOLLARS));
 
     stage.hub.restart();
     stage.hub.wait("everything again", is_loaded);
     assert_eq!(vouched(&stage.hub), both);
+    stage.hub.wait("the state", is_complete);
+    assert_eq!(account(&stage.hub).1, Some(4));
+
+    // All holdings are up to date, and still a row belongs to nobody.
+    let update = Refresh::new().table(&money(), "", &[cash("", "T1", "5")]);
+    stage.exchange.refresh(&update).unwrap();
+    let expected = (Some(account_status::INCOMPLETE), Some(4));
+    stage.hub.wait("the state", |h| account(h) == expected);
     stage.stop();
 
     // Only a table with cash.
@@ -308,6 +342,9 @@ fn two_rows_with_one_path_make_it_stale() {
     hub.wait("the stale roubles", |h| h.is_stale(path));
     assert_eq!(value(hub, path), Some(7));
     assert!(!hub.is_stale(DOLLARS) && !hub.is_stale(ROUBLES));
+    // Four of five are up to date.
+    let expected = (Some(account_status::INCOMPLETE), Some(4));
+    hub.wait("the state", |h| account(h) == expected);
     let log = stage.log();
     assert!(log.contains("several rows have the same path"), "{log}");
 }
@@ -388,8 +425,8 @@ fn nothing_is_published_of_an_unknown_account_or_the_positions_of_a_firm() {
         stage.hub.wait("the change", |h| {
             h.value(ROUBLES, key::KEY_CASH_CURRENT) == Some(8)
         });
-        let mut paths: Vec<&String> = stage.hub.ids.keys().collect();
-        paths.sort();
+        let paths = holdings(&stage.hub);
+        assert!(stage.hub.value(FEED, key::KEY_COUNT) > Some(0));
         assert_eq!(paths, [ROUBLES, SHARES, "PRIV.FIRM.MXS_1.CASH_RUB_T0"]);
         let both = complete_load::CASH | complete_load::POSITIONS;
         assert_eq!(vouched(&stage.hub), both);
@@ -532,7 +569,7 @@ fn what_is_due_moves_up_with_the_trading_day_and_needs_no_new_paths() {
         assert_eq!(names(hub, &path).unwrap().currency, "RUB", "{path}");
     }
     assert_eq!(vouched(hub), complete_load::DUE);
-    assert_eq!(hub.ids.len(), 2);
+    assert_eq!(holdings(hub).len(), 2);
 
     // The day changes before the amounts do: nothing is due today, and yesterday has no tag.
     let update = Refresh::new().table(&clock(), "", &[today("20350616")]);
@@ -564,7 +601,7 @@ fn what_is_due_moves_up_with_the_trading_day_and_needs_no_new_paths() {
             is(0, -100) && is(1, -200) && is(2, -300)
         });
     }
-    assert_eq!(stage.hub.ids.len(), 3);
+    assert_eq!(holdings(&stage.hub).len(), 3);
 
     // Fewer days than before: the last tags are closed.
     let update = Refresh::new().table(&dues(), "", &[due("20350728", "9.00")]);
@@ -589,6 +626,18 @@ fn without_a_trading_date_what_is_due_is_stale_and_nothing_is_closed() {
     stage.hub.wait("the second load", is_loaded);
     assert_eq!(vouched(&stage.hub), 0);
     assert!(stage.hub.is_stale(&tag(0)) && !is_deleted(&stage.hub, &tag(0)));
+}
+
+#[test]
+fn without_a_trading_date_from_the_start_nothing_is_complete() {
+    let mut stage = due_stage("priv-due-never", &[due("20350615", "3.00")], "0");
+    let is = |state| move |h: &Hub| h.value(FEED, key::KEY_STATUS) == Some(state);
+    stage.hub.wait("the state", is(account_status::INCOMPLETE));
+    assert!(holdings(&stage.hub).is_empty());
+    let update = Refresh::new().table(&clock(), "", &[today("20350615")]);
+    stage.exchange.refresh(&update).unwrap();
+    stage.hub.wait("the state", is(account_status::COMPLETE));
+    assert_eq!(account(&stage.hub).1, Some(1));
 }
 
 /// Of several rows with one day nobody knows which is right. The other days are not affected.
@@ -628,7 +677,7 @@ fn a_day_with_several_types_needs_the_type_in_the_path_or_a_sum() {
     assert_eq!(net("DUE_T0_RUB_A"), Some(-300));
     assert_eq!(net("DUE_T0_RUB_B"), Some(-400));
     assert_eq!(net("DUE_T1_RUB_A"), Some(-500));
-    assert_eq!(stage.hub.ids.len(), 3);
+    assert_eq!(holdings(&stage.hub).len(), 3);
 }
 
 fn limits() -> Table {
@@ -999,7 +1048,7 @@ fn several_columns_and_the_sign_in_an_account_keep_rows_apart() {
         assert_eq!(hub.value(&path, key), Some(value), "{path}");
         assert!(!hub.is_stale(&path));
     }
-    assert_eq!(hub.ids.len(), 4);
+    assert_eq!(holdings(hub).len(), 4);
 }
 
 #[test]
@@ -1007,7 +1056,7 @@ fn rows_with_one_path_are_added_up_on_request() {
     let mut stage = owed("priv-sum", "settle = { label = 'ALL' }\nsum = true");
     let path = "PRIV.C001.MXS_2.CASH_RUB_ALL";
     let hub = &stage.hub;
-    assert_eq!(hub.ids.len(), 2, "{:?}", hub.ids);
+    assert_eq!(holdings(hub).len(), 2, "{:?}", hub.ids);
     for (key, value) in [
         (key::KEY_CASH_OBLIG_BUY, 1150),
         (key::KEY_CASH_OBLIG_SELL, 1100),

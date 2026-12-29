@@ -178,9 +178,13 @@ impl Session {
         self.pending_bytes() < MAX_OUT_BUF_BYTES
     }
 
+    /// Whether values wait for [`Self::flush_dirty`]. As long as one waits all others do too, so
+    /// that a newer value of another instrument does not overtake it.
     #[inline]
     pub(crate) fn is_conflating(&self) -> bool {
-        self.throttle_ms > 0 || self.pending_bytes() >= HIGH_WATERMARK_BYTES
+        self.throttle_ms > 0
+            || self.pending_bytes() >= HIGH_WATERMARK_BYTES
+            || !self.dirty.is_empty()
     }
 
     /// Keep `pattern` for instruments that are registered later.
@@ -502,4 +506,38 @@ fn wire_levels(levels: &[PriceLevel], depth: usize) -> Vec<(i64, i64, u32)> {
         .take(depth)
         .map(|l| (l.price, l.qty, l.num_orders))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use hw_types::keys::KEY_LAST;
+    use hw_types::{BusSlot, InstrumentClass, SourceId};
+
+    use super::*;
+
+    #[test]
+    fn a_newer_value_does_not_overtake_one_that_waits_for_room() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let mut session = Session::new(1, TcpStream::from_std(client));
+        let lvc = Lvc::new(4);
+        let class = InstrumentClass::Unknown;
+        let value = BusSlot::kv_update(SourceId::System, 1, class, 1, 2, 0, &[(KEY_LAST, 5)]);
+        lvc.apply(&value);
+        assert!(!session.is_conflating());
+
+        // The client reads too slowly, and a value has to wait.
+        session.out_buf = vec![0; HIGH_WATERMARK_BYTES];
+        assert!(session.is_conflating());
+        session.mark_dirty(1, 1 << KEY_LAST);
+        session.flush_dirty(&lvc, Instant::now());
+
+        // Then it reads everything, but the value has not been sent yet.
+        session.out_buf.clear();
+        assert!(session.is_conflating());
+        session.flush_dirty(&lvc, Instant::now());
+        assert!(!session.out_buf.is_empty());
+        assert!(!session.is_conflating());
+    }
 }

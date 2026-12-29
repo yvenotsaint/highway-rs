@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use hw_lvc::Lvc;
 use hw_publisher::Publisher;
 use hw_ring::ShmSpscConsumer;
+use hw_types::account::account_status;
 use hw_types::keys as key;
 use hw_types::{KeyId, Names, RecordKind, SourceStatus};
 use serde_json::{json, Value};
@@ -76,8 +77,35 @@ impl Hub {
                 }
                 _ => {
                     self.state.apply(&slot);
+                    self.check_account(slot.hdr.inst);
                 }
             }
+        }
+    }
+
+    /// The number of holdings, without the records about the account and the adapter.
+    fn holdings(&self) -> usize {
+        let is_record = |path: &str| path.ends_with(".ACCOUNT") || path.ends_with(".FEED");
+        self.ids.keys().filter(|path| !is_record(path)).count()
+    }
+
+    /// At rest the account must count exactly the holdings that are up to date.
+    fn check_account(&self, id: u32) {
+        if self.ids.get("PRIV.DESK1.HL_1.ACCOUNT") != Some(&id) {
+            return;
+        }
+        let number = self.live("ACCOUNT", key::KEY_UPDATE_NO);
+        if number.is_some_and(|number| number % 2 == 0) {
+            let paths = self
+                .ids
+                .iter()
+                .filter(|(path, other)| path.starts_with("PRIV.DESK1.") && **other != id);
+            let records = paths.filter_map(|(_, id)| self.state.read(*id));
+            let live = records.filter(|record| {
+                record.populated_mask() != 0 && record.source_status() != SourceStatus::Stale
+            });
+            let live = i64::try_from(live.count()).unwrap();
+            assert_eq!(self.live("ACCOUNT", key::KEY_COUNT), Some(live));
         }
     }
 
@@ -184,6 +212,37 @@ fn loaded() -> Bench {
 }
 
 #[test]
+fn the_record_of_the_account_says_whether_it_is_complete() {
+    let mut bench = loaded();
+    let state = |bench: &Bench| {
+        let of = |key| bench.hub.live("ACCOUNT", key);
+        (of(key::KEY_STATUS), of(key::KEY_COUNT))
+    };
+    assert_eq!(state(&bench), (Some(account_status::COMPLETE), Some(7)));
+    let number = bench.hub.live("ACCOUNT", key::KEY_UPDATE_NO);
+    assert!(number.is_some_and(|number| number % 2 == 0));
+
+    // The size of a position cannot be read.
+    let broken = market(2, &[("BTC", "much", "50.0"), ("ETH", "2", "200.0")]);
+    let other = |time| ("xyz", market(time, &[("xyz:TSLA", "3", "300")]));
+    bench.say(&perps(&[("", broken), other(2)]));
+    assert_eq!(state(&bench).0, Some(account_status::INCOMPLETE));
+    let whole = market(3, &[("BTC", "-0.5", "50.0"), ("ETH", "2", "200.0")]);
+    bench.say(&perps(&[("", whole), other(3)]));
+    assert_eq!(state(&bench), (Some(account_status::COMPLETE), Some(7)));
+}
+
+#[test]
+fn the_name_of_the_adapters_own_records_is_refused() {
+    let hub = Hub::new();
+    for entity in ["OPS", "ops"] {
+        let out = Publisher::new(hub.path.clone(), SOURCE);
+        let names = [entity, "hl_1", ADDRESS];
+        assert!(Account::new(names, out, Known::nowhere(), BTreeSet::new()).is_err());
+    }
+}
+
+#[test]
 fn holdings_keep_the_names_of_the_exchange() {
     let hub = loaded().hub;
     let names = |item: &str| &hub.names[&hub.ids[&format!("PRIV.DESK1.HL_1.{item}")]];
@@ -217,7 +276,7 @@ fn a_state_becomes_positions_margins_and_balances() {
         assert_eq!(hub.live(item, key), Some(value), "{item} {key}");
     }
     // A market that the account does not use takes no path.
-    assert_eq!(hub.ids.len(), 7, "{:?}", hub.ids);
+    assert_eq!(hub.holdings(), 7, "{:?}", hub.ids);
     assert_eq!(hub.marks.last(), Some(&SourceStatus::ResyncEnd));
 }
 
@@ -380,7 +439,7 @@ fn what_an_earlier_run_published_and_is_gone_becomes_zero() {
     ];
     let mut bench = Bench::new(before.into());
     bench.serve();
-    assert_eq!(bench.hub.ids.len(), 3);
+    assert_eq!(bench.hub.holdings(), 3);
     assert_eq!(bench.hub.size("SOL"), None);
     bench.say(&perps(&[("", nothing(1))]));
     bench.say(&spot(&[]));

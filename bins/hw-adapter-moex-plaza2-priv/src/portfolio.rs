@@ -69,6 +69,10 @@ pub(crate) struct Portfolio {
     doubled_positions: BTreeSet<Holding>,
     /// Codes with an amount that has too many places, to say it only once.
     too_fine: BTreeSet<String>,
+    /// What should be published and is not: money without a contract, or a position.
+    missing: BTreeSet<(String, Option<i64>)>,
+    /// The codes of `missing` that the publisher knows of.
+    unsure: BTreeSet<String>,
 }
 
 /// Where the rows of a client code or holding are, and which of them have changed.
@@ -146,6 +150,8 @@ impl Portfolio {
             doubled_money: BTreeSet::new(),
             doubled_positions: BTreeSet::new(),
             too_fine: BTreeSet::new(),
+            missing: BTreeSet::new(),
+            unsure: BTreeSet::new(),
         }
     }
 
@@ -169,6 +175,8 @@ impl Portfolio {
         if everything {
             changed.extend(self.index.money.keys().cloned());
             changed.extend(self.published_money.keys().cloned());
+            let missing = self.missing.iter().filter(|(_, isin_id)| isin_id.is_none());
+            changed.extend(missing.map(|(code, _)| code.clone()));
         }
         for code in changed {
             self.publish_money_of(out, code);
@@ -187,6 +195,7 @@ impl Portfolio {
         let Some(money) = money.filter(|_| !is_double) else {
             // No row is not the same as no money.
             self.money_is_stale(out, &code);
+            self.missing.insert((code.clone(), None));
             if !is_double {
                 self.doubled_money.remove(&code);
             } else if self.doubled_money.insert(code) {
@@ -200,6 +209,7 @@ impl Portfolio {
         self.doubled_money.remove(&code);
         let Some(update) = money_update(&money) else {
             self.money_is_stale(out, &code);
+            self.missing.insert((code.clone(), None));
             if self.too_fine.insert(code) {
                 warn!(
                     "{} has an amount with more than {MONEY_PLACES} decimal places and is stale",
@@ -209,6 +219,7 @@ impl Portfolio {
             return;
         };
         self.too_fine.remove(&code);
+        self.missing.remove(&(code.clone(), None));
         let instrument = out.instrument(path.as_str(), InstrumentClass::Unknown);
         out.set_names(instrument, &self.money_names());
         out.update(instrument, &update);
@@ -281,6 +292,8 @@ impl Portfolio {
         if everything {
             changed.extend(self.index.positions.keys().cloned());
             changed.extend(self.published_positions.keys().cloned());
+            let missing = self.missing.iter();
+            changed.extend(missing.filter_map(|(code, isin_id)| Some((code.clone(), (*isin_id)?))));
         }
         for holding in changed {
             self.publish_position(out, holding);
@@ -328,6 +341,27 @@ impl Portfolio {
             || self.index.margins.get(holding).is_some_and(latest_twice)
     }
 
+    fn missing_position(&mut self, holding: &Holding, is_missing: bool) {
+        let key = (holding.0.clone(), Some(holding.1));
+        if is_missing {
+            self.missing.insert(key);
+        } else {
+            self.missing.remove(&key);
+        }
+    }
+
+    /// Tell the publisher which accounts lack something.
+    fn publish_missing(&mut self, out: &mut Publisher) {
+        let now: BTreeSet<String> = self.missing.iter().map(|(code, _)| code.clone()).collect();
+        for code in now.symmetric_difference(&self.unsure) {
+            if let Some(account) = self.accounts.find(CodeType::Client, code) {
+                let path = format!("PRIV.{}.{}", account.owner(), account.name());
+                out.set_unsure(&path, now.contains(code));
+            }
+        }
+        self.unsure = now;
+    }
+
     /// Say once that a holding has several rows, and whether they are of different types.
     fn report_double(&mut self, holding: &Holding, path: &str) {
         if !self.doubled_positions.insert(holding.clone()) {
@@ -352,12 +386,13 @@ impl Portfolio {
             return;
         }
         let row = self.index.positions.get(&holding).and_then(BTreeSet::last);
-        let position = row.and_then(|id| self.positions.get(*id));
+        let position = row.and_then(|id| self.positions.get(*id)).cloned();
         let isin_id = &holding.1;
         // If the stream has stopped, no row does not mean that the position is closed.
         let path = self.position_path(&holding);
         let Some(path) = path.filter(|_| self.positions.is_bound()) else {
-            let is_open = position.is_some_and(|position| position.current != 0);
+            let is_open = position.is_some_and(|open| open.current != 0);
+            self.missing_position(&holding, is_open);
             if is_open && self.unnamed.insert(*isin_id) {
                 warn!(
                     "a position in the contract {isin_id} is not published: it has no usable code"
@@ -369,10 +404,12 @@ impl Portfolio {
             return;
         };
         let known = self.published_positions.get(&holding).copied();
+        let is_double = self.is_double(&holding);
+        self.missing_position(&holding, is_double);
         if position.is_none() && known.is_none() {
             return;
         }
-        if self.is_double(&holding) {
+        if is_double {
             // Still remembered, so that it becomes 0 when all rows are gone.
             if let Some(instrument) = known {
                 out.stale(instrument);
@@ -382,7 +419,7 @@ impl Portfolio {
         }
         self.doubled_positions.remove(&holding);
         let instrument = out.instrument(path.as_str(), InstrumentClass::Unknown);
-        let mut update = position_update(position);
+        let mut update = position_update(position.as_ref());
         if let Some(margin) = self.margin_value(&holding) {
             let places = Some(i64::from(MONEY_PLACES));
             update.values.extend([margin, (KEY_AMT_DECIMALS, places)]);
@@ -572,6 +609,8 @@ impl Model for Portfolio {
     fn publish(&mut self, out: &mut Publisher, everything: bool) {
         self.publish_money(out, everything);
         self.publish_positions(out, everything);
+        self.publish_missing(out);
+        out.set_unknown_codes(self.unknown.count());
     }
 }
 

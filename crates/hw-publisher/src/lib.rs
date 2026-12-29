@@ -44,14 +44,19 @@
     )
 )]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_ring::ShmSpscProducer;
-use hw_types::keys::{KeyId, KEY_LAST, KEY_QTY, KEY_TIME};
+use hw_types::account::{
+    account_of, account_record, account_status, feed_record, AccountUpdate, Shown,
+};
+use hw_types::keys::{
+    KeyId, KEY_COUNT, KEY_LAST, KEY_LOADED_AT, KEY_QTY, KEY_STATUS, KEY_TIME, KEY_UPDATE_NO,
+};
 use hw_types::{
     book_action, flags, BookLevelOp, BusSlot, InstrumentClass, InstrumentPath, Names, NamesPayload,
     SourceId, SourceStatus, MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT, MAX_SLOTS,
@@ -118,7 +123,36 @@ enum State {
     Deleted,
 }
 
+/// What an instrument has to do with the records about accounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Nothing.
+    Plain,
+    /// It belongs to this one of `Publisher::accounts`.
+    Holding(usize),
+    /// It is the record of this one of `Publisher::accounts`.
+    Account(usize),
+    /// It is the record of the adapter itself.
+    Feed,
+}
+
+impl Role {
+    /// Whether the publisher itself makes the values.
+    fn is_record(self) -> bool {
+        matches!(self, Self::Account(_) | Self::Feed)
+    }
+}
+
+/// An account and its record.
+struct AccountEntry {
+    record: usize,
+    update: AccountUpdate,
+}
+
 struct Instrument {
+    role: Role,
+    /// What `hw-core` has of it, as counted in its account.
+    shown: Option<Shown>,
     /// Position in `Publisher::instruments`, plus 1: ids start at 1.
     id: u32,
     path: InstrumentPath,
@@ -172,6 +206,19 @@ impl Instrument {
                 self.known &= !bit;
                 self.unsent |= bit & self.ever;
             }
+        }
+    }
+
+    fn is_unsent(&self) -> bool {
+        self.unsent != 0 || !self.registered
+    }
+
+    /// What `hw-core` has once everything is sent.
+    fn to_show(&self) -> Option<Shown> {
+        match self.state {
+            State::Live => (self.ever != 0).then_some(Shown::Live),
+            State::Stale => Some(Shown::Stale),
+            State::Deleted => None,
         }
     }
 
@@ -431,6 +478,17 @@ pub struct Publisher {
     full: bool,
     /// The same for lost trades.
     trades_lost: bool,
+    accounts: Vec<AccountEntry>,
+    by_account: HashMap<String, usize, RandomState>,
+    /// Accounts whose record must be sent after their holdings.
+    open: BTreeSet<usize>,
+    /// The adapter's own record, if it has one, and the codes that its accounts file lacks.
+    feed_record: Option<usize>,
+    unknown_codes: i64,
+    /// Something is missing, and nobody knows in which account.
+    is_unsure: bool,
+    /// Nanoseconds since 1970.
+    loaded_at: Option<i64>,
 }
 
 /// An instrument of a [`Publisher`].
@@ -454,6 +512,13 @@ impl Publisher {
             complete: 0,
             full: false,
             trades_lost: false,
+            accounts: Vec::new(),
+            by_account: HashMap::with_hasher(RandomState::new()),
+            open: BTreeSet::new(),
+            feed_record: None,
+            unknown_codes: 0,
+            is_unsure: false,
+            loaded_at: None,
         }
     }
 
@@ -463,11 +528,35 @@ impl Publisher {
             return Some(InstrumentRef(*index));
         }
         let parsed = InstrumentPath::parse(path).ok()?;
+        let role = match account_of(path) {
+            Some(account) => Role::Holding(self.account(account)?),
+            None => Role::Plain,
+        };
+        self.add(parsed, class, role).map(InstrumentRef)
+    }
+
+    /// The number of an account, new or known.
+    fn account(&mut self, account: &str) -> Option<usize> {
+        if let Some(index) = self.by_account.get(account) {
+            return Some(*index);
+        }
+        let path = InstrumentPath::parse(&account_record(account)).ok()?;
+        let index = self.accounts.len();
+        let record = self.add(path, InstrumentClass::Unknown, Role::Account(index))?;
+        let update = AccountUpdate::default();
+        self.accounts.push(AccountEntry { record, update });
+        self.by_account.insert(account.to_string(), index);
+        Some(index)
+    }
+
+    fn add(&mut self, path: InstrumentPath, class: InstrumentClass, role: Role) -> Option<usize> {
         let index = self.instruments.len();
-        self.by_path.insert(path.to_string(), index);
+        self.by_path.insert(path.as_str().to_string(), index);
         self.instruments.push(Instrument {
+            role,
+            shown: None,
             id: u32::try_from(index).ok()?.checked_add(1)?,
-            path: parsed,
+            path,
             class,
             price_decimals: 0,
             values: Box::new([0; MAX_SLOTS]),
@@ -485,7 +574,30 @@ impl Publisher {
             loaded: false,
             queued: false,
         });
-        Some(InstrumentRef(index))
+        Some(index)
+    }
+
+    /// Say whether something is missing that could belong to any account. All of them are
+    /// incomplete then.
+    pub fn set_unsure(&mut self, is_unsure: bool) {
+        if self.is_unsure != is_unsure {
+            self.is_unsure = is_unsure;
+            let records: Vec<usize> = self.accounts.iter().map(|entry| entry.record).collect();
+            for record in records {
+                self.change(InstrumentRef(record), |_| ());
+            }
+        }
+    }
+
+    /// Say how many codes of the exchange the accounts file lacks. Makes the adapter's own
+    /// record `PRIV.OPS.SOURCE_<ID>.FEED`.
+    pub fn set_unknown_codes(&mut self, count: usize) {
+        self.unknown_codes = i64::try_from(count).unwrap_or(i64::MAX);
+        if self.feed_record.is_none() {
+            let path = InstrumentPath::parse(&feed_record(self.source_id)).ok();
+            self.feed_record =
+                path.and_then(|path| self.add(path, InstrumentClass::Unknown, Role::Feed));
+        }
     }
 
     fn change(
@@ -614,18 +726,21 @@ impl Publisher {
         self.change_all(|instrument| {
             instrument.loaded = false;
             instrument.suspend();
-            instrument.forget_values();
+            if !instrument.role.is_record() {
+                instrument.forget_values();
+            }
         });
     }
 
     pub fn end_load(&mut self, absent: Absent) {
         self.feed = Feed::Up;
+        self.loaded_at = i64::try_from(now_ns()).ok();
         self.after = Some(SourceStatus::ResyncEnd);
         self.complete = 0;
         if let Absent::AreDeleted { complete } = absent {
             self.complete = complete;
             self.change_all(|instrument| {
-                if !instrument.loaded {
+                if !instrument.loaded && !instrument.role.is_record() {
                     instrument.set_state(State::Deleted);
                 }
             });
@@ -645,6 +760,10 @@ impl Publisher {
             self.before = None;
             self.after = Some(SourceStatus::Stale);
             self.change_all(Instrument::suspend);
+            self.open.clear();
+            for entry in &mut self.accounts {
+                entry.update.interrupt();
+            }
         }
     }
 
@@ -701,8 +820,13 @@ impl Publisher {
         }
         self.change_all(|instrument| {
             instrument.registered = false;
+            instrument.shown = None;
             instrument.resend();
         });
+        self.open.clear();
+        for entry in &mut self.accounts {
+            entry.update.forget();
+        }
         (self.before, self.after) = match self.feed {
             // The first record tells `hw-core` of the new run. It must come before all
             // registrations, or they count as those of the run before.
@@ -722,22 +846,116 @@ impl Publisher {
         if !send_mark(&mut self.before, 0, link) {
             return false;
         }
-        while let Some(index) = self.queue.front() {
-            if let Some(instrument) = self.instruments.get_mut(*index) {
-                if !instrument.send(link) {
-                    if !self.full {
-                        warn!("[ring] full; {} instruments wait", self.queue.len());
-                        self.full = true;
-                    }
-                    return false;
+        while let Some(index) = self.queue.front().copied() {
+            if !self.send_queued(index, link) {
+                if !self.full {
+                    warn!("[ring] full; {} instruments wait", self.queue.len());
+                    self.full = true;
                 }
-                instrument.queued = false;
+                return false;
             }
             self.queue.pop_front();
         }
         self.full = false;
         self.trades_lost = false;
-        send_mark(&mut self.after, self.complete, link)
+        // Last, because `hw-core` closes left over holdings at the mark.
+        send_mark(&mut self.after, self.complete, link) && self.send_records(link)
+    }
+
+    /// Send an instrument of the queue, after the record that its account is changing.
+    fn send_queued(&mut self, index: usize, link: &mut Link) -> bool {
+        let Some(role) = self.instruments.get(index).map(|i| i.role) else {
+            return true;
+        };
+        let is_up = self.feed != Feed::Down;
+        if let (Role::Holding(account) | Role::Account(account), true) = (role, is_up) {
+            if !self.begin_update(account, link) {
+                return false;
+            }
+        }
+        let Some(instrument) = self.instruments.get_mut(index) else {
+            return true;
+        };
+        // Records that are not stale are sent by `begin_update` and `send_records`.
+        let is_sent = (role.is_record() && is_up) || instrument.send(link);
+        if !is_sent {
+            return false;
+        }
+        instrument.queued = false;
+        if let Role::Holding(account) = role {
+            let after = instrument.to_show();
+            let before = std::mem::replace(&mut instrument.shown, after);
+            if let Some(entry) = self.accounts.get_mut(account) {
+                entry.update.recount(before, after);
+            }
+        }
+        true
+    }
+
+    fn begin_update(&mut self, account: usize, link: &mut Link) -> bool {
+        let Some(entry) = self.accounts.get_mut(account) else {
+            return true;
+        };
+        let Some(record) = self.instruments.get_mut(entry.record) else {
+            return true;
+        };
+        if let Some(number) = entry.update.begin() {
+            self.open.insert(account);
+            record.set_state(State::Live);
+            record.set(KEY_UPDATE_NO, Some(number));
+            if self.feed == Feed::Loading {
+                record.set(KEY_STATUS, Some(account_status::LOADING));
+            }
+        }
+        !record.is_unsent() || record.send(link)
+    }
+
+    /// Send the records of the accounts that have changed, and that of the adapter.
+    fn send_records(&mut self, link: &mut Link) -> bool {
+        if self.feed != Feed::Up {
+            return true;
+        }
+        while let Some(account) = self.open.first().copied() {
+            if !self.end_update(account, link) {
+                return false;
+            }
+            self.open.remove(&account);
+        }
+        let is_unsure = self.is_unsure || self.accounts.iter().any(|e| e.update.has_stale());
+        let feed = self.feed_record;
+        let Some(record) = feed.and_then(|index| self.instruments.get_mut(index)) else {
+            return true;
+        };
+        record.set_state(State::Live);
+        record.set(KEY_COUNT, Some(self.unknown_codes));
+        record.set(KEY_STATUS, Some(status_of(is_unsure)));
+        record.set(KEY_LOADED_AT, self.loaded_at);
+        !record.is_unsent() || record.send(link)
+    }
+
+    fn end_update(&mut self, account: usize, link: &mut Link) -> bool {
+        let Some(entry) = self.accounts.get_mut(account) else {
+            return true;
+        };
+        let Some(record) = self.instruments.get_mut(entry.record) else {
+            return true;
+        };
+        if let Some(number) = entry.update.end() {
+            let is_unsure = self.is_unsure || entry.update.has_stale();
+            record.set(KEY_UPDATE_NO, Some(number));
+            record.set(KEY_COUNT, Some(entry.update.live()));
+            record.set(KEY_STATUS, Some(status_of(is_unsure)));
+            record.set(KEY_LOADED_AT, self.loaded_at);
+        }
+        !record.is_unsent() || record.send(link)
+    }
+}
+
+fn status_of(is_unsure: bool) -> i64 {
+    if is_unsure {
+        account_status::INCOMPLETE
+    } else {
+        account_status::COMPLETE
     }
 }
 

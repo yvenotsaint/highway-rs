@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fake::{hex, Script, PATIENCE};
-use hw_lvc::{InstrumentRegistry, Lvc};
+use hw_lvc::{InstrumentRegistry, KvRecord, Lvc};
 use hw_plaza2::replay::{encode, scheme, TableSpec};
 use hw_ring::ShmSpscConsumer;
+use hw_types::keys::{KEY_COUNT, KEY_UPDATE_NO};
 use hw_types::{InstrumentClass, KeyId, RecordKind, SourceId, SourceStatus, TradePayload};
 use serde_json::{json, Value};
 
@@ -261,6 +262,30 @@ impl Hub {
                 self.trades.push((meta.path.to_string(), trade));
             }
             self.lvc.apply(&slot);
+            self.check_account(slot.hdr.inst);
+        }
+    }
+
+    /// When an account is at rest, its record must count exactly the holdings that a client sees
+    /// as up to date.
+    fn check_account(&self, id: u32) {
+        let meta = self.registry.meta_for(id).unwrap();
+        let record = self.lvc.read(id).unwrap();
+        let is_live = |record: &KvRecord| {
+            record.populated_mask() != 0
+                && record.source_status() != SourceStatus::Stale
+                && !record.is_closed()
+        };
+        let number = record.get_slot(KEY_UPDATE_NO).unwrap_or(1);
+        let Some(account) = meta.path.strip_suffix("ACCOUNT") else {
+            return;
+        };
+        if number % 2 == 0 && is_live(&record) {
+            let all = self.registry.match_pattern(&format!("{account}*"));
+            let holdings = all.into_iter().filter(|other| *other != id);
+            let live = holdings.filter(|id| is_live(&self.lvc.read(*id).unwrap()));
+            let live = i64::try_from(live.count()).unwrap();
+            assert_eq!(record.get_slot(KEY_COUNT), Some(live), "{}", meta.path);
         }
     }
 

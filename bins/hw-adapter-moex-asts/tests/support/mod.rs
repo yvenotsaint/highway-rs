@@ -8,11 +8,11 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hw_lvc::{Lvc, OrderBook};
+use hw_lvc::{KvRecord, Lvc, OrderBook};
 use hw_mtesrl_fake::wire::Table;
 use hw_mtesrl_fake::{library_path, Scenario};
 use hw_ring::ShmSpscConsumer;
-use hw_types::keys::KeyId;
+use hw_types::keys::{KeyId, KEY_COUNT, KEY_UPDATE_NO};
 use hw_types::{BusSlot, InstrumentClass, RecordKind, SourceStatus};
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -76,9 +76,35 @@ impl Hub {
                 _ => {
                     assert!(self.ids.values().any(|id| *id == slot.hdr.inst));
                     self.state.apply(&slot);
+                    self.check_account(slot.hdr.inst);
                 }
             }
             self.records.push(slot);
+        }
+    }
+
+    /// When an account is at rest, its record must count exactly the holdings that a client sees
+    /// as up to date.
+    fn check_account(&self, id: u32) {
+        let is_live = |record: &KvRecord| {
+            record.populated_mask() != 0
+                && record.source_status() != SourceStatus::Stale
+                && !record.is_closed()
+        };
+        let path = self.ids.iter().find(|(_, other)| **other == id);
+        let account = path.and_then(|(path, _)| path.strip_suffix("ACCOUNT"));
+        let Some((account, record)) = account.zip(self.state.read(id)) else {
+            return;
+        };
+        let number = record.get_slot(KEY_UPDATE_NO).unwrap_or(1);
+        if number % 2 == 0 && is_live(&record) {
+            let holdings = self
+                .ids
+                .iter()
+                .filter(|(path, other)| path.starts_with(account) && **other != id);
+            let live = holdings.filter(|(_, id)| is_live(&self.state.read(**id).unwrap()));
+            let live = i64::try_from(live.count()).unwrap();
+            assert_eq!(record.get_slot(KEY_COUNT), Some(live), "{account}");
         }
     }
 

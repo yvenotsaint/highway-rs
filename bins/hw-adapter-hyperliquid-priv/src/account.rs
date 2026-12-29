@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use hw_crypto::fields::{decimal, text};
 use hw_crypto::{parse_json_decimal, sanitize_symbol};
 use hw_publisher::{Absent, InstrumentRef, Publisher};
+use hw_types::account::OPERATOR;
 use hw_types::{InstrumentClass, InstrumentPath, KeyId};
 use log::{info, warn};
 use serde_json::{json, Value};
@@ -75,6 +76,8 @@ pub(crate) struct Account {
     perps: Channel,
     spot: Channel,
     is_connected: bool,
+    /// The markets, and the spot balances, with something that could not be published.
+    partial: BTreeSet<String>,
     /// Problems that are in the log already.
     reported: BTreeSet<String>,
 }
@@ -97,6 +100,8 @@ impl Account {
         anyhow::ensure!(is_address, "--address must be 0x and 40 hexadecimal digits");
         let prefix = format!("PRIV.{entity}.{name}.").to_ascii_uppercase();
         InstrumentPath::parse(&format!("{prefix}X")).context("--entity or --account")?;
+        let is_reserved = entity.eq_ignore_ascii_case(OPERATOR);
+        anyhow::ensure!(!is_reserved, "--entity {OPERATOR} is reserved for the adapters");
         let channel = |subscription| Channel {
             name: subscription,
             heard: Instant::now(),
@@ -113,12 +118,14 @@ impl Account {
             perps: channel(PERPS),
             spot: channel(SPOT),
             is_connected: false,
+            partial: BTreeSet::new(),
             reported: BTreeSet::new(),
         };
         for holding in before {
             account.place(&holding);
         }
         account.known = known;
+        account.out.set_unknown_codes(0);
         Ok(account)
     }
 
@@ -252,6 +259,7 @@ impl Account {
                 "market {market:?}: not all positions are understood; those are stale"
             ));
         }
+        self.set_partial(market, !is_whole);
         let has_positions = !positions.is_empty();
         let is_position =
             |h: &Holding| matches!(h, Holding::Position(_)) && h.market() == Some(market);
@@ -292,6 +300,7 @@ impl Account {
         if !is_whole {
             self.report(format!("{SPOT}: a balance without a name"));
         }
+        self.set_partial(SPOT, !is_whole);
         self.replace(balances, is_whole, |h| matches!(h, Holding::Spot(_)));
         true
     }
@@ -373,6 +382,7 @@ impl Account {
         let place = has_room.then(|| self.out.instrument(&path, InstrumentClass::Unknown));
         let Some(place) = place.flatten() else {
             self.report(format!("{} cannot be published", holding.item()));
+            self.set_partial(&holding.item(), true);
             return None;
         };
         self.out.set_names(place, &holding.names());
@@ -385,6 +395,16 @@ impl Account {
         for (_, place) in self.holdings.iter().filter(|(holding, _)| belongs(holding)) {
             self.out.set_stale(*place);
         }
+    }
+
+    /// Remember whether a part of the account could not be published.
+    fn set_partial(&mut self, part: &str, is_partial: bool) {
+        if is_partial {
+            self.partial.insert(part.to_owned());
+        } else {
+            self.partial.remove(part);
+        }
+        self.out.set_unsure(!self.partial.is_empty());
     }
 
     /// Log a problem once.
