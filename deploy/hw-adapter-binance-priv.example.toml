@@ -1,0 +1,26 @@
+# Settings of hw-adapter-binance-priv, which publishes the balances and positions of Binance
+# accounts. All values are examples. See chapter 5 of the guide.
+
+# "mainnet", or "demo" with keys that were made for demo trading. Binance cannot tell the rights
+# of a demo key, so they are not checked there.
+network = "demo"
+# Whose account each one is, see hw-adapter-binance-priv.accounts.example.toml.
+accounts = "/etc/highway/hw-adapter-binance-priv.accounts.toml"
+# Set this to true to accept keys that are valid from every address. A stolen key works from
+# everywhere then.
+# allow_unbound_key = false
+# Fewer decimal places for coins of which an account can have more than 92 billion. A change needs
+# a restart.
+# places = { PEPE = 2 }
+
+# One for each account. Without key_file, a single login takes its key from HW_BINANCE_KEY and
+# HW_BINANCE_SECRET or HW_BINANCE_PRIVATE_KEY_FILE.
+[[login]]
+# Only for the log.
+name = "a1"
+region = "global"
+# See hw-adapter-binance-priv.key.example.toml.
+key_file = "/etc/highway/keys/binance-a1.toml"
+# The same two values as in the config of hw-core. Every login needs its own.
+shm_path = "/dev/shm/hw-in-binance-priv-a1.ring"
+source_id = 221

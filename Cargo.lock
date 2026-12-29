@@ -976,6 +976,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-adapter-binance-priv"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "hw-accounts",
+ "hw-crypto",
+ "hw-crypto-priv",
+ "hw-publisher",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "hw-adapter-bitget"
 version = "0.7.0"
 dependencies = [

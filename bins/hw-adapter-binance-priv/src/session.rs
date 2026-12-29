@@ -1,0 +1,518 @@
+//! One login: checks its key, loads its wallets again and again, and publishes them.
+//!
+//! The loads decide what is shown. A wallet whose loads fail for too long is stale.
+
+mod jobs;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use hw_crypto_priv::{ClaimError, Load, Part as _, Row, Schedule, State, Table};
+use hw_publisher::Publisher;
+use log::{info, warn};
+use thiserror::Error;
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::{Instant, MissedTickBehavior};
+
+use self::jobs::{run_job, Checked, Done, Found, Job, Problem, Wallet};
+use crate::access::Refused;
+use crate::api::{Api, ApiError};
+use crate::holding::{Holding, Part, PARTS};
+use crate::rows::futures::outside_totals;
+use crate::rows::Listed;
+
+/// How often everything happens.
+#[derive(Debug)]
+pub(crate) struct Pace {
+    /// `hw-core` wants a sign of life at least once per second.
+    pub(crate) beat: Duration,
+    /// The key and the kind of the account. The client can change both at any time.
+    pub(crate) check: Duration,
+    /// Without a good answer for so long, nobody knows what the key may do.
+    pub(crate) longest_trust: Duration,
+    /// The shortest time between the regular loads of a wallet. With many logins it is longer.
+    pub(crate) load: Duration,
+    /// Between two loads of one wallet. Two that both lack a position close it.
+    pub(crate) gap: Duration,
+    /// Between the starts of two logins.
+    pub(crate) start: Duration,
+}
+
+pub(crate) const PACE: Pace = Pace {
+    beat: Duration::from_millis(500),
+    check: Duration::from_secs(300),
+    longest_trust: Duration::from_secs(600),
+    load: Duration::from_secs(30),
+    gap: Duration::from_secs(3),
+    start: Duration::from_millis(500),
+};
+
+/// So many regular intervals without a whole answer make a wallet stale.
+const LONGEST_AGE_INTERVALS: u32 = 3;
+
+/// Why nothing may be published any more.
+#[derive(Debug, Error)]
+enum Stop {
+    #[error(transparent)]
+    Refused(#[from] Refused),
+    #[error(transparent)]
+    Claim(#[from] ClaimError),
+    #[error(transparent)]
+    Key(ApiError),
+}
+
+/// Where the values go. Without an account there is no path for them yet.
+enum Output {
+    Waiting(Option<Publisher>),
+    Account(Table<Holding>),
+}
+
+/// The last answers about one wallet.
+struct Seen {
+    at: Instant,
+    is_stale: bool,
+}
+
+pub(crate) struct Session {
+    api: Arc<Api>,
+    pace: &'static Pace,
+    /// How many logins share the limits.
+    logins: u32,
+    output: Output,
+    /// The last check. `None` while the key is not trusted.
+    checked: Option<Checked>,
+    trusted: Instant,
+    starts: Instant,
+    schedules: BTreeMap<Job, Schedule>,
+    jobs: JoinSet<Done>,
+    seen: BTreeMap<Wallet, Seen>,
+    /// Numbers the loads, so that each is newer than the one before.
+    marks: u64,
+    /// What was last logged, so that it is not repeated.
+    problems: BTreeMap<Job, String>,
+}
+
+impl Session {
+    /// `number` is the place of the login in the settings.
+    pub(crate) fn new(api: Api, out: Publisher, pace: &'static Pace, number: u32) -> Self {
+        let now = Instant::now();
+        let logins = u32::try_from(api.shared.settings.logins.len()).unwrap_or(u32::MAX);
+        Self {
+            api: Arc::new(api),
+            logins,
+            output: Output::Waiting(Some(out)),
+            checked: None,
+            trusted: now,
+            starts: later(now, pace.start.saturating_mul(number)),
+            schedules: BTreeMap::from([(Job::Check, Schedule::new(pace.check, pace.gap))]),
+            jobs: JoinSet::new(),
+            seen: BTreeMap::new(),
+            marks: 0,
+            problems: BTreeMap::new(),
+            pace,
+        }
+    }
+
+    /// Ends only with an error, which is a mistake in the program or its settings.
+    pub(crate) async fn run(mut self) -> Result<()> {
+        let mut beat = tokio::time::interval(self.pace.beat);
+        beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                // CANCEL-SAFE: `tick` and `join_next` lose nothing when the other one wins.
+                _ = beat.tick() => self.start_jobs(),
+                Some(done) = self.jobs.join_next() => self.finish(done)?,
+            }
+            // It may wait a moment for room in the ring.
+            tokio::task::block_in_place(|| self.service())?;
+        }
+    }
+
+    fn service(&mut self) -> Result<()> {
+        let (is_sent, ring_user) = match &mut self.output {
+            Output::Waiting(Some(out)) => (out.service(), out.ring_user()),
+            Output::Waiting(None) => (true, None),
+            Output::Account(table) => (table.service(), table.ring_user()),
+        };
+        if let Some(pid) = ring_user {
+            let name = &self.api.name;
+            bail!("login {name}: process {pid} already writes to its ring; each needs its own");
+        }
+        if !is_sent {
+            log::debug!("[{}] the ring has no room or no hw-core", self.api.name);
+        }
+        Ok(())
+    }
+
+    /// Begin what is due, and notice what has not come for too long.
+    fn start_jobs(&mut self) {
+        let now = Instant::now();
+        if now < self.starts {
+            return;
+        }
+        if self.checked.is_some() && self.trusted.elapsed() > self.pace.longest_trust {
+            warn!(
+                "[{}] the key could not be checked for too long",
+                self.api.name
+            );
+            self.distrust();
+        }
+        self.watch_age();
+        let modes = self.checked.as_ref().and_then(|checked| checked.modes);
+        for (job, schedule) in &mut self.schedules {
+            if schedule.due().is_some_and(|due| due <= now) {
+                schedule.begin();
+                self.jobs.spawn(run_job(Arc::clone(&self.api), *job, modes));
+            }
+        }
+    }
+
+    /// Make the wallets stale whose loads have failed for too long.
+    fn watch_age(&mut self) {
+        let mut old = Vec::new();
+        for (wallet, seen) in &self.seen {
+            let stretch = self
+                .schedules
+                .get(&Job::Load(*wallet))
+                .map_or(1, Schedule::stretch);
+            let longest = self
+                .interval(*wallet)
+                .saturating_mul(LONGEST_AGE_INTERVALS.saturating_mul(stretch));
+            if !seen.is_stale && seen.at.elapsed() > longest {
+                old.push(*wallet);
+            }
+        }
+        for wallet in old {
+            warn!("[{}] no news of {wallet:?}; it is stale", self.api.name);
+            self.gap(wallet);
+            if let Some(seen) = self.seen.get_mut(&wallet) {
+                seen.is_stale = true;
+            }
+        }
+    }
+
+    /// Nothing of this wallet is known any more. What it holds is stale.
+    fn gap(&mut self, wallet: Wallet) {
+        let Output::Account(table) = &mut self.output else {
+            return;
+        };
+        for part in wallet.parts() {
+            let load = Load {
+                asked: Instant::now(),
+                rows: Vec::new(),
+                is_whole: false,
+            };
+            table.load(*part, load);
+        }
+    }
+
+    /// The interval of the regular loads: the shortest step at which all logins together stay
+    /// below 45 percent of the limit of Binance.
+    fn interval(&self, wallet: Wallet) -> Duration {
+        regular_interval(self.pace.load, wallet, self.logins)
+    }
+
+    fn finish(&mut self, done: Result<Done, JoinError>) -> Result<()> {
+        let Ok(Done { job, result }) = done else {
+            bail!(
+                "a request has ended the program: {done:?}",
+                done = done.err()
+            );
+        };
+        match result {
+            Ok(Found::Checked(checked)) => match self.accept(*checked) {
+                Ok(()) => self.succeeded(job),
+                Err(stop) => self.stop(job, &stop),
+            },
+            Ok(Found::Loaded { asked, uid, listed }) => {
+                match uid.map_or(Ok(()), |uid| self.claim(&uid)) {
+                    Ok(()) => {
+                        self.succeeded(job);
+                        self.load(job, asked, listed);
+                    }
+                    Err(stop) => self.stop(job, &stop),
+                }
+            }
+            Ok(Found::Left { reason }) => self.left_out(job, reason),
+            Err(Problem::Refused(refused)) => self.stop(job, &Stop::Refused(refused)),
+            Err(Problem::Api(problem @ (ApiError::Key { .. } | ApiError::Signature { .. }))) => {
+                self.stop(job, &Stop::Key(problem));
+            }
+            Err(Problem::Api(problem)) => self.failed(job, problem.to_string()),
+        }
+        Ok(())
+    }
+
+    /// Whose account it is, which Binance says.
+    fn claim(&self, uid: &str) -> Result<(), Stop> {
+        self.api.shared.directory.claim(&self.api.name, uid)?;
+        Ok(())
+    }
+
+    /// The exchange has told what the key may do, whose it is and what the account has.
+    fn accept(&mut self, checked: Checked) -> Result<(), Stop> {
+        let shared = Arc::clone(&self.api.shared);
+        let name = &self.api.name;
+        let account = shared.directory.claim(name, &checked.uid)?;
+        if let Output::Waiting(out) = &mut self.output {
+            let Some(out) = out.take() else {
+                return Ok(());
+            };
+            info!("[{name}] reads {}.{}", account.owner(), account.name());
+            self.output = Output::Account(Table::new(name, account, out, &PARTS));
+        }
+        self.trusted = Instant::now();
+        let is_same = self
+            .checked
+            .as_ref()
+            .is_some_and(|last| (&last.wallets, last.modes) == (&checked.wallets, checked.modes));
+        if let Output::Account(table) = &mut self.output {
+            checked
+                .notes
+                .iter()
+                .for_each(|note| table.report(note.clone()));
+        }
+        if is_same {
+            return Ok(());
+        }
+        if self.checked.is_some() {
+            warn!("[{name}] the kind of the account has changed; loading it again");
+        }
+        let wallets = checked.wallets.clone();
+        self.checked = Some(checked);
+        // Answers from before can mean something else.
+        self.stop_loads();
+        if let Output::Account(table) = &mut self.output {
+            table.begin();
+        }
+        for wallet in Wallet::ALL {
+            if wallets.contains(&wallet) {
+                let schedule = Schedule::new(self.interval(wallet), self.pace.gap);
+                self.schedules.insert(Job::Load(wallet), schedule);
+                let at = Instant::now();
+                let seen = Seen {
+                    at,
+                    is_stale: false,
+                };
+                self.seen.insert(wallet, seen);
+            } else {
+                self.without(wallet);
+            }
+        }
+        Ok(())
+    }
+
+    /// The account has no such wallet, so nothing is in it. Unless something was in it a moment
+    /// ago: then nobody knows what has happened.
+    fn without(&mut self, wallet: Wallet) {
+        let Output::Account(table) = &mut self.output else {
+            return;
+        };
+        for part in wallet.parts() {
+            let is_whole = table.missing(*part, &BTreeSet::new()).is_empty();
+            for _ in 0..part.looks() {
+                let load = Load {
+                    asked: Instant::now(),
+                    rows: Vec::new(),
+                    is_whole,
+                };
+                table.load(*part, load);
+            }
+        }
+    }
+
+    fn load(&mut self, job: Job, asked: Instant, listed: Vec<Listed>) {
+        let Job::Load(wallet) = job else {
+            return;
+        };
+        self.marks = self.marks.saturating_add(1);
+        let is_single_asset = self
+            .checked
+            .as_ref()
+            .and_then(|checked| checked.modes)
+            .is_some_and(|modes| !modes.multi_assets);
+        let Output::Account(table) = &mut self.output else {
+            return;
+        };
+        let mut in_doubt = false;
+        for mut part in listed {
+            if part.part == Part::UsdmPositions && is_single_asset && outside_totals(&part) {
+                let note =
+                    "USD-M: positions settled in other coins than USDT are not in the totals";
+                table.report(note.to_string());
+            }
+            if !part.is_timed {
+                let mark = Some(self.marks);
+                part.rows.iter_mut().for_each(|row| row.mark = mark);
+            }
+            keep_unproven(table, &mut part, self.marks);
+            part.notes.into_iter().for_each(|note| table.report(note));
+            let load = Load {
+                asked,
+                rows: part.rows,
+                is_whole: part.is_whole,
+            };
+            table.load(part.part, load);
+            in_doubt |= table.is_in_doubt(part.part);
+        }
+        let is_loaded = table.is_loaded();
+        if let Some(seen) = self.seen.get_mut(&wallet) {
+            seen.at = Instant::now();
+            seen.is_stale = false;
+        }
+        if in_doubt || !is_loaded {
+            self.hurry(job);
+        }
+    }
+
+    /// The key may not read this wallet, or the account does not have it.
+    fn left_out(&mut self, job: Job, reason: String) {
+        let Job::Load(wallet) = job else {
+            return;
+        };
+        if let Some(schedule) = self.schedules.get_mut(&job) {
+            // Asking again soon is of no use.
+            schedule.refused();
+        }
+        if let Output::Account(table) = &mut self.output {
+            table.report(format!("{wallet:?} is left out: {reason}"));
+        }
+        self.gap(wallet);
+        if let Some(seen) = self.seen.get_mut(&wallet) {
+            seen.at = Instant::now();
+            seen.is_stale = true;
+        }
+    }
+
+    fn hurry(&mut self, job: Job) {
+        if let Some(schedule) = self.schedules.get_mut(&job) {
+            schedule.hurry();
+        }
+    }
+
+    fn succeeded(&mut self, job: Job) {
+        let used = match job {
+            Job::Check => 0,
+            Job::Load(wallet) => self.api.shared.used_percent(wallet.pool()),
+        };
+        if let Some(schedule) = self.schedules.get_mut(&job) {
+            schedule.succeeded(used);
+        }
+        if self.problems.remove(&job).is_some() {
+            info!("[{}] {job:?} works again", self.api.name);
+        }
+        let unknown = self.api.shared.directory.unknown_count();
+        if let Output::Account(table) = &mut self.output {
+            table.set_unknown_codes(unknown);
+        }
+    }
+
+    /// What is published stays until it is too old.
+    fn failed(&mut self, job: Job, problem: String) {
+        if let Some(schedule) = self.schedules.get_mut(&job) {
+            schedule.failed();
+        }
+        self.log(job, problem);
+    }
+
+    /// Nothing may be published until the key is good again.
+    fn stop(&mut self, job: Job, problem: &Stop) {
+        self.log(
+            job,
+            format!("stopped: {problem}; checking again in 10 minutes"),
+        );
+        self.distrust();
+        if let Some(schedule) = self.schedules.get_mut(&Job::Check) {
+            schedule.refused();
+        }
+        let unknown = self.api.shared.directory.unknown_count();
+        if let Output::Waiting(Some(out)) = &mut self.output {
+            out.set_unknown_codes(unknown);
+        }
+    }
+
+    fn distrust(&mut self) {
+        self.checked = None;
+        self.stop_loads();
+        if let Output::Account(table) = &mut self.output {
+            table.lose();
+        }
+    }
+
+    /// Their answers are thrown away. A running check is as well, and comes again.
+    fn stop_loads(&mut self) {
+        self.jobs = JoinSet::new();
+        self.seen.clear();
+        self.schedules.retain(|job, _| *job == Job::Check);
+        if let Some(check) = self.schedules.get_mut(&Job::Check) {
+            check.cancelled();
+        }
+    }
+
+    fn log(&mut self, job: Job, problem: String) {
+        if self.problems.get(&job) != Some(&problem) {
+            warn!("[{}] {problem}", self.api.name);
+            self.problems.insert(job, problem);
+        }
+    }
+}
+
+/// Keep what the answer lacks and proves nothing about, as holdings that nobody knows.
+fn keep_unproven(table: &Table<Holding>, listed: &mut Listed, mark: u64) {
+    let named: BTreeSet<Holding> = listed.rows.iter().map(|row| row.holding.clone()).collect();
+    let missing = table.missing(listed.part, &named);
+    let kept = missing
+        .into_iter()
+        .filter(|holding| listed.unproven.keeps(holding));
+    for holding in kept {
+        let item = hw_crypto_priv::Holding::item(&holding);
+        listed.notes.push(format!(
+            "{item} is missing, which proves nothing; it is stale"
+        ));
+        listed.rows.push(Row {
+            holding,
+            mark: Some(mark),
+            state: State::Unclear,
+        });
+    }
+}
+
+/// The smallest of 1, 2, 4 and 10 times `shortest` at which `logins` stay below 45 percent of
+/// the limit.
+pub(crate) fn regular_interval(shortest: Duration, wallet: Wallet, logins: u32) -> Duration {
+    let base = shortest.saturating_mul(wallet.slowness());
+    let allowed = u128::from(wallet.pool().limit()).saturating_mul(45);
+    let spent = u128::from(logins)
+        .saturating_mul(u128::from(wallet.weight()))
+        .saturating_mul(60_000)
+        .saturating_mul(100);
+    let fits = |interval: &Duration| {
+        let room = allowed.saturating_mul(interval.as_millis());
+        spent <= room
+    };
+    let steps = [1, 2, 4, 10].map(|factor| base.saturating_mul(factor));
+    let longest = base.saturating_mul(10);
+    steps.into_iter().find(fits).unwrap_or(longest)
+}
+
+fn later(from: Instant, wait: Duration) -> Instant {
+    from.checked_add(wait).unwrap_or(from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_logins_load_less_often() {
+        let seconds =
+            |wallet, logins| regular_interval(Duration::from_secs(30), wallet, logins).as_secs();
+        assert_eq!(seconds(Wallet::Usdm, 1), 30);
+        // 100 logins with 16 for the futures: 1600 in a minute at 60 s is above 45 percent of 2400.
+        assert_eq!(seconds(Wallet::Usdm, 100), 120);
+        assert_eq!(seconds(Wallet::Spot, 100), 60);
+        assert_eq!(seconds(Wallet::Usdm, 10_000), 300);
+    }
+}

@@ -1,0 +1,492 @@
+//! The invented Binance, which checks signatures, keys and times, and the bench around the
+//! program.
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use hw_crypto_priv::test_support::{Asked, FakeExchange, Hub, Reply, Seen};
+use hw_crypto_priv::{Credentials, Directory, KeySource, Settings};
+use hw_types::KeyId;
+use serde_json::{json, Value};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::{deadline, values};
+use crate::access::tests::read_only;
+use crate::api::{self, Shared, EXCHANGE};
+use crate::session::Pace;
+use crate::{run, sessions};
+
+/// Everything happens at once, but in the same order as usual.
+static FAST: Pace = Pace {
+    beat: Duration::from_millis(10),
+    check: Duration::from_millis(700),
+    longest_trust: Duration::from_secs(600),
+    load: Duration::from_millis(500),
+    gap: Duration::from_millis(50),
+    start: Duration::from_millis(1),
+};
+
+pub(super) const UIDS: [u64; 3] = [100_200_301, 100_200_302, 100_200_399];
+const KEYS: [&str; 2] = ["INVENTEDKEY0001", "INVENTEDKEY0002"];
+const SECRETS: [&str; 2] = ["INVENTEDSECRET0001", "INVENTEDSECRET0002"];
+/// The private key of test 1 in RFC 8032, 7.1, as `openssl` writes it.
+const PRIVATE_KEY: &str = "302e020100300506032b657004220420\
+     9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+
+/// Everything that any test logs.
+struct Log(Mutex<String>);
+
+static LOG: Log = Log(Mutex::new(String::new()));
+
+impl log::Log for Log {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        !metadata.target().contains("tungstenite") || metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.push_str(&format!("{} {}\n", record.target(), record.args()));
+    }
+
+    fn flush(&self) {}
+}
+
+pub(super) fn spot(asset: &str, free: &str, locked: &str) -> Value {
+    json!({"asset": asset, "free": free, "locked": locked})
+}
+
+pub(super) fn um_position(symbol: &str, side: &str, amount: &str) -> Value {
+    json!({
+        "symbol": symbol, "positionSide": side, "positionAmt": amount, "entryPrice": "3100.10",
+        "markPrice": "3101.34", "unRealizedProfit": "-3.1", "liquidationPrice": "4200.5",
+        "notional": "-7753.35", "marginAsset": "USDT", "positionInitialMargin": "775.33",
+        "maintMargin": "31.01", "updateTime": 0,
+    })
+}
+
+pub(super) fn cm_position(symbol: &str, amount: &str) -> Value {
+    json!({
+        "symbol": symbol, "positionSide": "BOTH", "positionAmt": amount,
+        "entryPrice": "100000.0", "unrealizedProfit": "0.0001",
+        "positionInitialMargin": "0.0008", "maintMargin": "0.00004", "leverage": "5",
+        "maxQty": "1000", "updateTime": 0,
+    })
+}
+
+fn futures_coin(asset: &str, balance: &str) -> Value {
+    json!({
+        "asset": asset, "walletBalance": balance, "availableBalance": balance,
+        "marginBalance": balance, "initialMargin": "0", "maintMargin": "0",
+    })
+}
+
+/// The account of one key.
+#[derive(Clone)]
+pub(super) struct Account {
+    pub(super) uid: u64,
+    pub(super) rights: Value,
+    pub(super) info: Value,
+    pub(super) config: Value,
+    pub(super) spot: Vec<Value>,
+    pub(super) um_positions: Vec<Value>,
+    pub(super) cm_positions: Vec<Value>,
+}
+
+impl Account {
+    fn new(number: usize) -> Self {
+        Self {
+            uid: UIDS[number],
+            rights: read_only(),
+            info: json!({
+                "isMarginEnabled": false, "isFutureEnabled": true, "isOptionsEnabled": false,
+                "isPortfolioMarginRetailEnabled": false,
+            }),
+            config: json!({"dualSidePosition": false, "multiAssetsMargin": false}),
+            spot: vec![
+                spot("BTC", "1.5", "0.5"),
+                spot("USDT", "150", "0"),
+                spot("LDO", "0", "0"),
+            ],
+            um_positions: vec![um_position("ETHUSDT", "BOTH", "-2.500")],
+            cm_positions: vec![cm_position("BTCUSD_PERP", "40")],
+        }
+    }
+}
+
+/// What a test starts with.
+#[derive(Clone)]
+pub(super) struct Setup {
+    pub(super) accounts: Vec<Account>,
+    /// Instead of the answer to this path, for the key with this number.
+    pub(super) instead: Vec<(&'static str, usize, Reply)>,
+    pub(super) is_demo: bool,
+    pub(super) is_ed25519: bool,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            accounts: vec![Account::new(0)],
+            instead: Vec::new(),
+            is_demo: false,
+            is_ed25519: false,
+        }
+    }
+}
+
+impl Setup {
+    pub(super) fn two_logins() -> Self {
+        Self {
+            accounts: vec![Account::new(0), Account::new(1)],
+            ..Self::default()
+        }
+    }
+
+    /// Only the spot wallet, with nothing in it.
+    pub(super) fn empty() -> Self {
+        let mut setup = Self::default();
+        setup.accounts[0].info["isFutureEnabled"] = json!(false);
+        setup.accounts[0].spot.clear();
+        setup
+    }
+}
+
+pub(super) struct State {
+    setup: Setup,
+    folder: PathBuf,
+    asked: Vec<String>,
+    signatures: Vec<String>,
+}
+
+impl std::ops::Deref for State {
+    type Target = Setup;
+
+    fn deref(&self) -> &Setup {
+        &self.setup
+    }
+}
+
+impl std::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Setup {
+        &mut self.setup
+    }
+}
+
+pub(super) fn reply(status: u16, body: &Value) -> Reply {
+    let body = body.to_string();
+    Reply { status, body }
+}
+
+fn exchange_ms() -> u64 {
+    // Its clock is 10 s ahead of ours.
+    hw_crypto::now_ns() / 1_000_000 + 10_000
+}
+
+impl State {
+    fn credentials(&self, number: usize) -> Credentials {
+        let source = KeySource::File(key_file(&self.folder, number));
+        Credentials::load(&source, &EXCHANGE).unwrap()
+    }
+
+    /// Whose request it is, as Binance would tell it from its documentation: by the key, with a
+    /// signature over the query before it and a time that is neither old nor ahead.
+    fn signer_of(&mut self, asked: &Asked) -> Option<usize> {
+        let key = asked.header("x-mbx-apikey");
+        let number = KEYS.iter().position(|known| *known == key)?;
+        let (signed, signature) = asked.query.rsplit_once("&signature=")?;
+        let expected = self.credentials(number).signer().sign(signed);
+        let expected = if self.is_ed25519 {
+            let text = expected.to_base64();
+            text.replace('+', "%2B")
+                .replace('/', "%2F")
+                .replace('=', "%3D")
+        } else {
+            expected.to_hex()
+        };
+        let time = signed.strip_prefix("recvWindow=5000&timestamp=")?;
+        let time: u64 = time.parse().ok()?;
+        let now = exchange_ms();
+        let is_in_window = time < now + 1_000 && time + 5_000 > now;
+        self.signatures.push(signature.to_string());
+        (signature == expected && is_in_window).then_some(number)
+    }
+
+    fn answer(&mut self, asked: &Asked) -> Reply {
+        assert_eq!(asked.method, "GET");
+        self.asked.push(asked.path.clone());
+        if asked.path == "/api/v3/time" {
+            return reply(200, &json!({"serverTime": exchange_ms()}));
+        }
+        if asked.path == api::CM_CONTRACTS.call.path {
+            assert_eq!(asked.header("x-mbx-apikey"), "");
+            return reply(
+                200,
+                &json!({"symbols": [
+                    {"symbol": "BTCUSD_PERP", "contractSize": 100, "marginAsset": "BTC"},
+                ]}),
+            );
+        }
+        let Some(number) = self.signer_of(asked) else {
+            return reply(400, &json!({"code": -1022, "msg": "HIDDEN text"}));
+        };
+        let mut instead = self.instead.iter();
+        let found = instead.find(|(path, key, _)| *path == asked.path && *key == number);
+        if let Some((.., reply)) = found {
+            return reply.clone();
+        }
+        self.account_answer(number, &asked.path)
+    }
+
+    fn account_answer(&self, number: usize, path: &str) -> Reply {
+        let account = &self.accounts[number];
+        let body = match path {
+            _ if path == api::PERMISSIONS.call.path => account.rights.clone(),
+            _ if path == api::INFO.call.path => account.info.clone(),
+            _ if path == api::PORTFOLIO.call.path => {
+                return reply(400, &json!({"code": -21001, "msg": "HIDDEN text"}));
+            }
+            _ if path == api::SPOT.call.path => json!({
+                "uid": account.uid, "canTrade": true, "canWithdraw": true,
+                "updateTime": 1, "balances": account.spot,
+            }),
+            _ if path == api::UM_CONFIG.call.path => account.config.clone(),
+            _ if path == api::UM_SYMBOLS.call.path => json!([
+                {"symbol": "ETHUSDT", "leverage": 20, "maxNotionalValue": "1000000"},
+            ]),
+            _ if path == api::UM_ACCOUNT.call.path => json!({
+                "totalWalletBalance": "500", "totalUnrealizedProfit": "0",
+                "totalMarginBalance": "500", "availableBalance": "400",
+                "totalInitialMargin": "100", "totalMaintMargin": "10",
+                "assets": [futures_coin("USDT", "500")],
+            }),
+            _ if path == api::UM_POSITIONS.call.path => values(&account.um_positions),
+            _ if path == api::CM_ACCOUNT.call.path => json!({
+                "assets": [futures_coin("BTC", "0.5")],
+                "positions": account.cm_positions,
+            }),
+            _ if path == api::CM_RISK.call.path => json!([{
+                "symbol": "BTCUSD_PERP", "positionSide": "BOTH", "markPrice": "101000",
+                "liquidationPrice": "0",
+            }]),
+            _ => return reply(404, &json!({"code": -1000})),
+        };
+        reply(200, &body)
+    }
+}
+
+fn key_file(folder: &Path, number: usize) -> PathBuf {
+    folder.join(format!("key-{number}.toml"))
+}
+
+fn write_private(path: &Path, text: &str) {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+fn pem() -> String {
+    let digits = PRIVATE_KEY.as_bytes().chunks(2);
+    let der: Vec<u8> = digits
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    let body = STANDARD.encode(der);
+    format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n")
+}
+
+/// Key files, the accounts and the settings, in a folder of their own.
+fn write_files(setup: &Setup, hubs: &[Hub]) -> PathBuf {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    // ORDERING: only the number has to be a new one.
+    let number = COUNT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("hw-binance-priv-{}-{number}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
+    // Left from an earlier run with the same number of the process.
+    drop(fs::remove_dir_all(&folder));
+    fs::create_dir_all(&folder).unwrap();
+    let private = folder.join("private.pem");
+    write_private(&private, &pem());
+    let mut settings = format!(
+        "network = \"{}\"\naccounts = \"{}\"\n",
+        if setup.is_demo { "demo" } else { "mainnet" },
+        folder.join("accounts.toml").display(),
+    );
+    for (number, hub) in hubs.iter().enumerate() {
+        let secret = if setup.is_ed25519 {
+            format!("private_key_file = \"{}\"", private.display())
+        } else {
+            format!("secret = \"{}\"", SECRETS[number])
+        };
+        let text = format!("key = \"{}\"\n{secret}\n", KEYS[number]);
+        write_private(&key_file(&folder, number), &text);
+        settings.push_str(&format!(
+            "[[login]]\nname = \"a{number}\"\nregion = \"global\"\nkey_file = \"{}\"\n\
+             shm_path = \"{}\"\nsource_id = {}\n",
+            key_file(&folder, number).display(),
+            hub.path().display(),
+            201 + number,
+        ));
+    }
+    let accounts: String = (0..2)
+        .map(|number| {
+            format!(
+                "[[account]]\ncode = \"{}\"\nowner = \"C00{}\"\naccount = \"BN_1\"\n",
+                UIDS[number],
+                number + 1
+            )
+        })
+        .collect();
+    fs::write(folder.join("accounts.toml"), accounts).unwrap();
+    fs::write(folder.join("settings.toml"), settings).unwrap();
+    folder
+}
+
+pub(super) struct Bench {
+    pub(super) hubs: Vec<Hub>,
+    state: Arc<Mutex<State>>,
+    program: JoinHandle<anyhow::Result<()>>,
+    folder: PathBuf,
+    _exchange: FakeExchange,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        self.program.abort();
+        // Only files for tests.
+        drop(fs::remove_dir_all(&self.folder));
+    }
+}
+
+impl Bench {
+    pub(super) async fn start(setup: Setup) -> Self {
+        static LOGGER: Once = Once::new();
+        LOGGER.call_once(|| {
+            log::set_logger(&LOG).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+        let hubs: Vec<Hub> = (0..setup.accounts.len())
+            .map(|number| Hub::new(201 + u16::try_from(number).unwrap()).unwrap())
+            .collect();
+        let folder = write_files(&setup, &hubs);
+        let state = Arc::new(Mutex::new(State {
+            setup,
+            folder: folder.clone(),
+            asked: Vec::new(),
+            signatures: Vec::new(),
+        }));
+        let answers = Arc::clone(&state);
+        let exchange = FakeExchange::start(move |asked| lock(&answers).answer(asked));
+        let exchange = exchange.await.unwrap();
+        let settings = Settings::load(&folder.join("settings.toml"), &EXCHANGE).unwrap();
+        let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
+        let shared = Shared::at(settings, directory, exchange.host()).unwrap();
+        let program = tokio::spawn(run(sessions(shared, &FAST).unwrap()));
+        Self {
+            hubs,
+            state,
+            program,
+            folder,
+            _exchange: exchange,
+        }
+    }
+
+    pub(super) fn change(&self, change: impl FnOnce(&mut State)) {
+        change(&mut lock(&self.state));
+    }
+
+    pub(super) fn asked(&self) -> usize {
+        lock(&self.state).asked.len()
+    }
+
+    /// How often a path was asked.
+    pub(super) fn count(&self, path: &str) -> usize {
+        let state = lock(&self.state);
+        state.asked.iter().filter(|asked| *asked == path).count()
+    }
+
+    pub(super) fn see(&mut self, login: usize, item: &str, key: KeyId) -> Option<Seen> {
+        self.hubs.iter_mut().for_each(Hub::drain);
+        let path = format!("PRIV.C00{}.BN_1.{item}", login + 1);
+        self.hubs[login].see(&path, key)
+    }
+
+    /// Let the program run for a while.
+    pub(super) async fn settle(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            self.hubs.iter_mut().for_each(Hub::drain);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub(super) async fn wait(&mut self, login: usize, item: &str, key: KeyId, want: Option<Seen>) {
+        let end = deadline();
+        loop {
+            let seen = self.see(login, item, key);
+            if seen == want {
+                return;
+            }
+            assert!(Instant::now() < end, "{item}: {seen:?} and not {want:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub(super) async fn wait_complete(&mut self, login: usize, want: u64) {
+        let end = deadline();
+        loop {
+            self.hubs.iter_mut().for_each(Hub::drain);
+            let complete = self.hubs[login].complete();
+            if complete == Some(want) {
+                return;
+            }
+            assert!(Instant::now() < end, "{complete:?} and not {want}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub(super) async fn wait_asked(&mut self, path: &str, times: usize) {
+        let end = deadline();
+        while self.count(path) < times {
+            assert!(Instant::now() < end, "{path}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// No key, secret, signature, number of an account or text of the exchange in any log.
+    pub(super) fn assert_no_secrets(&self) {
+        let log = LOG.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut secrets: Vec<String> = KEYS
+            .iter()
+            .chain(&SECRETS)
+            .map(|s| (*s).to_string())
+            .collect();
+        secrets.extend(UIDS.map(|uid| uid.to_string()));
+        secrets.extend(lock(&self.state).signatures.iter().cloned());
+        secrets.extend([
+            "HIDDEN".to_string(),
+            "9d61b19d".to_string(),
+            "signature=".to_string(),
+        ]);
+        for secret in secrets {
+            assert!(!log.contains(&secret), "{secret} is in the log");
+        }
+    }
+}
+
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
