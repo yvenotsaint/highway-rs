@@ -47,7 +47,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-access` | Who sees which topics: users, groups and rules in one file, `access.toml` |
 | `hw-accounts` | Reads the file that says which client and account a code of the exchange belongs to. For adapters whose login sees many clients |
 | `hw-crypto` | Shared crypto exchange WS/REST book synchronization & fixed-point decimal engine |
-| `hw-crypto-priv` | For adapters that read crypto accounts with a key: key files, signing, the time of the exchange, one limit for all requests. Can only send `GET` |
+| `hw-crypto-priv` | For adapters that read crypto accounts with a key: key files, signing, the time of the exchange, one limit for all requests, and the table of holdings. Can only send `GET` |
 | `hw-cgate` | Safe, read-only wrapper around the MOEX CGate library, which is loaded at run time and not included |
 | `hw-plaza2` | What the two MOEX Plaza2 adapters share: tables, transactions, reconnect, ring output, file replay |
 | `hw-mtesrl` | Safe wrapper around the MOEX ASTS Bridge library, which is loaded at run time and not included. Reads tables and changes the login's password; cannot send orders |

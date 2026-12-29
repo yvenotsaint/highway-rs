@@ -15,6 +15,11 @@ categories.workspace = true
 base64.workspace = true
 hw-accounts.workspace = true
 hw-crypto.workspace = true
+hw-lvc = { workspace = true, optional = true }
+hw-publisher.workspace = true
+hw-ring = { workspace = true, optional = true }
+hw-types.workspace = true
+log.workspace = true
 nix = { workspace = true, features = ["user"] }
 reqwest.workspace = true
 ring.workspace = true
@@ -22,7 +27,15 @@ serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
+xxhash-rust.workspace = true
 zeroize.workspace = true
 
+[features]
+# A stand-in for `hw-core` and one for an exchange, for the tests of the adapters.
+test-support = ["dep:hw-lvc", "dep:hw-ring", "tokio/io-util", "tokio/net"]
+
 [dev-dependencies]
+hw-lvc.workspace = true
+hw-ring.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "test-util"] }

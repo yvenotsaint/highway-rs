@@ -8,6 +8,9 @@
 //! - [`ExchangeClock`]: the time of the exchange, without changing the clock of the computer.
 //! - [`Rest`] and [`Budget`]: requests that read, and one limit for all logins together.
 //! - [`Directory`]: whose account it is. The exchange says so itself, not the settings.
+//! - [`Table`]: what an account holds, what is newer, what is gone and what is stale.
+//! - [`Schedule`]: when to load again. [`amount`], [`size`] and the functions for items: exact
+//!   numbers and names.
 //!
 //! **Nothing here can change an account.** [`Rest`] can only send `GET`, and only to paths that
 //! are constants in the source.
@@ -52,17 +55,29 @@ mod budget;
 mod clock;
 mod credentials;
 mod directory;
+mod item;
+mod number;
 mod rest;
+mod schedule;
 mod secret;
 mod settings;
 mod sign;
+mod table;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+#[cfg(test)]
+mod tests;
 mod text;
 
 pub use budget::{Budget, TooHeavy};
 pub use clock::{ClockError, ExchangeClock};
 pub use credentials::{Credentials, CredentialsError};
 pub use directory::{ClaimError, Directory, DirectoryError};
+pub use item::{balance_item, position_item, position_limit_item, total_item, Margin, Slot};
+pub use number::{amount, price_places, size, BadNumber, PLACES};
 pub use rest::{Answer, Call, Host, Refusal, Request, Rest, RestError};
+pub use schedule::Schedule;
 pub use secret::Secret;
 pub use settings::{Exchange, KeySource, Login, Settings, SettingsError};
 pub use sign::{BadKey, KeyKind, Signature, Signer};
+pub use table::{Corrections, Holding, Kind, Load, Part, Row, State, Table, Values};
