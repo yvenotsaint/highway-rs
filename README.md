@@ -44,6 +44,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-fast` | Pure-Rust, zero-`tokio` FIX/FAST 1.1 XML template loader, decoder, A/B feed arbiter, `mio` UDP multicast |
 | `hw-contrib` | User-contributed last-value persistence (`FileContribStore` + `RedisContribStore`) & SHM publisher |
 | `hw-publisher` | Keeps the latest state of every instrument and sends `hw-core` what it lacks, also after a restart. For adapters with whole states |
+| `hw-access` | Who sees which topics: users, groups and rules in one file, `access.toml` |
 | `hw-accounts` | Reads the file that says which client and account a code of the exchange belongs to. For adapters whose login sees many clients |
 | `hw-crypto` | Shared crypto exchange WS/REST book synchronization & fixed-point decimal engine |
 | `hw-cgate` | Safe, read-only wrapper around the MOEX CGate library, which is loaded at run time and not included |

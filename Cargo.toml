@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/hw-types",
+    "crates/hw-access",
     "crates/hw-ring",
     "crates/hw-lvc",
     "crates/hw-proto",
@@ -52,6 +53,7 @@ categories   = ["finance", "network-programming", "concurrency"]
 
 [workspace.dependencies]
 hw-types   = { version = "0.6.1", path = "crates/hw-types" }
+hw-access  = { version = "0.6.1", path = "crates/hw-access" }
 hw-ring    = { version = "0.6.1", path = "crates/hw-ring" }
 hw-lvc     = { version = "0.6.1", path = "crates/hw-lvc" }
 hw-proto   = { version = "0.6.1", path = "crates/hw-proto" }
