@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
@@ -49,6 +49,8 @@ pub struct GatewayServer {
     /// How many instruments the patterns of the sessions were compared with.
     pub(crate) known: usize,
     next_token: usize,
+    /// Tells clients whether the hub was restarted.
+    pub(crate) run_id: u64,
     /// Queued output above which a session is closed.
     close_limit: usize,
 }
@@ -70,6 +72,7 @@ impl GatewayServer {
             sub_index: vec![SmallVec::new(); cap],
             known,
             next_token: 1,
+            run_id: start_time_ns(),
             close_limit: close_limit(cap),
         }
     }
@@ -265,6 +268,12 @@ impl GatewayServer {
             list.retain(|t| *t != tok);
         }
     }
+}
+
+fn start_time_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// The low 32 bits of a token, which is what `LoginAck` has room for.

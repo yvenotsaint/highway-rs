@@ -197,6 +197,15 @@ impl RbacPolicy {
         }
     }
 
+    /// Whether `token` is one of the configured tokens. Always `false` in open mode, where no
+    /// token means anything.
+    pub fn knows_token(&self, token: &str) -> bool {
+        self.mode == RbacMode::Enforced
+            && self
+                .by_token_hash
+                .contains_key(&sha256_hex(token.as_bytes()))
+    }
+
     /// Authenticate a bearer token at `LOGIN`, returning `Some(SessionAcl)` or `None` (reject).
     pub fn authenticate(&self, token: &str, client_name: &str) -> Option<SessionAcl> {
         if self.mode == RbacMode::Open {

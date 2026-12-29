@@ -12,8 +12,8 @@ use hw_gateway::{
 };
 use hw_lvc::{InstrumentRegistry, Lvc};
 use hw_proto::{
-    decode_server_msg, encode_heartbeat, encode_login, encode_subscribe_classes,
-    encode_unsubscribe, MsgType, ProtoError, ServerMsg,
+    decode_hub_info, decode_server_msg, encode_heartbeat, encode_login, encode_subscribe_classes,
+    encode_unsubscribe, peek_frame, HubInfo, MsgType, ProtoError, ServerMsg,
 };
 use hw_ring::BroadcastRing;
 use hw_types::keys::{KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH, KEY_SRC_STATUS};
@@ -394,6 +394,72 @@ fn book_operations_are_clipped_to_the_requested_depth() {
     assert_eq!(seen, [(98, 1), (0, 9), (95, 0xFF)]);
     client.ping(1);
     gateway.stop();
+}
+
+impl Client {
+    /// Header flags and payload of the next frame of a type.
+    fn next_raw(&mut self, wanted: MsgType) -> (u8, Vec<u8>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            while let Ok((used, msg_type, flags, payload)) = peek_frame(&self.received) {
+                let payload = payload.to_vec();
+                self.received.drain(..used);
+                if msg_type == wanted {
+                    return (flags, payload);
+                }
+            }
+            assert!(Instant::now() < deadline, "no {wanted:?}");
+            let mut chunk = [0; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(count) => self.received.extend_from_slice(&chunk[..count]),
+                Err(e) => assert!(matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut
+                )),
+            }
+        }
+    }
+}
+
+#[test]
+fn the_end_of_a_book_update_is_marked() {
+    let gateway = Gateway::start();
+    let mut client = Client::connect(&gateway);
+    client.subscribe(0, stream_class::CLASS_BOOK, 0, PATH);
+    client.expect_ack(1);
+    for slot_flags in [0, flags::LAST_IN_TXN] {
+        gateway.publish(BusSlot::book_delta(
+            SourceId::System,
+            gateway.inst,
+            1,
+            2,
+            slot_flags,
+            3,
+            1,
+            &[level(0, book_action::NEW, 0, 95)],
+        ));
+    }
+    let mut next = || client.next_raw(MsgType::BookDelta).0;
+    assert_eq!([next(), next()], [0, flags::LAST_IN_TXN]);
+    gateway.stop();
+}
+
+#[test]
+fn a_login_tells_the_run_and_whether_the_token_is_known() {
+    let (gateway, _) = restricted_gateway();
+    let info = |token: &str| -> HubInfo {
+        let mut client = Client::connect_only(&gateway);
+        let mut out = Vec::new();
+        encode_login(&mut out, token, "test");
+        client.send(&out);
+        decode_hub_info(&client.next_raw(MsgType::LoginAck).1).expect("hub info")
+    };
+    let (known, unknown) = (info("desk"), info("other"));
+    assert_eq!((known.known_token, unknown.known_token), (true, false));
+    assert!(known.run_id > 0);
+    assert_eq!(known.run_id, unknown.run_id);
+    gateway.stop();
+    assert!(!RbacPolicy::open().knows_token("desk"));
 }
 
 #[test]

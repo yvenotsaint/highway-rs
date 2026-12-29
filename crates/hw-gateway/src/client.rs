@@ -1,8 +1,8 @@
 //! Handling of the frames clients send.
 
 use hw_proto::{
-    decode_client_msg, encode_heartbeat, encode_login_ack, encode_path_info, encode_sub_ack,
-    ClientMsg, ProtoError,
+    decode_client_msg, encode_heartbeat, encode_login_ack_with_hub, encode_path_info,
+    encode_sub_ack, ClientMsg, HubInfo, ProtoError,
 };
 use hw_types::{is_private_path, stream_class, InstrumentId};
 use log::{debug, info, warn};
@@ -112,7 +112,17 @@ impl GatewayServer {
             sess.patterns.clear();
         }
         self.drop_unauthorized_subs(tok, sess);
-        encode_login_ack(&mut sess.out_buf, sess.id, self.cfg.heartbeat_ms, accepted);
+        let hub = HubInfo {
+            run_id: self.run_id,
+            known_token: self.cfg.rbac.knows_token(token),
+        };
+        encode_login_ack_with_hub(
+            &mut sess.out_buf,
+            sess.id,
+            self.cfg.heartbeat_ms,
+            accepted,
+            hub,
+        );
     }
 
     /// End the subscriptions that the last login does not cover: all of them if it was rejected.
