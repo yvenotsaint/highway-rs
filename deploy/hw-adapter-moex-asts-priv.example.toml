@@ -17,8 +17,11 @@ SERVER = "EXAMPLE_SERVER"
 INTERFACE = "EXAMPLE_RISK_INTERFACE"
 
 [private]
-# The second part of every path: PRIV.<entity>.<account>...
-entity = "DESK1"
+# Whose account each account of the exchange is, see
+# hw-adapter-moex-asts-priv.accounts.example.toml. It gives the paths PRIV.<owner>.<account>...
+accounts = "/etc/highway/hw-adapter-moex-asts-priv.accounts.toml"
+# Accounts that are not in that file are logged shortened. Set this to true to see them in full.
+# log_full_codes = false
 
 # Tables and columns differ between the markets. If a name is wrong, the log lists the
 # columns that the server has.
@@ -48,6 +51,6 @@ name = "ACCOUNT_BALANCE"
 kind = "position"
 account = "ACCOUNT"
 item = "SECCODE"
-settle = { label = "T0" }
+settle = { label = "SETTLED" }
 params = { ACCOUNT = "EXAMPLE-ACC1" }
 values = { open = "OPENBAL", current = "CURRENTPOS", planned = "PLANNED" }

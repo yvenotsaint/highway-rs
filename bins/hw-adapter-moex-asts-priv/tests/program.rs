@@ -11,11 +11,23 @@ use hw_types::{complete_load, flags, BusSlot, StatusPayload};
 
 use support::{replay, Hub, Stage};
 
-const ROUBLES: &str = "PRIV.DESK1.ACC_1.CASH_RUB_T0";
-const DOLLARS: &str = "PRIV.DESK1.ACC_1.CASH_USD_T1";
-const SHARES: &str = "PRIV.DESK1.DEPO7.POS_DEMO_T0";
-const CONFIG: &str = "[private]
-    entity = 'DESK1'
+const ROUBLES: &str = "PRIV.C001.MXS_1.CASH_RUB_T0";
+const DOLLARS: &str = "PRIV.C001.MXS_1.CASH_USD_T1";
+const SHARES: &str = "PRIV.C001.MXS_1.POS_DEMO_T0";
+/// Money and securities of one client share an account.
+const ACCOUNTS: &str = "
+    account = [
+        { code = 'ACC-1', type = 'money', owner = 'C001', account = 'MXS_1' },
+        { code = 'DEPO7', type = 'securities', owner = 'C001', account = 'MXS_1' },
+        { code = 'ACC 1', type = 'money', owner = 'C002', account = 'MXS_1' },
+        { code = 'L01+0001', type = 'money', owner = 'C001', account = 'MXS_2' },
+        { code = 'L01-0001', type = 'money', owner = 'C002', account = 'MXS_2' },
+        { code = 'L01', type = 'money', owner = 'C003', account = 'MXS_2' },
+        { code = 'FIRM', type = 'money', owner = 'FIRM', account = 'MXS_1', scope = 'limits' },
+        { code = 'FIRM', type = 'securities', owner = 'FIRM', account = 'MXS_1', scope = 'limits' },
+    ]";
+/// The tables of most tests, without the accounts.
+const TABLES: &str = "
     [[private.tables]]
     name = 'MONEY'
     kind = 'cash'
@@ -31,6 +43,13 @@ const CONFIG: &str = "[private]
     settle = { label = 'T0' }
     params = { ACCOUNT = 'DEPO7' }
     values = { current = 'POS', oblig_buy = 'TOBUY', oblig_sell = 'TOSELL' }";
+
+/// The config with an accounts file for the test `name`.
+fn config(name: &str, tables: &str) -> String {
+    let file = format!("{}/{name}.accounts.toml", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(&file, ACCOUNTS).unwrap();
+    format!("[private]\naccounts = '{file}'\n{tables}")
+}
 
 fn money() -> Table {
     table("MONEY", 1)
@@ -89,7 +108,8 @@ fn first_load(exchange: &Scenario) {
 
 fn started(name: &str) -> Stage {
     let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
-    let mut stage = Stage::start(name, program, 100, CONFIG, &[money(), depo()], first_load);
+    let config = config(name, TABLES);
+    let mut stage = Stage::start(name, program, 100, &config, &[money(), depo()], first_load);
     stage.hub.wait("the first load", is_loaded);
     assert_eq!(stage.hub.marks, [Stale, ResyncBegin, ResyncEnd]);
     stage.hub.marks.clear();
@@ -161,7 +181,7 @@ fn changes_update_the_net_and_a_missing_row_is_deleted() {
     hub.wait("the net", |h| {
         h.value(ROUBLES, key::KEY_CASH_NET_OBLIG) == Some(2000)
     });
-    let other = "PRIV.DESK1.DEPO7.POS_OTHER_T0";
+    let other = "PRIV.C001.MXS_1.POS_OTHER_T0";
     hub.wait("the deletion", |h| is_deleted(h, other));
     assert_eq!(hub.value(other, key::KEY_POS_CURRENT), Some(0));
     assert_eq!(hub.value(ROUBLES, key::KEY_CASH_CURRENT), Some(123_456));
@@ -194,7 +214,9 @@ fn a_bad_amount_makes_only_its_own_holding_stale() {
     hub.wait("the stale roubles", |h| h.is_stale(ROUBLES));
     assert!(!hub.is_stale(DOLLARS));
     assert!(
-        !stage.log().contains("ACC"),
+        !["ACC-1", "DEPO7"]
+            .iter()
+            .any(|code| stage.log().contains(code)),
         "no account in the log: {}",
         stage.log()
     );
@@ -265,25 +287,305 @@ fn a_load_vouches_for_its_kinds_unless_a_row_is_unknown() {
 #[test]
 fn two_rows_with_one_path_make_it_stale() {
     let mut stage = started("priv-twice");
-    // `ACC 1` and `ACC-1` are both `ACC_1` in a path.
-    let twin = money().full(&[
+    // `T-0` and `T.0` are both `T_0` in a path.
+    let path = "PRIV.C001.MXS_1.CASH_RUB_T_0";
+    let update = Refresh::new().table(&money(), "", &[cash("RUB", "T-0", "7")]);
+    stage.exchange.refresh(&update).unwrap();
+    let value = |h: &Hub, path| h.value(path, key::KEY_CASH_CURRENT);
+    stage
+        .hub
+        .wait("the first row", |h| value(h, path) == Some(7));
+    let rows = [
+        cash("RUB", "T.0", "777"),
+        cash_change("USD", "T1", &[("POS", "5")]),
+    ];
+    let update = Refresh::new().table(&money(), "", &rows);
+    stage.exchange.refresh(&update).unwrap();
+    let hub = &mut stage.hub;
+    hub.wait("the dollars", |h| value(h, DOLLARS) == Some(5));
+    hub.wait("the stale roubles", |h| h.is_stale(path));
+    assert_eq!(value(hub, path), Some(7));
+    assert!(!hub.is_stale(DOLLARS) && !hub.is_stale(ROUBLES));
+    let log = stage.log();
+    assert!(log.contains("several rows have the same path"), "{log}");
+}
+
+/// Both were `ACC_1` in a path before, so one client could get the money of another.
+#[test]
+fn accounts_that_look_alike_belong_to_different_owners() {
+    let mut stage = started("priv-alike");
+    let other = [
         ("BANKACC", "ACC 1"),
         ("CURRENCY", "RUB"),
         ("TAG", "T0"),
         ("POS", "777"),
-    ]);
-    let rows = [twin, cash_change("USD", "T1", &[("POS", "5")])];
-    let update = Refresh::new().table(&money(), "", &rows);
+    ];
+    let update = Refresh::new().table(&money(), "", &[money().full(&other)]);
     stage.exchange.refresh(&update).unwrap();
-    let hub = &mut stage.hub;
-    hub.wait("the dollars", |h| {
-        h.value(DOLLARS, key::KEY_CASH_CURRENT) == Some(5)
+    let theirs = "PRIV.C002.MXS_1.CASH_RUB_T0";
+    stage.hub.wait("the other client", |h| {
+        h.value(theirs, key::KEY_CASH_CURRENT) == Some(777)
     });
-    hub.wait("the stale roubles", |h| h.is_stale(ROUBLES));
-    assert_eq!(hub.value(ROUBLES, key::KEY_CASH_CURRENT), Some(123_456));
-    assert!(!hub.is_stale(DOLLARS));
+    assert_eq!(
+        stage.hub.value(ROUBLES, key::KEY_CASH_CURRENT),
+        Some(123_456)
+    );
+    assert!(!stage.hub.is_stale(ROUBLES) && !stage.hub.is_stale(theirs));
+}
+
+#[test]
+fn nothing_is_published_of_an_unknown_account_or_the_positions_of_a_firm() {
+    let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+    let full_codes = format!("log_full_codes = true\n{TABLES}");
+    for (name, tables, shown) in [
+        ("priv-hidden", TABLES, "account ***99 is not in"),
+        (
+            "priv-hidden-full",
+            &full_codes,
+            "account \"XYZ-99\" is not in",
+        ),
+    ] {
+        let of = |code, currency| {
+            money().full(&[
+                ("BANKACC", code),
+                ("CURRENCY", currency),
+                ("TAG", "T0"),
+                ("POS", "5"),
+            ])
+        };
+        let load = |exchange: &Scenario| {
+            // One without a currency: nobody needs to know which holding it is.
+            let rows = [
+                cash("RUB", "T0", "123456"),
+                of("XYZ-99", "RUB"),
+                of("XYZ-99", ""),
+                of("FIRM", "RUB"),
+            ];
+            exchange.open(&money(), "", &rows).unwrap();
+            let firm = [("ACCOUNT", "FIRM"), ("CODE", "DEMO"), ("POS", "9")];
+            let rows = [shares("DEMO", "500"), depo().full(&firm)];
+            exchange.open(&depo(), "DEPO7  ", &rows).unwrap();
+        };
+        let config = config(name, tables);
+        let known = [money(), depo()];
+        let mut stage = Stage::start(name, program, 100, &config, &known, load);
+        stage.hub.wait("the first load", is_loaded);
+        // A change of a hidden row, and one that is published, to know when both have come.
+        let hidden = [
+            ("BANKACC", "XYZ-99"),
+            ("CURRENCY", "RUB"),
+            ("TAG", "T0"),
+            ("POS", "6"),
+        ];
+        let rows = [
+            money().some(&hidden),
+            cash_change("RUB", "T0", &[("POS", "8")]),
+        ];
+        let update = Refresh::new().table(&money(), "", &rows);
+        stage.exchange.refresh(&update).unwrap();
+        stage.hub.wait("the change", |h| {
+            h.value(ROUBLES, key::KEY_CASH_CURRENT) == Some(8)
+        });
+        let mut paths: Vec<&String> = stage.hub.ids.keys().collect();
+        paths.sort();
+        assert_eq!(paths, [ROUBLES, SHARES, "PRIV.FIRM.MXS_1.CASH_RUB_T0"]);
+        let both = complete_load::CASH | complete_load::POSITIONS;
+        assert_eq!(vouched(&stage.hub), both);
+        let log = stage.log();
+        assert!(log.contains(shown), "{log}");
+        assert_eq!(
+            log.matches("is not in the accounts file").count(),
+            1,
+            "{log}"
+        );
+        assert_eq!(log.contains("XYZ"), name.ends_with("full"), "{log}");
+        assert!(!log.contains("ERROR"), "{log}");
+    }
+}
+
+/// The key of this table does not say whose row it is.
+#[test]
+fn a_row_that_goes_to_another_account_takes_no_values_along() {
+    let slots = table("SLOTS", 1)
+        .field(int("SLOT", 4).key())
+        .field(char("BANKACC", 12))
+        .field(char("CURRENCY", 4))
+        .field(decimal("DEBIT", 16))
+        .field(decimal("CREDIT", 16));
+    let row = |slot, code, debit| {
+        let all = [
+            ("SLOT", slot),
+            ("BANKACC", code),
+            ("CURRENCY", "RUB"),
+            ("DEBIT", debit),
+        ];
+        slots.full(&all)
+    };
+    let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+    let tables = dated_config("SLOTS", "settle = { label = 'T0' }");
+    let config = config("priv-slots", &tables);
+    let known = [slots.clone()];
+    let rows = [
+        row("1", "ACC-1", "1.00"),
+        row("2", "L01+0001", "2.00"),
+        row("3", "XYZ-99", "3.00"),
+    ];
+    let mut stage = Stage::start("priv-slots", program, 100, &config, &known, |exchange| {
+        exchange.open(&slots, "", &rows).unwrap();
+    });
+    stage.hub.wait("the first load", is_loaded);
+    let debit = |h: &Hub, path| h.value(path, key::KEY_CASH_OBLIG_BUY);
+    let mine = "PRIV.C001.MXS_2.CASH_RUB_T0";
+    let theirs = "PRIV.C002.MXS_1.CASH_RUB_T0";
+    assert_eq!(debit(&stage.hub, ROUBLES), Some(100));
+
+    // The whole row, then one that was hidden, then only the account of a row.
+    let rows = [row("1", "ACC 1", "7.00"), row("3", "L01-0001", "4.00")];
+    let update = Refresh::new().table(&slots, "", &rows);
+    stage.exchange.refresh(&update).unwrap();
+    stage
+        .hub
+        .wait("the new owner", |h| debit(h, theirs) == Some(700));
+    stage.hub.wait("the old one", |h| is_deleted(h, ROUBLES));
+    let shown = "PRIV.C002.MXS_2.CASH_RUB_T0";
+    stage
+        .hub
+        .wait("the hidden one", |h| debit(h, shown) == Some(400));
+
+    let rows = [
+        row("1", "ACC 1", "7.00"),
+        row("2", "L01", "9.00"),
+        row("3", "L01-0001", "4.00"),
+    ];
+    stage.exchange.open(&slots, "", &rows).unwrap();
+    let change = slots.some(&[("SLOT", "2"), ("BANKACC", "L01")]);
+    let update = Refresh::new().table(&slots, "", &[change]);
+    stage.exchange.refresh(&update).unwrap();
+    let last = "PRIV.C003.MXS_2.CASH_RUB_T0";
+    stage
+        .hub
+        .wait("the table again", |h| debit(h, last) == Some(900));
+    stage.hub.wait("the old one", |h| is_deleted(h, mine));
+}
+
+/// A table whose rows have no key fields.
+fn plain() -> Table {
+    table("PLAIN", 1)
+        .field(char("BANKACC", 12))
+        .field(char("CURRENCY", 4))
+        .field(decimal("DEBIT", 16))
+        .field(decimal("CREDIT", 16))
+}
+
+fn plain_row(currency: &str, debit: &str) -> Row {
+    plain().full(&[
+        ("BANKACC", "ACC-1"),
+        ("CURRENCY", currency),
+        ("DEBIT", debit),
+    ])
+}
+
+fn plain_stage(name: &str, settle: &str, rows: &[Row]) -> Stage {
+    let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+    let config = config(name, &dated_config("PLAIN", settle));
+    let mut stage = Stage::start(name, program, 100, &config, &[plain()], |exchange| {
+        exchange.open(&plain(), "", rows).unwrap();
+    });
+    stage.hub.wait("the first load", is_loaded);
+    stage
+}
+
+/// Before, the last row won and nobody could see it.
+#[test]
+fn without_key_fields_two_rows_of_one_load_make_it_stale() {
+    let settle = "settle = { label = 'T0' }";
+    let rows = [plain_row("RUB", "1.00"), plain_row("USD", "3.00")];
+    let mut stage = plain_stage("priv-plain", settle, &rows);
+    let debit = |h: &Hub, path| h.value(path, key::KEY_CASH_OBLIG_BUY);
+    // A later row is a change of the first one.
+    let update = Refresh::new().table(&plain(), "", &[plain_row("RUB", "2.00")]);
+    stage.exchange.refresh(&update).unwrap();
+    stage
+        .hub
+        .wait("the change", |h| debit(h, ROUBLES) == Some(200));
+    assert!(!stage.hub.is_stale(ROUBLES));
+
+    let rows = [
+        plain_row("RUB", "4.00"),
+        plain_row("RUB", "5.00"),
+        plain_row("USD", "6.00"),
+    ];
+    stage.exchange.open(&plain(), "", &rows).unwrap();
+    stage.hub.marks.clear();
+    stage.exchange.refresh(&Refresh::new().fail(-5)).unwrap();
+    stage.hub.wait("the second load", is_loaded);
+    assert!(stage.hub.is_stale(ROUBLES));
+    assert_eq!(debit(&stage.hub, ROUBLES), Some(200));
+    let dollars = "PRIV.C001.MXS_1.CASH_USD_T0";
+    assert_eq!(debit(&stage.hub, dollars), Some(600));
     let log = stage.log();
     assert!(log.contains("several rows have the same path"), "{log}");
+    assert!(log.contains("PLAIN: no key fields"), "{log}");
+}
+
+/// `hw-core` closes only holdings from before the start that are not registered again.
+#[test]
+fn a_holding_that_is_stale_from_the_start_is_not_called_gone() {
+    let rows = [plain_row("RUB", "4.00"), plain_row("RUB", "5.00")];
+    let stage = plain_stage("priv-plain-new", "settle = { label = 'T0' }", &rows);
+    assert!(stage.hub.ids.contains_key(ROUBLES));
+}
+
+#[test]
+fn without_key_fields_the_rows_of_a_load_are_added_up_on_request() {
+    let settle = "settle = { label = 'T0' }\nsum = true";
+    let rows = [plain_row("RUB", "1.00"), plain_row("RUB", "2.50")];
+    let mut stage = plain_stage("priv-plain-sum", settle, &rows);
+    let debit = |h: &Hub| h.value(ROUBLES, key::KEY_CASH_OBLIG_BUY);
+    assert_eq!(debit(&stage.hub), Some(350));
+
+    // Nobody knows which of the two rows this is, so the table is loaded again.
+    let rows = [plain_row("RUB", "1.00"), plain_row("RUB", "7.00")];
+    stage.exchange.open(&plain(), "", &rows).unwrap();
+    let update = Refresh::new().table(&plain(), "", &[plain_row("RUB", "7.00")]);
+    stage.exchange.refresh(&update).unwrap();
+    stage.hub.wait("the new sum", |h| debit(h) == Some(800));
+    assert!(!stage.hub.is_stale(ROUBLES));
+    assert_eq!(stage.count("open PLAIN"), 2);
+}
+
+/// The program must end before it logs in.
+#[test]
+fn an_old_config_or_a_bad_accounts_file_ends_the_program() {
+    let good = config("priv-refused", TABLES);
+    let file = format!("{}/priv-refused", env!("CARGO_TARGET_TMPDIR"));
+    let without_type = format!("{file}.type.toml");
+    let entry = "[[account]]\ncode = 'ACC-1'\nowner = 'C001'\naccount = 'A1'\n";
+    std::fs::write(&without_type, entry).unwrap();
+    let old = format!("[private]\nentity = 'DESK1'\n{TABLES}");
+    for (config, reason) in [
+        (old, "`entity` is no longer used"),
+        (format!("[private]\n{TABLES}"), "missing field `accounts`"),
+        (
+            good.replace("priv-refused", "no-such"),
+            "cannot read the accounts file",
+        ),
+        (
+            good.replace("priv-refused.accounts", "priv-refused.type"),
+            "line 2: this adapter needs type = ",
+        ),
+    ] {
+        let path = format!("{file}.config.toml");
+        std::fs::write(&path, config).unwrap();
+        let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+        let output = std::process::Command::new(program)
+            .args(["--config", &path, "--shm-path", "/no/such/ring"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && log.contains(reason), "{log}");
+        assert!(!log.contains("ACC-1"), "{log}");
+    }
 }
 
 /// Claims and liabilities for every settlement date and type.
@@ -310,9 +612,7 @@ fn dated_row(account: &str, day: &str, kind: &str, values: &[(&str, &str)]) -> R
 
 fn dated_config(name: &str, settle: &str) -> String {
     format!(
-        "[private]
-        entity = 'DESK1'
-        [[private.tables]]
+        "[[private.tables]]
         name = '{name}'
         kind = 'cash'
         account = 'BANKACC'
@@ -324,7 +624,7 @@ fn dated_config(name: &str, settle: &str) -> String {
 
 fn owed(name: &str, settle: &str) -> Stage {
     let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
-    let config = dated_config("OWED", settle);
+    let config = config(name, &dated_config("OWED", settle));
     let known = [dated("OWED")];
     let mut stage = Stage::start(name, program, 100, &config, &known, |exchange| {
         let sides = [("DEBIT", "10.50"), ("CREDIT", "4.00")];
@@ -346,23 +646,27 @@ fn several_columns_and_the_sign_in_an_account_keep_rows_apart() {
     let hub = &stage.hub;
     for (path, key, value) in [
         (
-            "L01__0001.CASH_RUB_20350615_A",
+            "C001.MXS_2.CASH_RUB_20350615_A",
             key::KEY_CASH_NET_OBLIG,
             -650,
         ),
         (
-            "L01__0001.CASH_RUB_20350615_B",
+            "C001.MXS_2.CASH_RUB_20350615_B",
             key::KEY_CASH_OBLIG_BUY,
             100,
         ),
         (
-            "L01__0001.CASH_RUB_20350616_A",
+            "C001.MXS_2.CASH_RUB_20350616_A",
             key::KEY_CASH_OBLIG_SELL,
             700,
         ),
-        ("L01_0001.CASH_RUB_20350615_A", key::KEY_CASH_OBLIG_BUY, 300),
+        (
+            "C002.MXS_2.CASH_RUB_20350615_A",
+            key::KEY_CASH_OBLIG_BUY,
+            300,
+        ),
     ] {
-        let path = format!("PRIV.DESK1.{path}");
+        let path = format!("PRIV.{path}");
         assert_eq!(hub.value(&path, key), Some(value), "{path}");
         assert!(!hub.is_stale(&path));
     }
@@ -372,7 +676,7 @@ fn several_columns_and_the_sign_in_an_account_keep_rows_apart() {
 #[test]
 fn rows_with_one_path_are_added_up_on_request() {
     let mut stage = owed("priv-sum", "settle = { label = 'ALL' }\nsum = true");
-    let path = "PRIV.DESK1.L01__0001.CASH_RUB_ALL";
+    let path = "PRIV.C001.MXS_2.CASH_RUB_ALL";
     let hub = &stage.hub;
     assert_eq!(hub.ids.len(), 2, "{:?}", hub.ids);
     for (key, value) in [
@@ -419,7 +723,8 @@ fn a_damaged_holding_is_loaded_again() {
 #[test]
 fn a_damaged_table_that_loads_only_once_needs_a_new_session() {
     let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
-    let config = dated_config("POSITIONS", "settle = { label = 'T0' }");
+    let tables = dated_config("POSITIONS", "settle = { label = 'T0' }");
+    let config = config("priv-once", &tables);
     let positions = dated("POSITIONS");
     let known = [positions.clone()];
     let row = |debit: &str| dated_row("L01", "20350615", "A", &[("DEBIT", debit)]);
@@ -430,7 +735,7 @@ fn a_damaged_table_that_loads_only_once_needs_a_new_session() {
     stage.exchange.open(&positions, "", &[row("2.00")]).unwrap();
     let update = Refresh::new().table(&positions, "", &[row("2x")]);
     stage.exchange.refresh(&update).unwrap();
-    let path = "PRIV.DESK1.L01.CASH_RUB_T0";
+    let path = "PRIV.C003.MXS_2.CASH_RUB_T0";
     stage.hub.wait("the new session", |h| {
         h.value(path, key::KEY_CASH_OBLIG_BUY) == Some(200)
     });
@@ -444,7 +749,12 @@ fn a_file_is_published_like_a_load() {
 {"table":"DEPO","rows":[{"ACCOUNT":"DEPO7","CODE":"DEMO","POS":5}],"clear":true}
 {"table":"DEPO","rows":[{"ACCOUNT":"DEPO7","CODE":"OTHER","POS":6}],"clear":true}"#;
     let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
-    let hub = replay("priv-replay", program, Some(CONFIG), lines);
+    let hub = replay(
+        "priv-replay",
+        program,
+        Some(&config("priv-replay", TABLES)),
+        lines,
+    );
     assert_eq!(hub.value(ROUBLES, key::KEY_CASH_CURRENT), Some(1234));
     assert_eq!(hub.value(SHARES, key::KEY_POS_CURRENT), Some(0));
     assert!(is_deleted(&hub, SHARES));

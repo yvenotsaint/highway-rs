@@ -16,6 +16,7 @@ ahash                = { workspace = true }
 anyhow               = { workspace = true }
 clap                 = { workspace = true }
 hashbrown            = { workspace = true }
+hw-accounts          = { workspace = true }
 hw-adapter-moex-asts = { workspace = true }
 hw-mtesrl            = { workspace = true }
 hw-types             = { workspace = true }
