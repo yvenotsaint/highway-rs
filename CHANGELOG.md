@@ -17,6 +17,7 @@
 - `hw-publisher` is new. It is the publisher of the ASTS Bridge adapters, moved into a crate of its own so that other adapters can use it. `Publisher::is_loading` is new. `hw_adapter_moex_asts::publisher` still works.
 - `hw-core`: a `LoginAck` ends with a number that changes with every start of the hub, and says whether the token is in the hub's list. A `BookDelta` carries the flags of its record, so a client can tell when a book is complete. Clients that do not know this are not affected. See `docs/04-protocol-and-rbac.md`.
 - **`hw-client-gateway` is new**: it keeps a copy of the public data of `hw-core` and serves it to many clients over websockets, with limits against slow and faulty ones. Its protocol may still change. See "Websockets" in `docs/04-protocol-and-rbac.md` and "Production Operations" in `docs/05-adapters-and-ops.md`.
+- **`HighwaySocket`** in `clients/web-ts/highwayClient.ts` is a client for it: it connects again by itself, subscribes again, and marks data that may be old.
 
 ## 0.6.1
 
