@@ -16,6 +16,8 @@ pub fn parse_fixed_decimal(raw: &str, scale: u8) -> Option<i64> {
 
 /// Like [`parse_fixed_decimal`], but also `None` if a digit would be lost. For values where a
 /// rounded number is a wrong number, such as the size of a position.
+///
+/// `raw` must be the text of the exchange. A number of `serde_json` has already been an `f64`.
 #[must_use]
 pub fn parse_exact_decimal(raw: &str, scale: u8) -> Option<i64> {
     match parse_scaled(raw, scale)? {

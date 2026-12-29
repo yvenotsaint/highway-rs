@@ -135,7 +135,10 @@ pub async fn get_json(request: reqwest::RequestBuilder) -> reqwest::Result<Optio
     let answer = request.timeout(LISTING_TIMEOUT).send().await?;
     // CANCEL-SAFE: after a timeout the unfinished answer is dropped, and asked for again.
     if answer.status() == StatusCode::BAD_REQUEST {
-        warn!("the exchange refuses {}", answer.url());
+        // Without the query, which can contain a signature.
+        let url = answer.url();
+        let host = url.host_str().unwrap_or_default();
+        warn!("the exchange refuses {host}{}", url.path());
         return Ok(None);
     }
     answer.error_for_status()?.json().await.map(Some)
