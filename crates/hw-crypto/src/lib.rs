@@ -60,7 +60,9 @@ use xxhash_rust::xxh3::xxh3_64;
 
 pub use book::{BookLevelRaw, LocalOrderBook};
 pub use crc32::{crc32_ieee, okx_bitget_book_checksum};
-pub use decimal::{decimals_from_step, parse_fixed_decimal, parse_json_decimal};
+pub use decimal::{
+    decimals_from_step, parse_exact_decimal, parse_fixed_decimal, parse_json_decimal,
+};
 pub use groups::{GroupedFeed, Groups};
 pub use listing::{first_listing, get_json, listed, parse_names, statuses, Listed, Listing};
 pub use publisher::{CryptoShmPublisher, InstMeta};
@@ -73,7 +75,10 @@ pub use status::{
     watch_statuses, ListedStatus, ListedStatuses, Statuses, TradingStatus, Watched,
     FAST_STATUS_INTERVAL, STATUS_INTERVAL,
 };
-pub use ws::{run_managed_ws, ConnectPace, ManagedWsConfig, PingStrategy, WsEvent};
+pub use ws::{
+    run_managed_ws, run_managed_ws_from, ConnectPace, EventSender, ManagedWsConfig, PingStrategy,
+    WsEvent,
+};
 
 /// Target exchange network profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -157,13 +162,30 @@ pub fn normalize_trade_id(raw: &str) -> u64 {
 
 /// Build a hardened shared `reqwest::Client` with explicit connect/request timeouts.
 pub fn build_rest_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(rest_client_builder(timeout_secs).build()?)
+}
+
+/// Like [`build_rest_client`], for requests with a key. It follows no redirect, because the
+/// headers with the key would go along to the new address.
+///
+/// The text of a `reqwest::Error` contains the address with its query, and some exchanges want
+/// the signature there. Call `without_url` on it before it gets into a log.
+///
+/// # Errors
+/// If TLS cannot be set up.
+pub fn build_private_rest_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
+    rest_client_builder(timeout_secs)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+fn rest_client_builder(timeout_secs: u64) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(timeout_secs.max(5)))
         // CANCEL-SAFE: a request that takes too long is dropped, and its answer never used.
         .pool_max_idle_per_host(4)
         .user_agent("highway-rs/0.1")
-        .build()?)
 }
 
 /// Standard stderr logger for isolated Highway crypto adapters.
@@ -214,6 +236,27 @@ mod tests {
         let long = |last| sanitize_symbol(&format!("{}{last}", "\u{5e01}".repeat(9)));
         assert_eq!(long('A').len(), 32);
         assert_ne!(long('A'), long('B'));
+    }
+
+    #[tokio::test]
+    async fn a_client_for_keys_follows_no_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 4096]).await.unwrap() > 0);
+            let answer = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{address}/other\r\n\
+                 content-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let client = build_private_rest_client(5).unwrap();
+        let answer = client.get(format!("http://{address}/")).send().await;
+        assert_eq!(answer.unwrap().status(), 302);
+        server.await.unwrap();
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! Managed WebSocket runner with exponential backoff, configurable heartbeat,
 //! RFC6455 ping replies, and strict read-idle watchdog.
 
+use std::fmt;
+use std::future::{ready, Future};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +12,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use log::{info, warn};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Mutex;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -54,9 +57,10 @@ impl ConnectPace {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ManagedWsConfig {
     pub name: String,
+    /// Only its host gets into the log.
     pub url: String,
     pub ping_strategy: PingStrategy,
     pub ping_interval: Duration,
@@ -66,6 +70,15 @@ pub struct ManagedWsConfig {
     pub extra_headers: Vec<(String, String)>,
     /// Shared by all connections with this configuration.
     pub pace: Option<ConnectPace>,
+}
+
+/// Without the address and the headers, which can contain a key.
+impl fmt::Debug for ManagedWsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedWsConfig")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ManagedWsConfig {
@@ -96,10 +109,73 @@ pub enum WsEvent {
     Disconnected(String),
 }
 
+/// Where the events of a connection go.
+#[derive(Debug, Clone)]
+pub enum EventSender {
+    /// Any number of messages can wait for the adapter.
+    Unbounded(UnboundedSender<WsEvent>),
+    /// If a message finds no room, the connection ends and begins anew: the adapter has missed
+    /// something and must load it again. `Connected` and `Disconnected` wait for room.
+    ///
+    /// The channel must have room for the most messages that come at once, for example after a
+    /// subscription. If it is full soon after every start, the pauses between them grow.
+    Bounded(Sender<WsEvent>),
+}
+
+impl From<UnboundedSender<WsEvent>> for EventSender {
+    fn from(sender: UnboundedSender<WsEvent>) -> Self {
+        Self::Unbounded(sender)
+    }
+}
+
+impl From<Sender<WsEvent>> for EventSender {
+    fn from(sender: Sender<WsEvent>) -> Self {
+        Self::Bounded(sender)
+    }
+}
+
+impl EventSender {
+    /// Pass on a message without waiting.
+    fn pass_on(&self, event: WsEvent) -> Next {
+        match self {
+            Self::Unbounded(sender) => match sender.send(event) {
+                Ok(()) => Next::Continue,
+                Err(_) => Next::End(Ended::Stopped),
+            },
+            Self::Bounded(sender) => match sender.try_send(event) {
+                Ok(()) => Next::Continue,
+                Err(TrySendError::Closed(_)) => Next::End(Ended::Stopped),
+                Err(TrySendError::Full(_)) => Next::End(Ended::Full(sender.max_capacity())),
+            },
+        }
+    }
+
+    /// Wait for room if necessary. `false` if the adapter wants no more events or stops.
+    async fn announce(&self, shutdown: &AtomicBool, event: WsEvent) -> bool {
+        match self {
+            Self::Unbounded(sender) => sender.send(event).is_ok(),
+            Self::Bounded(sender) => {
+                let sent = unless_stopping(shutdown, sender.send(event)).await;
+                sent.is_some_and(|sent| sent.is_ok())
+            }
+        }
+    }
+
+    /// Wait until the adapter has taken all events of a bounded channel. Otherwise its answers
+    /// to old ones would go out on the new connection. `false` if the adapter is gone.
+    async fn has_adapter_caught_up(&self) -> bool {
+        match self {
+            Self::Unbounded(sender) => !sender.is_closed(),
+            Self::Bounded(sender) => sender.reserve_many(sender.max_capacity()).await.is_ok(),
+        }
+    }
+}
+
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Why a session ended.
 enum Ended {
@@ -107,6 +183,8 @@ enum Ended {
     Stopped,
     /// The connection is gone, with the reason for the log.
     Lost(String),
+    /// So many messages wait that there is no room for the next one.
+    Full(usize),
 }
 
 /// What to do after a frame.
@@ -125,32 +203,62 @@ enum Next {
 pub async fn run_managed_ws(
     cfg: ManagedWsConfig,
     shutdown: Arc<AtomicBool>,
-    event_tx: UnboundedSender<WsEvent>,
-    mut outbound_rx: UnboundedReceiver<String>,
+    event_tx: impl Into<EventSender>,
+    outbound_rx: UnboundedReceiver<String>,
 ) {
+    if let Err(e) = cfg.url.as_str().into_client_request() {
+        warn!("[{}] invalid WS address: {e}", cfg.name);
+        return;
+    }
+    let same = |url: &str| ready(Some(url.to_string()));
+    run_managed_ws_from(cfg, same, shutdown, event_tx, outbound_rx).await;
+}
+
+/// Like [`run_managed_ws`], but `address` gives the address for every attempt, for example with
+/// a new listen key. It gets the `url` of the configuration. If it has none at the moment, or an
+/// invalid one, it is asked again after the usual wait.
+///
+/// `address` must limit its own time: nothing but a stop ends it.
+pub async fn run_managed_ws_from<A, F>(
+    cfg: ManagedWsConfig,
+    mut address: A,
+    shutdown: Arc<AtomicBool>,
+    event_tx: impl Into<EventSender>,
+    mut outbound_rx: UnboundedReceiver<String>,
+) where
+    A: FnMut(&str) -> F,
+    F: Future<Output = Option<String>>,
+{
+    let event_tx = event_tx.into();
     let mut backoff = cfg.initial_backoff;
     let mut attempt: u64 = 0;
 
     while !is_set(&shutdown) {
         attempt = attempt.saturating_add(1);
-        if let Some(pace) = &cfg.pace {
-            pace.turn().await;
-        }
-        match connect(&cfg, attempt).await {
-            Ok(Some(socket)) => {
-                backoff = cfg.initial_backoff;
-                let session = run_session(&cfg, socket, &shutdown, &event_tx, &mut outbound_rx);
-                let Ended::Lost(reason) = session.await else {
-                    return;
-                };
-                warn!("[{}] disconnected: {}", cfg.name, reason);
-                if event_tx.send(WsEvent::Disconnected(reason)).is_err() {
-                    return;
+        let next = next_address(&cfg, &mut address, &event_tx);
+        let Some(Some(url)) = unless_stopping(&shutdown, next).await else {
+            return;
+        };
+        if let Some(socket) = connect(&cfg, url.as_deref(), attempt).await {
+            let began = Instant::now();
+            let session = run_session(&cfg, socket, &shutdown, &event_tx, &mut outbound_rx);
+            let reason = match session.await {
+                Ended::Stopped => return,
+                Ended::Lost(reason) => {
+                    backoff = cfg.initial_backoff;
+                    reason
                 }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                warn!("[{}] invalid WS URL {}: {e}", cfg.name, cfg.url);
+                Ended::Full(limit) => {
+                    // Otherwise an adapter that is always too slow connects without a pause.
+                    if began.elapsed() >= cfg.max_backoff {
+                        backoff = cfg.initial_backoff;
+                    }
+                    format!("more than {limit} messages wait for the adapter")
+                }
+            };
+            warn!("[{}] disconnected: {}", cfg.name, reason);
+            let event = WsEvent::Disconnected(reason);
+            if !event_tx.announce(&shutdown, event).await {
                 return;
             }
         }
@@ -165,35 +273,81 @@ pub async fn run_managed_ws(
     }
 }
 
+/// The address for the next attempt, once it may begin. `None` if the adapter is gone.
+async fn next_address<A, F>(
+    cfg: &ManagedWsConfig,
+    address: &mut A,
+    event_tx: &EventSender,
+) -> Option<Option<String>>
+where
+    A: FnMut(&str) -> F,
+    F: Future<Output = Option<String>>,
+{
+    if !event_tx.has_adapter_caught_up().await {
+        return None;
+    }
+    if let Some(pace) = &cfg.pace {
+        pace.turn().await;
+    }
+    Some(address(&cfg.url).await)
+}
+
+/// The result of `work`, or `None` if the adapter wants to stop before.
+async fn unless_stopping<T>(shutdown: &AtomicBool, work: impl Future<Output = T>) -> Option<T> {
+    tokio::pin!(work);
+    let mut check = ticker(STOP_CHECK_INTERVAL);
+    loop {
+        tokio::select! {
+            // CANCEL-SAFE: `work` stays pinned over all rounds, and is given up only for a stop.
+            biased;
+            done = &mut work => return Some(done),
+            _ = check.tick() => if is_set(shutdown) {
+                return None;
+            },
+        }
+    }
+}
+
 fn is_set(shutdown: &AtomicBool) -> bool {
     // ORDERING: a plain stop flag; no other data is published through it.
     shutdown.load(Ordering::Relaxed)
 }
 
-/// Connect once. `Ok(None)` if that failed and may work later.
-async fn connect(cfg: &ManagedWsConfig, attempt: u64) -> Result<Option<Socket>, Error> {
-    let mut request = cfg.url.as_str().into_client_request()?;
+/// Connect once. `None` if that failed and may work later.
+async fn connect(cfg: &ManagedWsConfig, url: Option<&str>, attempt: u64) -> Option<Socket> {
+    let Some(url) = url else {
+        warn!("[{}] no address (attempt={attempt})", cfg.name);
+        return None;
+    };
+    let mut request = match url.into_client_request() {
+        Ok(request) => request,
+        Err(e) => {
+            warn!("[{}] invalid address (attempt={attempt}): {e}", cfg.name);
+            return None;
+        }
+    };
+    let host = request.uri().host().unwrap_or_default().to_string();
     for (name, value) in &cfg.extra_headers {
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(value),
         ) {
             request.headers_mut().insert(name, value);
+        } else {
+            // Never the value: it can be a key.
+            warn!("[{}] header {name:?} is invalid and left out", cfg.name);
         }
     }
     match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request)).await {
         // CANCEL-SAFE: after a timeout the unfinished connection is dropped and never used.
         Ok(Ok((socket, _))) => {
-            info!(
-                "[{}] connected to {} (attempt={})",
-                cfg.name, cfg.url, attempt
-            );
-            return Ok(Some(socket));
+            info!("[{}] connected to {host} (attempt={attempt})", cfg.name);
+            return Some(socket);
         }
         Ok(Err(e)) => warn!("[{}] connect failed (attempt={attempt}): {e}", cfg.name),
         Err(_) => warn!("[{}] connect timed out (attempt={attempt})", cfg.name),
     }
-    Ok(None)
+    None
 }
 
 /// Pass messages in both directions until the connection or the adapter ends.
@@ -201,14 +355,14 @@ async fn run_session(
     cfg: &ManagedWsConfig,
     socket: Socket,
     shutdown: &AtomicBool,
-    event_tx: &UnboundedSender<WsEvent>,
+    event_tx: &EventSender,
     outbound_rx: &mut UnboundedReceiver<String>,
 ) -> Ended {
     let (mut sink, mut stream) = socket.split();
 
     // Drain any stale outbound messages from the previous session.
     while outbound_rx.try_recv().is_ok() {}
-    if event_tx.send(WsEvent::Connected).is_err() {
+    if !event_tx.announce(shutdown, WsEvent::Connected).await {
         return Ended::Stopped;
     }
 
@@ -275,7 +429,7 @@ fn ping(strategy: &PingStrategy) -> Option<Message> {
     }
 }
 
-fn on_frame(frame: Option<Result<Message, Error>>, event_tx: &UnboundedSender<WsEvent>) -> Next {
+fn on_frame(frame: Option<Result<Message, Error>>, event_tx: &EventSender) -> Next {
     let event = match frame {
         Some(Ok(Message::Text(text))) => WsEvent::Text(text),
         Some(Ok(Message::Binary(bytes))) => WsEvent::Binary(bytes),
@@ -285,10 +439,7 @@ fn on_frame(frame: Option<Result<Message, Error>>, event_tx: &UnboundedSender<Ws
         Some(Err(e)) => return lost(format!("ws read error: {e}")),
         None => return lost("ws stream EOF".to_string()),
     };
-    match event_tx.send(event) {
-        Ok(()) => Next::Continue,
-        Err(_) => Next::End(Ended::Stopped),
-    }
+    event_tx.pass_on(event)
 }
 
 fn lost(reason: String) -> Next {
@@ -300,8 +451,9 @@ mod tests {
     use super::*;
 
     use tokio::net::TcpListener;
-    use tokio::sync::mpsc::unbounded_channel;
-    use tokio_tungstenite::accept_async;
+    use tokio::sync::mpsc::{channel, unbounded_channel};
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::{accept_async, accept_hdr_async};
 
     const LIMIT: Duration = Duration::from_secs(20);
 
@@ -374,6 +526,143 @@ mod tests {
             tokio::time::timeout(LIMIT, client).await.unwrap().unwrap();
             assert!(events.recv().await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn every_attempt_asks_for_a_new_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut cfg = ManagedWsConfig::new("test", url, PingStrategy::Disabled);
+        cfg.initial_backoff = Duration::from_millis(1);
+        let mut asked = 0;
+        let address = move |url: &str| {
+            asked += 1;
+            // The second attempt has no address, and the third one an invalid one.
+            ready(match asked {
+                2 => None,
+                3 => Some("not a url".to_string()),
+                _ => Some(format!("{url}/key-{asked}")),
+            })
+        };
+        let (event_tx, mut events) = unbounded_channel();
+        let (_out_tx, out_rx) = unbounded_channel();
+        let client = run_managed_ws_from(cfg, address, Arc::default(), event_tx, out_rx);
+        let client = tokio::spawn(client);
+        for expected in ["/key-1", "/key-4"] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut path = String::new();
+            let read_path = |request: &Request, response: Response| {
+                path = request.uri().path().to_string();
+                Ok(response)
+            };
+            let mut server = accept_hdr_async(stream, read_path).await.unwrap();
+            assert_eq!(path, expected);
+            assert!(matches!(events.recv().await, Some(WsEvent::Connected)));
+            server.close(None).await.unwrap();
+            let ended = events.recv().await;
+            assert!(matches!(ended, Some(WsEvent::Disconnected(_))));
+        }
+        client.abort();
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_ends_the_connection_and_a_new_one_begins() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut cfg = ManagedWsConfig::new("test", url, PingStrategy::Disabled);
+        cfg.initial_backoff = Duration::from_millis(1);
+        let (event_tx, mut events) = channel(2);
+        let (_out_tx, out_rx) = unbounded_channel();
+        let client = tokio::spawn(run_managed_ws(cfg, Arc::default(), event_tx, out_rx));
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut server = accept_async(stream).await.unwrap();
+        for number in 1..=3 {
+            let message = Message::Text(number.to_string());
+            server.feed(message).await.unwrap();
+        }
+        // All at once, because the client may leave after the second one.
+        server.flush().await.unwrap();
+        // The client leaves although nobody takes its events. CANCEL-SAFE: a timeout fails the test.
+        let left = tokio::time::timeout(LIMIT, server.next()).await.unwrap();
+        assert!(!matches!(left, Some(Ok(_))), "{left:?}");
+
+        assert!(matches!(events.recv().await, Some(WsEvent::Connected)));
+        assert!(matches!(events.recv().await, Some(WsEvent::Text(t)) if t == "1"));
+        let Some(WsEvent::Disconnected(reason)) = events.recv().await else {
+            panic!("the end of the connection is missing");
+        };
+        assert_eq!(reason, "more than 2 messages wait for the adapter");
+        let (stream, _) = listener.accept().await.unwrap();
+        let _server = accept_async(stream).await.unwrap();
+        assert!(matches!(events.recv().await, Some(WsEvent::Connected)));
+        client.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stop_and_a_gone_adapter_end_every_wait() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (event_tx, mut events) = channel(1);
+        let event_tx = EventSender::from(event_tx);
+        assert!(event_tx.announce(&stop, WsEvent::Connected).await);
+        let stopper = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            // ORDERING: a plain stop flag.
+            stop.store(true, Ordering::Relaxed);
+        };
+        // The adapter stops but does not take the event that is in its way.
+        let waiting = event_tx.announce(&stop, WsEvent::Connected);
+        // CANCEL-SAFE: a timeout fails the test.
+        let both = tokio::time::timeout(LIMIT, async { tokio::join!(waiting, stopper) });
+        assert!(!both.await.unwrap().0);
+
+        let caught_up = event_tx.has_adapter_caught_up();
+        assert!(unless_stopping(&stop, caught_up).await.is_none());
+        assert!(events.recv().await.is_some());
+        assert!(event_tx.has_adapter_caught_up().await);
+        drop(events);
+        assert!(!event_tx.has_adapter_caught_up().await);
+        let (event_tx, events) = unbounded_channel();
+        drop(events);
+        assert!(!EventSender::from(event_tx).has_adapter_caught_up().await);
+    }
+
+    /// Reconnecting without growing pauses can get the address banned.
+    #[tokio::test]
+    async fn an_adapter_that_is_always_too_slow_connects_less_and_less_often() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut cfg = ManagedWsConfig::new("test", url, PingStrategy::Disabled);
+        cfg.initial_backoff = Duration::from_millis(100);
+        let (event_tx, mut events) = channel(1);
+        let (_out_tx, out_rx) = unbounded_channel();
+        let client = tokio::spawn(run_managed_ws(cfg, Arc::default(), event_tx, out_rx));
+        // With pauses that do not grow, four of them take less than a second (0.4 s and jitter).
+        let begin = Instant::now();
+        for _ in 0..5 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut server = accept_async(stream).await.unwrap();
+            for _ in 0..3 {
+                server.feed(Message::Text("x".into())).await.unwrap();
+            }
+            server.flush().await.unwrap();
+            while !matches!(events.recv().await, Some(WsEvent::Disconnected(_))) {}
+        }
+        let least = Duration::from_millis(100 + 200 + 400 + 800);
+        assert!(begin.elapsed() >= least, "{:?}", begin.elapsed());
+        client.abort();
+    }
+
+    #[test]
+    fn debug_shows_no_address_and_no_header() {
+        let url = "wss://example.com/ws?listenKey=SECRET1";
+        let mut cfg = ManagedWsConfig::new("test", url, PingStrategy::Disabled);
+        cfg.extra_headers = vec![("x-key".into(), "SECRET2".into())];
+        let shown = format!("{cfg:?}");
+        assert!(
+            shown.contains("test") && !shown.contains("SECRET"),
+            "{shown}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

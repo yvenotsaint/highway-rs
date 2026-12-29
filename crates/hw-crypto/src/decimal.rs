@@ -11,6 +11,29 @@ use serde_json::Value;
 /// scaled by `10^scale` (rounding half away from zero on excess fractional digits).
 /// `None` if it is not a number or does not fit.
 pub fn parse_fixed_decimal(raw: &str, scale: u8) -> Option<i64> {
+    parse_scaled(raw, scale).map(|(value, _)| value)
+}
+
+/// Like [`parse_fixed_decimal`], but also `None` if a digit would be lost. For values where a
+/// rounded number is a wrong number, such as the size of a position.
+///
+/// `raw` must be the text of the exchange. A number of `serde_json` has already been an `f64`.
+#[must_use]
+pub fn parse_exact_decimal(raw: &str, scale: u8) -> Option<i64> {
+    match parse_scaled(raw, scale)? {
+        (value, Precision::Exact) => Some(value),
+        (_, Precision::Rounded) => None,
+    }
+}
+
+/// Whether a parsed number is the one in the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Precision {
+    Exact,
+    Rounded,
+}
+
+fn parse_scaled(raw: &str, scale: u8) -> Option<(i64, Precision)> {
     let s = raw.trim();
     let (negative, body) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -28,15 +51,18 @@ pub fn parse_fixed_decimal(raw: &str, scale: u8) -> Option<i64> {
         return None;
     }
     let Some(first) = digits.iter().position(|&digit| digit != b'0') else {
-        return Some(0);
+        return Some((0, Precision::Exact));
     };
     let significant = digits.get(first..)?;
     let shift = i64::from(exponent)
         .saturating_add(i64::from(scale))
         .saturating_sub(i64::try_from(fraction.len()).ok()?);
 
-    let magnitude = match u32::try_from(shift) {
-        Ok(zeros) => digits_value(significant)?.checked_mul(10i128.checked_pow(zeros)?)?,
+    let (magnitude, precision) = match u32::try_from(shift) {
+        Ok(zeros) => (
+            digits_value(significant)?.checked_mul(10i128.checked_pow(zeros)?)?,
+            Precision::Exact,
+        ),
         Err(_) => round_off(significant, shift.unsigned_abs())?,
     };
     let signed = if negative {
@@ -44,7 +70,7 @@ pub fn parse_fixed_decimal(raw: &str, scale: u8) -> Option<i64> {
     } else {
         magnitude
     };
-    i64::try_from(signed).ok()
+    Some((i64::try_from(signed).ok()?, precision))
 }
 
 /// The number that `digits` (ASCII) spell. `None` if it does not fit.
@@ -57,17 +83,24 @@ fn digits_value(digits: &[u8]) -> Option<i128> {
 }
 
 /// The number that `digits` spell without the last `dropped` ones, rounded half up.
-fn round_off(digits: &[u8], dropped: u64) -> Option<i128> {
+/// The first digit is not zero.
+fn round_off(digits: &[u8], dropped: u64) -> Option<(i128, Precision)> {
     let kept = usize::try_from(dropped)
         .ok()
         .and_then(|dropped| digits.len().checked_sub(dropped));
     let Some(kept) = kept else {
         // Less than a tenth of the last place.
-        return Some(0);
+        return Some((0, Precision::Rounded));
     };
     let (kept, rest) = digits.split_at_checked(kept)?;
     let round_up = rest.first().is_some_and(|&digit| digit >= b'5');
-    digits_value(kept)?.checked_add(i128::from(round_up))
+    let precision = if rest.iter().all(|&digit| digit == b'0') {
+        Precision::Exact
+    } else {
+        Precision::Rounded
+    };
+    let value = digits_value(kept)?.checked_add(i128::from(round_up))?;
+    Some((value, precision))
 }
 
 /// Parse a `serde_json::Value` (String or Number) into a fixed-point `i64` at `scale`.
@@ -110,6 +143,32 @@ mod tests {
         assert_eq!(parse_fixed_decimal("1.25e3", 2), Some(125_000));
         assert_eq!(parse_fixed_decimal("0.00000000", 8), Some(0));
         assert_eq!(parse_fixed_decimal("", 2), None);
+    }
+
+    #[test]
+    fn an_exact_number_loses_no_digit() {
+        for (raw, scale, expected) in [
+            ("1.25", 2, Some(125)),
+            ("1.25", 1, None),
+            ("1.2500", 2, Some(125)),
+            ("-1.2500001", 2, None),
+            ("0.000", 0, Some(0)),
+            ("0.01", 0, None),
+            ("0.001", 0, None),
+            ("120", 0, Some(120)),
+            ("1200e-2", 0, Some(12)),
+            ("1250e-2", 0, None),
+            ("1e-9", 8, None),
+            ("9223372036854775807", 0, Some(i64::MAX)),
+            ("9223372036854775808", 0, None),
+            ("x", 2, None),
+        ] {
+            assert_eq!(
+                parse_exact_decimal(raw, scale),
+                expected,
+                "{raw} at {scale}"
+            );
+        }
     }
 
     #[test]
