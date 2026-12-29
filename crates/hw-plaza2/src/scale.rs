@@ -24,18 +24,20 @@ pub fn fixed(value: Decimal, places: u8) -> Option<i64> {
     i64::try_from(scaled).ok()
 }
 
+/// `value` with `places` digits after the point. `None` if it has more of them, or does not fit.
+#[must_use]
+pub fn exact(value: Decimal, places: u8) -> Option<i64> {
+    let mantissa = fixed(value, places)?;
+    let scale = places;
+    let is_exact =
+        places >= value.scale || fixed(Decimal { mantissa, scale }, value.scale)? == value.mantissa;
+    is_exact.then_some(mantissa)
+}
+
 /// `value` if it is a whole number.
 #[must_use]
 pub fn whole(value: Decimal) -> Option<i64> {
-    let whole = fixed(value, 0)?;
-    (fixed(
-        Decimal {
-            mantissa: whole,
-            scale: 0,
-        },
-        value.scale,
-    )? == value.mantissa)
-        .then_some(whole)
+    exact(value, 0)
 }
 
 /// `YYYYMMDD`.
@@ -73,6 +75,15 @@ mod tests {
         assert_eq!(whole(10_000_000, 8), None);
         assert_eq!(whole(150_000_000, 8), None);
         assert_eq!(whole(7, 0), Some(7));
+    }
+
+    #[test]
+    fn an_exact_value_is_never_rounded() {
+        let exact = |mantissa, scale, places| super::exact(Decimal { mantissa, scale }, places);
+        assert_eq!(exact(1250, 3, 2), Some(125));
+        assert_eq!(exact(-1251, 3, 2), None);
+        assert_eq!(exact(125, 2, 4), Some(12_500));
+        assert_eq!(exact(i64::MAX, 0, 2), None);
     }
 
     #[test]

@@ -11,8 +11,9 @@ use hw_plaza2::publisher::{Publisher, Update};
 use hw_plaza2::replica::{Replica, Write};
 use hw_plaza2::scale;
 use hw_types::keys::{
-    KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_COLLATERAL, KEY_CASH_CURRENT, KEY_CASH_OPEN,
-    KEY_DECIMALS, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN, KEY_POS_VM,
+    KEY_AMT_DECIMALS, KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_COLLATERAL, KEY_CASH_CURRENT,
+    KEY_CASH_OPEN, KEY_DECIMALS, KEY_LIMIT_VALUE, KEY_POS_AVG_PRICE, KEY_POS_CURRENT, KEY_POS_OPEN,
+    KEY_POS_VM, KEY_QTY_DECIMALS, KEY_STATUS,
 };
 use hw_types::{complete_load, InstrumentClass, InstrumentPath, KeyId};
 use log::warn;
@@ -48,8 +49,9 @@ type MarginKey = (i64, bool, i64);
 pub(crate) struct Portfolio {
     accounts: AccountMap,
     unknown: UnknownCodes,
-    /// The item of the money: `CASH_<CURRENCY>`.
+    /// The items of the money and of its limit: `CASH_<CURRENCY>` and `LIMIT_<CURRENCY>`.
     money_item: String,
+    limit_item: String,
     contracts: Contracts,
     money: Replica<MoneyColumns>,
     positions: Replica<PositionColumns>,
@@ -57,12 +59,15 @@ pub(crate) struct Portfolio {
     option_margins: Replica<MarginColumns>,
     index: Index,
     published_money: BTreeMap<String, usize>,
+    published_limits: BTreeMap<String, usize>,
     published_positions: BTreeMap<Holding, usize>,
     /// Contracts of positions that could not be published, to say it only once.
     unnamed: BTreeSet<i64>,
     /// Codes and holdings with several rows, to say it only once.
     doubled_money: BTreeSet<String>,
     doubled_positions: BTreeSet<Holding>,
+    /// Codes with an amount that has too many places, to say it only once.
+    too_fine: BTreeSet<String>,
 }
 
 /// Where the rows of a client code or holding are, and which of them have changed.
@@ -125,6 +130,7 @@ impl Portfolio {
             accounts,
             unknown,
             money_item: format!("CASH_{currency}"),
+            limit_item: format!("LIMIT_{currency}"),
             contracts: Contracts::default(),
             money: Replica::new("part", bind_money),
             positions: Replica::new("position", bind_position),
@@ -132,10 +138,12 @@ impl Portfolio {
             option_margins: Replica::new("opt_vm", bind_option_margin),
             index: Index::default(),
             published_money: BTreeMap::new(),
+            published_limits: BTreeMap::new(),
             published_positions: BTreeMap::new(),
             unnamed: BTreeSet::new(),
             doubled_money: BTreeSet::new(),
             doubled_positions: BTreeSet::new(),
+            too_fine: BTreeSet::new(),
         }
     }
 
@@ -176,9 +184,7 @@ impl Portfolio {
         let money = row.and_then(|id| self.money.get(*id));
         let Some(money) = money.filter(|_| !is_double) else {
             // No row is not the same as no money.
-            if let Some(instrument) = self.published_money.remove(&code) {
-                out.stale(instrument);
-            }
+            self.money_is_stale(out, &code);
             if !is_double {
                 self.doubled_money.remove(&code);
             } else if self.doubled_money.insert(code) {
@@ -188,10 +194,60 @@ impl Portfolio {
             }
             return;
         };
-        let instrument = out.instrument(path.as_str(), InstrumentClass::Unknown);
-        out.update(instrument, &money_update(money));
+        let money = money.clone();
         self.doubled_money.remove(&code);
+        let Some(update) = money_update(&money) else {
+            self.money_is_stale(out, &code);
+            if self.too_fine.insert(code) {
+                warn!(
+                    "{} has an amount with more than {MONEY_PLACES} decimal places and is stale",
+                    path.as_str()
+                );
+            }
+            return;
+        };
+        self.too_fine.remove(&code);
+        let instrument = out.instrument(path.as_str(), InstrumentClass::Unknown);
+        out.update(instrument, &update);
+        self.publish_limit(out, &code, &money);
         self.published_money.insert(code, instrument);
+    }
+
+    /// The limit, or that there is none.
+    fn publish_limit(&mut self, out: &mut Publisher, code: &str, money: &Money) {
+        let Some(is_limited) = money.is_limited else {
+            if let Some(instrument) = self.published_limits.remove(code) {
+                out.stale(instrument);
+            }
+            return;
+        };
+        let item = self.limit_item.clone();
+        let Some(path) = self.account(code).and_then(|a| a.path(&item).ok()) else {
+            return;
+        };
+        let instrument = out.instrument(path.as_str(), InstrumentClass::Unknown);
+        let limit = money.limit.filter(|_| is_limited);
+        let update = Update {
+            values: vec![
+                (KEY_AMT_DECIMALS, Some(i64::from(MONEY_PLACES))),
+                (KEY_STATUS, Some(i64::from(is_limited))),
+                (
+                    KEY_LIMIT_VALUE,
+                    limit.and_then(|limit| scale::exact(limit, MONEY_PLACES)),
+                ),
+            ],
+            ..Update::default()
+        };
+        out.update(instrument, &update);
+        self.published_limits.insert(code.to_owned(), instrument);
+    }
+
+    fn money_is_stale(&mut self, out: &mut Publisher, code: &str) {
+        let money = self.published_money.remove(code);
+        let limit = self.published_limits.remove(code);
+        for instrument in money.into_iter().chain(limit) {
+            out.stale(instrument);
+        }
     }
 
     fn publish_positions(&mut self, out: &mut Publisher, everything: bool) {
@@ -305,7 +361,10 @@ impl Portfolio {
         self.doubled_positions.remove(&holding);
         let instrument = out.instrument(path.as_str(), InstrumentClass::Unknown);
         let mut update = position_update(position);
-        update.values.extend(self.margin_value(&holding));
+        if let Some(margin) = self.margin_value(&holding) {
+            let places = Some(i64::from(MONEY_PLACES));
+            update.values.extend([margin, (KEY_AMT_DECIMALS, places)]);
+        }
         out.update(instrument, &update);
         self.unnamed.remove(isin_id);
         self.published_positions.insert(holding, instrument);
@@ -315,13 +374,26 @@ impl Portfolio {
     }
 }
 
-fn money_update(money: &Money) -> Update {
-    let amount = |value: Option<Decimal>| scale::fixed(value?, MONEY_PLACES);
+/// `None` if an amount cannot be given exactly.
+fn money_update(money: &Money) -> Option<Update> {
+    let all = [
+        money.opening,
+        money.limit,
+        money.blocked,
+        money.free,
+        money.pledged,
+    ];
+    let mut known = all.into_iter().flatten();
+    if known.any(|value| scale::exact(value, MONEY_PLACES).is_none()) {
+        return None;
+    }
+    let amount = |value: Option<Decimal>| scale::exact(value?, MONEY_PLACES);
     let pledged = amount(money.pledged);
     // The exchange counts the pledges as part of the limit; here they have a key of their own.
     let own = |limit: i64| limit.checked_sub(pledged?);
-    Update {
+    Some(Update {
         values: vec![
+            (KEY_AMT_DECIMALS, Some(i64::from(MONEY_PLACES))),
             (KEY_CASH_OPEN, amount(money.opening)),
             (KEY_CASH_CURRENT, amount(money.limit).and_then(own)),
             (KEY_CASH_BLOCKED, amount(money.blocked)),
@@ -329,7 +401,7 @@ fn money_update(money: &Money) -> Update {
             (KEY_CASH_COLLATERAL, pledged),
         ],
         ..Update::default()
-    }
+    })
 }
 
 /// A position whose row is gone is closed.
@@ -338,6 +410,7 @@ fn position_update(position: Option<&Position>) -> Update {
     Update {
         values: vec![
             (KEY_DECIMALS, Some(i64::from(AVERAGE_PLACES))),
+            (KEY_QTY_DECIMALS, Some(0)),
             (KEY_POS_CURRENT, Some(position.map_or(0, |p| p.current))),
             (KEY_POS_OPEN, Some(position.map_or(0, |p| p.opening))),
             (KEY_POS_AVG_PRICE, average),
@@ -476,5 +549,28 @@ impl Model for Portfolio {
     fn publish(&mut self, out: &mut Publisher, everything: bool) {
         self.publish_money(out, everything);
         self.publish_positions(out, everything);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn money_with_too_many_places_is_not_rounded() {
+        let decimal = |mantissa, scale| Some(Decimal { mantissa, scale });
+        let mut money = Money {
+            code: "test001".into(),
+            opening: None,
+            limit: decimal(12_500, 4),
+            free: decimal(125, 2),
+            blocked: decimal(0, 5),
+            pledged: decimal(5, 2),
+            is_limited: None,
+        };
+        let update = money_update(&money).unwrap();
+        assert!(update.values.contains(&(KEY_CASH_CURRENT, Some(120))));
+        money.blocked = decimal(1, 3);
+        assert!(money_update(&money).is_none());
     }
 }

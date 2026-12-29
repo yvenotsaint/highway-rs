@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use hw_lvc::{load_snapshot, save_snapshot, KvRecord};
 use hw_publisher::{Absent, Publisher};
 use hw_ring::{BroadcastReader, ReadOutcome};
-use hw_types::complete_load::{CASH, POSITIONS};
+use hw_types::complete_load::{self, CASH, POSITIONS};
 use hw_types::keys::{KEY_CASH_CURRENT, KEY_DECIMALS, KEY_POS_CURRENT};
 
 use super::*;
@@ -236,6 +236,35 @@ fn only_a_complete_load_of_that_kind_closes_a_holding() {
     hub.load(&mut adapter, &[(KEPT, 5)], positions);
     assert_eq!(hub.state(SOLD), is(0, CLOSED));
     assert_eq!(hub.state(MONEY), is(100, STALE));
+}
+
+/// Every kind of item has a bit of its own.
+#[test]
+fn amounts_that_are_due_and_limits_are_closed_only_by_a_load_of_their_kind() {
+    const DUE: &str = "PRIV.C001.A1.DUE_T1_RUB";
+    const LIMIT: &str = "PRIV.C001.A1.LIMIT_RUB";
+    let mut hub = Hub::new("due");
+    let mut adapter = hub.adapter();
+    let other = ("PRIV.C001.A1.POS_DEMO", 1);
+    hub.load(&mut adapter, &[other, (DUE, 3), (LIMIT, 4)], COMPLETE);
+    let mut adapter = hub.adapter();
+    let old = Absent::AreDeleted {
+        complete: POSITIONS | CASH,
+    };
+    hub.load(&mut adapter, &[other], old);
+    assert_eq!(hub.state(DUE), is(3, STALE));
+    assert_eq!(hub.state(LIMIT), is(4, STALE));
+    let due = Absent::AreDeleted {
+        complete: complete_load::DUE,
+    };
+    hub.load(&mut adapter, &[other], due);
+    assert_eq!(hub.state(DUE), is(0, CLOSED));
+    assert_eq!(hub.state(LIMIT), is(4, STALE));
+    let limits = Absent::AreDeleted {
+        complete: complete_load::LIMITS,
+    };
+    hub.load(&mut adapter, &[other], limits);
+    assert_eq!(hub.state(LIMIT), is(0, CLOSED));
 }
 
 /// The adapter registers an instrument before it says that it is stale, or without that.
