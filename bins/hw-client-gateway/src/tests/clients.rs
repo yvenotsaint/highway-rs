@@ -250,7 +250,7 @@ fn only_tokens_the_hub_knows_get_in() {
     let mut late = Ws::connect(&program);
     late.login("public");
     assert!(matches!(late.next(), ServerMsg::LoginAck { ok: false, .. }));
-    assert_eq!(late.close_code(), 1013);
+    assert_eq!(late.close_code(), 4013);
 }
 
 #[test]
@@ -309,7 +309,7 @@ fn clients_are_told_when_the_hub_goes_and_comes_back() {
     ws.wait_for_value(1, KEY_SRC_STATUS, 1);
     // Numbers of instruments can differ now, so clients have to begin again.
     let hub = Hub::start(&addr.to_string(), &[TWO, ONE]);
-    assert_eq!(ws.close_code(), 1012);
+    assert_eq!(ws.close_code(), 4012);
     wait_for("ready again", || program.shared.is_ready());
     hub.value(ONE, KEY_BID, 2);
     let mut again = Ws::logged_in(&program);

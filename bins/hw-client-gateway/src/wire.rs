@@ -49,14 +49,15 @@ impl CloseReason {
             Self::Protocol => 1002,
             Self::NotBinary => 1003,
             Self::TooBig => 1009,
-            Self::HubRestarted => 1012,
-            Self::HubUnavailable => 1013,
             Self::LoginRefused => 4001,
             Self::LoginExpected => 4002,
             Self::Silent => 4007,
             Self::TooSlow => 4008,
             Self::TooManyInstruments => 4009,
             Self::TooManyRequests => 4010,
+            // Not 1012 and 1013, which Safari shows to the page as 1005, without a reason.
+            Self::HubRestarted => 4012,
+            Self::HubUnavailable => 4013,
         }
     }
 
