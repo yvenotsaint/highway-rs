@@ -1,0 +1,869 @@
+//! The whole program against an invented Bitget on this computer.
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::time::Duration;
+
+use hw_crypto_priv::test_support::{Asked, FakeExchange, Hub, Reply, Seen};
+use hw_crypto_priv::{Call, Credentials, KeySource};
+use hw_types::complete_load::{CASH, POSITIONS as ALL_POSITIONS};
+use hw_types::keys::{KEY_CASH_CURRENT, KEY_CASH_EQUITY, KEY_POS_CURRENT};
+use serde_json::{json, Value};
+use tokio::task::JoinHandle;
+
+use super::*;
+use crate::api::{ASSETS, FUNDING, INFO, INSTRUMENTS, LOANS, POSITIONS, SETTINGS};
+
+/// Everything happens at once, but in the same order as usual.
+const FAST: Pace = Pace {
+    beat: Duration::from_millis(10),
+    check: Duration::from_millis(200),
+    longest_trust: Duration::from_secs(600),
+    trading: Duration::from_millis(700),
+    funding: Duration::from_millis(700),
+    gap: Duration::from_millis(50),
+    cash_gap: Duration::from_millis(100),
+    start: Duration::from_millis(1),
+};
+const UIDS: [&str; 3] = ["7000000001", "7000000002", "7999999999"];
+const UNIT: i64 = 100_000_000;
+
+/// Everything that any test logs. Of the websocket library only what the program can print: below
+/// that it writes whole messages.
+struct Log(Mutex<String>);
+
+static LOG: Log = Log(Mutex::new(String::new()));
+
+impl log::Log for Log {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        !metadata.target().contains("tungstenite") || metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.push_str(&format!("{} {}\n", record.target(), record.args()));
+    }
+
+    fn flush(&self) {}
+}
+
+fn logged(text: &str) -> bool {
+    let all = LOG.0.lock().unwrap_or_else(PoisonError::into_inner);
+    all.contains(text)
+}
+
+/// The account of one key.
+struct Client {
+    info: Value,
+    settings: Value,
+    positions: Vec<Value>,
+    coins: Vec<Value>,
+    /// Instead of the sum of the coins.
+    equity: Option<&'static str>,
+    funding: Vec<Value>,
+    loans: Vec<&'static str>,
+}
+
+struct Bitget {
+    clients: Vec<Client>,
+    /// Instead of the answer to requests whose path and query begin so, for the key with this
+    /// number.
+    instead: Option<(&'static str, usize, Reply)>,
+    is_demo: bool,
+    asked: Vec<(usize, String)>,
+    signatures: Vec<String>,
+    /// What a request did wrong.
+    faults: Vec<String>,
+}
+
+fn reply(code: &str, data: &Value) -> Reply {
+    let body = json!({"code": code, "msg": "HIDDEN text", "requestTime": 1, "data": data});
+    Reply {
+        status: 200,
+        body: body.to_string(),
+    }
+}
+
+fn exchange_ms() -> u64 {
+    // Its clock is 10 s ahead of ours.
+    hw_crypto::now_ns() / 1_000_000 + 10_000
+}
+
+fn position(category: &str, symbol: &str, side: &str, size: &str, time: u64) -> Value {
+    let coin = match category {
+        "USDC-FUTURES" => "USDC",
+        "COIN-FUTURES" => "ACME",
+        _ => "USDT",
+    };
+    json!({
+        "category": category, "symbol": symbol, "marginCoin": coin, "holdMode": "hedge_mode",
+        "posSide": side, "marginMode": "crossed", "positionBalance": "5", "available": size,
+        "frozen": "0", "total": size, "leverage": "5", "avgPrice": "1", "markPrice": "1",
+        "positionStatus": "normal", "unrealisedPnl": "0", "liquidationPrice": "0",
+        "mmr": "0.004", "updatedTime": time.to_string(),
+    })
+}
+
+fn coin(name: &str, balance: &str) -> Value {
+    json!({
+        "coin": name, "equity": balance, "usdValue": balance, "balance": balance,
+        "balanceOriginal": balance, "loan": "0", "debt": "0", "available": balance,
+        "locked": "0",
+    })
+}
+
+fn funds(name: &str, balance: &str) -> Value {
+    json!({"coin": name, "balance": balance, "available": balance, "frozen": "0"})
+}
+
+fn client(number: usize) -> Client {
+    Client {
+        info: json!({
+            "userId": UIDS[number], "parentId": "", "ips": "203.0.113.7",
+            "permType": "read-only", "permissions": ["uta_mgt", "uta_trade"],
+            "traderType": "not_trader",
+        }),
+        settings: json!({
+            "uid": UIDS[number], "accountMode": "unified", "accountLevel": "advanced",
+            "holdMode": "hedge_mode",
+        }),
+        positions: vec![
+            position("USDT-FUTURES", "ACMEUSDT", "long", "5", 1),
+            position("USDC-FUTURES", "ACMEPERP", "short", "7", 1),
+            position("COIN-FUTURES", "ACMEUSD_CM", "long", "300", 1),
+        ],
+        coins: vec![coin("USDT", "100"), coin("ACME", "3")],
+        equity: None,
+        funding: vec![funds("ETH", "2")],
+        loans: Vec::new(),
+    }
+}
+
+/// The invented key and passphrase with the signature of `text`.
+fn signed(number: usize, text: &str) -> [String; 3] {
+    let folder = Folder::new();
+    let source = KeySource::File(folder.key(number, true));
+    let credentials = Credentials::load(&source, &EXCHANGE).unwrap();
+    let passphrase = credentials.passphrase().unwrap().expose();
+    let signature = credentials.signer().sign(text).to_base64();
+    [credentials.key().expose(), passphrase, &signature].map(str::to_string)
+}
+
+/// Whether Bitget would accept the request, computed from its own documentation.
+fn is_signed(asked: &Asked, number: usize) -> bool {
+    let time = asked.header("access-timestamp");
+    let mark = if asked.query.is_empty() { "" } else { "?" };
+    let text = format!("{time}GET{}{mark}{}", asked.path, asked.query);
+    let names = ["access-key", "access-passphrase", "access-sign"];
+    names.map(|name| asked.header(name).to_string()) == signed(number, &text)
+}
+
+fn value_of<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|part| part.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value)
+}
+
+impl Bitget {
+    fn answer(&mut self, asked: &Asked) -> Reply {
+        let header = asked.header("paptrading");
+        if asked.method != "GET" || (header == "1") != self.is_demo {
+            self.faults.push(format!("{} {header}", asked.method));
+        }
+        let text = format!("{}?{}", asked.path, asked.query);
+        if asked.path == "/api/v3/market/time" {
+            return reply("00000", &json!({"serverTime": exchange_ms().to_string()}));
+        }
+        if asked.path == INSTRUMENTS.path {
+            return instruments(value_of(&asked.query, "category").unwrap_or_default());
+        }
+        self.signatures
+            .push(asked.header("access-sign").to_string());
+        let time: u64 = asked.header("access-timestamp").parse().unwrap_or(0);
+        if time.abs_diff(exchange_ms()) > 5_000 {
+            return reply("40008", &Value::Null);
+        }
+        if asked.header("content-type") != "application/json" || asked.header("locale") != "en-US" {
+            self.faults.push("headers".to_string());
+        }
+        let Some(number) = (0..self.clients.len()).find(|n| is_signed(asked, *n)) else {
+            return reply("40009", &Value::Null);
+        };
+        self.asked.push((number, text.clone()));
+        let instead = self.instead.as_ref();
+        if let Some((.., reply)) = instead.filter(|(p, n, _)| text.starts_with(p) && *n == number) {
+            return reply.clone();
+        }
+        reply("00000", &self.data(number, &asked.path, &asked.query))
+    }
+
+    fn data(&self, number: usize, path: &str, query: &str) -> Value {
+        let client = &self.clients[number];
+        match path {
+            path if path == INFO.path => client.info.clone(),
+            path if path == SETTINGS.path => client.settings.clone(),
+            path if path == POSITIONS.path => {
+                let is_asked = |row: &&Value| {
+                    row["category"].as_str() == value_of(query, "category")
+                        && value_of(query, "symbol").is_none_or(|symbol| row["symbol"] == symbol)
+                };
+                let rows: Vec<&Value> = client.positions.iter().filter(is_asked).collect();
+                json!({"list": rows})
+            }
+            path if path == FUNDING.path => {
+                let is_asked =
+                    |row: &&Value| value_of(query, "coin").is_none_or(|coin| row["coin"] == coin);
+                let rows: Vec<&Value> = client.funding.iter().filter(is_asked).collect();
+                json!(rows)
+            }
+            path if path == LOANS.path => {
+                let debt = |coin: &&str| json!({"coin": coin, "debt": "1"});
+                json!({"debtCoinList": client.loans.iter().map(debt).collect::<Vec<_>>()})
+            }
+            path => {
+                assert_eq!(path, ASSETS.path);
+                let sum: f64 = client
+                    .coins
+                    .iter()
+                    .filter_map(|coin| coin["usdValue"].as_str()?.parse::<f64>().ok())
+                    .sum();
+                let equity = client
+                    .equity
+                    .map_or_else(|| sum.to_string(), str::to_string);
+                json!({
+                    "accountEquity": equity, "effEquity": equity, "unrealisedPnl": "0",
+                    "imr": "0", "mmr": "0", "assets": client.coins,
+                })
+            }
+        }
+    }
+}
+
+fn instruments(category: &str) -> Reply {
+    let symbols: &[&str] = match category {
+        "USDT-FUTURES" => &["ACMEUSDT", "BETAUSDT", "\u{5e01}USDT"],
+        "USDC-FUTURES" => &["ACMEPERP"],
+        _ => &["ACMEUSD_CM"],
+    };
+    let rows: Vec<Value> = symbols
+        .iter()
+        .map(|symbol| json!({"symbol": symbol, "pricePrecision": "2"}))
+        .collect();
+    reply("00000", &json!(rows))
+}
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        static COUNT: Mutex<u32> = Mutex::new(0);
+        let mut count = COUNT.lock().unwrap_or_else(PoisonError::into_inner);
+        *count += 1;
+        let name = format!("hw-bitget-priv-{}-{count}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        let mut options = fs::OpenOptions::new();
+        let options = options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options.open(&path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        path
+    }
+
+    /// The words are easy to find in any output.
+    fn key(&self, number: usize, is_right: bool) -> PathBuf {
+        let secret = if is_right {
+            "HIDDEN-SECRET"
+        } else {
+            "HIDDEN-WRONG"
+        };
+        let text = format!(
+            "key = \"HIDDEN-KEY-{number}\"\nsecret = \"{secret}-{number}\"\n\
+             passphrase = \"HIDDEN-PASS-{number}\"\n"
+        );
+        self.write(&format!("key{number}.toml"), &text)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+/// The program with two logins.
+struct World {
+    pace: &'static Pace,
+    /// The first account shows only balances.
+    is_limited: bool,
+    bitget: Arc<Mutex<Bitget>>,
+    hubs: [Hub; 2],
+    folder: Folder,
+    server: FakeExchange,
+    program: Option<JoinHandle<Result<()>>>,
+}
+
+impl World {
+    async fn new() -> Self {
+        static LOGGER: Once = Once::new();
+        LOGGER.call_once(|| {
+            log::set_logger(&LOG).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+        let bitget = Arc::new(Mutex::new(Bitget {
+            clients: vec![client(0), client(1)],
+            instead: None,
+            is_demo: false,
+            asked: Vec::new(),
+            signatures: Vec::new(),
+            faults: Vec::new(),
+        }));
+        let state = Arc::clone(&bitget);
+        let answer = move |asked: &Asked| state.lock().unwrap().answer(asked);
+        Self {
+            pace: &FAST,
+            is_limited: false,
+            bitget,
+            hubs: [231, 232].map(|source| Hub::new(source).unwrap()),
+            folder: Folder::new(),
+            server: FakeExchange::start(answer).await.unwrap(),
+            program: None,
+        }
+    }
+
+    /// Start the program. `keys` says which logins have the right secret.
+    async fn start(&mut self, network: &str, keys: [bool; 2]) {
+        self.stop().await;
+        let account = |number: usize| {
+            let (uid, owner) = (UIDS[number], number + 1);
+            format!("[[account]]\ncode = \"{uid}\"\nowner = \"C{owner}\"\naccount = \"BG_1\"\n")
+        };
+        let scope = if self.is_limited {
+            "scope = \"limits\"\n"
+        } else {
+            ""
+        };
+        let accounts = [&account(0), scope, &account(1)].concat();
+        let accounts = self.folder.write("accounts.toml", &accounts);
+        let accounts = accounts.display();
+        let mut text = format!("network = \"{network}\"\naccounts = \"{accounts}\"\n");
+        for (number, (is_right, hub)) in keys.into_iter().zip(&self.hubs).enumerate() {
+            let key = self.folder.key(number, is_right);
+            text.push_str(&format!(
+                "[[login]]\nname = \"a{number}\"\nregion = \"global\"\nkey_file = \"{}\"\n\
+                 shm_path = \"{}\"\nsource_id = {}\n",
+                key.display(),
+                hub.path().display(),
+                231 + number
+            ));
+        }
+        let config = self.folder.write("bitget.toml", &text);
+        let settings = Settings::load(&config, &EXCHANGE).unwrap();
+        let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
+        let shared = Shared::new(settings, directory).unwrap();
+        let shared = self.shared_at(shared);
+        self.program = Some(tokio::spawn(run(sessions(shared, self.pace).unwrap())));
+    }
+
+    fn shared_at(&self, shared: Shared) -> Shared {
+        let nowhere = "127.0.0.1:9".parse().unwrap();
+        shared.at(self.server.host(), nowhere).unwrap()
+    }
+
+    /// It has given back its rings afterwards.
+    async fn stop(&mut self) {
+        if let Some(program) = self.program.take() {
+            program.abort();
+            assert!(program.await.unwrap_err().is_cancelled());
+        }
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Bitget)) {
+        change(&mut self.bitget.lock().unwrap());
+    }
+
+    fn see(&mut self, number: usize, item: &str) -> Option<Seen> {
+        let key = match item {
+            "CASH_TOTAL_UTA_USD" => KEY_CASH_EQUITY,
+            _ if item.starts_with("CASH") => KEY_CASH_CURRENT,
+            _ => KEY_POS_CURRENT,
+        };
+        self.hubs[number].drain();
+        let path = format!("PRIV.C{}.BG_1.{item}", number + 1);
+        self.hubs[number].see(&path, key)
+    }
+
+    /// Wait until the hub sees this. Waits long, because the computer can be busy.
+    async fn wait(&mut self, number: usize, item: &str, expected: Option<Seen>) {
+        for _ in 0..1_500 {
+            if self.see(number, item) == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seen = self.see(number, item);
+        panic!("{item} is {seen:?} and not {expected:?}");
+    }
+
+    async fn wait_complete(&mut self, number: usize, kinds: u64) {
+        for _ in 0..1_500 {
+            self.hubs[number].drain();
+            if self.hubs[number].complete() == Some(kinds) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("not loaded: {:?}", self.hubs[number].complete());
+    }
+
+    async fn wait_loaded(&mut self, number: usize) {
+        self.wait_complete(number, ALL_POSITIONS | CASH).await;
+    }
+
+    async fn wait_logged(&self, text: &str) {
+        for _ in 0..1_500 {
+            if logged(text) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("`{text}` is not in the log");
+    }
+
+    /// How often a login has asked for something that begins so.
+    fn asked(&self, number: usize, start: &str) -> usize {
+        let bitget = self.bitget.lock().unwrap();
+        let of_login = bitget.asked.iter().filter(|(n, _)| *n == number);
+        of_login.filter(|(_, text)| text.starts_with(start)).count()
+    }
+
+    async fn wait_asked(&self, number: usize, call: &Call, more: usize) {
+        let before = self.asked(number, call.path);
+        for _ in 0..1_500 {
+            if self.asked(number, call.path) >= before + more {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{} is not asked for any more", call.path);
+    }
+
+    /// No key, signature, account number or text of the exchange may be in the log, and every
+    /// request was as the exchange wants it.
+    fn check(&self) {
+        assert!(!logged("HIDDEN"));
+        assert!(UIDS.iter().all(|uid| !logged(uid)));
+        let bitget = self.bitget.lock().unwrap();
+        assert!(bitget.faults.is_empty(), "{:?}", bitget.faults);
+        assert!(!bitget.signatures.is_empty());
+        assert!(bitget
+            .signatures
+            .iter()
+            .all(|s| s.len() == 44 && !logged(s)));
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if let Some(program) = &self.program {
+            program.abort();
+        }
+    }
+}
+
+fn live(size: i64) -> Option<Seen> {
+    Some(Seen::Live(size * UNIT))
+}
+
+fn stale(size: i64) -> Option<Seen> {
+    Some(Seen::Stale(Some(size * UNIT)))
+}
+
+const CLOSED: Option<Seen> = Some(Seen::Closed);
+
+async fn started() -> World {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.wait_loaded(1).await;
+    world
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_accounts_are_loaded_and_closed_only_with_proof() {
+    let mut world = started().await;
+    for number in [0, 1] {
+        for (item, seen) in [
+            ("POS_ACMEUSDT_L", live(5)),
+            ("POS_ACMEPERP_S", live(-7)),
+            ("CASH_UTA_USDT", live(100)),
+            ("CASH_UTA_ACME", live(3)),
+            ("CASH_FUND_ETH", live(2)),
+            ("CASH_TOTAL_UTA_USD", live(103)),
+        ] {
+            assert_eq!(world.see(number, item), seen, "{item}");
+        }
+        // The unit of its size is not known, so its path is there and no value.
+        assert_eq!(world.see(number, "POS_ACMEUSD_CM_L"), None);
+        let path = format!("PRIV.C{}.BG_1.POS_ACMEUSD_CM_L", number + 1);
+        assert!(world.hubs[number].holdings().any(|other| other == path));
+    }
+    world.change(|bitget| {
+        let client = &mut bitget.clients[0];
+        client.positions[0] = position("USDT-FUTURES", "BETAUSDT", "short", "1", 2);
+        client.positions.pop();
+        client.coins.pop();
+        client.funding.clear();
+    });
+    world.wait(0, "POS_BETAUSDT_S", live(-1)).await;
+    for gone in ["POS_ACMEUSDT_L", "CASH_UTA_ACME", "CASH_FUND_ETH"] {
+        world.wait(0, gone, CLOSED).await;
+        assert_ne!(world.see(1, gone), CLOSED);
+    }
+    assert!(
+        world.asked(
+            0,
+            "/api/v3/position/current-position?category=USDT-FUTURES&symbol=ACMEUSDT"
+        ) > 0
+    );
+    assert!(world.asked(0, "/api/v3/account/funding-assets?coin=ETH") > 0);
+    // Nothing was owed, so the list of loans was not needed.
+    assert_eq!(world.asked(0, LOANS.path), 0);
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coin_that_may_owe_something_stays_until_the_loans_lack_it() {
+    let mut world = World::new().await;
+    world.change(|bitget| {
+        let client = &mut bitget.clients[0];
+        client.coins[1]["loan"] = json!("100");
+        client.coins[1]["balance"] = json!("-97");
+        client.loans = vec!["ACME"];
+    });
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|bitget| {
+        bitget.clients[0].coins.pop();
+    });
+    world.wait(0, "CASH_UTA_ACME", stale(3)).await;
+    world.wait_asked(0, &LOANS, 2).await;
+    assert_eq!(world.see(0, "CASH_UTA_ACME"), stale(3));
+    world.change(|bitget| bitget.clients[0].loans.clear());
+    world.wait(0, "CASH_UTA_ACME", CLOSED).await;
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coins_that_do_not_add_up_close_nothing() {
+    let mut world = started().await;
+    world.change(|bitget| {
+        let client = &mut bitget.clients[0];
+        client.equity = Some("103");
+        client.coins.pop();
+    });
+    world.wait(0, "CASH_UTA_ACME", stale(3)).await;
+    world.wait_asked(0, &ASSETS, 3).await;
+    assert_eq!(world.see(0, "CASH_UTA_ACME"), stale(3));
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), live(100));
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_cannot_be_asked_for_is_closed_after_two_loads() {
+    let mut world = World::new().await;
+    world.change(|bitget| {
+        bitget.clients[0].positions[0] = position("USDT-FUTURES", "\u{5e01}USDT", "long", "4", 1);
+    });
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.wait(0, "POS_U5E01USDT_L", live(4)).await;
+    world.change(|bitget| {
+        bitget.clients[0].positions.remove(0);
+    });
+    world.wait(0, "POS_U5E01USDT_L", CLOSED).await;
+    assert_eq!(
+        world.asked(
+            0,
+            "/api/v3/position/current-position?category=USDT-FUTURES&symbol"
+        ),
+        0
+    );
+    world.check();
+}
+
+/// The list lacks a position that the exchange still has when it is asked for it alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_position_that_the_exchange_still_has_is_not_closed() {
+    let mut world = started().await;
+    let empty = reply("00000", &json!({"list": []}));
+    world.change(|bitget| {
+        let list = "/api/v3/position/current-position?category=USDT-FUTURES";
+        bitget.instead = Some((list, 0, empty));
+    });
+    // The request for one symbol gets the same answer, so it is proof of the close.
+    world.wait(0, "POS_ACMEUSDT_L", CLOSED).await;
+    let failed = reply("45001", &Value::Null);
+    world.change(|bitget| bitget.instead = None);
+    world.wait(0, "POS_ACMEUSDT_L", live(5)).await;
+    world.change(|bitget| {
+        bitget.instead = Some((
+            "/api/v3/position/current-position?category=USDT-FUTURES&symbol",
+            0,
+            failed,
+        ));
+        bitget.clients[0].positions.remove(0);
+    });
+    world.wait(0, "POS_ACMEUSDT_L", stale(5)).await;
+    world.wait_asked(0, &POSITIONS, 9).await;
+    assert_eq!(world.see(0, "POS_ACMEUSDT_L"), stale(5));
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_category_closes_nothing_and_is_not_complete() {
+    let mut world = World::new().await;
+    let unsupported = reply("40017", &Value::Null);
+    world.change(|bitget| {
+        let list = "/api/v3/position/current-position?category=COIN-FUTURES";
+        bitget.instead = Some((list, 0, unsupported));
+    });
+    world.start("mainnet", [true, true]).await;
+    world.wait_complete(0, CASH).await;
+    world.wait(0, "POS_ACMEUSDT_L", live(5)).await;
+    assert_eq!(world.see(0, "POS_ACMEUSD_CM_L"), None);
+    world.check();
+}
+
+/// Errors, and answers that are not what they should be, never become zeros. When they last,
+/// everything of the part is stale.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_that_are_wrong_make_stale_and_never_close() {
+    let mut world = started().await;
+    for bad in [
+        reply("00000", &Value::Null),
+        reply("00000", &json!({"assets": null})),
+        Reply {
+            status: 200,
+            body: "<html>HIDDEN</html>".to_string(),
+        },
+        reply("45001", &json!({"accountEquity": "0", "assets": []})),
+        // Refused for this key: not asked for again soon.
+        reply("40014", &json!([])),
+    ] {
+        world.change(|bitget| bitget.instead = Some((ASSETS.path, 0, bad)));
+        world.wait_asked(0, &ASSETS, 1).await;
+        assert_ne!(world.see(0, "CASH_UTA_USDT"), CLOSED);
+        assert_ne!(world.see(0, "CASH_TOTAL_UTA_USD"), live(0));
+    }
+    world.wait(0, "CASH_UTA_USDT", stale(100)).await;
+    assert_eq!(world.see(0, "CASH_TOTAL_UTA_USD"), stale(103));
+    assert_eq!(world.see(0, "POS_ACMEUSDT_L"), live(5));
+    assert_eq!(world.see(1, "CASH_UTA_USDT"), live(100));
+    world.change(|bitget| bitget.instead = None);
+    // A refused permission is asked for again after 10 minutes only, so the program restarts.
+    world.start("mainnet", [true, true]).await;
+    world.wait(0, "CASH_UTA_USDT", live(100)).await;
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_key_or_an_unknown_account_does_not_disturb_the_other_login() {
+    let mut world = World::new().await;
+    world.start("mainnet", [false, true]).await;
+    world.wait_loaded(1).await;
+    world.wait_logged("account or address, code 40009").await;
+    world.hubs[0].drain();
+    assert_eq!(world.hubs[0].holdings().count(), 0);
+
+    world.change(|bitget| {
+        bitget.clients[0].info["userId"] = json!(UIDS[2]);
+        bitget.clients[0].settings["uid"] = json!(UIDS[2]);
+    });
+    world.start("mainnet", [true, true]).await;
+    world
+        .wait_logged("the accounts file lacks the account of this key")
+        .await;
+    world.hubs[0].drain();
+    assert_eq!(world.hubs[0].holdings().count(), 0);
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_or_account_that_is_not_allowed_publishes_nothing() {
+    let mut world = World::new().await;
+    world.change(|bitget| {
+        bitget.clients[0].info["permType"] = json!("read-and-write");
+        bitget.clients[1].settings["accountMode"] = json!("hybrid");
+    });
+    world.start("mainnet", [true, true]).await;
+    world
+        .wait_logged("stopped: the key must be read-only")
+        .await;
+    world.wait_logged("stopped: only unified accounts").await;
+    for hub in &mut world.hubs {
+        hub.drain();
+        assert_eq!(hub.holdings().count(), 0);
+    }
+    assert_eq!(world.asked(0, SETTINGS.path), 0);
+    for number in [0, 1] {
+        assert_eq!(world.asked(number, ASSETS.path), 0);
+        assert_eq!(world.asked(number, POSITIONS.path), 0);
+    }
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_gets_more_rights_is_not_used_any_more() {
+    let mut world = started().await;
+    world.change(|bitget| {
+        bitget.clients[0].info["permissions"] = json!(["uta_mgt", "uta_trade", "withdraw"]);
+    });
+    world.wait(0, "POS_ACMEUSDT_L", stale(5)).await;
+    assert_eq!(world.see(0, "CASH_FUND_ETH"), stale(2));
+    assert_eq!(world.see(1, "POS_ACMEUSDT_L"), live(5));
+    assert_eq!(world.hubs[0].complete(), None);
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_that_is_being_moved_is_stale_and_not_empty() {
+    let mut world = started().await;
+    world.change(|bitget| bitget.clients[0].settings["accountMode"] = json!("switching"));
+    world.wait(0, "POS_ACMEUSDT_L", stale(5)).await;
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), stale(100));
+    world.change(|bitget| bitget.clients[0].settings["accountMode"] = json!("unified"));
+    world.wait(0, "POS_ACMEUSDT_L", live(5)).await;
+    world.wait_loaded(0).await;
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_requests_stop_all_logins() {
+    let mut world = started().await;
+    let limit = reply("30006", &Value::Null);
+    world.change(|bitget| bitget.instead = Some((ASSETS.path, 0, limit)));
+    world.wait_logged("too many requests, code 30006").await;
+    // What was on its way arrives.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = world.bitget.lock().unwrap().asked.len();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(world.bitget.lock().unwrap().asked.len(), before);
+    world.check();
+}
+
+/// Nothing open and nothing held: connected and live for longer than every age limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_account_stays_live() {
+    let mut world = World::new().await;
+    world.change(|bitget| {
+        let client = &mut bitget.clients[0];
+        client.positions.clear();
+        client.coins.clear();
+        client.funding.clear();
+    });
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    assert_eq!(world.see(0, "CASH_TOTAL_UTA_USD"), live(0));
+    for _ in 0..32 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(world.see(0, "CASH_TOTAL_UTA_USD"), live(0));
+    }
+    assert_eq!(world.hubs[0].complete(), Some(ALL_POSITIONS | CASH));
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_for_limits_shows_no_positions() {
+    let mut world = World::new().await;
+    world.is_limited = true;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(1).await;
+    world.wait(0, "CASH_UTA_USDT", live(100)).await;
+    assert_eq!(world.see(0, "POS_ACMEUSDT_L"), None);
+    assert_eq!(world.asked(0, POSITIONS.path), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_of_either_side_loses_nothing() {
+    let mut world = started().await;
+    world.hubs[0].restart().unwrap();
+    world.wait(0, "POS_ACMEUSDT_L", live(5)).await;
+
+    world.stop().await;
+    world.change(|bitget| {
+        bitget.clients[0].positions.remove(0);
+    });
+    world.hubs[0].restart().unwrap();
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    // Not mentioned, so `hw-core` closes what it has from before.
+    assert_eq!(world.see(0, "POS_ACMEUSDT_L"), None);
+    assert_eq!(world.see(0, "POS_ACMEPERP_S"), live(-7));
+}
+
+/// Every request of a demo login has the header, and none of a login for real money: the
+/// invented exchange notes each one that is wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demo_key_needs_no_address_and_says_in_every_request_what_it_is() {
+    let mut world = World::new().await;
+    world.change(|bitget| {
+        bitget.is_demo = true;
+        bitget.clients[0].info["ips"] = json!("");
+    });
+    world.start("demo", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_for_real_money_must_be_bound_to_an_address() {
+    let mut world = World::new().await;
+    world.change(|bitget| bitget.clients[0].info["ips"] = json!(""));
+    world.start("mainnet", [true, true]).await;
+    world.wait_logged("bind it to ours").await;
+    world.wait_loaded(1).await;
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), None);
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_program_on_the_same_ring_ends() {
+    let mut world = started().await;
+    let first = world.program.take().unwrap();
+    world.start("mainnet", [true, true]).await;
+    let ended = world.program.take().unwrap().await.unwrap();
+    let problem = ended.unwrap_err().to_string();
+    assert!(problem.contains("already writes to its ring"), "{problem}");
+    assert_eq!(world.see(0, "POS_ACMEUSDT_L"), live(5));
+    world.program = Some(first);
+}
+
+#[test]
+fn the_examples_can_be_read() {
+    let deploy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+    let settings = Settings::load(
+        &deploy.join("hw-adapter-bitget-priv.example.toml"),
+        &EXCHANGE,
+    );
+    assert_eq!(settings.unwrap().logins.len(), 1);
+    let accounts = deploy.join("hw-adapter-bitget-priv.accounts.example.toml");
+    Directory::load(&accounts, &EXCHANGE).unwrap();
+    // A copy, because git does not keep who may read a file.
+    let key = fs::read_to_string(deploy.join("hw-adapter-bitget-priv.key.example.toml")).unwrap();
+    let folder = Folder::new();
+    let source = KeySource::File(folder.write("key.toml", &key));
+    Credentials::load(&source, &EXCHANGE).unwrap();
+}
