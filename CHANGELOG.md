@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`hw-http-gateway` no longer serves private data (`PRIV.*`).** All its users share one login at `hw-core`, so it could not tell who may see which account. **If you read balances or positions over HTTP or in Google Sheets, connect to `hw-core` with a token of your own instead**, for example with `hw-client`.
 - **A position that was closed while its adapter was down no longer stays with its old size.** After a restart of `hw-adapter-moex-asts-priv` or `hw-adapter-moex-plaza2-priv`, `hw-core` marks their old holdings stale at once, and after a full load it sets those that the exchange no longer lists to 0 with the `DELETED` flag. Before, such a position looked live after a crash with a quick restart. **Replace `hw-core` and the adapters together**: with an old adapter the holdings only become stale. See "Holdings After a Restart" in `docs/05-adapters-and-ops.md`, also before you change the login or the tables of an adapter.
 - The `DELETED` flag now also comes with the values that a client gets when it subscribes.
 - `hw-adapter-moex-asts-priv`: after a load with a row that cannot be read, missing holdings are stale. Before they were deleted, although one of them could be that row.
