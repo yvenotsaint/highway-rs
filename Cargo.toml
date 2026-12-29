@@ -10,6 +10,7 @@ members = [
     "crates/hw-client",
     "crates/hw-client-c",
     "crates/hw-fast",
+    "crates/hw-accounts",
     "crates/hw-publisher",
     "crates/hw-crypto",
     "crates/hw-mtesrl",
@@ -58,6 +59,7 @@ hw-gateway = { version = "0.6.1", path = "crates/hw-gateway" }
 hw-contrib = { version = "0.6.1", path = "crates/hw-contrib" }
 hw-client  = { version = "0.6.1", path = "crates/hw-client" }
 hw-fast    = { version = "0.6.1", path = "crates/hw-fast" }
+hw-accounts = { version = "0.6.1", path = "crates/hw-accounts" }
 hw-publisher = { version = "0.6.1", path = "crates/hw-publisher" }
 hw-crypto  = { version = "0.6.1", path = "crates/hw-crypto" }
 hw-adapter-moex-asts = { version = "0.6.1", path = "bins/hw-adapter-moex-asts" }
