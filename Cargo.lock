@@ -1373,6 +1373,7 @@ version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
+ "hw-access",
  "hw-proto",
  "hw-types",
  "serde",

@@ -1,5 +1,6 @@
 //! What one user sees.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::sync::Arc;
 
@@ -103,6 +104,18 @@ fn sort_rules(rules: &mut Vec<Rule>) {
     rules.dedup_by(|next, kept| next.topic == kept.topic && next.visibility == kept.visibility);
 }
 
+/// The name that rules use. The hub takes `MOEX.ROPD.X` as another name for `MOEX.ROPT.X`, and
+/// no rule can name it, so the rules of `ROPT` hold for it.
+fn canonical(path: &str) -> Cow<'_, str> {
+    const ALIAS: &str = "MOEX.ROPD.";
+    match path.split_at_checked(ALIAS.len()) {
+        Some((start, symbol)) if start.eq_ignore_ascii_case(ALIAS) => {
+            Cow::Owned(format!("MOEX.ROPT.{symbol}"))
+        }
+        Some(_) | None => Cow::Borrowed(path),
+    }
+}
+
 /// What one user sees. Equal views show the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
@@ -129,14 +142,15 @@ impl View {
 
     /// The first rule that covers `path`: own rules before group rules.
     fn rule_for(&self, path: &str) -> Option<&Rule> {
-        self.rules().find(|rule| rule.applies_to(path))
+        let path = canonical(path);
+        self.rules().find(|rule| rule.applies_to(&path))
     }
 
     fn is_shown_without_rule(&self, path: &str) -> bool {
         !is_protected_path(path) && self.default == Visibility::Show
     }
 
-    /// Whether `path` is seen. Ignores case and does not allocate.
+    /// Whether `path` is seen. Ignores case, and allocates only for `MOEX.ROPD`.
     #[must_use]
     pub fn shows(&self, path: &str) -> bool {
         self.rule_for(path).map_or_else(

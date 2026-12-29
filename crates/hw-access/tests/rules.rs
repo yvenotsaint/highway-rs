@@ -52,6 +52,17 @@ fn the_examples_of_the_plan() {
 }
 
 #[test]
+fn the_other_name_of_an_option_follows_its_rules() {
+    let hides = view_with("show = [\"*\"]\nhide = [\"MOEX.ROPT.*\"]", "");
+    let shows = view_with("show = [\"MOEX.ROPT.X\"]", "");
+    for path in ["MOEX.ROPT.X", "MOEX.ROPD.X", "moex.ropd.x"] {
+        assert!(!hides.shows(path) && shows.shows(path), "{path}");
+        assert!(!hides.explain(path).is_shown, "{path}");
+    }
+    assert!(!shows.shows("MOEX.ROPD.Y") && hides.shows("MOEX.ROPD"));
+}
+
+#[test]
 fn private_data_needs_a_rule_that_names_it() {
     let view = view_with("show = [\"*\"]", "");
     for path in [

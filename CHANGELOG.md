@@ -22,6 +22,8 @@
 - **`HighwaySocket`** in `clients/web-ts/highwayClient.ts` is a client for it: it connects again by itself, subscribes again, and marks data that may be old.
 - **`hw-access-admin` is new**: it creates and changes `access.toml`, the file that says which user and which group sees which topics. A rule for a parent topic such as `MOEX.*` holds for everything below it, except where a more specific rule says otherwise. See "Who Sees What" in `docs/05-adapters-and-ops.md`.
 - `hw-access` is new: the rules of that file as a library, with checked changes and an audit log.
+- **`hw-http-gateway --access-file`**: every request logs in as a user of `access.toml` and gets only the topics that the rules show. A hidden path is answered like one that does not exist, and a change holds from the next request. `POST /v1/contrib` then needs `contribute = true` for the user and a path that they see. Without the option nothing changes.
+- `hw-http-gateway`: when a new `hw-core` gives the number of one instrument to another, the old path no longer shows the values of the new one. The built-in page always has its field for a token.
 
 ## 0.6.1
 

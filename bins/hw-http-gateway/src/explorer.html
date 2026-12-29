@@ -27,7 +27,7 @@
 <body>
 <header>
   <div><strong style="color:#f59e0b">MAVR HIGHWAY EXPLORER</strong> <span id="status" class="pill">connecting...</span></div>
-  <div><input id="token" type="password" placeholder="Token" hidden /> <input id="q" placeholder="Filter (BYBIT, OKX, BTC, CONTRIB)..." style="width:260px" /></div>
+  <div><input id="token" type="password" placeholder="Token" /> <input id="q" placeholder="Filter (BYBIT, OKX, BTC, CONTRIB)..." style="width:260px" /></div>
 </header>
 <main>
   <aside id="list"></aside>
@@ -44,7 +44,6 @@ async function refresh() {
     document.getElementById('status').textContent = 'NO CONNECTION';
     return;
   }
-  document.getElementById('token').hidden = r.status !== 401;
   if (r.status === 401) {
     document.getElementById('status').textContent = 'TOKEN NEEDED';
     return;
