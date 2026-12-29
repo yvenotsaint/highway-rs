@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use log::warn;
 
 use crate::accept::Places;
+use crate::private::HubRun;
 use crate::store::{Applied, Limits, Store};
 
 /// A number that only grows and that nothing but `/metrics` reads.
@@ -62,6 +63,9 @@ pub(crate) struct Counters {
     pub(crate) client_bytes: Counter,
     pub(crate) lost_trades: Counter,
     pub(crate) overruns: Counter,
+    /// Connections to the hub for private data, and those that ended with an error.
+    pub(crate) private_sessions: Counter,
+    pub(crate) private_failures: Counter,
     /// Set only if there is an access file: whether the last thing read of it was good.
     pub(crate) access_file_ok: OnceLock<Gauge>,
     pub(crate) access_changes: Counter,
@@ -92,6 +96,8 @@ impl Counters {
 pub(crate) struct Shared {
     limits: Limits,
     store: RwLock<Arc<Store>>,
+    /// While the hub is connected. The store is that of this run.
+    hub: RwLock<Option<HubRun>>,
     connected: AtomicBool,
     ready: AtomicBool,
     pub(crate) places: Places,
@@ -103,6 +109,7 @@ impl Shared {
         Self {
             limits,
             store: RwLock::new(Arc::new(Store::new(limits))),
+            hub: RwLock::new(None),
             connected: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             places: Places::default(),
@@ -124,9 +131,19 @@ impl Shared {
         store
     }
 
+    /// The hub, while it is connected and says which run it is.
+    pub(crate) fn hub(&self) -> Option<HubRun> {
+        *self.hub.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_hub(&self, hub: Option<HubRun>) {
+        *self.hub.write().unwrap_or_else(PoisonError::into_inner) = hub;
+    }
+
     pub(crate) fn set_connected(&self, connected: bool) {
         self.connected.store(connected, Ordering::Release);
         if !connected {
+            self.set_hub(None);
             self.set_ready(false);
         }
     }
@@ -171,24 +188,32 @@ impl Shared {
             ("lost_trades_total", "counter", c.lost_trades.get()),
             ("ring_overruns_total", "counter", c.overruns.get()),
         ];
+        let private = [
+            ("private_sessions_total", "counter", &c.private_sessions),
+            ("private_failures_total", "counter", &c.private_failures),
+        ]
+        .map(|(name, kind, counter)| (name, kind, counter.get()));
         let access = c.access_file_ok.get().map(|ok| {
             [
                 ("access_file_ok", "gauge", ok.get()),
                 ("access_changes_total", "counter", c.access_changes.get()),
             ]
         });
-        rows.iter().chain(access.iter().flatten()).fold(
-            String::new(),
-            |mut text, (name, kind, value)| {
-                let row = format_args!(
-                    "# TYPE hw_client_gateway_{name} {kind}\nhw_client_gateway_{name} {value}\n"
-                );
-                // Writing to a `String` cannot fail.
-                if text.write_fmt(row).is_err() {
-                    warn!("cannot write the metric {name}");
-                }
-                text
-            },
-        )
+        text(rows.iter().chain(&private).chain(access.iter().flatten()))
     }
+}
+
+type Row = (&'static str, &'static str, u64);
+
+fn text<'a>(rows: impl Iterator<Item = &'a Row>) -> String {
+    rows.fold(String::new(), |mut text, (name, kind, value)| {
+        let row = format_args!(
+            "# TYPE hw_client_gateway_{name} {kind}\nhw_client_gateway_{name} {value}\n"
+        );
+        // Writing to a `String` cannot fail.
+        if text.write_fmt(row).is_err() {
+            warn!("cannot write the metric {name}");
+        }
+        text
+    })
 }

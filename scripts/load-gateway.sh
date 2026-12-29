@@ -15,6 +15,7 @@
 #   SECONDS_RUN  length of the measurement                       (20)
 #   MIX          normal, live, stuck or idle                     (normal)
 #   USERS        users with rules in an access file; they change once in the middle  (0: none)
+#   PRIVATE      private instruments of each user, needs USERS   (0: no private data)
 #   TARGET       gateway, or hub for clients on hw-core itself   (gateway)
 #   GATEWAY_ARGS more arguments for the gateway, such as --fast-for *, without quotes inside
 #   PORT         the first of three free ports                   (17600)
@@ -29,6 +30,7 @@ RATE=${RATE:-20}
 SECONDS_RUN=${SECONDS_RUN:-20}
 MIX=${MIX:-normal}
 USERS=${USERS:-0}
+PRIVATE=${PRIVATE:-0}
 TARGET=${TARGET:-gateway}
 PORT=${PORT:-17600}
 HUB=127.0.0.1:$PORT
@@ -36,7 +38,7 @@ WS=127.0.0.1:$((PORT + 1))
 ADMIN=127.0.0.1:$((PORT + 2))
 
 [ $# -gt 0 ] || set -- 500
-size=(--instruments "$INSTRUMENTS" --users "$USERS")
+size=(--instruments "$INSTRUMENTS" --users "$USERS" --private "$PRIVATE")
 
 stop() {
     # Only what this script started.
@@ -67,7 +69,7 @@ wait_until() {
 
 failed=0
 for clients in "$@"; do
-    needed=$((clients * 2 + 200))
+    needed=$((clients * 3 + 200))
     if [ "$(ulimit -n)" != unlimited ] && [ "$(ulimit -n)" -lt "$needed" ]; then
         ulimit -n "$needed"
     fi
@@ -81,6 +83,9 @@ for clients in "$@"; do
         rbac="mode = \"enforced\"
 access_file = \"$dir/access.toml\""
         gateway_args=(--access-file "$dir/access.toml")
+    fi
+    if [ "$PRIVATE" -gt 0 ]; then
+        gateway_args+=(--private-data)
     fi
     cat >"$dir/core.toml" <<T
 [node]
@@ -122,11 +127,11 @@ T
     if [ "$USERS" -gt 0 ]; then
         change=(--change-access "$dir")
     fi
-    echo "TEST target=$TARGET clients=$clients mix=$MIX instruments=$INSTRUMENTS rate=$RATE users=$USERS seconds=$SECONDS_RUN load=$(uptime | sed 's/.*averages*: //')"
+    echo "TEST target=$TARGET clients=$clients mix=$MIX instruments=$INSTRUMENTS rate=$RATE users=$USERS private=$PRIVATE seconds=$SECONDS_RUN load=$(uptime | sed 's/.*averages*: //')"
     "$BIN/hw-gateway-load" run "${size[@]}" "${target[@]}" --clients "$clients" --mix "$MIX" \
         --seconds "$SECONDS_RUN" ${change[@]+"${change[@]}"} "${watch[@]}" || failed=1
     if [ "$TARGET" = gateway ]; then
-        curl -sf "http://$ADMIN/metrics" | grep -E '^hw_client_gateway_(ring_overruns|lost_trades|connections_closed|hub_losses)' |
+        curl -sf "http://$ADMIN/metrics" | grep -E '^hw_client_gateway_(ring_overruns|lost_trades|connections_closed|hub_losses|private)' |
             sed 's/^hw_client_gateway_/METRIC /'
     fi
     stop

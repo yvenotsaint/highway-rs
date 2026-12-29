@@ -1,0 +1,369 @@
+//! Private data: each client that asks for it gets a connection of its own to the hub, with its
+//! own token.
+//!
+//! The hub decides what the token may see. The frames are passed on as they are and never touch
+//! the store, so that data of one client cannot reach another one. With an access file its rules
+//! hold too: both have to allow a path. Whatever goes wrong here ends the client's connection,
+//! so what a client has is never silently out of date.
+
+use std::io::{self, Read, Write};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use ahash::RandomState;
+use hashbrown::HashMap;
+use hw_access::View;
+use hw_proto::{
+    decode_hub_info, decode_server_msg, encode_heartbeat, encode_login, encode_unsubscribe,
+    peek_frame, ProtoError, ServerMsg,
+};
+use hw_types::{InstrumentId, SourceStatus};
+use mio::net::TcpStream;
+use mio::{Interest, Registry, Token};
+use thiserror::Error;
+
+use crate::store::is_protected;
+use crate::subs::{SubsError, MAX_INSTRUMENTS, MAX_REQUESTS};
+use crate::wire::{CloseReason, Output};
+
+/// While more output than this waits for the client, the hub is not read. It then keeps only
+/// the latest values.
+const OUTPUT_LIMIT: usize = 256 * 1024;
+
+/// Reads in one pass, so that one client cannot hold up the others.
+const MAX_READS: usize = 8;
+
+/// After this long without a message, the hub is asked for a sign of life.
+const QUIET: Duration = Duration::from_secs(1);
+
+/// After this long without a message, the connection counts as dead.
+const SILENCE_LIMIT: Duration = Duration::from_secs(5);
+
+/// Marks the events of a connection to the hub. The rest is the number of its client.
+const MARK: usize = 1 << (usize::BITS - 1);
+
+/// The client whose connection to the hub has this number, if it is one.
+pub(crate) fn client_of(token: usize) -> Option<usize> {
+    (token & MARK != 0).then_some(token & !MARK)
+}
+
+/// Where the hub is, and which of its runs the store belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HubRun {
+    pub(crate) address: SocketAddr,
+    pub(crate) id: u64,
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum PrivateError {
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    #[error("cannot understand the hub: {0}")]
+    Proto(#[from] ProtoError),
+    #[error("the hub closed the connection; it may be full, see `max_sessions`")]
+    Closed,
+    #[error("no message for {} seconds", SILENCE_LIMIT.as_secs())]
+    Silent,
+    #[error("the hub does not accept the token")]
+    Refused,
+    #[error("the hub is not connected")]
+    NoHub,
+    #[error("the hub was restarted")]
+    OtherRun,
+    #[error("too many private instruments")]
+    TooManyInstruments,
+}
+
+impl PrivateError {
+    /// What the client hears.
+    pub(crate) fn reason(&self) -> CloseReason {
+        match self {
+            // Also if the hub refuses the token: it may not have read a new access file yet,
+            // and if the token is gone for good, the next login says so.
+            Self::Io(_)
+            | Self::Proto(_)
+            | Self::Closed
+            | Self::Silent
+            | Self::Refused
+            | Self::NoHub => CloseReason::HubUnavailable,
+            Self::OtherRun => CloseReason::HubRestarted,
+            Self::TooManyInstruments => CloseReason::TooManyInstruments,
+        }
+    }
+}
+
+struct Named {
+    path: String,
+    /// By the rules of the access file here. The hub has allowed it.
+    is_shown: bool,
+}
+
+/// What new rules mean for the private instruments of a client.
+#[derive(Default)]
+pub(crate) struct NewRules {
+    /// Those it may no longer see.
+    pub(crate) hidden: Vec<InstrumentId>,
+    /// Whether it may see one whose frames were dropped until now.
+    pub(crate) has_missed: bool,
+}
+
+/// The connection to the hub of one client.
+pub(crate) struct Private {
+    /// `None` until the server has connected it.
+    stream: Option<TcpStream>,
+    run: Option<u64>,
+    /// Requests that wait to be sent. The limits for clients keep it small.
+    to_hub: Vec<u8>,
+    /// At most one incomplete frame between two reads, whose size the protocol limits.
+    input: Vec<u8>,
+    /// The hub has accepted the token.
+    is_open: bool,
+    readable: bool,
+    // INVARIANT: only what the hub named and what is private. At most `MAX_INSTRUMENTS`.
+    names: HashMap<InstrumentId, Named, RandomState>,
+    /// The ids of the subscriptions. At most `MAX_REQUESTS`.
+    requests: Vec<u32>,
+    /// The last sequence number of the hub.
+    pub(crate) seq: u64,
+    last_message: Instant,
+    last_ping: Instant,
+}
+
+impl Private {
+    pub(crate) fn new(token: &str, now: Instant) -> Self {
+        let mut to_hub = Vec::new();
+        encode_login(&mut to_hub, token, "hw-client-gateway client");
+        Self {
+            stream: None,
+            run: None,
+            to_hub,
+            input: Vec::new(),
+            is_open: false,
+            readable: false,
+            names: HashMap::with_hasher(RandomState::new()),
+            requests: Vec::new(),
+            seq: 0,
+            last_message: now,
+            last_ping: now,
+        }
+    }
+
+    /// Begin to connect, without waiting for it.
+    pub(crate) fn connect(
+        &mut self,
+        hub: Option<HubRun>,
+        registry: &Registry,
+        client: usize,
+    ) -> Result<(), PrivateError> {
+        let hub = hub.ok_or(PrivateError::NoHub)?;
+        let mut stream = TcpStream::connect(hub.address)?;
+        let interest = Interest::READABLE | Interest::WRITABLE;
+        registry.register(&mut stream, Token(client | MARK), interest)?;
+        self.stream = Some(stream);
+        self.run = Some(hub.id);
+        Ok(())
+    }
+
+    /// Something happened at the connection.
+    pub(crate) fn wake(&mut self) {
+        self.readable = true;
+    }
+
+    /// Ask the hub for more. `encode` writes the `Subscribe` with this id.
+    pub(crate) fn subscribe(
+        &mut self,
+        id: u32,
+        encode: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), SubsError> {
+        if self.requests.len() >= MAX_REQUESTS {
+            return Err(SubsError::TooManyRequests);
+        }
+        self.requests.push(id);
+        encode(&mut self.to_hub);
+        Ok(())
+    }
+
+    pub(crate) fn unsubscribe(&mut self, id: u32) {
+        let before = self.requests.len();
+        self.requests.retain(|request| *request != id);
+        if self.requests.len() < before {
+            encode_unsubscribe(&mut self.to_hub, id);
+        }
+    }
+
+    /// Compare what the hub has named with `view`, the new rules of the client.
+    pub(crate) fn apply(&mut self, view: &View) -> NewRules {
+        let mut result = NewRules::default();
+        for (&inst, named) in &mut self.names {
+            let is_shown = view.shows(&named.path);
+            if named.is_shown && !is_shown {
+                result.hidden.push(inst);
+            }
+            result.has_missed |= is_shown && !named.is_shown;
+            named.is_shown = is_shown;
+        }
+        result.hidden.sort_unstable();
+        result
+    }
+
+    /// Send the requests and pass on what the hub sent, as far as `output` has room. `view` has
+    /// the rules of the client, if there is an access file.
+    pub(crate) fn serve(
+        &mut self,
+        output: &mut Output,
+        view: Option<&View>,
+        now: Instant,
+    ) -> Result<(), PrivateError> {
+        self.send()?;
+        let mut chunk = [0_u8; 16 * 1024];
+        for _ in 0..MAX_READS {
+            let Some(stream) = self.stream.as_mut().filter(|_| self.readable) else {
+                break;
+            };
+            if output.pending() >= OUTPUT_LIMIT {
+                // The silence is that of this side.
+                self.last_message = now;
+                return Ok(());
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return Err(PrivateError::Closed),
+                Ok(count) => {
+                    self.last_message = now;
+                    let read = chunk.get(..count).unwrap_or(&chunk);
+                    self.input.extend_from_slice(read);
+                    self.pass_on(output, view)?;
+                }
+                Err(e) if is_not_ready(&e) => self.readable = false,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.check_life(now)
+    }
+
+    fn check_life(&mut self, now: Instant) -> Result<(), PrivateError> {
+        let since = |then: Instant| now.saturating_duration_since(then);
+        if since(self.last_message) >= SILENCE_LIMIT {
+            return Err(PrivateError::Silent);
+        }
+        if self.is_open && since(self.last_message) >= QUIET && since(self.last_ping) >= QUIET {
+            self.last_ping = now;
+            encode_heartbeat(&mut self.to_hub, 0);
+        }
+        Ok(())
+    }
+
+    fn send(&mut self) -> Result<(), PrivateError> {
+        let Some(stream) = &mut self.stream else {
+            return Ok(());
+        };
+        while !self.to_hub.is_empty() {
+            match stream.write(&self.to_hub) {
+                Ok(0) => return Err(PrivateError::Closed),
+                Ok(count) => {
+                    self.to_hub.drain(..count);
+                }
+                // Tried again in every tick.
+                Err(e) if is_not_ready(&e) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Pass on the whole frames in `input`.
+    fn pass_on(&mut self, output: &mut Output, view: Option<&View>) -> Result<(), PrivateError> {
+        let input = std::mem::take(&mut self.input);
+        let mut rest = input.as_slice();
+        loop {
+            let (used, _, _, payload) = match peek_frame(rest) {
+                Err(ProtoError::Incomplete) => break,
+                frame => frame?,
+            };
+            let (_, msg) = decode_server_msg(rest)?;
+            let (frame, more) = rest.split_at_checked(used).unwrap_or((rest, &[]));
+            if self.is_for_client(&msg, payload, view)? {
+                output.batch.extend_from_slice(frame);
+            }
+            rest = more;
+        }
+        let done = input.len().saturating_sub(rest.len());
+        self.input = input;
+        self.input.drain(..done);
+        Ok(())
+    }
+
+    /// Whether the client gets this frame. Only frames of instruments that the hub has named
+    /// with a private path, and that the client may see, do.
+    fn is_for_client(
+        &mut self,
+        msg: &ServerMsg,
+        payload: &[u8],
+        view: Option<&View>,
+    ) -> Result<bool, PrivateError> {
+        if !self.is_open && !matches!(msg, ServerMsg::LoginAck { .. }) {
+            return Ok(false);
+        }
+        match msg {
+            ServerMsg::LoginAck { ok, .. } => {
+                // Without rules here, only the hub's list of tokens stands between a client and
+                // all private data: an open hub accepts every token.
+                let is_checked = |known| *ok && (view.is_some() || known);
+                let hub = decode_hub_info(payload).filter(|hub| is_checked(hub.known_token));
+                let hub = hub.ok_or(PrivateError::Refused)?;
+                // The numbers of instruments would not fit those of the public data.
+                if Some(hub.run_id) != self.run {
+                    return Err(PrivateError::OtherRun);
+                }
+                self.is_open = true;
+                Ok(false)
+            }
+            ServerMsg::PathInfo { inst, path } => self.name(*inst, path, view),
+            ServerMsg::KvBatch { inst, seq, .. }
+            | ServerMsg::BookSnap { inst, seq, .. }
+            | ServerMsg::BookDelta { inst, seq, .. }
+            | ServerMsg::Trade { inst, seq, .. } => {
+                self.seq = self.seq.max(*seq);
+                Ok(self.is_shown(*inst))
+            }
+            // The others about a whole source come with the public data.
+            ServerMsg::Status {
+                inst: 0, status, ..
+            } => Ok(*status == SourceStatus::Gap),
+            ServerMsg::Status { inst, .. } | ServerMsg::NameInfo { inst, .. } => {
+                Ok(self.is_shown(*inst))
+            }
+            ServerMsg::SubAck { .. } => Ok(true),
+            ServerMsg::Heartbeat { .. } => Ok(false),
+        }
+    }
+
+    fn is_shown(&self, inst: InstrumentId) -> bool {
+        self.names.get(&inst).is_some_and(|named| named.is_shown)
+    }
+
+    fn name(
+        &mut self,
+        inst: InstrumentId,
+        path: &str,
+        view: Option<&View>,
+    ) -> Result<bool, PrivateError> {
+        if !is_protected(path) {
+            return Ok(false);
+        }
+        if self.names.len() >= MAX_INSTRUMENTS && !self.names.contains_key(&inst) {
+            return Err(PrivateError::TooManyInstruments);
+        }
+        let is_shown = view.is_none_or(|view| view.shows(path));
+        let path = path.to_string();
+        self.names.insert(inst, Named { path, is_shown });
+        Ok(is_shown)
+    }
+}
+
+/// Nothing to read or no room to write now, or still connecting.
+fn is_not_ready(error: &io::Error) -> bool {
+    let kind = error.kind();
+    kind == io::ErrorKind::WouldBlock || kind == io::ErrorKind::NotConnected
+}

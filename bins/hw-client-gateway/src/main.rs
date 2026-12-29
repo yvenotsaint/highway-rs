@@ -4,7 +4,8 @@
 //! own, so that no client can slow or stop the hub.
 //!
 //! It is one ordinary TCP client of the hub and keeps the last values and books itself. Clients
-//! connect to it with websockets. The operator has `/healthz`, `/readyz` and `/metrics`.
+//! connect to it with websockets. If the operator allows private data, a client that asks for
+//! some gets it over a connection of its own to the hub, with its own token. The operator has `/healthz`, `/readyz` and `/metrics`.
 
 // CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
 // rather than in Cargo.toml because that table would bind the test targets too.
@@ -48,6 +49,7 @@ mod books;
 mod client;
 mod feed;
 mod frames;
+mod private;
 mod server;
 mod shared;
 mod store;
@@ -91,8 +93,8 @@ struct Cli {
     /// Address of `hw-core`.
     #[arg(long, default_value = "127.0.0.1:7400")]
     hub: String,
-    /// File with the token for `hw-core`. It must not give access to private data. Without
-    /// it the gateway logs in as an unknown client.
+    /// File with the token for `hw-core`. It must not give access to private data, also with
+    /// `--private-data`. Without it the gateway logs in as an unknown client.
     #[arg(long)]
     hub_token_file: Option<PathBuf>,
     /// Address of the websockets, which are at `/v2/stream`. They are not encrypted.
@@ -115,6 +117,11 @@ struct Cli {
     /// changes. Without it, `hw-core` is asked whether it knows a token.
     #[arg(long, conflicts_with = "allow_anonymous")]
     access_file: Option<PathBuf>,
+    /// Let clients read private data, whose paths begin with `PRIV.` or `PRIVATE.`. Each client
+    /// that asks for some gets a connection of its own to `hw-core`, with its own token, and
+    /// sees what `hw-core` lets that token see.
+    #[arg(long, conflicts_with = "allow_anonymous")]
+    private_data: bool,
     /// Threads that serve clients.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=64))]
     client_threads: u8,
@@ -235,6 +242,9 @@ fn main() -> Result<()> {
     if cli.allow_anonymous {
         warn!("clients need no token");
     }
+    if cli.private_data {
+        info!("clients can read the private data that hw-core shows to their tokens");
+    }
     let stop = stop_on_signal()?;
     let program = Program {
         feed: Feed {
@@ -248,6 +258,7 @@ fn main() -> Result<()> {
             max_per_address: cli.max_clients_per_address,
             origins: cli.allow_origin,
             allow_anonymous: cli.allow_anonymous,
+            private: cli.private_data,
             threads: cli.client_threads.into(),
             intervals,
             fast_for: cli.fast_for,

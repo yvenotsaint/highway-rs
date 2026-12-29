@@ -29,6 +29,7 @@ use crate::books::Books;
 use crate::client::{trade_frame, Action, Client, Context, Login, Source};
 use crate::feed::is_set;
 use crate::frames::Frames;
+use crate::private;
 use crate::shared::Shared;
 use crate::store::Store;
 use crate::subs::Intervals;
@@ -68,6 +69,8 @@ pub(crate) struct Settings {
     pub(crate) origins: Vec<String>,
     /// Let everybody in without asking the hub.
     pub(crate) allow_anonymous: bool,
+    /// Pass on private data, for each client through the hub and with its own token.
+    pub(crate) private: bool,
     /// Client threads.
     pub(crate) threads: usize,
     pub(crate) intervals: Intervals,
@@ -176,7 +179,8 @@ impl<'a> Server<'a> {
         while let Ok(newcomer) = self.lines.newcomers.try_recv() {
             self.add_client(newcomer, poll.registry(), now);
         }
-        self.serve_clients(now);
+        self.serve_clients(poll.registry(), now);
+        self.serve_private(now);
         self.take_verdicts(now);
         self.drain_ring(now);
         self.mark_changes();
@@ -196,7 +200,14 @@ impl<'a> Server<'a> {
             let mut count = 0_usize;
             for event in &*events {
                 count = count.saturating_add(1);
-                if let Some(client) = self.clients.get_mut(&event.token().0) {
+                let token = event.token().0;
+                let of_hub = private::client_of(token);
+                let Some(client) = self.clients.get_mut(&of_hub.unwrap_or(token)) else {
+                    continue;
+                };
+                if of_hub.is_some() {
+                    client.wake_private();
+                } else {
                     client.readable |= event.is_readable();
                 }
             }
@@ -258,7 +269,7 @@ impl<'a> Server<'a> {
             .insert(token, Client::new(id, stream, address, now));
     }
 
-    fn serve_clients(&mut self, now: Instant) {
+    fn serve_clients(&mut self, registry: &Registry, now: Instant) {
         let cx = Context {
             store: &self.store,
             settings: self.settings,
@@ -273,10 +284,34 @@ impl<'a> Server<'a> {
             todo.extend(actions.drain(..).map(|action| (token, action)));
         }
         for (token, action) in todo {
-            self.act(token, action, now);
+            self.act(token, action, registry, now);
         }
         for token in gone {
             self.remove(token);
+        }
+    }
+
+    fn serve_private(&mut self, now: Instant) {
+        for (token, client) in &mut self.clients {
+            if let Err(e) = client.serve_private(now) {
+                self.shared.counters.private_failures.add(1);
+                warn!("private data of client {token}: {e}");
+                client.close(e.reason(), now);
+            }
+        }
+    }
+
+    fn connect_private(&mut self, token: usize, registry: &Registry, now: Instant) {
+        let Some(client) = self.clients.get_mut(&token) else {
+            return;
+        };
+        self.shared.counters.private_sessions.add(1);
+        let user = client.user().unwrap_or("known to hw-core");
+        info!("audit private data client={token} user={user}");
+        if let Err(e) = client.connect_private(self.shared.hub(), registry, token) {
+            self.shared.counters.private_failures.add(1);
+            warn!("private data of client {token}: {e}");
+            client.close(e.reason(), now);
         }
     }
 
@@ -295,7 +330,7 @@ impl<'a> Server<'a> {
         client.login(client.login.as_ref().map(|_| ()).ok_or(refused), now);
     }
 
-    fn act(&mut self, token: usize, action: Action, now: Instant) {
+    fn act(&mut self, token: usize, action: Action, registry: &Registry, now: Instant) {
         match action {
             Action::Check(secret) if self.access.is_some() => self.admit(token, &secret, now),
             Action::Check(_) if self.settings.allow_anonymous => self.login(token, Ok(()), now),
@@ -315,6 +350,7 @@ impl<'a> Server<'a> {
                 }
             }
             Action::Unindex(instruments) => unindex(&mut self.index, token, &instruments),
+            Action::Connect => self.connect_private(token, registry, now),
         }
     }
 

@@ -3,6 +3,7 @@
 mod access;
 mod clients;
 mod parts;
+mod private;
 mod protocol;
 
 use std::io::{Read, Write};
@@ -49,6 +50,7 @@ fn settings() -> Settings {
         max_per_address: 100,
         origins: vec!["https://desk.example".into()],
         allow_anonymous: false,
+        private: false,
         threads: 2,
         intervals: INTERVALS,
         fast_for: vec!["fast".into()],
@@ -205,6 +207,8 @@ struct Hub {
     lvc: Arc<Lvc>,
     registry: Arc<InstrumentRegistry>,
     ring: Arc<BroadcastRing>,
+    /// Replaces the rules, as `hw-core` does when its access file changes.
+    rules: mpsc::Sender<RbacPolicy>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -212,6 +216,10 @@ struct Hub {
 impl Hub {
     /// A hub with these instruments, numbered from 1 in this order.
     fn start(addr: &str, paths: &[&str]) -> Self {
+        Self::with_rules(addr, paths, policy())
+    }
+
+    fn with_rules(addr: &str, paths: &[&str], rbac: RbacPolicy) -> Self {
         let lvc = Lvc::new(64);
         let registry = InstrumentRegistry::new(64);
         let ring = BroadcastRing::new(1024);
@@ -219,9 +227,11 @@ impl Hub {
             bind_addr: addr.parse().unwrap(),
             max_sessions: 8,
             heartbeat_ms: 1000,
-            rbac: policy(),
+            rbac,
         };
-        let server = GatewayServer::new(cfg, Arc::clone(&lvc), Arc::clone(&registry), &ring);
+        let (rules, updates) = mpsc::channel();
+        let server = GatewayServer::new(cfg, Arc::clone(&lvc), Arc::clone(&registry), &ring)
+            .with_policy_updates(updates);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
         for path in paths {
@@ -236,6 +246,7 @@ impl Hub {
             lvc,
             registry,
             ring,
+            rules,
             stop,
             worker: Some(worker),
         }

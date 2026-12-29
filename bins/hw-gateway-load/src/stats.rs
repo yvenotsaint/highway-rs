@@ -12,6 +12,9 @@ use crate::session::{Phase, Session};
 const STEP_NS: u64 = 50_000;
 const STEPS: usize = 200_000;
 
+/// The code with which the gateway ends a connection after a change of the rules.
+const ACCESS_CHANGED: u16 = 4014;
+
 struct Delays {
     counts: Vec<u64>,
     total: u64,
@@ -156,7 +159,12 @@ impl Stats {
             .ready
             .saturating_add(usize::from(session.ready_at.is_some()));
         self.last_ready = self.last_ready.max(session.ready_at);
-        let has_failed = session.phase != Phase::Open || session.ready_at.is_none();
+        // A real client connects again: the gateway asks for it when private data has begun
+        // before the gateway knew of the right.
+        let is_asked_back =
+            session.plan.is_private && session.phase == Phase::Closed(Some(ACCESS_CHANGED));
+        let is_served = session.phase == Phase::Open || is_asked_back;
+        let has_failed = !is_served || session.ready_at.is_none() || session.lacks_private();
         if session.is_healthy() && has_failed {
             self.failed = self.failed.saturating_add(1);
         }

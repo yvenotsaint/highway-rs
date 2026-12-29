@@ -196,6 +196,7 @@ impl Change {
         (old, new): (Arc<View>, Arc<View>),
     ) -> Outcome {
         let hidden = client.hide_instruments();
+        let private = client.apply_to_private();
         let ended: Vec<_> = hidden.iter().map(|&(inst, _)| inst).collect();
         unindex(index, token, &ended);
         let seq = self.seq;
@@ -207,12 +208,19 @@ impl Change {
         };
         // Output that waits may hold what is hidden now, also of an instrument that the
         // client has unsubscribed meanwhile.
-        if difference.loses && !client.flush_all() {
+        let loses = difference.loses || !private.hidden.is_empty();
+        if loses && !client.flush_all() {
             client.cut(CloseReason::AccessChanged, now);
             return Outcome::Closed(CloseReason::AccessChanged);
         }
         for (inst, wanted) in hidden {
-            client.tell_hidden(inst, wanted, seq);
+            client.tell_hidden(inst, wanted.wants_status(), seq);
+        }
+        client.tell_private_hidden(&private.hidden);
+        // The hub has sent its values already, and they were dropped here.
+        if private.has_missed {
+            client.close(CloseReason::AccessChanged, now);
+            return Outcome::Closed(CloseReason::AccessChanged);
         }
         let mut added = 0_usize;
         for (inst, path) in &difference.gained {
@@ -223,7 +231,7 @@ impl Change {
             }
         }
         Outcome::Changed {
-            removed: ended.len(),
+            removed: ended.len().saturating_add(private.hidden.len()),
             added,
         }
     }

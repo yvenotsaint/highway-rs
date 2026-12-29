@@ -1,7 +1,7 @@
 //! The connection to the hub. The only thread that changes the store.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -16,6 +16,7 @@ use hw_types::stream_class::CLASS_ALL;
 use log::{info, warn};
 use thiserror::Error;
 
+use crate::private::HubRun;
 use crate::shared::Shared;
 use crate::store::{Store, StoreError};
 
@@ -117,6 +118,7 @@ impl Feed {
         stream.write_all(&out)?;
 
         let mut input = Input {
+            address: stream.peer_addr()?,
             shared,
             store: shared.store(),
             run_id,
@@ -153,6 +155,7 @@ fn found_nothing(error: &io::Error) -> bool {
 }
 
 struct Input<'a> {
+    address: SocketAddr,
     shared: &'a Shared,
     store: Arc<Store>,
     run_id: &'a mut Option<u64>,
@@ -229,6 +232,8 @@ impl Input<'_> {
             self.store = self.shared.replace_store();
         }
         *self.run_id = run_id;
+        let address = self.address;
+        self.shared.set_hub(run_id.map(|id| HubRun { address, id }));
         self.shared.set_connected(true);
     }
 }
