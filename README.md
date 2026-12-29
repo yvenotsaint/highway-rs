@@ -55,6 +55,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 |---|---|
 | `hw-core` | Core hub daemon (SHM ingest → sequencer → Seqlock LVC + BroadcastRing → `mio` gateway + snapshotter) |
 | `hw-tap` | Live binary stream CLI inspector |
+| `hw-client-gateway` | Keeps a copy of the public data of `hw-core` for many clients. Unfinished: clients cannot connect yet |
 | `hw-eod-marks` | End-of-day LVC closing-mark dumper |
 | `hw-adapter-sim` | Deterministic synthetic market-data & L2 book reference adapter (offline quickstart / load gen) |
 | `hw-adapter-contrib` | HTTP-to-SHM user-contribution reference adapter |

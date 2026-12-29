@@ -18,6 +18,7 @@ members = [
     "crates/hw-plaza2",
     "bins/hw-core",
     "bins/hw-tap",
+    "bins/hw-client-gateway",
     "bins/hw-http-gateway",
     "bins/hw-eod-marks",
     "bins/hw-adapter-sim",
