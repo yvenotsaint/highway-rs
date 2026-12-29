@@ -172,6 +172,7 @@ pub(super) struct Setup {
     pub(super) stream: StreamAnswer,
 }
 
+// ASSUMED: a filter is taken as a JSON object, or refused with status 400.
 /// What the invented stream does with a subscription.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum StreamAnswer {
@@ -239,6 +240,7 @@ pub(super) fn reply(status: u16, body: &Value) -> Reply {
     Reply { status, body }
 }
 
+// ASSUMED: the time of /api/v3/time is the clock of all hosts.
 fn exchange_ms() -> u64 {
     // Its clock is 10 s ahead of ours.
     hw_crypto::now_ns() / 1_000_000 + 10_000
@@ -306,6 +308,8 @@ impl State {
         self.account_answer(number, &asked.path)
     }
 
+    // ASSUMED: the answers have these forms. The documents do not show in full those of
+    // margin, options and portfolio margin, nor that a key that can only read gets them.
     fn account_answer(&self, number: usize, path: &str) -> Reply {
         let account = &self.accounts[number];
         let body = match path {

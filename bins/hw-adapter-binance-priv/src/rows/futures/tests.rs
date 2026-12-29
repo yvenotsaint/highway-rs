@@ -67,6 +67,9 @@ fn states(listed: &Listed) -> Vec<(String, &State)> {
         .collect()
 }
 
+// ASSUMED: a zero row in BOTH says nothing in hedge mode, one position mode holds for USD-M
+// and COIN-M, and 8 places are enough for every price and size.
+
 #[test]
 fn every_field_of_a_position_coin_and_total() {
     let all = usdm(json!([um_row("ETHUSDT", "BOTH", "-2.500")]), ONE_WAY);

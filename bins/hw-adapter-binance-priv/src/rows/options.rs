@@ -124,6 +124,7 @@ mod tests {
 
     use super::*;
 
+    // ASSUMED: a short position has a negative quantity, and money is in USDT.
     const UNIT: i64 = 100_000_000;
 
     fn get(state: &State, key: KeyId) -> Option<i64> {

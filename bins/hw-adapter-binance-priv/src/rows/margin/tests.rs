@@ -3,6 +3,7 @@ use serde_json::json;
 
 use super::*;
 
+// ASSUMED: netAsset is free plus locked less borrowed and interest.
 const UNIT: i64 = 100_000_000;
 
 fn get(state: &State, key: KeyId) -> Option<i64> {

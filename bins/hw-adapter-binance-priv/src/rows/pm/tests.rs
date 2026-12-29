@@ -7,6 +7,9 @@ use hw_types::KeyId;
 
 use super::*;
 
+// ASSUMED: all forms of portfolio margin answers here: the field names, the signs of sizes,
+// that the margins list the same positions as the risk answer, and that COIN-M writes
+// `unRealizedProfit` as USD-M does.
 const UNIT: i64 = 100_000_000;
 const ONE_WAY: Modes = Modes {
     hedge: false,
