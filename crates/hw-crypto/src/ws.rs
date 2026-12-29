@@ -60,7 +60,9 @@ impl ConnectPace {
 #[derive(Clone)]
 pub struct ManagedWsConfig {
     pub name: String,
-    /// Only its host gets into the log.
+    /// Only its host gets into the log. In the reason of a lost connection, `***` stands for any
+    /// longer part of it after the host, which a server can repeat there. A logger that lets
+    /// `Debug` or `Trace` through sees all of it: the websocket library writes the request.
     pub url: String,
     pub ping_strategy: PingStrategy,
     pub ping_interval: Duration,
@@ -176,6 +178,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// A part of an address that is shorter than this is no key.
+const SHORTEST_KEY: usize = 16;
 
 /// Why a session ended.
 enum Ended {
@@ -256,6 +260,7 @@ pub async fn run_managed_ws_from<A, F>(
                     format!("more than {limit} messages wait for the adapter")
                 }
             };
+            let reason = without_address(reason, url.as_deref().unwrap_or_default());
             warn!("[{}] disconnected: {}", cfg.name, reason);
             let event = WsEvent::Disconnected(reason);
             if !event_tx.announce(&shutdown, event).await {
@@ -271,6 +276,16 @@ pub async fn run_managed_ws_from<A, F>(
         tokio::time::sleep(backoff.saturating_add(jitter)).await;
         backoff = backoff.saturating_mul(2).min(cfg.max_backoff);
     }
+}
+
+/// `reason` with `***` for every part of the path and the query of `url` that can be a key.
+fn without_address(reason: String, url: &str) -> String {
+    let address = url.split_once("://").map_or(url, |(_, address)| address);
+    // The first part is the host, which is logged anyway.
+    let parts = address.split(['/', '?', '&', '=']).skip(1);
+    parts
+        .filter(|part| part.len() >= SHORTEST_KEY)
+        .fold(reason, |reason, part| reason.replace(part, "***"))
 }
 
 /// The address for the next attempt, once it may begin. `None` if the adapter is gone.
