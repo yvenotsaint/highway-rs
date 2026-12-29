@@ -1,5 +1,6 @@
 //! The whole program against an invented Bitget on this computer.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
@@ -7,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
-use hw_crypto_priv::test_support::{Asked, FakeExchange, Hub, Reply, Seen};
+use hw_crypto_priv::test_support::{Asked, FakeExchange, FakeStream, Hub, Reply, Seen};
 use hw_crypto_priv::{Call, Credentials, KeySource};
 use hw_types::complete_load::{CASH, POSITIONS as ALL_POSITIONS};
 use hw_types::keys::{KEY_CASH_CURRENT, KEY_CASH_EQUITY, KEY_POS_CURRENT};
@@ -16,6 +17,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::api::{ASSETS, FUNDING, INFO, INSTRUMENTS, LOANS, POSITIONS, SETTINGS};
+use crate::stream::Watch;
 
 /// Everything happens at once, but in the same order as usual.
 const FAST: Pace = Pace {
@@ -27,6 +29,16 @@ const FAST: Pace = Pace {
     gap: Duration::from_millis(50),
     cash_gap: Duration::from_millis(100),
     start: Duration::from_millis(1),
+    watch: Watch {
+        ping: Duration::from_secs(1),
+        silence: Duration::from_secs(10),
+    },
+    stream_retry: [
+        Duration::from_millis(50),
+        Duration::from_millis(500),
+        Duration::from_secs(600),
+    ],
+    streams: 80,
 };
 const UIDS: [&str; 3] = ["7000000001", "7000000002", "7999999999"];
 const UNIT: i64 = 100_000_000;
@@ -80,6 +92,15 @@ struct Bitget {
     signatures: Vec<String>,
     /// What a request did wrong.
     faults: Vec<String>,
+    /// The connections of the stream that have logged in, with the number of the key and the
+    /// topics.
+    streams: BTreeMap<usize, (usize, Vec<String>)>,
+    /// Instead of an accepted login.
+    stream_code: Option<&'static str>,
+    /// No answer to `ping`.
+    is_mute: bool,
+    /// How many logins were tried.
+    logins: usize,
 }
 
 fn reply(code: &str, data: &Value) -> Reply {
@@ -247,6 +268,54 @@ impl Bitget {
     }
 }
 
+impl Bitget {
+    /// A text that has come on the stream.
+    fn hear(&mut self, connection: usize, text: &str) -> Vec<String> {
+        if text == "ping" {
+            let pong = (!self.is_mute).then(|| "pong".to_string());
+            return pong.into_iter().collect();
+        }
+        let command: Value = serde_json::from_str(text).unwrap();
+        if command["op"] == "login" {
+            return self.log_in(connection, &command["args"][0]);
+        }
+        assert_eq!(command["op"], "subscribe");
+        let args = command["args"].as_array().unwrap();
+        let (_, topics) = self.streams.get_mut(&connection).unwrap();
+        *topics = args
+            .iter()
+            .map(|arg| {
+                assert_eq!(arg["instType"], "UTA");
+                arg["topic"].as_str().unwrap().to_string()
+            })
+            .collect();
+        args.iter()
+            .map(|arg| json!({"event": "subscribe", "arg": arg}).to_string())
+            .collect()
+    }
+
+    fn log_in(&mut self, connection: usize, first: &Value) -> Vec<String> {
+        self.logins += 1;
+        let of = |name: &str| first[name].as_str().unwrap().to_string();
+        self.signatures.push(of("sign"));
+        // In milliseconds.
+        let time: u64 = of("timestamp").parse().unwrap();
+        if time.abs_diff(exchange_ms()) > 5_000 {
+            self.faults.push(format!("login time {time}"));
+        }
+        let text = format!("{time}GET/user/verify");
+        let sent = ["apiKey", "passphrase", "sign"].map(of);
+        let number = (0..self.clients.len()).find(|number| sent == signed(*number, &text));
+        let refusal = self.stream_code.or(number.is_none().then_some("30015"));
+        if let Some(code) = refusal {
+            return vec![json!({"event": "error", "code": code, "msg": "HIDDEN"}).to_string()];
+        }
+        self.streams
+            .insert(connection, (number.unwrap(), Vec::new()));
+        vec![json!({"event": "login", "code": "0", "msg": ""}).to_string()]
+    }
+}
+
 fn instruments(category: &str) -> Reply {
     let symbols: &[&str] = match category {
         "USDT-FUTURES" => &["ACMEUSDT", "BETAUSDT", "\u{5e01}USDT"],
@@ -309,6 +378,7 @@ struct World {
     /// The first account shows only balances.
     is_limited: bool,
     bitget: Arc<Mutex<Bitget>>,
+    stream: FakeStream,
     hubs: [Hub; 2],
     folder: Folder,
     server: FakeExchange,
@@ -329,10 +399,17 @@ impl World {
             asked: Vec::new(),
             signatures: Vec::new(),
             faults: Vec::new(),
+            streams: BTreeMap::new(),
+            stream_code: None,
+            is_mute: false,
+            logins: 0,
         }));
         let state = Arc::clone(&bitget);
         let answer = move |asked: &Asked| state.lock().unwrap().answer(asked);
+        let state = Arc::clone(&bitget);
+        let hear = move |connection, text: &str| state.lock().unwrap().hear(connection, text);
         Self {
+            stream: FakeStream::start(hear).await.unwrap(),
             pace: &FAST,
             is_limited: false,
             bitget,
@@ -378,8 +455,9 @@ impl World {
     }
 
     fn shared_at(&self, shared: Shared) -> Shared {
-        let nowhere = "127.0.0.1:9".parse().unwrap();
-        shared.at(self.server.host(), nowhere).unwrap()
+        shared
+            .at(self.server.host(), self.stream.address())
+            .unwrap()
     }
 
     /// It has given back its rings afterwards.
@@ -458,6 +536,35 @@ impl World {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("{} is not asked for any more", call.path);
+    }
+
+    /// The newest connection of a login that has subscribed.
+    fn connection(&self, number: usize) -> Option<usize> {
+        let bitget = self.bitget.lock().unwrap();
+        let mut newest = bitget.streams.iter().rev();
+        let is_ready = |(of, topics): &(usize, Vec<String>)| *of == number && !topics.is_empty();
+        newest
+            .find(|(_, stream)| is_ready(stream))
+            .map(|(connection, _)| *connection)
+    }
+
+    /// Wait for a connection after `last`.
+    async fn wait_connected(&self, number: usize, last: Option<usize>) -> usize {
+        for _ in 0..1_500 {
+            if let Some(connection) = self.connection(number).filter(|new| Some(*new) > last) {
+                return connection;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no new connection after {last:?}");
+    }
+
+    fn send(&self, connection: usize, topic: &str, time: u64, data: &Value) {
+        let message = json!({
+            "action": "snapshot", "arg": {"instType": "UTA", "topic": topic}, "ts": time,
+            "data": data,
+        });
+        self.stream.send(connection, &message.to_string());
     }
 
     /// No key, signature, account number or text of the exchange may be in the log, and every
@@ -752,7 +859,7 @@ async fn an_account_that_is_being_moved_is_stale_and_not_empty() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn too_many_requests_stop_all_logins() {
-    let mut world = started().await;
+    let world = started().await;
     let limit = reply("30006", &Value::Null);
     world.change(|bitget| bitget.instead = Some((ASSETS.path, 0, limit)));
     world.wait_logged("too many requests, code 30006").await;
@@ -776,12 +883,16 @@ async fn an_empty_account_stays_live() {
     });
     world.start("mainnet", [true, true]).await;
     world.wait_loaded(0).await;
+    world.wait_connected(0, None).await;
+    world.wait_connected(1, None).await;
     assert_eq!(world.see(0, "CASH_TOTAL_UTA_USD"), live(0));
     for _ in 0..32 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(world.see(0, "CASH_TOTAL_UTA_USD"), live(0));
     }
     assert_eq!(world.hubs[0].complete(), Some(ALL_POSITIONS | CASH));
+    // No message at all but `pong`, and no reason to connect again.
+    assert_eq!(world.stream.count(), 2);
     world.check();
 }
 
@@ -794,6 +905,11 @@ async fn an_account_for_limits_shows_no_positions() {
     world.wait(0, "CASH_UTA_USDT", live(100)).await;
     assert_eq!(world.see(0, "POS_ACMEUSDT_L"), None);
     assert_eq!(world.asked(0, POSITIONS.path), 0);
+    let limited = world.wait_connected(0, None).await;
+    assert_eq!(
+        world.bitget.lock().unwrap().streams[&limited].1,
+        ["account"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -866,4 +982,149 @@ fn the_examples_can_be_read() {
     let folder = Folder::new();
     let source = KeySource::File(folder.write("key.toml", &key));
     Credentials::load(&source, &EXCHANGE).unwrap();
+}
+
+fn streamed(symbol: &str, side: &str, size: &str, time: u64) -> Value {
+    let status = if size == "0" { "ended" } else { "opening" };
+    json!({
+        "symbol": symbol, "marginCoin": "USDT", "marginMode": "crossed",
+        "holdMode": "hedge_mode", "posSide": side, "positionStatus": status, "size": size,
+        "available": size, "frozen": "0", "avgPrice": "1", "leverage": "5", "marginSize": "5",
+        "unrealisedPnl": "0", "liqPrice": "", "markPrice": "1", "updatedTime": time.to_string(),
+    })
+}
+
+/// The loads still show the old position, so only the message can bring the new size. Later
+/// loads that are older do not take it back, and after three of them nobody knows which is right.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_brings_a_change_and_older_loads_do_not_take_it_back() {
+    let mut world = started().await;
+    let first = world.wait_connected(0, None).await;
+    let change = json!([streamed("ACMEUSDT", "long", "6", 2)]);
+    world.send(first, "position", exchange_ms(), &change);
+    world.wait(0, "POS_ACMEUSDT_L", live(6)).await;
+    // A message with one row says nothing about the others.
+    assert_eq!(world.see(0, "POS_ACMEPERP_S"), live(-7));
+    world.wait(0, "POS_ACMEUSDT_L", stale(6)).await;
+    world.wait_logged("are older in the loads").await;
+    world.wait_connected(0, Some(first)).await;
+    world.change(|bitget| {
+        bitget.clients[0].positions[0] = position("USDT-FUTURES", "ACMEUSDT", "long", "6", 2);
+    });
+    world.wait(0, "POS_ACMEUSDT_L", live(6)).await;
+    assert_eq!(world.see(1, "POS_ACMEUSDT_L"), live(5));
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_in_a_message_closes_and_an_older_load_does_not_open_again() {
+    let mut world = started().await;
+    let first = world.wait_connected(0, None).await;
+    let end = json!([streamed("ACMEUSDT", "long", "0", 3)]);
+    world.send(first, "position", exchange_ms(), &end);
+    world.wait(0, "POS_ACMEUSDT_L", CLOSED).await;
+    world.wait_asked(0, &POSITIONS, 9).await;
+    assert_eq!(world.see(0, "POS_ACMEUSDT_L"), CLOSED);
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_about_the_account_brings_coins_and_totals() {
+    let mut world = started().await;
+    let first = world.wait_connected(0, None).await;
+    // Later than every load for a minute.
+    let account = json!([{
+        "totalEquity": "150", "effEquity": "150", "unrealisedPnL": "0", "imr": "0", "mmr": "0",
+        "coin": [{"coin": "USDT", "equity": "150", "balance": "150", "balanceOriginal": "150",
+                  "borrow": "0", "debts": "0", "available": "150", "locked": "0",
+                  "usdValue": "150"}],
+    }]);
+    world.send(first, "account", exchange_ms() + 60_000, &account);
+    world.wait(0, "CASH_UTA_USDT", live(150)).await;
+    assert_eq!(world.see(0, "CASH_TOTAL_UTA_USD"), live(150));
+    assert_eq!(world.see(0, "CASH_UTA_ACME"), live(3));
+    world.check();
+}
+
+/// The same time of the change, but another size, again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_differs_from_the_loads_is_given_up() {
+    let mut world = started().await;
+    let first = world.wait_connected(0, None).await;
+    let wrong = json!([streamed("ACMEUSDT", "long", "4", 1)]);
+    for _ in 0..1_500 {
+        if world.connection(0) > Some(first) {
+            break;
+        }
+        world.send(first, "position", exchange_ms(), &wrong);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    world.wait_connected(0, Some(first)).await;
+    world.wait_logged("differ from the stream").await;
+    world.wait(0, "POS_ACMEUSDT_L", live(5)).await;
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_stream_the_loads_are_enough() {
+    let mut world = World::new().await;
+    world.change(|bitget| bitget.stream_code = Some("30015"));
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.wait_loaded(1).await;
+    world.change(|bitget| {
+        bitget.clients[0].positions[0] = position("USDT-FUTURES", "ACMEUSDT", "long", "6", 2);
+    });
+    world.wait(0, "POS_ACMEUSDT_L", live(6)).await;
+    world.wait_logged("refuses the stream, code 30015").await;
+    // A refused login is not repeated soon, and never with another unit of the time.
+    world.wait_asked(0, &POSITIONS, 6).await;
+    assert_eq!(world.bitget.lock().unwrap().logins, 2);
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn values_stay_live_over_lost_and_bad_connections() {
+    let mut world = started().await;
+    let first = world.wait_connected(0, None).await;
+    let other = world.wait_connected(1, None).await;
+    let checks = world.asked(0, INFO.path);
+    world.stream.cut(first);
+    let second = world.wait_connected(0, Some(first)).await;
+    // The key was checked again before.
+    assert!(world.asked(0, INFO.path) > checks);
+    let reset = json!({"event": "error", "code": "30033", "msg": "HIDDEN"});
+    world.stream.send(second, &reset.to_string());
+    let third = world.wait_connected(0, Some(second)).await;
+    world.stream.send(third, "{\"data\": 5}");
+    let fourth = world.wait_connected(0, Some(third)).await;
+    world.send(fourth, "account", exchange_ms(), &json!([]));
+    world.wait_connected(0, Some(fourth)).await;
+    assert_eq!(world.see(0, "POS_ACMEUSDT_L"), live(5));
+    assert_eq!(world.connection(1), Some(other));
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_without_pong_is_given_up() {
+    let mut world = started().await;
+    let first = world.wait_connected(0, None).await;
+    world.change(|bitget| bitget.is_mute = true);
+    world.wait_connected(0, Some(first)).await;
+    assert_eq!(world.see(0, "POS_ACMEUSDT_L"), live(5));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn further_logins_use_loads_only() {
+    const ONE: Pace = Pace { streams: 1, ..FAST };
+    let mut world = World::new().await;
+    world.pace = &ONE;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.wait_loaded(1).await;
+    world.wait_connected(0, None).await;
+    world.wait_logged("[a1] loads only: at most 1 logins").await;
+    world.wait_asked(1, &POSITIONS, 6).await;
+    assert_eq!(world.connection(1), None);
+    assert_eq!(world.stream.count(), 1);
 }

@@ -46,11 +46,13 @@
 
 mod access;
 mod api;
+mod follow;
 mod holding;
 mod instruments;
 mod proof;
 mod rows;
 mod session;
+mod stream;
 #[cfg(test)]
 mod tests;
 

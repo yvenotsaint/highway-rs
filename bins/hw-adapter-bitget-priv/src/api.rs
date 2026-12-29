@@ -246,6 +246,32 @@ impl Api {
         }
     }
 
+    pub(crate) fn stream_url(&self) -> &str {
+        &self.shared.stream_url
+    }
+
+    /// For the login of the stream.
+    pub(crate) fn credentials(&self) -> &Credentials {
+        &self.credentials
+    }
+
+    /// The time of the exchange in milliseconds since 1970.
+    pub(crate) async fn time(&self) -> Result<u64, ApiError> {
+        self.measure().await?;
+        Ok(self.shared.clock.time.now_ms()?)
+    }
+
+    /// The exchange has refused it.
+    pub(crate) async fn distrust_time(&self) {
+        self.shared.clock.distrust().await;
+    }
+
+    /// The exchange has said that there were too many requests: nothing goes out for so long.
+    pub(crate) fn pause(&self, wait: Duration) {
+        let budget = self.shared.rest.budget();
+        budget.pause(Instant::now(), wait);
+    }
+
     async fn measure(&self) -> Result<(), ApiError> {
         let shared = &self.shared;
         shared.clock.measure(&shared.rest, shared.net).await
