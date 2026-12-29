@@ -51,7 +51,7 @@ mod session;
 pub use rbac::{
     RbacConfig, RbacConfigError, RbacMode, RbacPolicy, RoleConfig, SessionAcl, TokenConfig,
 };
-pub use server::{GatewayConfig, GatewayServer};
+pub use server::{GatewayConfig, GatewayServer, Timeouts};
 
 use hw_types::{InstrumentId, KeyId};
 
