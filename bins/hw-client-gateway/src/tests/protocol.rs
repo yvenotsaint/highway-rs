@@ -81,8 +81,15 @@ fn only_listed_web_pages_may_connect() {
         "",
     ] {
         let line: &'static str = format!("Origin: {other}").leak();
-        assert_eq!(from(line).unwrap_err(), Refusal::Origin, "{other}");
+        let refused = Refusal::Origin(other.to_string());
+        assert_eq!(from(line).unwrap_err(), refused, "{other}");
     }
+    // What is logged is short and cannot write lines or colours of its own.
+    let long: &'static str = format!("Origin: \u{e9}{}", "x".repeat(500)).leak();
+    let Err(Refusal::Origin(shown)) = from(long) else {
+        panic!("not refused");
+    };
+    assert_eq!(shown, format!(r"\xc3\xa9{}", "x".repeat(198)));
     let done = from("Authorization: Bearer abc").unwrap().unwrap();
     assert_eq!(done.token.as_deref(), Some("abc"));
 }

@@ -79,13 +79,17 @@ impl CloseReason {
     }
 }
 
+/// Bytes of a refused `Origin` that are shown.
+const MAX_SHOWN_ORIGIN: usize = 200;
+
 /// Why a handshake was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum Refusal {
     #[error("400 Bad Request")]
     Malformed,
+    /// With what the client sent, cut to `MAX_SHOWN_ORIGIN` and safe to log.
     #[error("403 Forbidden")]
-    Origin,
+    Origin(String),
     #[error("404 Not Found")]
     Path,
     #[error("426 Upgrade Required")]
@@ -97,10 +101,10 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    pub(crate) fn response(self) -> String {
+    pub(crate) fn response(&self) -> String {
         let more = match self {
             Self::NotWebsocket => "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n",
-            Self::Malformed | Self::Origin | Self::Path | Self::TooLarge | Self::Full => "",
+            Self::Malformed | Self::Origin(_) | Self::Path | Self::TooLarge | Self::Full => "",
         };
         format!("HTTP/1.1 {self}\r\n{more}Content-Length: 0\r\nConnection: close\r\n\r\n")
     }
@@ -143,7 +147,9 @@ pub(crate) fn handshake(bytes: &[u8], origins: &[String]) -> Result<Option<Hands
     if let Some(header) = find(headers, "Origin") {
         let is_allowed = |origin: &String| origin.as_bytes() == header.value;
         if !origins.iter().any(is_allowed) {
-            return Err(Refusal::Origin);
+            let shown = header.value.iter().take(MAX_SHOWN_ORIGIN);
+            let shown: Vec<u8> = shown.copied().collect();
+            return Err(Refusal::Origin(shown.escape_ascii().to_string()));
         }
     }
     let key = value(headers, "Sec-WebSocket-Key").ok_or(Refusal::Malformed)?;

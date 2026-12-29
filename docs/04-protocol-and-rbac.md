@@ -38,7 +38,7 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 
 `ws://<host>:7480/v2/stream` with the subprotocol `highway.v1`. The protocol is new and may still change. Each binary message holds one or more of the frames above, whole. Differences from TCP:
 
-- **Login:** a `Login` frame first, within 5 seconds, or the header `Authorization: Bearer <token>`. Never put a token into the address. A web page may only connect if the gateway was started with its origin in `--allow-origin`.
+- **Login:** a `Login` frame first, within 5 seconds, or the header `Authorization: Bearer <token>`. Never put a token into the address. A web page may only connect if the gateway was started with its origin in `--allow-origin`. Browsers only tell the page that the connection failed; the log of the gateway names the refused origin.
 - **Values and books** come at an interval that `throttle_ms` sets for each subscription: 50 ms to 60 s, and 100 ms for 0. Only the latest state is sent. Books always come whole, as `BookSnap`, and not in the middle of an update. If an adapter does not mark the end of its updates, a book waits up to 50 ms.
 - **Trades** are all sent, at once. After a loss, a `Status` with `Gap` comes before the next trade; its instrument is 0 if any may be concerned.
 - **Private paths** match nothing.

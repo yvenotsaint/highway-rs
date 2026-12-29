@@ -12,12 +12,15 @@ use hw_proto::{
     encode_path_info, encode_status, encode_sub_ack, encode_trade, ClientMsg,
 };
 use hw_types::{flags, InstrumentId, KeyId, SourceId, SourceStatus, TradePayload};
+use log::warn;
 use mio::net::TcpStream;
 
 use crate::books::Books;
 use crate::store::Store;
 use crate::subs::{Changes, Request, SubsError, Subscriptions, Wanted};
-use crate::wire::{handshake, CloseReason, Decoder, Input, Output, RequestLimit, MAX_HEAD_BYTES};
+use crate::wire::{
+    handshake, CloseReason, Decoder, Input, Output, Refusal, RequestLimit, MAX_HEAD_BYTES,
+};
 
 /// From connecting to the end of the handshake, and from there to an accepted login.
 const PHASE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -219,6 +222,11 @@ impl Client {
                 }
             }
             Err(refusal) => {
+                // Browsers do not tell a page why, so this is the only hint.
+                if let Refusal::Origin(origin) = &refusal {
+                    let peer = self.peer;
+                    warn!("refused a page of {origin} from {peer}: not in --allow-origin");
+                }
                 self.output.text(&refusal.response());
                 self.enter(Phase::Closing, cx.now);
             }
