@@ -1,0 +1,305 @@
+//! Holdings that are closed while their adapter is down. The real publisher of the ASTS
+//! adapters feeds the real hub.
+
+use std::path::PathBuf;
+
+use hw_lvc::{load_snapshot, save_snapshot, KvRecord};
+use hw_publisher::{Absent, Publisher};
+use hw_ring::{BroadcastReader, ReadOutcome};
+use hw_types::complete_load::{CASH, POSITIONS};
+use hw_types::keys::{KEY_CASH_CURRENT, KEY_DECIMALS, KEY_POS_CURRENT};
+
+use super::*;
+
+const SOURCE: u16 = 200;
+const KEPT: &str = "PRIV.DEMO.A1.POS_KEPT_T0";
+const SOLD: &str = "PRIV.DEMO.A1.POS_SOLD_T0";
+const NEW: &str = "PRIV.DEMO.A1.POS_NEW_T0";
+const MONEY: &str = "PRIV.DEMO.A1.CASH_RUB_T0";
+const COMPLETE: Absent = Absent::AreDeleted {
+    complete: POSITIONS | CASH,
+};
+
+struct Hub {
+    sequencer: Sequencer,
+    link: AdapterLink,
+    output: BroadcastReader,
+    dir: PathBuf,
+}
+
+fn sequencer() -> Sequencer {
+    Sequencer {
+        registry: InstrumentRegistry::new(64),
+        lvc: Lvc::new(64),
+        bcast: BroadcastRing::new(1024),
+        busy_spin: false,
+    }
+}
+
+impl Hub {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("hw-restart-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sequencer = sequencer();
+        Self {
+            link: Self::ring(&dir),
+            output: sequencer.bcast.reader(),
+            sequencer,
+            dir,
+        }
+    }
+
+    fn ring(dir: &std::path::Path) -> AdapterLink {
+        let ring = ShmSpscConsumer::create(dir.join("new"), 1024, SOURCE).unwrap();
+        std::fs::rename(dir.join("new"), dir.join("ring")).unwrap();
+        AdapterLink::new("private".into(), SOURCE, ring)
+    }
+
+    /// End the hub in order and start it again.
+    fn restart(&mut self) {
+        let old = &self.sequencer;
+        save_snapshot(&self.dir, &old.registry, &old.lvc, 1).unwrap();
+        self.sequencer = sequencer();
+        let new = &self.sequencer;
+        load_snapshot(&self.dir, &new.registry, &new.lvc).unwrap();
+        self.output = new.bcast.reader();
+        self.link = Self::ring(&self.dir);
+    }
+
+    /// A new adapter process.
+    fn adapter(&self) -> Publisher {
+        Publisher::new(self.dir.join("ring"), SOURCE)
+    }
+
+    /// Let the adapter send, and take it in.
+    fn pass(&mut self, adapter: &mut Publisher) {
+        assert!(adapter.service());
+        while self.sequencer.drain(&mut self.link) {}
+    }
+
+    /// A load that brings `holdings`.
+    fn load(&mut self, adapter: &mut Publisher, holdings: &[(&str, i64)], absent: Absent) {
+        adapter.begin_load();
+        set(adapter, holdings);
+        adapter.end_load(absent);
+        self.pass(adapter);
+    }
+
+    fn record(&self, path: &str) -> KvRecord {
+        let id = self.sequencer.registry.resolve(path).unwrap();
+        self.sequencer.lvc.read(id).unwrap()
+    }
+
+    /// The size, whether it is stale, and whether it is closed.
+    fn state(&self, path: &str) -> (i64, bool, bool) {
+        let record = self.record(path);
+        let key = if path == MONEY {
+            KEY_CASH_CURRENT
+        } else {
+            KEY_POS_CURRENT
+        };
+        let is_stale = record.source_status() == SourceStatus::Stale;
+        (record.get_slot(key).unwrap(), is_stale, record.is_closed())
+    }
+
+    fn sent(&mut self) -> Vec<BusSlot> {
+        std::iter::from_fn(|| match self.output.try_read() {
+            ReadOutcome::Record(slot) => Some(slot),
+            _ => None,
+        })
+        .collect()
+    }
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.dir));
+    }
+}
+
+fn set(adapter: &mut Publisher, holdings: &[(&str, i64)]) {
+    for (path, size) in holdings {
+        let instrument = adapter.instrument(path, InstrumentClass::Unknown).unwrap();
+        let key = if path.contains(".CASH_") {
+            KEY_CASH_CURRENT
+        } else {
+            KEY_POS_CURRENT
+        };
+        adapter.set(instrument, &[(key, Some(*size)), (KEY_DECIMALS, Some(2))]);
+    }
+}
+
+const LIVE: (bool, bool) = (false, false);
+const STALE: (bool, bool) = (true, false);
+const CLOSED: (bool, bool) = (false, true);
+
+fn is(size: i64, (stale, closed): (bool, bool)) -> (i64, bool, bool) {
+    (size, stale, closed)
+}
+
+/// A hub with three holdings whose adapter has just crashed.
+fn after_a_crash(name: &str) -> Hub {
+    let mut hub = Hub::new(name);
+    let mut adapter = hub.adapter();
+    let all = [(KEPT, 5), (SOLD, 7), (MONEY, 100)];
+    hub.load(&mut adapter, &all, COMPLETE);
+    for (path, size) in all {
+        assert_eq!(hub.state(path), is(size, LIVE), "{path}");
+    }
+    hub.sent();
+    hub
+}
+
+#[test]
+fn a_holding_sold_during_a_short_crash_is_closed_after_the_load() {
+    let mut hub = after_a_crash("short");
+    let mut adapter = hub.adapter();
+    adapter.begin_load();
+    hub.pass(&mut adapter);
+    // No heartbeat was missed, but the old values are no longer known to be true.
+    for (path, size) in [(KEPT, 5), (SOLD, 7), (MONEY, 100)] {
+        assert_eq!(hub.state(path), is(size, STALE), "{path}");
+    }
+    let status = hub.sent()[0].as_status().unwrap();
+    assert_eq!((status.status, status.scope), (1, 0), "clients hear of it");
+
+    set(&mut adapter, &[(KEPT, 6), (MONEY, 90)]);
+    adapter.end_load(COMPLETE);
+    hub.pass(&mut adapter);
+    assert_eq!(hub.state(KEPT), is(6, LIVE));
+    assert_eq!(hub.state(MONEY), is(90, LIVE));
+    assert_eq!(hub.state(SOLD), is(0, CLOSED));
+    assert_eq!(hub.record(SOLD).get_slot(KEY_DECIMALS), Some(2));
+
+    let sold = hub.record(SOLD).inst;
+    let of_sold = |slot: &BusSlot| slot.hdr.inst == sold && slot.as_kv_update().is_some();
+    let sent: Vec<BusSlot> = hub.sent().into_iter().filter(of_sold).collect();
+    assert_eq!(sent.len(), 1);
+    assert_ne!(sent[0].hdr.flags & flags::DELETED, 0);
+
+    // It is bought again.
+    set(&mut adapter, &[(SOLD, 3)]);
+    hub.pass(&mut adapter);
+    assert_eq!(hub.state(SOLD), is(3, LIVE));
+}
+
+#[test]
+fn a_holding_sold_during_an_ordered_stop_is_closed_after_the_load() {
+    let mut hub = Hub::new("ordered");
+    let mut adapter = hub.adapter();
+    hub.load(&mut adapter, &[(KEPT, 5), (SOLD, 7)], COMPLETE);
+    adapter.lost();
+    hub.pass(&mut adapter);
+    drop(adapter);
+    assert_eq!(hub.state(SOLD), is(7, STALE));
+
+    let mut adapter = hub.adapter();
+    hub.load(&mut adapter, &[(KEPT, 5)], COMPLETE);
+    assert_eq!(hub.state(SOLD), is(0, CLOSED));
+}
+
+#[test]
+fn a_restart_of_the_hub_in_between_changes_nothing() {
+    let mut hub = after_a_crash("hub");
+    hub.restart();
+    let mut adapter = hub.adapter();
+    hub.load(&mut adapter, &[(KEPT, 5), (MONEY, 100)], COMPLETE);
+    assert_eq!(hub.state(KEPT), is(5, LIVE));
+    assert_eq!(hub.state(SOLD), is(0, CLOSED));
+
+    // The adapter goes on, and the hub starts once more. It keeps what is closed.
+    hub.restart();
+    assert_eq!(hub.state(SOLD), is(0, (true, true)));
+    hub.pass(&mut adapter);
+    assert_eq!(hub.state(KEPT), is(5, LIVE));
+    assert_eq!(hub.state(SOLD), is(0, CLOSED));
+}
+
+#[test]
+fn only_a_complete_load_of_that_kind_closes_a_holding() {
+    let mut hub = after_a_crash("kind");
+    let mut adapter = hub.adapter();
+    // The load breaks off.
+    adapter.begin_load();
+    set(&mut adapter, &[(KEPT, 5)]);
+    hub.pass(&mut adapter);
+    adapter.lost();
+    hub.pass(&mut adapter);
+    assert_eq!(hub.state(SOLD), is(7, STALE));
+    // The adapter cannot vouch for it, for example after an unreadable row.
+    hub.load(&mut adapter, &[(KEPT, 5)], Absent::StayStale);
+    assert_eq!(hub.state(SOLD), is(7, STALE));
+    // Only the positions were complete.
+    let positions = Absent::AreDeleted {
+        complete: POSITIONS,
+    };
+    hub.load(&mut adapter, &[(KEPT, 5)], positions);
+    assert_eq!(hub.state(SOLD), is(0, CLOSED));
+    assert_eq!(hub.state(MONEY), is(100, STALE));
+}
+
+/// The adapter registers an instrument before it says that it is stale, or without that.
+#[test]
+fn a_holding_with_an_unreadable_value_is_not_closed() {
+    let mut hub = after_a_crash("unreadable");
+    let mut adapter = hub.adapter();
+    adapter.begin_load();
+    set(&mut adapter, &[(KEPT, 5)]);
+    let broken = adapter.instrument(SOLD, InstrumentClass::Unknown).unwrap();
+    adapter.set_stale(broken);
+    adapter.end_load(COMPLETE);
+    hub.pass(&mut adapter);
+    assert_eq!(hub.state(SOLD), is(7, STALE));
+}
+
+#[test]
+fn holdings_of_an_owner_that_the_load_does_not_mention_stay() {
+    let mut hub = after_a_crash("owner");
+    let mut adapter = hub.adapter();
+    hub.load(&mut adapter, &[("PRIV.OTHER.A1.POS_KEPT_T0", 1)], COMPLETE);
+    assert_eq!(hub.state(SOLD), is(7, STALE));
+}
+
+#[test]
+fn rings_with_the_same_source_leave_the_holdings_of_each_other_alone() {
+    let mut hub = after_a_crash("shared");
+    let mut links = [
+        std::mem::replace(&mut hub.link, Hub::ring(&hub.dir)),
+        Hub::ring(&hub.dir),
+        AdapterLink::new("market".into(), 1, {
+            ShmSpscConsumer::create(hub.dir.join("market"), 1024, 1).unwrap()
+        }),
+    ];
+    find_shared_sources(&mut links);
+    assert_eq!(
+        links.each_ref().map(|l| l.shares_source),
+        [true, true, false]
+    );
+    let [_, second, _] = links;
+    hub.link = second;
+    let mut adapter = hub.adapter();
+    hub.load(&mut adapter, &[(KEPT, 5)], COMPLETE);
+    assert_eq!(hub.state(SOLD), is(7, LIVE));
+}
+
+/// It attaches only after it has lost the exchange again, and then loads once more.
+#[test]
+fn a_hub_that_comes_late_does_not_close_what_the_adapter_has() {
+    let mut hub = after_a_crash("late");
+    let mut adapter = Publisher::new(hub.dir.join("later"), SOURCE);
+    adapter.begin_load();
+    set(&mut adapter, &[(KEPT, 5), (SOLD, 7)]);
+    adapter.end_load(COMPLETE);
+    adapter.lost();
+    assert!(!adapter.service());
+    std::fs::rename(hub.dir.join("ring"), hub.dir.join("later")).unwrap();
+    hub.pass(&mut adapter);
+    // The second load has a value for it that cannot be read.
+    adapter.begin_load();
+    set(&mut adapter, &[(KEPT, 5), (NEW, 1)]);
+    let broken = adapter.instrument(SOLD, InstrumentClass::Unknown).unwrap();
+    adapter.set_stale(broken);
+    adapter.end_load(COMPLETE);
+    hub.pass(&mut adapter);
+    assert!(!hub.record(SOLD).is_closed());
+}

@@ -55,6 +55,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 |---|---|
 | `hw-core` | Core hub daemon (SHM ingest → sequencer → Seqlock LVC + BroadcastRing → `mio` gateway + snapshotter) |
 | `hw-tap` | Live binary stream CLI inspector |
+| `hw-client-gateway` | Serves the public data of `hw-core` to many clients over websockets |
 | `hw-eod-marks` | End-of-day LVC closing-mark dumper |
 | `hw-adapter-sim` | Deterministic synthetic market-data & L2 book reference adapter (offline quickstart / load gen) |
 | `hw-adapter-contrib` | HTTP-to-SHM user-contribution reference adapter |
@@ -77,7 +78,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 
 - **C / C++:** [`crates/hw-client-c/include/highway.h`](crates/hw-client-c/include/highway.h)
 - **.NET / Excel RTD:** [`clients/excel/HighwayClient.cs`](clients/excel/HighwayClient.cs)
-- **TypeScript / Web:** [`clients/web-ts/highwayClient.ts`](clients/web-ts/highwayClient.ts)
+- **TypeScript / Web:** [`clients/web-ts/highwayClient.ts`](clients/web-ts/highwayClient.ts), over the websockets of `hw-client-gateway`
 
 ## Quick Start (60 Seconds, Zero External Dependencies)
 

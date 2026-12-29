@@ -27,4 +27,5 @@ toml       = { workspace = true }
 nix = { workspace = true }
 
 [dev-dependencies]
+hw-publisher = { workspace = true }
 hw-proto = { workspace = true }

@@ -1,0 +1,23 @@
+[package]
+name = "hw-client-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ahash       = { workspace = true }
+anyhow      = { workspace = true }
+clap        = { workspace = true }
+hashbrown   = { workspace = true }
+httparse    = { workspace = true }
+hw-gateway  = { workspace = true }
+hw-lvc      = { workspace = true }
+hw-proto    = { workspace = true }
+hw-ring     = { workspace = true }
+hw-types    = { workspace = true }
+log         = { workspace = true }
+mio         = { workspace = true }
+signal-hook = { workspace = true }
+thiserror   = { workspace = true }
+tungstenite = { workspace = true }

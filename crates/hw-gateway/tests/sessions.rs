@@ -8,12 +8,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hw_gateway::{
-    GatewayConfig, GatewayServer, RbacConfig, RbacMode, RbacPolicy, RoleConfig, TokenConfig,
+    GatewayConfig, GatewayServer, RbacConfig, RbacMode, RbacPolicy, RoleConfig, Timeouts,
+    TokenConfig,
 };
 use hw_lvc::{InstrumentRegistry, Lvc};
 use hw_proto::{
-    decode_server_msg, encode_heartbeat, encode_login, encode_subscribe_classes,
-    encode_unsubscribe, MsgType, ProtoError, ServerMsg,
+    decode_hub_info, decode_server_msg, encode_heartbeat, encode_login, encode_subscribe_classes,
+    encode_unsubscribe, peek_frame, HubInfo, MsgType, ProtoError, ServerMsg,
 };
 use hw_ring::BroadcastRing;
 use hw_types::keys::{KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH, KEY_SRC_STATUS};
@@ -53,6 +54,26 @@ impl Gateway {
         rbac: RbacPolicy,
         instruments: usize,
     ) -> Self {
+        let timeouts = Timeouts::default();
+        Self::with_timeouts(max_sessions, ring_capacity, rbac, instruments, timeouts)
+    }
+
+    /// Give up on clients after `limit`.
+    fn with_patience(max_sessions: usize, limit: Duration) -> Self {
+        let timeouts = Timeouts {
+            login: limit,
+            unread_output: limit,
+        };
+        Self::with_timeouts(max_sessions, 1024, RbacPolicy::open(), 64, timeouts)
+    }
+
+    fn with_timeouts(
+        max_sessions: usize,
+        ring_capacity: usize,
+        rbac: RbacPolicy,
+        instruments: usize,
+        timeouts: Timeouts,
+    ) -> Self {
         let lvc = Lvc::new(instruments);
         let registry = InstrumentRegistry::new(instruments);
         let inst = registry
@@ -65,7 +86,8 @@ impl Gateway {
             heartbeat_ms: 1000,
             rbac,
         };
-        let server = GatewayServer::new(cfg, Arc::clone(&lvc), Arc::clone(&registry), &ring);
+        let server = GatewayServer::new(cfg, Arc::clone(&lvc), Arc::clone(&registry), &ring)
+            .with_timeouts(timeouts);
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);
         let (tx, rx) = mpsc::channel();
@@ -396,6 +418,72 @@ fn book_operations_are_clipped_to_the_requested_depth() {
     gateway.stop();
 }
 
+impl Client {
+    /// Header flags and payload of the next frame of a type.
+    fn next_raw(&mut self, wanted: MsgType) -> (u8, Vec<u8>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            while let Ok((used, msg_type, flags, payload)) = peek_frame(&self.received) {
+                let payload = payload.to_vec();
+                self.received.drain(..used);
+                if msg_type == wanted {
+                    return (flags, payload);
+                }
+            }
+            assert!(Instant::now() < deadline, "no {wanted:?}");
+            let mut chunk = [0; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(count) => self.received.extend_from_slice(&chunk[..count]),
+                Err(e) => assert!(matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut
+                )),
+            }
+        }
+    }
+}
+
+#[test]
+fn the_end_of_a_book_update_is_marked() {
+    let gateway = Gateway::start();
+    let mut client = Client::connect(&gateway);
+    client.subscribe(0, stream_class::CLASS_BOOK, 0, PATH);
+    client.expect_ack(1);
+    for slot_flags in [0, flags::LAST_IN_TXN] {
+        gateway.publish(BusSlot::book_delta(
+            SourceId::System,
+            gateway.inst,
+            1,
+            2,
+            slot_flags,
+            3,
+            1,
+            &[level(0, book_action::NEW, 0, 95)],
+        ));
+    }
+    let mut next = || client.next_raw(MsgType::BookDelta).0;
+    assert_eq!([next(), next()], [0, flags::LAST_IN_TXN]);
+    gateway.stop();
+}
+
+#[test]
+fn a_login_tells_the_run_and_whether_the_token_is_known() {
+    let (gateway, _) = restricted_gateway();
+    let info = |token: &str| -> HubInfo {
+        let mut client = Client::connect_only(&gateway);
+        let mut out = Vec::new();
+        encode_login(&mut out, token, "test");
+        client.send(&out);
+        decode_hub_info(&client.next_raw(MsgType::LoginAck).1).expect("hub info")
+    };
+    let (known, unknown) = (info("desk"), info("other"));
+    assert_eq!((known.known_token, unknown.known_token), (true, false));
+    assert!(known.run_id > 0);
+    assert_eq!(known.run_id, unknown.run_id);
+    gateway.stop();
+    assert!(!RbacPolicy::open().knows_token("desk"));
+}
+
 #[test]
 fn a_reader_that_fell_behind_is_told_and_resynced() {
     let gateway = Gateway::with_limits(16, 4);
@@ -469,7 +557,8 @@ fn restricted_gateway() -> (Gateway, InstrumentId) {
             token("desk", vec!["private".into()]),
             token("guest", vec![]),
         ],
-    });
+    })
+    .unwrap();
     let gateway = Gateway::with_policy(16, 1024, policy);
     let private = gateway
         .registry
@@ -617,7 +706,7 @@ fn requests_wait_while_the_client_does_not_read() {
 
 #[test]
 fn a_client_that_never_reads_is_disconnected() {
-    let gateway = Gateway::start();
+    let gateway = Gateway::with_patience(16, Duration::from_secs(2));
     let mut stuck = Client::connect(&gateway);
     stuck.subscribe(0, stream_class::CLASS_TRADE, 0, PATH);
     let mut healthy = Client::connect(&gateway);
@@ -644,6 +733,107 @@ fn a_client_that_never_reads_is_disconnected() {
         healthy.ping(7);
     }
     healthy.ping(8);
+    gateway.stop();
+}
+
+/// Publish `count` trades of `inst` in steps that the worker, proven by `healthy`, keeps up with.
+fn publish_trades(gateway: &Gateway, healthy: &mut Client, inst: InstrumentId, count: u64) {
+    for id in 0..count {
+        let source = SourceId::System;
+        gateway.publish(BusSlot::trade(source, inst, 1, 2, 100, 5, id, 1, 2));
+        if id % 500 == 499 {
+            healthy.ping(id);
+        }
+    }
+}
+
+/// A fault in an earlier version: every lost trade added two notices to the output of a client
+/// that did not read, up to 22 MB in a hub of the default size.
+#[test]
+fn lost_trades_are_reported_once_and_before_the_next_trade() {
+    // More than the socket buffers of both sides and the queue of the gateway hold.
+    const TRADES: u64 = 150_000;
+    let gateway = Gateway::with_patience(16, Duration::from_secs(600));
+    let mut slow = Client::connect(&gateway);
+    slow.subscribe(0, stream_class::CLASS_TRADE, 0, PATH);
+    slow.expect_ack(1);
+    slow.expect_path();
+    let mut healthy = Client::connect(&gateway);
+    publish_trades(&gateway, &mut healthy, gateway.inst, TRADES);
+
+    // It catches up, and then gets trades again. No other data tells it that there was a loss.
+    limit_reads(&slow.stream, Duration::from_millis(500));
+    let mut chunk = vec![0u8; 256 * 1024];
+    let mut bytes = std::mem::take(&mut slow.received);
+    let mut read_all = |bytes: &mut Vec<u8>| {
+        while let Ok(n) = slow.stream.read(&mut chunk) {
+            assert!(n > 0, "disconnected");
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+    };
+    read_all(&mut bytes);
+    publish_trades(&gateway, &mut healthy, gateway.inst, 1);
+    read_all(&mut bytes);
+
+    let (mut used, mut trades, mut notices) = (0, Vec::new(), Vec::new());
+    while let Ok((len, msg)) = decode_server_msg(&bytes[used..]) {
+        used += len;
+        match msg {
+            ServerMsg::Trade { trade_id, .. } => trades.push(trade_id),
+            ServerMsg::Status { inst, status, .. } => {
+                assert_eq!(inst, gateway.inst);
+                notices.push((trades.len(), status));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let received = trades.len();
+    assert!((received as u64) < TRADES, "nothing was lost");
+    // Every hole in the trades has its two notices, at its place, and there are no others.
+    let holes: Vec<_> = (1..received - 1)
+        .filter(|&i| trades[i] != trades[i - 1] + 1)
+        .collect();
+    let mut expected = holes.clone();
+    if trades[received - 2] != TRADES - 1 {
+        expected.push(received - 1);
+    }
+    let notices_expected: Vec<_> = expected
+        .iter()
+        .flat_map(|&at| [(at, SourceStatus::SlowConsumer), (at, SourceStatus::Gap)])
+        .collect();
+    assert_eq!(notices, notices_expected);
+    healthy.ping(8);
+    gateway.stop();
+}
+
+#[test]
+fn a_connection_without_a_login_is_closed_and_frees_its_place() {
+    let limit = Duration::from_millis(500);
+    let gateway = Gateway::with_patience(2, limit);
+    let mut logged_in = Client::connect(&gateway);
+    let started = Instant::now();
+    let mut silent = Client::connect_only(&gateway);
+    limit_reads(&silent.stream, Duration::from_secs(10));
+    assert_eq!(silent.stream.read(&mut [0u8; 1]).expect("closed"), 0);
+    assert!(started.elapsed() >= limit);
+    // An idle client that did log in stays, and the free place can be used.
+    logged_in.ping(1);
+    let mut next = Client::connect(&gateway);
+    next.ping(2);
+    gateway.stop();
+}
+
+#[test]
+fn requests_do_not_replace_the_login() {
+    let gateway = Gateway::with_patience(2, Duration::from_millis(500));
+    let mut client = Client::connect_only(&gateway);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut heartbeat = Vec::new();
+    encode_heartbeat(&mut heartbeat, 1);
+    while client.stream.write_all(&heartbeat).is_ok() {
+        assert!(Instant::now() < deadline, "still connected");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     gateway.stop();
 }
 
@@ -733,6 +923,32 @@ fn a_change_of_the_status_reaches_subscribers_as_a_value() {
         }
         gateway.stop();
     }
+}
+
+/// `hw-core` sends the end of a holding once, but clients may come later.
+#[test]
+fn a_client_that_comes_later_hears_that_an_instrument_is_closed() {
+    let gateway = Gateway::start();
+    let flags_of_snapshot = || {
+        let mut client = Client::connect(&gateway);
+        client.subscribe(1 << KEY_LAST, stream_class::CLASS_KV, 0, PATH);
+        loop {
+            if let ServerMsg::KvBatch { flags: sent, .. } = client.next() {
+                break sent & (flags::STALE | flags::DELETED);
+            }
+        }
+    };
+    let mut closed = kv(&gateway, &[(KEY_LAST, 0)]);
+    closed.hdr.flags |= flags::DELETED;
+    gateway.publish(closed);
+    assert_eq!(flags_of_snapshot(), flags::DELETED);
+    let stale = SourceStatus::Stale;
+    let slot = BusSlot::status(SourceId::System, gateway.inst, stale, 1, 1, 2);
+    gateway.publish(slot);
+    assert_eq!(flags_of_snapshot(), flags::DELETED | flags::STALE);
+    gateway.publish(kv(&gateway, &[(KEY_LAST, 3)]));
+    assert_eq!(flags_of_snapshot(), 0);
+    gateway.stop();
 }
 
 #[test]

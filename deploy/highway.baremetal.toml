@@ -45,8 +45,10 @@ name = "desk1_all"
 allow = ["PRIV.DESK1.*"]
 deny = []
 
-# Generate SHA-256 hex with: printf '%s' 'your-secret' | sha256sum
+# hw-core does not start until this is a real hash. Make a secret and its hash with:
+#   openssl rand -hex 32
+#   printf '%s' 'your-secret' | sha256sum
 [[rbac.tokens]]
-token_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+token_sha256 = "REPLACE_WITH_THE_SHA256_OF_YOUR_SECRET"
 principal = "desk1-service"
 roles = ["desk1_all"]

@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
@@ -38,6 +38,24 @@ pub struct GatewayConfig {
     pub rbac: RbacPolicy,
 }
 
+/// When the gateway gives up on a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// For a connection without an accepted login.
+    pub login: Duration,
+    /// For a client that takes none of the output waiting for it.
+    pub unread_output: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            login: Duration::from_secs(10),
+            unread_output: Duration::from_secs(30),
+        }
+    }
+}
+
 /// Runs a single-threaded `mio` gateway loop (accept + sessions + broadcast fan-out).
 pub struct GatewayServer {
     pub(crate) cfg: GatewayConfig,
@@ -49,8 +67,11 @@ pub struct GatewayServer {
     /// How many instruments the patterns of the sessions were compared with.
     pub(crate) known: usize,
     next_token: usize,
+    /// Tells clients whether the hub was restarted.
+    pub(crate) run_id: u64,
     /// Queued output above which a session is closed.
     close_limit: usize,
+    timeouts: Timeouts,
 }
 
 impl GatewayServer {
@@ -70,8 +91,17 @@ impl GatewayServer {
             sub_index: vec![SmallVec::new(); cap],
             known,
             next_token: 1,
+            run_id: start_time_ns(),
             close_limit: close_limit(cap),
+            timeouts: Timeouts::default(),
         }
+    }
+
+    /// Use other limits than those of [`Timeouts::default`].
+    #[must_use]
+    pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+        self.timeouts = timeouts;
+        self
     }
 
     /// Run the gateway until `shutdown` becomes true. Returns the bound address via `on_bound`.
@@ -235,11 +265,18 @@ impl GatewayServer {
     fn flush_sessions(&self, sessions: &mut Sessions, closing: &mut Closing) {
         let now = Instant::now();
         for (&tok, sess) in sessions.iter_mut() {
+            sess.report_lost_trades();
             sess.flush_dirty(&self.lvc, now);
             if sess.flush_pending().is_err() {
                 closing.push(tok);
             }
-            if sess.pending_bytes() > self.close_limit {
+            let since_logout = now.saturating_duration_since(sess.logged_out_since);
+            if !sess.authenticated && since_logout >= self.timeouts.login {
+                info!("closing session={tok}: no login in time");
+                closing.push(tok);
+            }
+            let is_stuck = sess.is_stuck(now, self.timeouts.unread_output);
+            if is_stuck || sess.pending_bytes() > self.close_limit {
                 warn!("closing session={tok}: it does not read its output");
                 closing.push(tok);
             }
@@ -265,6 +302,12 @@ impl GatewayServer {
             list.retain(|t| *t != tok);
         }
     }
+}
+
+fn start_time_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// The low 32 bits of a token, which is what `LoginAck` has room for.

@@ -1,0 +1,176 @@
+//! What the threads share: the current store and the counters.
+
+use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use log::warn;
+
+use crate::store::{Applied, Limits, Store};
+
+/// A number that only grows and that nothing but `/metrics` reads.
+#[derive(Default)]
+pub(crate) struct Counter(AtomicU64);
+
+impl Counter {
+    pub(crate) fn add(&self, more: u64) {
+        // ORDERING: a statistic that guards no other data.
+        self.0.fetch_add(more, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> u64 {
+        // ORDERING: a statistic that guards no other data.
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The last value of something that nothing but `/metrics` reads.
+#[derive(Default)]
+pub(crate) struct Gauge(AtomicU64);
+
+impl Gauge {
+    pub(crate) fn set(&self, value: usize) {
+        let value = u64::try_from(value).unwrap_or(u64::MAX);
+        // ORDERING: a statistic that guards no other data.
+        self.0.store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> u64 {
+        // ORDERING: a statistic that guards no other data.
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Counters {
+    pub(crate) hub_bytes: Counter,
+    pub(crate) hub_frames: Counter,
+    pub(crate) hub_connections: Counter,
+    pub(crate) losses: Counter,
+    unnamed: Counter,
+    private: Counter,
+    no_room: Counter,
+    pub(crate) clients: Gauge,
+    pub(crate) accepted: Counter,
+    pub(crate) refused: Counter,
+    pub(crate) closed_by_gateway: Counter,
+    pub(crate) client_bytes: Counter,
+    pub(crate) lost_trades: Counter,
+    pub(crate) overruns: Counter,
+}
+
+impl Counters {
+    pub(crate) fn count(&self, applied: Applied) {
+        match applied {
+            Applied::Stored | Applied::Nothing => {}
+            Applied::Loss => self.losses.add(1),
+            Applied::Unnamed => self.unnamed.add(1),
+            Applied::Private => {
+                if self.private.get() == 0 {
+                    warn!("the hub sends private data; it is dropped. Use a token without access to it");
+                }
+                self.private.add(1);
+            }
+            Applied::NoRoom => {
+                if self.no_room.get() == 0 {
+                    warn!("an instrument is beyond --instrument-capacity and is left out");
+                }
+                self.no_room.add(1);
+            }
+        }
+    }
+}
+
+pub(crate) struct Shared {
+    limits: Limits,
+    store: RwLock<Arc<Store>>,
+    connected: AtomicBool,
+    ready: AtomicBool,
+    pub(crate) counters: Counters,
+}
+
+impl Shared {
+    pub(crate) fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            store: RwLock::new(Arc::new(Store::new(limits))),
+            connected: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            counters: Counters::default(),
+        }
+    }
+
+    /// The store of the current run of the hub.
+    pub(crate) fn store(&self) -> Arc<Store> {
+        // A panic elsewhere leaves it usable: it is replaced in one step.
+        Arc::clone(&self.store.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Start over with an empty store.
+    pub(crate) fn replace_store(&self) -> Arc<Store> {
+        let store = Arc::new(Store::new(self.limits));
+        let mut current = self.store.write().unwrap_or_else(PoisonError::into_inner);
+        *current = Arc::clone(&store);
+        store
+    }
+
+    pub(crate) fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Release);
+        if !connected {
+            self.set_ready(false);
+        }
+    }
+
+    /// Whether the hub is connected and has sent its state.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Release);
+    }
+
+    /// The text of `/metrics`.
+    pub(crate) fn metrics(&self) -> String {
+        let store = self.store();
+        let c = &self.counters;
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let connected = u64::from(self.connected.load(Ordering::Acquire));
+        let rows = [
+            ("hub_connected", "gauge", connected),
+            ("ready", "gauge", u64::from(self.is_ready())),
+            ("instruments", "gauge", count(store.instrument_count())),
+            ("books", "gauge", count(store.lvc.active_book_count())),
+            ("records_stored", "gauge", store.ring.latest_seq()),
+            ("hub_bytes_total", "counter", c.hub_bytes.get()),
+            ("hub_frames_total", "counter", c.hub_frames.get()),
+            ("hub_connections_total", "counter", c.hub_connections.get()),
+            ("hub_losses_total", "counter", c.losses.get()),
+            ("dropped_unnamed_total", "counter", c.unnamed.get()),
+            ("dropped_private_paths_total", "counter", c.private.get()),
+            ("dropped_no_room_paths_total", "counter", c.no_room.get()),
+            ("clients", "gauge", c.clients.get()),
+            ("connections_accepted_total", "counter", c.accepted.get()),
+            ("connections_refused_total", "counter", c.refused.get()),
+            (
+                "connections_closed_total",
+                "counter",
+                c.closed_by_gateway.get(),
+            ),
+            ("client_bytes_total", "counter", c.client_bytes.get()),
+            ("lost_trades_total", "counter", c.lost_trades.get()),
+            ("ring_overruns_total", "counter", c.overruns.get()),
+        ];
+        rows.iter()
+            .fold(String::new(), |mut text, (name, kind, value)| {
+                let row = format_args!(
+                    "# TYPE hw_client_gateway_{name} {kind}\nhw_client_gateway_{name} {value}\n"
+                );
+                // Writing to a `String` cannot fail.
+                if text.write_fmt(row).is_err() {
+                    warn!("cannot write the metric {name}");
+                }
+                text
+            })
+    }
+}

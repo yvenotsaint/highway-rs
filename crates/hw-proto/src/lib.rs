@@ -43,7 +43,7 @@
 
 mod decode;
 
-pub use decode::{decode_client_msg, decode_server_msg, peek_frame};
+pub use decode::{decode_client_msg, decode_hub_info, decode_server_msg, peek_frame};
 
 use hw_types::{stream_class, BookLevelOp, InstrumentId, KeyId, Seq, SourceStatus, Ts};
 use thiserror::Error;
@@ -275,6 +275,31 @@ pub fn encode_login_ack(buf: &mut Vec<u8>, session_id: u32, heartbeat_ms: u32, o
     buf.push(u8::from(ok));
 }
 
+/// What a hub says about itself and the login, behind the fields of a `LoginAck`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HubInfo {
+    /// Another number after each start of the hub. Instrument ids may differ between two runs.
+    pub run_id: u64,
+    /// Whether the token is one of the hub's own list. A hub can also accept unknown ones.
+    pub known_token: bool,
+}
+
+/// A `LoginAck` with [`HubInfo`]. Decoders that do not know it ignore it.
+pub fn encode_login_ack_with_hub(
+    buf: &mut Vec<u8>,
+    session_id: u32,
+    heartbeat_ms: u32,
+    ok: bool,
+    hub: HubInfo,
+) {
+    write_header(buf, MsgType::LoginAck, 0, 9 + 9);
+    buf.extend_from_slice(&session_id.to_le_bytes());
+    buf.extend_from_slice(&heartbeat_ms.to_le_bytes());
+    buf.push(u8::from(ok));
+    buf.extend_from_slice(&hub.run_id.to_le_bytes());
+    buf.push(u8::from(hub.known_token));
+}
+
 pub fn encode_subscribe(
     buf: &mut Vec<u8>,
     req_id: u32,
@@ -282,7 +307,14 @@ pub fn encode_subscribe(
     key_mask: u128,
     pattern: &str,
 ) {
-    encode_subscribe_classes(buf, req_id, throttle_ms, key_mask, stream_class::CLASS_KV, pattern);
+    encode_subscribe_classes(
+        buf,
+        req_id,
+        throttle_ms,
+        key_mask,
+        stream_class::CLASS_KV,
+        pattern,
+    );
 }
 
 pub fn encode_subscribe_classes(
@@ -355,7 +387,12 @@ pub fn encode_book_snap(
     let ask_count = frame_count(asks);
     let level_count = u32::from(bid_count).saturating_add(u32::from(ask_count));
     let payload_len = list_payload_len(4 + 8 + 1 + 1 + 1, level_count, 8 + 8 + 4);
-    write_header(buf, MsgType::BookSnap, hw_types::flags::SNAPSHOT, payload_len);
+    write_header(
+        buf,
+        MsgType::BookSnap,
+        hw_types::flags::SNAPSHOT,
+        payload_len,
+    );
     buf.extend_from_slice(&inst.to_le_bytes());
     buf.extend_from_slice(&seq.to_le_bytes());
     buf.push(decimals);
@@ -381,9 +418,23 @@ pub fn encode_book_delta(
     decimals: u8,
     ops: &[BookLevelOp],
 ) {
+    encode_book_delta_flagged(buf, inst, seq, 0, rpt_seq, decimals, ops);
+}
+
+/// A `BookDelta` with `hw_types::flags` in the frame header, such as `LAST_IN_TXN` on the last
+/// part of an update. [`peek_frame`] returns them.
+pub fn encode_book_delta_flagged(
+    buf: &mut Vec<u8>,
+    inst: InstrumentId,
+    seq: Seq,
+    frame_flags: u8,
+    rpt_seq: u32,
+    decimals: u8,
+    ops: &[BookLevelOp],
+) {
     let count = frame_count(ops);
     let payload_len = list_payload_len(4 + 8 + 4 + 1 + 1, u32::from(count), 8 + 8 + 4 + 3);
-    write_header(buf, MsgType::BookDelta, 0, payload_len);
+    write_header(buf, MsgType::BookDelta, frame_flags, payload_len);
     buf.extend_from_slice(&inst.to_le_bytes());
     buf.extend_from_slice(&seq.to_le_bytes());
     buf.extend_from_slice(&rpt_seq.to_le_bytes());

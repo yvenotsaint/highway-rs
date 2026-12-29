@@ -103,8 +103,12 @@ struct Book {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Absent {
     StayStale,
-    /// They are gone: their values become 0 and carry the `DELETED` flag.
-    AreDeleted,
+    /// They are gone: their values become 0 and carry the `DELETED` flag. `hw-core` does the
+    /// same with holdings from earlier runs of the adapter, if their kind is in `complete`,
+    /// which has the bits of [`hw_types::complete_load`].
+    AreDeleted {
+        complete: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,6 +411,8 @@ pub struct Publisher {
     /// Marks to send before and after the queue.
     before: Option<SourceStatus>,
     after: Option<SourceStatus>,
+    /// The kinds of holdings that the last full load has brought without a gap.
+    complete: u64,
     /// Whether the last flush found the ring full, to log it only once.
     full: bool,
     /// The same for lost trades.
@@ -431,6 +437,7 @@ impl Publisher {
             feed: Feed::Down,
             before: None,
             after: None,
+            complete: 0,
             full: false,
             trades_lost: false,
         }
@@ -582,7 +589,9 @@ impl Publisher {
     pub fn end_load(&mut self, absent: Absent) {
         self.feed = Feed::Up;
         self.after = Some(SourceStatus::ResyncEnd);
-        if absent == Absent::AreDeleted {
+        self.complete = 0;
+        if let Absent::AreDeleted { complete } = absent {
+            self.complete = complete;
             self.change_all(|instrument| {
                 if !instrument.loaded {
                     instrument.set_state(State::Deleted);
@@ -663,7 +672,12 @@ impl Publisher {
             instrument.resend();
         });
         (self.before, self.after) = match self.feed {
-            Feed::Down => (None, Some(SourceStatus::Stale)),
+            // The first record tells `hw-core` of the new run. It must come before all
+            // registrations, or they count as those of the run before.
+            Feed::Down => (
+                Some(SourceStatus::Stale),
+                (!self.instruments.is_empty()).then_some(SourceStatus::Stale),
+            ),
             Feed::Loading => (Some(SourceStatus::ResyncBegin), None),
             Feed::Up => (
                 Some(SourceStatus::ResyncBegin),
@@ -673,7 +687,7 @@ impl Publisher {
     }
 
     fn flush(&mut self, link: &mut Link) -> bool {
-        if !send_mark(&mut self.before, link) {
+        if !send_mark(&mut self.before, 0, link) {
             return false;
         }
         while let Some(index) = self.queue.front() {
@@ -691,14 +705,20 @@ impl Publisher {
         }
         self.full = false;
         self.trades_lost = false;
-        send_mark(&mut self.after, link)
+        send_mark(&mut self.after, self.complete, link)
     }
 }
 
 /// Send a waiting mark. Returns whether none waits any more.
-fn send_mark(mark: &mut Option<SourceStatus>, link: &mut Link) -> bool {
+fn send_mark(mark: &mut Option<SourceStatus>, complete: u64, link: &mut Link) -> bool {
     if let Some(status) = *mark {
-        if !link.push_status(status, 0, WHOLE_SOURCE) {
+        let is_sent = if status == SourceStatus::ResyncEnd {
+            let (source, epoch) = (SourceId::Unknown, link.epoch);
+            link.push(BusSlot::load_end(source, complete, epoch, now_ns()))
+        } else {
+            link.push_status(status, 0, WHOLE_SOURCE)
+        };
+        if !is_sent {
             return false;
         }
         *mark = None;

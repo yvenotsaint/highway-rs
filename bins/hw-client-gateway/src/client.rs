@@ -1,0 +1,542 @@
+//! One websocket client: its state, its requests and its output.
+
+use std::io::{self, Read};
+use std::net::{IpAddr, Shutdown};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ahash::RandomState;
+use hashbrown::HashMap;
+use hw_proto::{
+    decode_client_msg, encode_book_snap, encode_heartbeat, encode_kv_batch, encode_login_ack,
+    encode_path_info, encode_status, encode_sub_ack, encode_trade, ClientMsg,
+};
+use hw_types::{flags, InstrumentId, KeyId, SourceId, SourceStatus, TradePayload};
+use log::warn;
+use mio::net::TcpStream;
+
+use crate::books::Books;
+use crate::store::Store;
+use crate::subs::{Changes, Request, SubsError, Subscriptions, Wanted};
+use crate::wire::{
+    handshake, CloseReason, Decoder, Input, Output, Refusal, RequestLimit, MAX_HEAD_BYTES,
+};
+
+/// From connecting to the end of the handshake, and from there to an accepted login.
+const PHASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A client that is told to go has this long to take its last output.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+const PING_INTERVAL: Duration = Duration::from_secs(20);
+const SILENCE_LIMIT: Duration = Duration::from_secs(60);
+
+/// A client that takes none of its waiting output for this long is closed.
+const STUCK_LIMIT: Duration = Duration::from_secs(10);
+
+/// While more output than this waits, values and books are held back; only the latest are sent
+/// later.
+const SOFT_LIMIT: usize = 256 * 1024;
+
+/// While more output than this waits, trades are lost and requests are left unread.
+const HARD_LIMIT: usize = 1024 * 1024;
+
+/// Reads in one pass, so that a fast sender cannot hold up the others.
+const MAX_READS: usize = 8;
+
+/// A wildcard is compared with every instrument there is.
+const WILDCARD_COST: u32 = 50;
+const UNSUBSCRIBE_COST: u32 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Handshake,
+    /// Nobody has logged in yet.
+    Login,
+    /// The hub is being asked about the token.
+    Checking,
+    Open,
+    Closing,
+}
+
+/// What the server has to do for a client.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    /// Check this token.
+    Check(String),
+    /// These instruments are new for the client.
+    Index(Vec<InstrumentId>),
+    /// The client wants these no longer.
+    Unindex(Vec<InstrumentId>),
+}
+
+/// What a request can use.
+pub(crate) struct Context<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) origins: &'a [String],
+    pub(crate) now: Instant,
+}
+
+pub(crate) struct Client {
+    pub(crate) stream: TcpStream,
+    pub(crate) peer: IpAddr,
+    id: u32,
+    phase: Phase,
+    /// When the current phase started.
+    since: Instant,
+    /// Input may be waiting that no event will announce again.
+    pub(crate) readable: bool,
+    /// At most one message and one read, whose sizes are limited.
+    input: Vec<u8>,
+    decoder: Decoder,
+    pub(crate) output: Output,
+    pub(crate) subs: Subscriptions,
+    /// Instruments with trades that found no room. The client is told when there is some.
+    lost: HashMap<InstrumentId, u16, RandomState>,
+    /// Trades of any instrument may be missing, and there was no room to say so.
+    untold_gap: bool,
+    limit: RequestLimit,
+    last_input: Instant,
+    last_ping: Instant,
+    last_progress: Instant,
+    /// Why the gateway closes the connection.
+    closed_for: Option<CloseReason>,
+    /// All output is written, and the client knows that no more comes.
+    is_shut: bool,
+}
+
+impl Client {
+    pub(crate) fn new(id: u32, stream: TcpStream, peer: IpAddr, now: Instant) -> Self {
+        Self {
+            stream,
+            peer,
+            id,
+            phase: Phase::Handshake,
+            since: now,
+            readable: true,
+            input: Vec::new(),
+            decoder: Decoder::default(),
+            output: Output::default(),
+            subs: Subscriptions::default(),
+            lost: HashMap::with_hasher(RandomState::new()),
+            untold_gap: false,
+            limit: RequestLimit::new(now),
+            last_input: now,
+            last_ping: now,
+            last_progress: now,
+            closed_for: None,
+            is_shut: false,
+        }
+    }
+
+    /// Why the gateway closed the connection, if the client did not do so.
+    pub(crate) fn closed_for(&self) -> Option<CloseReason> {
+        self.closed_for
+            .filter(|&reason| reason != CloseReason::Normal)
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.phase == Phase::Open
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.phase == Phase::Closing
+    }
+
+    fn enter(&mut self, phase: Phase, now: Instant) {
+        self.phase = phase;
+        self.since = now;
+    }
+
+    /// Say why and end the connection once that is sent. Before the handshake there is no way
+    /// to say it.
+    pub(crate) fn close(&mut self, reason: CloseReason, now: Instant) {
+        match self.phase {
+            Phase::Closing => return,
+            Phase::Handshake => {}
+            Phase::Login | Phase::Checking | Phase::Open => self.output.close(reason),
+        }
+        self.closed_for = Some(reason);
+        self.enter(Phase::Closing, now);
+    }
+
+    /// Read and handle what the client sent. An error means the connection is gone.
+    ///
+    /// Input is left in the socket while the client does not take its output.
+    pub(crate) fn serve(&mut self, cx: &Context<'_>, actions: &mut Vec<Action>) -> io::Result<()> {
+        let mut chunk = [0_u8; 16 * 1024];
+        for _ in 0..MAX_READS {
+            if !self.readable || self.output.pending() >= HARD_LIMIT {
+                return Ok(());
+            }
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                // What a client still sends after a close is dropped.
+                Ok(_) if self.is_closing() => {}
+                Ok(count) => {
+                    self.last_input = cx.now;
+                    let read = chunk.get(..count).unwrap_or(&chunk);
+                    self.input.extend_from_slice(read);
+                    self.handle_input(cx, actions);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.readable = false,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_input(&mut self, cx: &Context<'_>, actions: &mut Vec<Action>) {
+        if self.phase == Phase::Handshake {
+            self.shake_hands(cx, actions);
+        }
+        while !matches!(self.phase, Phase::Handshake | Phase::Closing) {
+            let input = match self.decoder.next(&mut self.input) {
+                Ok(Some(input)) => input,
+                Ok(None) => return,
+                Err(reason) => return self.close(reason, cx.now),
+            };
+            let handled = match input {
+                Input::Message(message) => self.handle_message(&message, cx, actions),
+                Input::Ping(payload) => self.charge(1, cx.now).map(|()| self.output.pong(&payload)),
+                Input::Pong => Ok(()),
+                Input::Close => Err(CloseReason::Normal),
+            };
+            if let Err(reason) = handled {
+                return self.close(reason, cx.now);
+            }
+        }
+    }
+
+    fn shake_hands(&mut self, cx: &Context<'_>, actions: &mut Vec<Action>) {
+        match handshake(&self.input, cx.origins) {
+            Ok(None) => debug_assert!(self.input.len() < MAX_HEAD_BYTES, "refused as too large"),
+            Ok(Some(done)) => {
+                self.input.drain(..done.used);
+                self.output.text(&done.response);
+                self.enter(Phase::Login, cx.now);
+                if let Some(token) = done.token {
+                    self.enter(Phase::Checking, cx.now);
+                    actions.push(Action::Check(token));
+                }
+            }
+            Err(refusal) => {
+                // Browsers do not tell a page why, so this is the only hint.
+                if let Refusal::Origin(origin) = &refusal {
+                    let peer = self.peer;
+                    warn!("refused a page of {origin} from {peer}: not in --allow-origin");
+                }
+                self.output.text(&refusal.response());
+                self.enter(Phase::Closing, cx.now);
+            }
+        }
+    }
+
+    fn charge(&mut self, cost: u32, now: Instant) -> Result<(), CloseReason> {
+        let is_within = self.limit.take(cost, now);
+        is_within.then_some(()).ok_or(CloseReason::TooManyRequests)
+    }
+
+    /// Handle the frames of `hw-proto` in a message, which must be complete.
+    fn handle_message(
+        &mut self,
+        mut message: &[u8],
+        cx: &Context<'_>,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), CloseReason> {
+        while !message.is_empty() {
+            let (used, frame) = decode_client_msg(message).map_err(|_| CloseReason::Protocol)?;
+            message = message.get(used..).unwrap_or_default();
+            self.charge(1, cx.now)?;
+            match (frame, self.phase) {
+                (ClientMsg::Login { token, .. }, Phase::Login) => {
+                    self.enter(Phase::Checking, cx.now);
+                    actions.push(Action::Check(token));
+                }
+                (ClientMsg::Heartbeat { ts_ns }, Phase::Open) => {
+                    encode_heartbeat(&mut self.output.batch, ts_ns);
+                }
+                (
+                    ClientMsg::Subscribe {
+                        req_id,
+                        throttle_ms,
+                        key_mask,
+                        class_mask,
+                        pattern,
+                    },
+                    Phase::Open,
+                ) => {
+                    let request = Request::new(req_id, throttle_ms, key_mask, class_mask, &pattern);
+                    self.subscribe(req_id, request, cx, actions)?;
+                }
+                (ClientMsg::Unsubscribe { req_id }, Phase::Open) => {
+                    self.charge(UNSUBSCRIBE_COST, cx.now)?;
+                    let ended = self.subs.remove(req_id);
+                    self.lost.retain(|inst, _| !ended.contains(inst));
+                    actions.push(Action::Unindex(ended));
+                }
+                (
+                    ClientMsg::Login { .. }
+                    | ClientMsg::Heartbeat { .. }
+                    | ClientMsg::Subscribe { .. }
+                    | ClientMsg::Unsubscribe { .. },
+                    Phase::Handshake
+                    | Phase::Login
+                    | Phase::Checking
+                    | Phase::Open
+                    | Phase::Closing,
+                ) => return Err(CloseReason::LoginExpected),
+            }
+        }
+        Ok(())
+    }
+
+    fn subscribe(
+        &mut self,
+        id: u32,
+        request: Request,
+        cx: &Context<'_>,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), CloseReason> {
+        if request.is_wildcard() {
+            self.charge(WILDCARD_COST, cx.now)?;
+        }
+        let seq = cx.store.ring.latest_seq();
+        let found = cx.store.resolve(&request.pattern);
+        let new = self.subs.add(request, &found, cx.now)?;
+        // Always fits: instrument ids are `u32`.
+        let count = u32::try_from(found.len()).unwrap_or(u32::MAX);
+        encode_sub_ack(&mut self.output.batch, id, count, seq);
+        for (inst, path) in &found {
+            encode_path_info(&mut self.output.batch, *inst, path);
+        }
+        actions.push(Action::Index(new));
+        Ok(())
+    }
+
+    /// The hub has answered about the token.
+    pub(crate) fn login(&mut self, outcome: Result<(), CloseReason>, now: Instant) {
+        if self.phase != Phase::Checking {
+            return;
+        }
+        let ping_ms = u32::try_from(PING_INTERVAL.as_millis()).unwrap_or(u32::MAX);
+        encode_login_ack(&mut self.output.batch, self.id, ping_ms, outcome.is_ok());
+        match outcome {
+            Ok(()) => self.enter(Phase::Open, now),
+            Err(reason) => self.close(reason, now),
+        }
+    }
+
+    /// A new instrument. Returns whether this client gets it.
+    pub(crate) fn registered(&mut self, inst: InstrumentId, path: &Arc<str>, now: Instant) -> bool {
+        match self.subs.registered(inst, path, now) {
+            Ok(true) => {
+                encode_path_info(&mut self.output.batch, inst, path);
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                self.close(e.into(), now);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn status(&mut self, source: u16, inst: InstrumentId, status: SourceStatus) {
+        if self.output.pending() < HARD_LIMIT {
+            encode_status(&mut self.output.batch, source, inst, status);
+        } else if status == SourceStatus::Gap {
+            self.untold_gap = true;
+        } else {
+            // The value of the status follows with the other values.
+        }
+    }
+
+    /// Tell of a gap that found no room before. There must be room now.
+    fn tell_gap(&mut self) {
+        if std::mem::take(&mut self.untold_gap) {
+            let source = SourceId::System.as_u16();
+            encode_status(&mut self.output.batch, source, 0, SourceStatus::Gap);
+        }
+    }
+
+    /// Tell the client that it may have missed trades of any instrument.
+    pub(crate) fn missed_records(&mut self) {
+        if self.subs.wants_trades() {
+            self.status(SourceId::System.as_u16(), 0, SourceStatus::Gap);
+        }
+    }
+
+    /// Send a trade. Returns whether there was room.
+    pub(crate) fn trade(&mut self, inst: InstrumentId, source: u16, frame: &[u8]) -> bool {
+        let has_room = self.output.pending() < HARD_LIMIT;
+        if has_room {
+            self.tell_gap();
+            if let Some(lost_from) = self.lost.remove(&inst) {
+                encode_loss(&mut self.output.batch, lost_from, inst);
+            }
+            self.output.batch.extend_from_slice(frame);
+        } else {
+            self.lost.insert(inst, source);
+        }
+        has_room
+    }
+
+    /// Queue the changes that are due and the notices about lost trades, if there is room.
+    pub(crate) fn queue_due(&mut self, store: &Store, books: &Books, now: Instant) {
+        if self.output.pending() < SOFT_LIMIT {
+            self.tell_gap();
+        }
+        let output = &mut self.output;
+        self.lost.retain(|&inst, &mut source| {
+            let has_room = output.pending() < SOFT_LIMIT;
+            if has_room {
+                encode_loss(&mut output.batch, source, inst);
+            }
+            !has_room
+        });
+        self.subs.send_due(now, |inst, wanted, changes| {
+            if output.pending() >= SOFT_LIMIT {
+                return Some(changes);
+            }
+            send_changes(&mut output.batch, store, books, inst, wanted, changes, now)
+        });
+    }
+
+    /// Write what is queued. An error means that the connection is gone or has been given up.
+    pub(crate) fn flush(&mut self, now: Instant) -> io::Result<usize> {
+        self.output.seal();
+        let taken = self.output.write_to(&mut self.stream)?;
+        let is_empty = self.output.pending() == 0;
+        if taken > 0 || is_empty {
+            self.last_progress = now;
+        }
+        let in_phase = now.saturating_duration_since(self.since);
+        match self.phase {
+            Phase::Closing if in_phase >= CLOSE_TIMEOUT => {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            // Then wait for the client to close, or it might lose the last output.
+            Phase::Closing if is_empty && !self.is_shut => {
+                self.stream.shutdown(Shutdown::Write)?;
+                self.is_shut = true;
+            }
+            Phase::Handshake if in_phase >= PHASE_TIMEOUT => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Phase::Login | Phase::Checking if in_phase >= PHASE_TIMEOUT => {
+                self.close(CloseReason::LoginExpected, now);
+            }
+            Phase::Open => self.check_life(now),
+            Phase::Closing | Phase::Handshake | Phase::Login | Phase::Checking => {}
+        }
+        Ok(taken)
+    }
+
+    fn check_life(&mut self, now: Instant) {
+        let since = |then: Instant| now.saturating_duration_since(then);
+        if since(self.last_progress) >= STUCK_LIMIT {
+            return self.close(CloseReason::TooSlow, now);
+        }
+        if since(self.last_input) >= SILENCE_LIMIT {
+            return self.close(CloseReason::Silent, now);
+        }
+        if since(self.last_ping) >= PING_INTERVAL {
+            self.last_ping = now;
+            self.output.ping();
+            if self.output.pending() < SOFT_LIMIT {
+                self.output.shrink();
+            }
+        }
+    }
+}
+
+impl From<SubsError> for CloseReason {
+    fn from(error: SubsError) -> Self {
+        match error {
+            SubsError::TooManyInstruments => Self::TooManyInstruments,
+            SubsError::TooManyRequests => Self::TooManyRequests,
+        }
+    }
+}
+
+fn encode_loss(batch: &mut Vec<u8>, source: u16, inst: InstrumentId) {
+    for status in [SourceStatus::SlowConsumer, SourceStatus::Gap] {
+        encode_status(batch, source, inst, status);
+    }
+}
+
+pub(crate) fn trade_frame(
+    inst: InstrumentId,
+    seq: u64,
+    ts_venue: u64,
+    trade: &TradePayload,
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(64);
+    encode_trade(
+        &mut frame,
+        inst,
+        seq,
+        ts_venue,
+        trade.trade_id,
+        trade.price,
+        trade.qty,
+        trade.aggressor_side,
+        trade.decimals,
+    );
+    frame
+}
+
+/// Queue the latest values and book. Returns what has to wait, which is a book in the middle of
+/// an update.
+fn send_changes(
+    batch: &mut Vec<u8>,
+    store: &Store,
+    books: &Books,
+    inst: InstrumentId,
+    wanted: Wanted,
+    changes: Changes,
+    now: Instant,
+) -> Option<Changes> {
+    send_values(batch, store, inst, changes.keys & wanted.values());
+    if !changes.book {
+        return None;
+    }
+    let book = store.lvc.read_book(inst)?;
+    if !books.is_complete(inst, book.seq) && !Books::waited_enough(changes.since, now) {
+        return Some(Changes { keys: 0, ..changes });
+    }
+    let depth = match wanted.depth {
+        0 => store.lvc.book_depth(),
+        depth => usize::from(depth),
+    };
+    let levels = |side: &[hw_lvc::PriceLevel]| -> Vec<_> {
+        let side = side.iter().take(depth);
+        side.map(|l| (l.price, l.qty, l.num_orders)).collect()
+    };
+    let (bids, asks) = (levels(book.bid_slice()), levels(book.ask_slice()));
+    encode_book_snap(batch, inst, book.seq, book.decimals, &bids, &asks);
+    None
+}
+
+fn send_values(batch: &mut Vec<u8>, store: &Store, inst: InstrumentId, keys: u128) {
+    let Some(rec) = store.lvc.read(inst) else {
+        return;
+    };
+    let mask = rec.populated_mask() & keys;
+    let numbered = (0..).zip(&rec.slots);
+    let pairs: Vec<(KeyId, i64)> = numbered
+        .filter(|(key, _)| mask & (1 << key) != 0)
+        .map(|(key, &value)| (key, value))
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let stale = if rec.status == SourceStatus::Stale.as_u8() {
+        flags::STALE
+    } else {
+        0
+    };
+    encode_kv_batch(batch, inst, rec.seq, flags::SNAPSHOT | stale, &pairs);
+}
