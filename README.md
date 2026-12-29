@@ -67,6 +67,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-adapter-bybit` | Bybit Spot / Linear / Inverse / Options public adapter |
 | `hw-adapter-hyperliquid` | Hyperliquid Perp / Spot public adapter |
 | `hw-adapter-hyperliquid-priv` | Balances and positions of a Hyperliquid account, read only. Needs the address, no key |
+| `hw-adapter-okx-priv` | Balances and positions of OKX accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-okx` | OKX Spot / Swap / Derivatives public adapter |
 | `hw-adapter-bitget` | Bitget Spot / Futures public adapter |
 | `hw-adapter-deribit` | Deribit Derivatives / Options public adapter |

@@ -1213,6 +1213,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-adapter-okx-priv"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hw-accounts",
+ "hw-crypto",
+ "hw-crypto-priv",
+ "hw-publisher",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+]
+
+[[package]]
 name = "hw-adapter-sim"
 version = "0.7.0"
 dependencies = [

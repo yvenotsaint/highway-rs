@@ -33,6 +33,7 @@ members = [
     "bins/hw-adapter-hyperliquid",
     "bins/hw-adapter-hyperliquid-priv",
     "bins/hw-adapter-okx",
+    "bins/hw-adapter-okx-priv",
     "bins/hw-adapter-bitget",
     "bins/hw-adapter-deribit",
     "bins/hw-adapter-moex-fast",

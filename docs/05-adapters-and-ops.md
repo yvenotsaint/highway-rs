@@ -159,6 +159,7 @@ shm_path = "/dev/shm/hw-in-asts-priv-2.ring"
 capacity = 4096
 ```
 
+- **`hw-adapter-okx-priv` is different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
 - **Give each pair of `owner` and `account` to one adapter only**, also if one login has the money of a client and another one the securities. Otherwise both write the same `ACCOUNT` record, and it can say that the account is complete when it is not. Use two names, such as `MXS_1` and `MXS_2`. Nothing checks this.
 - **If two logins see the same account of the exchange**, put it into the accounts file of one of them.
 - **A ring takes one program.** A second one ends with an error that names the process of the first. This does not work on Windows, and not with adapters or programs of version 0.7.0 and older.
@@ -167,7 +168,7 @@ capacity = 4096
 
 ### Borrowed Money
 
-`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. No adapter sends it yet.
+`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. Only `hw-adapter-okx-priv` sends it.
 
 **Do not subtract `CASH_DEBT` from `CASH_CURRENT`.** Many exchanges count borrowed money in the balance, but not every debt: one that comes from losses or fees was never added to it. `CASH_EQUITY` is what belongs to the client, where the exchange sends it.
 
@@ -376,6 +377,62 @@ All of them have 8 decimal places.
 - **A closed position is 0**, and so is a balance that is gone. The exchange leaves both out, so the program compares the values of the positions with their total first. If that does not fit, what is missing becomes `STALE` and keeps its size.
 - **`--known-file`** remembers what was published. `hw-core` restores old values from its snapshot, and without the file a position that was closed while the program was down would stay there with its old size, marked `STALE`. The file has names, but no sizes and no address. Give each account its own.
 - **`STALE`** is everything while the connection is lost, one half (positions and margin, or spot) if Hyperliquid has sent nothing new for it for 30 seconds, and a value that is not understood or does not fit into 64 bits. The log says why.
+
+## Account Data of OKX
+
+`hw-adapter-okx-priv` publishes the balances and positions of any number of OKX accounts. Every account needs an API key of its own that **can only read**. The program refuses every other key, and it can send nothing but six requests that read. Orders and fills are not published.
+
+> **It has never run with a real key.** Its tests use an invented exchange on the same computer. Try it with a demo account first, and compare what it shows with the page of OKX.
+
+```toml
+# In the config of hw-core, once for each account
+[[adapters]]
+name = "okx-priv-a1"
+source_id = 201
+shm_path = "/dev/shm/hw-in-okx-priv-a1.ring"
+capacity = 4096
+```
+
+```bash
+hw-adapter-okx-priv --config /etc/highway/hw-adapter-okx-priv.toml
+```
+
+Examples of all three files are in `deploy/`: `hw-adapter-okx-priv.example.toml` for the settings, `hw-adapter-okx-priv.accounts.example.toml` for the owners of the accounts, and `hw-adapter-okx-priv.key.example.toml` for a key.
+
+**The key**
+
+- Give it the permission **Read** and no other. With `trade` or `withdraw` the login does not start.
+- **Bind it to the address of the server.** Without that the login does not start either, unless `allow_unbound_key = true` is set. Keys for the demo do not need it.
+- The key file must belong to the user that runs the program, with the mode `0600`. Keys are never given on the command line.
+- `region` is the site where the account is registered: `global` (www.okx.com), `eea` (my.okx.com) or `us` (app.okx.com). A key works only there. Turkey is not supported.
+- A sub-account needs a key of its own. The key of the main account does not show it.
+- The program asks every minute what the key can do. If it got more rights, or OKX refuses it, all holdings of the account become `STALE`, the other accounts go on, and it checks again after 10 minutes.
+
+**The accounts file** says whose account each one is, by the `uid` that OKX itself reports for the key. So a key in the wrong place never shows a client the data of another. An account that is not in the file is not published. All account names begin with `OK_`.
+
+| Path | Values |
+|---|---|
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<INSTRUMENT>`, such as `POS_BTC-USDT-SWAP` | `POS_CURRENT` in contracts (negative if short), `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` (unrealised profit), `POS_LIQ_PRICE`, `POS_LEVERAGE` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_UTA_<COIN>`, the trading account | `CASH_CURRENT` (the balance as OKX shows it), `CASH_AVAIL`, `CASH_BLOCKED`, `CASH_EQUITY`, `CASH_DEBT` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_FUND_<COIN>`, the funding account | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_UTA_USD`, the whole trading account in dollars | `CASH_EQUITY`, `CASH_COLLATERAL`, `CASH_AVAIL`, `POS_IM`, `POS_MM`, `POS_VM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_UTACCY_<COIN>`, only in the Futures mode, where each coin has a margin of its own | `CASH_EQUITY`, `CASH_AVAIL`, `POS_IM`, `POS_MM`, `POS_VM` |
+
+- **The ending of a position.** `_L` and `_S` are the long and the short side in the long/short mode, and `_I` is isolated margin. Spot with margin has the currency of the margin too: `POS_BTC-USDT_USDT`.
+- **Names that do not fit** into 32 characters end with a hash. The exact name is in `NameInfo`.
+- **Totals and coins are two views of the same money.** Never add them up.
+- **Decimal places** are in `DECIMALS` for prices, `QTY_DECIMALS` for sizes and `AMT_DECIMALS` for amounts. Usually they are 8. With 8 places an amount ends at 92 billion. For coins of which an account has more, set `places = { PEPE = 2 }`. Otherwise that balance is `STALE`.
+- **`POS_VM` is in the currency of the margin**, such as USDT or BTC, and not always in dollars. `NameInfo` has it.
+- **A value of 0 can mean "not given".** OKX leaves out some values, depending on the mode of the account. The field is then missing, or 0 if it had a value before. **`POS_LIQ_PRICE` 0 or missing does not mean that a position cannot be liquidated.**
+- **How fresh the values are.** Positions and the trading account are loaded every 10 seconds, the funding account every 30 seconds. Without a good answer they become `STALE` after 30 and 120 seconds. When more than 70 percent of the request limit is used, both get longer. Do not use the values for the risk check of an order.
+- **A closed holding becomes 0** after two answers in a row lack it, so after up to 20 seconds. In the funding account one answer is enough. An error never closes anything.
+
+**Not shown**
+
+- **Spot margin shorts**: they are `STALE` without a size, because OKX contradicts itself about their unit. **In the Futures mode the debt of a spot margin position is nowhere.**
+- The margin of a single position, for the same reason. The totals have it.
+- Money in trading bots, copy trading and earn products, and positions of bots and of copied traders. The log says so if OKX reports any. Bot money is part of `CASH_EQUITY`.
+- Event contracts.
 
 ## Databento
 

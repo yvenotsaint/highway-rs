@@ -86,6 +86,11 @@ impl Schedule {
         self.retry = self.retry.saturating_mul(2).min(self.interval);
     }
 
+    /// The load was given up without an answer. Its time stays as it was planned.
+    pub fn cancelled(&mut self) {
+        self.is_running = false;
+    }
+
     /// The exchange does not accept the key or the signature. Asking again soon is of no use.
     pub fn refused(&mut self) {
         self.is_running = false;
@@ -144,6 +149,14 @@ mod tests {
         tokio::time::advance(seconds(5)).await;
         schedule.hurry();
         assert_eq!(wait(&schedule), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_load_comes_at_its_usual_time() {
+        let mut schedule = Schedule::new(seconds(10), seconds(2));
+        schedule.begin();
+        schedule.cancelled();
+        assert_eq!(wait(&schedule), seconds(10));
     }
 
     #[tokio::test(start_paused = true)]
