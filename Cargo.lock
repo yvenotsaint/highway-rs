@@ -1260,6 +1260,7 @@ dependencies = [
  "clap",
  "hashbrown 0.15.5",
  "httparse",
+ "hw-access",
  "hw-gateway",
  "hw-lvc",
  "hw-proto",

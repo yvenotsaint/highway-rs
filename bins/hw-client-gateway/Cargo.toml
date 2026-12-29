@@ -11,6 +11,7 @@ anyhow      = { workspace = true }
 clap        = { workspace = true }
 hashbrown   = { workspace = true }
 httparse    = { workspace = true }
+hw-access   = { workspace = true }
 hw-gateway  = { workspace = true }
 hw-lvc      = { workspace = true }
 hw-proto    = { workspace = true }

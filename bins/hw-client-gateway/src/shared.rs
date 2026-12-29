@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use log::warn;
 
@@ -29,6 +29,11 @@ impl Counter {
 pub(crate) struct Gauge(AtomicU64);
 
 impl Gauge {
+    /// A gauge of something that is good or not, which starts as good.
+    pub(crate) fn healthy() -> Self {
+        Self(AtomicU64::new(1))
+    }
+
     pub(crate) fn set(&self, value: usize) {
         let value = u64::try_from(value).unwrap_or(u64::MAX);
         // ORDERING: a statistic that guards no other data.
@@ -57,6 +62,9 @@ pub(crate) struct Counters {
     pub(crate) client_bytes: Counter,
     pub(crate) lost_trades: Counter,
     pub(crate) overruns: Counter,
+    /// Set only if there is an access file: whether the last thing read of it was good.
+    pub(crate) access_file_ok: OnceLock<Gauge>,
+    pub(crate) access_changes: Counter,
 }
 
 impl Counters {
@@ -161,8 +169,15 @@ impl Shared {
             ("lost_trades_total", "counter", c.lost_trades.get()),
             ("ring_overruns_total", "counter", c.overruns.get()),
         ];
-        rows.iter()
-            .fold(String::new(), |mut text, (name, kind, value)| {
+        let access = c.access_file_ok.get().map(|ok| {
+            [
+                ("access_file_ok", "gauge", ok.get()),
+                ("access_changes_total", "counter", c.access_changes.get()),
+            ]
+        });
+        rows.iter().chain(access.iter().flatten()).fold(
+            String::new(),
+            |mut text, (name, kind, value)| {
                 let row = format_args!(
                     "# TYPE hw_client_gateway_{name} {kind}\nhw_client_gateway_{name} {value}\n"
                 );
@@ -171,6 +186,7 @@ impl Shared {
                     warn!("cannot write the metric {name}");
                 }
                 text
-            })
+            },
+        )
     }
 }

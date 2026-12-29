@@ -1,5 +1,6 @@
 //! The websocket protocol (RFC 6455): the handshake, frames of clients, and output.
 
+use std::collections::VecDeque;
 use std::io::{self, Cursor, Write};
 use std::time::Instant;
 
@@ -39,6 +40,8 @@ pub(crate) enum CloseReason {
     TooSlow,
     TooManyInstruments,
     TooManyRequests,
+    /// The access file changed, and output with what may be hidden now was still waiting.
+    AccessChanged,
 }
 
 impl CloseReason {
@@ -58,6 +61,7 @@ impl CloseReason {
             // Not 1012 and 1013, which Safari shows to the page as 1005, without a reason.
             Self::HubRestarted => 4012,
             Self::HubUnavailable => 4013,
+            Self::AccessChanged => 4014,
         }
     }
 
@@ -76,6 +80,7 @@ impl CloseReason {
             Self::TooSlow => "output not read in time",
             Self::TooManyInstruments => "too many instruments",
             Self::TooManyRequests => "too many requests",
+            Self::AccessChanged => "access has changed, connect again",
         }
     }
 }
@@ -298,6 +303,9 @@ pub(crate) struct Output {
     ready: Vec<u8>,
     /// How much of `ready` is written.
     head: usize,
+    /// Where each websocket frame in `ready` ends, in order.
+    // INVARIANT: `ready` starts where a frame starts.
+    ends: VecDeque<usize>,
 }
 
 impl Output {
@@ -310,6 +318,7 @@ impl Output {
     /// Queue text of the handshake.
     pub(crate) fn text(&mut self, text: &str) {
         self.ready.extend_from_slice(text.as_bytes());
+        self.ends.push_back(self.ready.len());
     }
 
     /// Finish the message in `batch`, if there is one.
@@ -347,6 +356,18 @@ impl Output {
         let written = header.format(length, &mut self.ready);
         debug_assert!(written.is_ok(), "writing to a `Vec` cannot fail");
         self.ready.extend_from_slice(payload);
+        self.ends.push_back(self.ready.len());
+    }
+
+    /// Forget all that is not written yet. Returns whether what is written ends with a whole
+    /// frame, so that another can follow. If not, the connection can only be dropped.
+    pub(crate) fn drop_unsent(&mut self) -> bool {
+        let head = self.head;
+        let is_whole = head == 0 || self.ends.binary_search(&head).is_ok();
+        self.batch.clear();
+        self.ready.truncate(head);
+        self.ends.retain(|&end| end <= head);
+        is_whole
     }
 
     /// Write until everything is out or `stream` takes no more. Returns how much it took.
@@ -362,11 +383,24 @@ impl Output {
             }
         }
         let taken = self.head.saturating_sub(before);
-        if self.head == self.ready.len() || self.head > 64 * 1024 {
-            self.ready.drain(..self.head);
-            self.head = 0;
-        }
+        self.release_written();
         Ok(taken)
+    }
+
+    /// Remove written frames, only whole ones, once all is written or they are large.
+    fn release_written(&mut self) {
+        let count = self.ends.partition_point(|&end| end <= self.head);
+        let last = count.checked_sub(1).and_then(|at| self.ends.get(at));
+        let whole = last.copied().unwrap_or(0);
+        if self.head != self.ready.len() && whole <= 64 * 1024 {
+            return;
+        }
+        self.ready.drain(..whole);
+        self.head = self.head.saturating_sub(whole);
+        self.ends.drain(..count);
+        for end in &mut self.ends {
+            *end = end.saturating_sub(whole);
+        }
     }
 
     /// Give back memory that a burst needed.
@@ -374,6 +408,7 @@ impl Output {
         const KEEP: usize = 16 * 1024;
         self.batch.shrink_to(KEEP);
         self.ready.shrink_to(KEEP);
+        self.ends.shrink_to(KEEP / 16);
     }
 }
 

@@ -238,6 +238,27 @@ test("a refused login is not repeated", async () => {
   assert.throws(() => client.subscribe({ pattern: "A" }, {}));
 });
 
+test("after a change of rights it connects again at once, but not over and over", async () => {
+  const first = await connected();
+  const change = { code: 4014, reason: "access has changed, connect again" };
+  first.onclose!(change);
+  assert.deepEqual(states.at(-1), ["waiting", "access has changed, connect again (4014)"]);
+  mock.timers.tick(1);
+  await settle();
+  assert.equal(FakeSocket.all.length, 2);
+  opened().onclose!(change);
+  mock.timers.tick(400);
+  await settle();
+  assert.equal(FakeSocket.all.length, 2, "a second change right away waits");
+  mock.timers.tick(10_000);
+  await settle();
+  assert.equal(FakeSocket.all.length, 3);
+  opened().onclose!(change);
+  mock.timers.tick(1);
+  await settle();
+  assert.equal(FakeSocket.all.length, 4, "a later one is at once again");
+});
+
 test("attempts get rarer, and start over after a success", async () => {
   await connected();
   const waits: number[] = [];

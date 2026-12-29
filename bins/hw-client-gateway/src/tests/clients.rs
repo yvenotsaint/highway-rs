@@ -16,7 +16,7 @@ const ONE: &str = "TEST.BOARD.ONE";
 const TWO: &str = "TEST.BOARD.TWO";
 const PRIVATE: &str = "PRIV.DESK.ACC.CASH";
 
-struct Ws {
+pub(super) struct Ws {
     socket: WebSocket<TcpStream>,
     /// Messages of the last websocket message that were not asked for yet.
     waiting: std::collections::VecDeque<ServerMsg>,
@@ -49,7 +49,7 @@ fn try_connect(
 }
 
 impl Ws {
-    fn connect(program: &Program) -> Self {
+    pub(super) fn connect(program: &Program) -> Self {
         let (socket, _) = try_connect(program, &[]).unwrap();
         let waiting = std::collections::VecDeque::new();
         Self { socket, waiting }
@@ -62,17 +62,17 @@ impl Ws {
         ws
     }
 
-    fn send(&mut self, encode: impl FnOnce(&mut Vec<u8>)) {
+    pub(super) fn send(&mut self, encode: impl FnOnce(&mut Vec<u8>)) {
         let mut bytes = Vec::new();
         encode(&mut bytes);
         self.socket.send(Message::Binary(bytes)).unwrap();
     }
 
-    fn login(&mut self, token: &str) {
+    pub(super) fn login(&mut self, token: &str) {
         self.send(|b| encode_login(b, token, "test"));
     }
 
-    fn subscribe(&mut self, id: u32, classes: u8, pattern: &str) -> u32 {
+    pub(super) fn subscribe(&mut self, id: u32, classes: u8, pattern: &str) -> u32 {
         self.send(|b| encode_subscribe_classes(b, id, 50, u128::MAX, classes, pattern));
         loop {
             if let ServerMsg::SubAck {
@@ -87,7 +87,7 @@ impl Ws {
         }
     }
 
-    fn next(&mut self) -> ServerMsg {
+    pub(super) fn next(&mut self) -> ServerMsg {
         while self.waiting.is_empty() {
             let Message::Binary(bytes) = self.socket.read().unwrap() else {
                 continue;
@@ -103,7 +103,7 @@ impl Ws {
     }
 
     /// Wait for a message for which `pick` returns something.
-    fn find<T>(&mut self, pick: impl Fn(&ServerMsg) -> Option<T>) -> T {
+    pub(super) fn find<T>(&mut self, pick: impl Fn(&ServerMsg) -> Option<T>) -> T {
         loop {
             if let Some(found) = pick(&self.next()) {
                 return found;
@@ -111,7 +111,7 @@ impl Ws {
         }
     }
 
-    fn wait_for_value(&mut self, inst: InstrumentId, key: u16, value: i64) {
+    pub(super) fn wait_for_value(&mut self, inst: InstrumentId, key: u16, value: i64) {
         self.find(|msg| match msg {
             ServerMsg::KvBatch { inst: i, pairs, .. } => {
                 (*i == inst && pairs.contains(&(key, value))).then_some(())
@@ -121,7 +121,7 @@ impl Ws {
     }
 
     /// The code with which the gateway ends the connection.
-    fn close_code(&mut self) -> u16 {
+    pub(super) fn close_code(&mut self) -> u16 {
         loop {
             match self.socket.read() {
                 Ok(Message::Close(Some(frame))) => return frame.code.into(),

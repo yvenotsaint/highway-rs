@@ -12,19 +12,21 @@ use std::time::{Duration, Instant};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
+use hw_access::TokenHash;
 use hw_ring::{BroadcastReader, ReadOutcome};
 use hw_types::keys::{
     KEY_BID, KEY_BIDDEPTH, KEY_DECIMALS, KEY_LAST, KEY_OFFER, KEY_OFFERDEPTH, KEY_QTY,
     KEY_QTY_DECIMALS, KEY_SEQ, KEY_SRC_STATUS, KEY_TIME, KEY_UPDATETIME,
 };
-use hw_types::{BusSlot, InstrumentId, KeyId, RecordKind, SourceStatus};
+use hw_types::{BusSlot, InstrumentId, KeyId, RecordKind, SourceId, SourceStatus};
 use log::{info, warn};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Registry, Token};
 
+use crate::access::{self, Access};
 use crate::auth::{Check, Verdict};
 use crate::books::Books;
-use crate::client::{trade_frame, Action, Client, Context};
+use crate::client::{trade_frame, Action, Client, Context, Login};
 use crate::feed::is_set;
 use crate::shared::Shared;
 use crate::store::Store;
@@ -72,19 +74,23 @@ pub(crate) struct Checks {
     pub(crate) verdicts: Receiver<(usize, Verdict)>,
 }
 
-type Clients = HashMap<usize, Client, RandomState>;
+pub(crate) type Clients = HashMap<usize, Client, RandomState>;
+
+/// The clients of each instrument.
+pub(crate) type Index = HashMap<InstrumentId, Vec<usize>, RandomState>;
 
 pub(crate) struct Server<'a> {
     settings: &'a Settings,
     shared: &'a Shared,
     checks: Checks,
+    /// The rules of the access file. Without it, the hub is asked about tokens.
+    access: Option<Access>,
     store: Arc<Store>,
     reader: BroadcastReader,
     books: Books,
     clients: Clients,
-    /// The clients of each instrument.
     // INVARIANT: agrees with the subscriptions of the clients.
-    index: HashMap<InstrumentId, Vec<usize>, RandomState>,
+    index: Index,
     per_address: HashMap<IpAddr, usize, RandomState>,
     next_token: usize,
 }
@@ -97,6 +103,7 @@ impl<'a> Server<'a> {
             settings,
             shared,
             checks,
+            access: None,
             books: books_of(&store, &reader),
             store,
             reader,
@@ -105,6 +112,12 @@ impl<'a> Server<'a> {
             per_address: HashMap::with_hasher(RandomState::new()),
             next_token: 1,
         }
+    }
+
+    /// Decide logins by the rules of the access file, and follow its changes.
+    pub(crate) fn with_access(mut self, access: Option<Access>) -> Self {
+        self.access = access;
+        self
     }
 
     /// Serve clients until `stop` is set.
@@ -139,6 +152,8 @@ impl<'a> Server<'a> {
             polled => polled?,
         }
         let now = Instant::now();
+        // Before anything else is handled, and while the store is that of the subscriptions.
+        self.apply_access(now);
         self.follow_hub(now);
         for event in &*events {
             if let Some(client) = self.clients.get_mut(&event.token().0) {
@@ -154,6 +169,15 @@ impl<'a> Server<'a> {
         self.flush_clients(now);
         self.shared.counters.clients.set(self.clients.len());
         Ok(())
+    }
+
+    fn apply_access(&mut self, now: Instant) {
+        let Some(policy) = self.access.as_mut().and_then(Access::take_newest) else {
+            return;
+        };
+        let seq = self.reader.next_seq().saturating_sub(1);
+        let change = access::Change::new(policy, &self.store, seq, now);
+        change.apply(&mut self.clients, &mut self.index);
     }
 
     /// After a restart of the hub, the numbers of instruments mean something else.
@@ -249,8 +273,24 @@ impl<'a> Server<'a> {
         }
     }
 
+    /// Decide a login by the access file, at once.
+    fn admit(&mut self, token: usize, secret: &str, now: Instant) {
+        let (Some(access), Some(client)) = (&self.access, self.clients.get_mut(&token)) else {
+            return;
+        };
+        let hash = TokenHash::of(secret);
+        let identity = access.policy.login(&hash);
+        client.login = identity.map(|identity| Login {
+            identity,
+            token: hash,
+        });
+        let refused = CloseReason::LoginRefused;
+        client.login(client.login.as_ref().map(|_| ()).ok_or(refused), now);
+    }
+
     fn act(&mut self, token: usize, action: Action, now: Instant) {
         match action {
+            Action::Check(secret) if self.access.is_some() => self.admit(token, &secret, now),
             Action::Check(_) if self.settings.allow_anonymous => self.login(token, Ok(()), now),
             Action::Check(secret) => {
                 let check = Check {
@@ -266,18 +306,7 @@ impl<'a> Server<'a> {
                     self.index.entry(inst).or_default().push(token);
                 }
             }
-            Action::Unindex(instruments) => self.unindex(token, &instruments),
-        }
-    }
-
-    fn unindex(&mut self, token: usize, instruments: &[InstrumentId]) {
-        for inst in instruments {
-            if let Some(tokens) = self.index.get_mut(inst) {
-                tokens.retain(|t| *t != token);
-                if tokens.is_empty() {
-                    self.index.remove(inst);
-                }
-            }
+            Action::Unindex(instruments) => unindex(&mut self.index, token, &instruments),
         }
     }
 
@@ -365,7 +394,11 @@ impl<'a> Server<'a> {
         let (source, inst) = (slot.hdr.source, slot.hdr.inst);
         let status = SourceStatus::from_u8(payload.status);
         if inst == 0 {
-            for client in self.clients.values_mut().filter(|c| c.is_open()) {
+            // With a view, a client hears only of the hub itself: another source may feed
+            // nothing but what is hidden. Its own instruments turn stale by their values.
+            let is_hub = source == SourceId::System.as_u16();
+            let hears = |c: &&mut Client| c.is_open() && (is_hub || c.login.is_none());
+            for client in self.clients.values_mut().filter(hears) {
                 client.status(source, 0, status);
                 client.subs.mark_all(STATUS_KEY, false, now);
             }
@@ -434,11 +467,22 @@ impl<'a> Server<'a> {
             info!("closed client {token}: {}", reason.text());
         }
         let instruments: Vec<_> = client.subs.instruments().collect();
-        self.unindex(token, &instruments);
+        unindex(&mut self.index, token, &instruments);
         if let Some(count) = self.per_address.get_mut(&client.peer) {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.per_address.remove(&client.peer);
+            }
+        }
+    }
+}
+
+pub(crate) fn unindex(index: &mut Index, token: usize, instruments: &[InstrumentId]) {
+    for inst in instruments {
+        if let Some(tokens) = index.get_mut(inst) {
+            tokens.retain(|t| *t != token);
+            if tokens.is_empty() {
+                index.remove(inst);
             }
         }
     }

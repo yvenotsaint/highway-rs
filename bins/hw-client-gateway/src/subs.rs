@@ -8,6 +8,7 @@ use hashbrown::hash_map::Entry;
 use hashbrown::HashMap;
 use hw_gateway::parse_ob_prefix;
 use hw_gateway::rbac::glob_match;
+use hw_types::keys::KEY_SRC_STATUS;
 use hw_types::stream_class::{CLASS_BOOK, CLASS_KV, CLASS_TRADE};
 use hw_types::InstrumentId;
 
@@ -46,6 +47,11 @@ impl Wanted {
 
     pub(crate) fn wants_trades(self) -> bool {
         self.wants(CLASS_TRADE)
+    }
+
+    /// Whether the value that says whether the instrument is stale is asked for.
+    pub(crate) fn wants_status(self) -> bool {
+        self.values() & (1 << KEY_SRC_STATUS) != 0
     }
 
     /// What two requests ask for together.
@@ -248,6 +254,24 @@ impl Subscriptions {
         self.groups
             .retain(|g| !g.changed.is_empty() || is_used(g.every));
         ended
+    }
+
+    /// Forget the instruments whose path `is_shown` refuses, but not the requests. Returns
+    /// them by number, with what was asked of each.
+    pub(crate) fn hide(&mut self, is_shown: impl Fn(&str) -> bool) -> Vec<(InstrumentId, Wanted)> {
+        let hidden = self.by_inst.iter();
+        let hidden = hidden.filter(|(_, (path, _))| !is_shown(path));
+        let mut hidden: Vec<_> = hidden.map(|(&inst, &(_, wanted))| (inst, wanted)).collect();
+        hidden.sort_unstable_by_key(|&(inst, _)| inst);
+        for (inst, _) in &hidden {
+            self.by_inst.remove(inst);
+        }
+        for group in &mut self.groups {
+            group
+                .changed
+                .retain(|inst, _| self.by_inst.contains_key(inst));
+        }
+        hidden
     }
 
     /// Let the changes with this interval be sent now.
