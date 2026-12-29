@@ -1067,6 +1067,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-adapter-deribit-priv"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures-util",
+ "hw-accounts",
+ "hw-crypto",
+ "hw-crypto-priv",
+ "hw-publisher",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "hw-adapter-hyperliquid"
 version = "0.7.0"
 dependencies = [
