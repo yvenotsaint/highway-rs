@@ -339,7 +339,8 @@ impl<'a> Server<'a> {
 
     fn record(&mut self, slot: &BusSlot, now: Instant) {
         let (kind, inst) = (slot.kind(), slot.hdr.inst);
-        self.books.see(&slot.hdr, kind == RecordKind::BookDelta);
+        self.books
+            .see(&slot.hdr, kind == RecordKind::BookDelta, now);
         match kind {
             RecordKind::KvUpdate => {
                 let Some(kv) = slot.as_kv_update() else {
@@ -347,23 +348,23 @@ impl<'a> Server<'a> {
                 };
                 let keys = kv.key_ids.iter().take(usize::from(kv.count));
                 let keys = keys.fold(HEADER_KEYS, |all, &key| all | bit(key));
-                self.changed(inst, keys, false, now);
+                self.changed(inst, keys, false);
             }
-            RecordKind::BookDelta => self.changed(inst, BOOK_KEYS | HEADER_KEYS, true, now),
+            RecordKind::BookDelta => self.changed(inst, BOOK_KEYS | HEADER_KEYS, true),
             RecordKind::Trade => {
                 self.trade(slot);
-                self.changed(inst, TRADE_KEYS | HEADER_KEYS, false, now);
+                self.changed(inst, TRADE_KEYS | HEADER_KEYS, false);
             }
-            RecordKind::Status => self.status(slot, now),
+            RecordKind::Status => self.status(slot),
             RecordKind::PathReg => self.registered(inst, now),
             RecordKind::NameInfo | RecordKind::Empty => {}
         }
     }
 
-    fn changed(&mut self, inst: InstrumentId, keys: u128, book: bool, now: Instant) {
+    fn changed(&mut self, inst: InstrumentId, keys: u128, book: bool) {
         for token in self.index.get(&inst).into_iter().flatten() {
             if let Some(client) = self.clients.get_mut(token) {
-                client.subs.mark(inst, keys, book, now);
+                client.subs.mark(inst, keys, book);
             }
         }
     }
@@ -387,7 +388,7 @@ impl<'a> Server<'a> {
         }
     }
 
-    fn status(&mut self, slot: &BusSlot, now: Instant) {
+    fn status(&mut self, slot: &BusSlot) {
         let Some(payload) = slot.as_status() else {
             return;
         };
@@ -400,14 +401,14 @@ impl<'a> Server<'a> {
             let hears = |c: &&mut Client| c.is_open() && (is_hub || c.login.is_none());
             for client in self.clients.values_mut().filter(hears) {
                 client.status(source, 0, status);
-                client.subs.mark_all(STATUS_KEY, false, now);
+                client.subs.mark_all(STATUS_KEY, false);
             }
             return;
         }
         for token in self.index.get(&inst).into_iter().flatten() {
             if let Some(client) = self.clients.get_mut(token).filter(|c| c.is_open()) {
                 client.status(source, inst, status);
-                client.subs.mark(inst, STATUS_KEY, false, now);
+                client.subs.mark(inst, STATUS_KEY, false);
             }
         }
     }
@@ -430,7 +431,7 @@ impl<'a> Server<'a> {
         self.books.skip_to(latest_seq);
         for client in self.clients.values_mut().filter(|c| c.is_open()) {
             client.missed_records();
-            client.subs.mark_all(u128::MAX, true, now);
+            client.subs.mark_all(u128::MAX, true);
         }
         // Names may have been among the lost records.
         for (inst, _) in self.store.resolve("*") {

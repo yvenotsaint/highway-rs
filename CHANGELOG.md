@@ -7,6 +7,7 @@
 - **The new key `CASH_DEBT` (125)** is for everything that an account owes in a currency, with interest. `hw-adapter-okx-priv` sends it.
 - **Operators see how many codes the accounts file lacks**, in `PRIV.OPS.SOURCE_<SOURCE_ID>.FEED` of each adapter for account data.
 - **The owner `OPS` is reserved.** An accounts file or `--entity` with it is refused. Clients that read `PRIV.*` get the new paths too.
+- **`hw-client-gateway` could send a book in the middle of an update**, with the default interval and any other above 50 ms. It now waits for the last part. For an adapter that marks none, only the first book waits, for up to half a second.
 - `hw-gateway` no longer sends a newer value of one instrument before an older one of another that still waits for room.
 - **A ring takes only one program.** A second adapter with the same ring ends with an error instead of damaging the data of the first. `hw-core` warns at its start about adapters with the same `source_id`. Chapter 5 says how to run several adapters for account data.
 - For programs in Rust: `ServerMsg`, `MsgType`, `RecordKind` and `RingError` (`InUse`) have a new variant, and `Contract` of `hw-plaza2` has two new fields.
