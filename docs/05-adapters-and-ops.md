@@ -387,6 +387,52 @@ The definitions give `DECIMALS`, `MINSTEP`, `LOTSIZE` (contract multiplier or ro
 
 A file with one JSON object per line also works, as before, in a format of the adapter's own: `definition`, `mbp-1`, `trades` and `statistics` with prices as whole numbers of 10^-9. It knows CME (`CME.FUT`, `CME.OPT`, `CME.SPREAD`) and US stocks (always `US.EQ`).
 
+## Who Sees What
+
+`access.toml` holds users, groups and visibility rules. `hw-access-admin` changes it. You can also edit it by hand, but the program writes it anew, so your comments are lost then.
+
+A rule names a whole path (`MOEX.TQBR.SBER`) or a parent topic ending in `*` (`MOEX.TQBR.*`). The user's own rules go first, then the rules of their groups; in each step the most specific topic wins, and on the same topic `hide` wins. If no rule fits, `default` holds. `PRIV.*` and `PRIVATE.*` are hidden unless a rule names them, and `show *` does not.
+
+### Setting it up
+
+```bash
+alias access='hw-access-admin --file access.toml'
+access init --default hide          # a new file, never over an old one
+access group add equities
+access set group:equities 'MOEX.*' show
+access set group:equities 'MOEX.RFUD.*' hide
+access user add alice
+access member add equities alice
+access set user:alice 'PRIV.C001.*' show
+access user token alice --out alice.token
+access check
+```
+
+### Everyday Commands
+
+| Command | What it does |
+|---|---|
+| `show`, `show alice` | The whole file; the rules of one user in the order in which they are tried |
+| `explain alice MOEX.TQBR.SBER` | Shown or hidden, and why |
+| `set user:alice\|group:equities\|anonymous TOPIC show\|hide\|inherit` | Set or remove one rule |
+| `group add\|remove NAME` | A group with members cannot be removed |
+| `member add\|remove GROUP USER` | Who is in a group |
+| `user add\|remove\|enable\|disable NAME` | A disabled user is refused but keeps the settings |
+| `user contribute NAME on\|off` | May the user write contributed values |
+| `admin add NAME --out FILE`, `admin remove NAME` | Who may administer; an admin token opens no data |
+| `default show\|hide`, `anonymous on\|off` | What holds without a rule; whether unknown tokens get in |
+
+### Tokens
+
+`user token NAME --out FILE` makes a new token, writes it to a new file that only you can read (mode 0600) and puts only its hash in `access.toml`. The token is never printed. Hand the file over and delete it. The old tokens stop working, unless you add `--keep-old` while the user changes over; run the command again without it afterwards.
+
+### Changes and the Audit Log
+
+- A change is written to `access.toml.new` and renamed over the old file, so a reader never sees half a file. The owner, group and mode of the file are kept, and a symbolic link stays. Run the program as the user that owns the file, or as `root`. Programs that run as other users read the file through its group and mode `0640`.
+- If the owner cannot be kept, or a group that may read the file, nothing is changed.
+- `access.toml.new` is also the lock. If the program says that another one is writing and none is, delete that file.
+- Each change adds one line to `access.toml.audit.log`: time (UTC), who (`cli:` and your user name) and what, for tokens only their number. A line with `failed:` means that the change before it was not made. `init` is not logged.
+
 ## Terms of the Exchanges
 
 You need your own agreements with an exchange, and its terms decide what you may do with its software and its data. For example, the Moscow Exchange treats automatic processing for algorithmic trading or risk management as non-display use, which needs an agreement of its own; see [its page on market data](https://www.moex.com/s3503) for the rules in force. See also `DISCLAIMER.md` in the repository.

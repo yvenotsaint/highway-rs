@@ -56,6 +56,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | Binary | Role |
 |---|---|
 | `hw-core` | Core hub daemon (SHM ingest → sequencer → Seqlock LVC + BroadcastRing → `mio` gateway + snapshotter) |
+| `hw-access-admin` | Creates and changes `access.toml`: users, groups, rules and tokens |
 | `hw-tap` | Live binary stream CLI inspector |
 | `hw-client-gateway` | Serves the public data of `hw-core` to many clients over websockets |
 | `hw-eod-marks` | End-of-day LVC closing-mark dumper |
