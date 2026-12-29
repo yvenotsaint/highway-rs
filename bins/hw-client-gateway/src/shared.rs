@@ -24,6 +24,23 @@ impl Counter {
     }
 }
 
+/// The last value of something that nothing but `/metrics` reads.
+#[derive(Default)]
+pub(crate) struct Gauge(AtomicU64);
+
+impl Gauge {
+    pub(crate) fn set(&self, value: usize) {
+        // ORDERING: a statistic that guards no other data.
+        self.0
+            .store(u64::try_from(value).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> u64 {
+        // ORDERING: a statistic that guards no other data.
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Counters {
     pub(crate) hub_bytes: Counter,
@@ -33,6 +50,13 @@ pub(crate) struct Counters {
     unnamed: Counter,
     private: Counter,
     no_room: Counter,
+    pub(crate) clients: Gauge,
+    pub(crate) accepted: Counter,
+    pub(crate) refused: Counter,
+    pub(crate) closed_by_gateway: Counter,
+    pub(crate) client_bytes: Counter,
+    pub(crate) lost_trades: Counter,
+    pub(crate) overruns: Counter,
 }
 
 impl Counters {
@@ -125,6 +149,17 @@ impl Shared {
             ("dropped_unnamed_total", "counter", c.unnamed.get()),
             ("dropped_private_paths_total", "counter", c.private.get()),
             ("dropped_no_room_paths_total", "counter", c.no_room.get()),
+            ("clients", "gauge", c.clients.get()),
+            ("connections_accepted_total", "counter", c.accepted.get()),
+            ("connections_refused_total", "counter", c.refused.get()),
+            (
+                "connections_closed_total",
+                "counter",
+                c.closed_by_gateway.get(),
+            ),
+            ("client_bytes_total", "counter", c.client_bytes.get()),
+            ("lost_trades_total", "counter", c.lost_trades.get()),
+            ("ring_overruns_total", "counter", c.overruns.get()),
         ];
         rows.iter()
             .fold(String::new(), |mut text, (name, kind, value)| {

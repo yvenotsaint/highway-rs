@@ -5,6 +5,9 @@
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
+use ahash::RandomState;
+use hashbrown::HashMap;
+use hw_gateway::rbac::glob_match;
 use hw_lvc::Lvc;
 use hw_proto::ServerMsg;
 use hw_ring::BroadcastRing;
@@ -59,6 +62,7 @@ pub(crate) enum Applied {
 struct Names {
     /// Never longer than the capacity of the store.
     by_id: Vec<Option<Arc<str>>>,
+    by_path: HashMap<Arc<str>, InstrumentId, RandomState>,
     count: usize,
 }
 
@@ -95,6 +99,24 @@ impl Store {
 
     pub(crate) fn path(&self, inst: InstrumentId) -> Option<Arc<str>> {
         self.names().by_id.get(index(inst))?.clone()
+    }
+
+    /// The instruments that `pattern`, in upper case, matches.
+    pub(crate) fn resolve(&self, pattern: &str) -> Vec<(InstrumentId, Arc<str>)> {
+        let names = self.names();
+        if !pattern.contains('*') {
+            let found = names.by_path.get_key_value(pattern);
+            return found
+                .map(|(path, &inst)| (inst, Arc::clone(path)))
+                .into_iter()
+                .collect();
+        }
+        let named = (0..).zip(&names.by_id);
+        named
+            .filter_map(|(inst, path)| Some((inst, path.as_ref()?)))
+            .filter(|(_, path)| glob_match(pattern, path))
+            .map(|(inst, path)| (inst, Arc::clone(path)))
+            .collect()
     }
 
     pub(crate) fn instrument_count(&self) -> usize {
@@ -198,18 +220,20 @@ impl Store {
         let Some(slot) = BusSlot::path_reg(SOURCE, inst, path, class, now) else {
             return Ok(Applied::Nothing);
         };
-        self.insert_name(at, path);
+        self.insert_name(inst, at, path);
         self.ring.publish(slot);
         Ok(Applied::Stored)
     }
 
-    fn insert_name(&self, at: usize, path: &str) {
+    fn insert_name(&self, inst: InstrumentId, at: usize, path: &str) {
         let mut names = self.names.write().unwrap_or_else(PoisonError::into_inner);
         if names.by_id.len() <= at {
             names.by_id.resize(at.saturating_add(1), None);
         }
+        let path: Arc<str> = path.into();
         if let Some(entry) = names.by_id.get_mut(at) {
-            *entry = Some(path.into());
+            *entry = Some(Arc::clone(&path));
+            names.by_path.insert(path, inst);
             names.count = names.count.saturating_add(1);
         }
     }
@@ -221,9 +245,6 @@ impl Store {
         if status == SourceStatus::SlowConsumer {
             return Applied::Nothing;
         }
-        if status == SourceStatus::Gap {
-            return Applied::Loss;
-        }
         if inst != 0 && self.path(inst).is_none() {
             return Applied::Unnamed;
         }
@@ -231,6 +252,10 @@ impl Store {
         let mut slot = BusSlot::status(SOURCE, inst, status, scope, 0, now);
         slot.hdr.source = source;
         self.ring.publish(slot);
+        // Clients have to hear of it too, because it concerns their trades.
+        if status == SourceStatus::Gap {
+            return Applied::Loss;
+        }
         Applied::Stored
     }
 

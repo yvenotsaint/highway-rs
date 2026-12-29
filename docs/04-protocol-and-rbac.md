@@ -34,6 +34,31 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 - A client that does not read is slowed down, then disconnected. While 1 MB of output is queued for a session, the gateway leaves its further requests unread. If the queue grows past 2 MB plus 76 bytes per instrument of capacity, it closes the connection.
 - `CLASS_TRADE` events are **never conflated**; buffer overflow emits explicit `SlowConsumer` + `Gap` status frames.
 
+## Websockets (`hw-client-gateway`)
+
+`ws://<host>:7480/v2/stream` with the subprotocol `highway.v1`. The protocol is new and may still change. Each binary message holds one or more of the frames above, whole. Differences from TCP:
+
+- **Login:** a `Login` frame first, within 5 seconds, or the header `Authorization: Bearer <token>`. Never put a token into the address. A web page may only connect if the gateway was started with its origin in `--allow-origin`.
+- **Values and books** come at an interval that `throttle_ms` sets for each subscription: 50 ms to 60 s, and 100 ms for 0. Only the latest state is sent. Books always come whole, as `BookSnap`, and not in the middle of an update. If an adapter does not mark the end of its updates, a book waits up to 50 ms.
+- **Trades** are all sent, at once. After a loss, a `Status` with `Gap` comes before the next trade; its instrument is 0 if any may be concerned.
+- **Private paths** match nothing.
+- **Pings:** answer those of the gateway, as browsers do by themselves. After 60 seconds without any message it closes the connection.
+- **Limits:** 2,000 instruments and 1,000 subscriptions for each client; 500 frames at once and 50 a second over time, where a pattern with `*` counts as 51 and an `Unsubscribe` as 11; messages up to 64 KB.
+
+When the gateway closes a connection it says why:
+
+| Code | Reason |
+|---|---|
+| 1001 | The gateway is shutting down |
+| 1002, 1003, 1009 | Malformed, not binary, too big |
+| 1012 | `hw-core` was restarted. Instrument numbers may differ, so connect and subscribe again, after a random wait of a few seconds |
+| 1013 | `hw-core` cannot be asked about the token. Try again later |
+| 4001 | The token was refused |
+| 4002 | No login in time, a request before it, or a second one |
+| 4007 | No message for 60 seconds |
+| 4008 | The client took none of its waiting output for 10 seconds |
+| 4009, 4010 | Too many instruments, too many requests |
+
 ## Zero-Per-Tick Path RBAC (`hw-gateway::rbac`)
 
 - Market-data paths (`EXCHANGE.BOARD.SYMBOL`) remain open with zero per-tick authorization overhead.

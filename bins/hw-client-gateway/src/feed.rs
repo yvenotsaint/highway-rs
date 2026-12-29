@@ -55,7 +55,7 @@ pub(crate) struct Feed {
     pub(crate) token: String,
 }
 
-fn is_set(stop: &AtomicBool) -> bool {
+pub(crate) fn is_set(stop: &AtomicBool) -> bool {
     // ORDERING: a plain stop flag; no other data is published through it.
     stop.load(Ordering::Relaxed)
 }
@@ -63,6 +63,19 @@ fn is_set(stop: &AtomicBool) -> bool {
 fn now_ns() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     now.map_or(0, |now| u64::try_from(now.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Connect to the first address of `addr` that answers.
+pub(crate) fn connect(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last_error = io::Error::from(io::ErrorKind::AddrNotAvailable);
+    for candidate in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&candidate, timeout) {
+            // CANCEL-SAFE: a connection that takes too long is closed before anything is sent.
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_error = e,
+        }
+    }
+    Err(last_error)
 }
 
 impl Feed {
@@ -85,18 +98,6 @@ impl Feed {
         }
     }
 
-    fn connect(&self) -> io::Result<TcpStream> {
-        let mut last_error = io::Error::from(io::ErrorKind::AddrNotAvailable);
-        for candidate in self.addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&candidate, CONNECT_TIMEOUT) {
-                // CANCEL-SAFE: a connection that takes too long is closed before anything is sent.
-                Ok(stream) => return Ok(stream),
-                Err(e) => last_error = e,
-            }
-        }
-        Err(last_error)
-    }
-
     /// Receive until the connection ends, which is an error, or `stop` is set.
     fn session(
         &self,
@@ -104,7 +105,7 @@ impl Feed {
         stop: &AtomicBool,
         run_id: &mut Option<u64>,
     ) -> Result<(), FeedError> {
-        let mut stream = self.connect()?;
+        let mut stream = connect(&self.addr, CONNECT_TIMEOUT)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(QUIET))?;
         stream.set_write_timeout(Some(SILENCE_LIMIT))?;
