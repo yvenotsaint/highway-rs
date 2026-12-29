@@ -1,0 +1,18 @@
+[package]
+name = "hw-accounts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Reads the file that says whose account a code of the exchange is, for highway-rs adapters"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+hw-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
