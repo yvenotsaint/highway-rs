@@ -1,6 +1,7 @@
 //! What a login asks Binance, away from what it publishes.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,10 +21,10 @@ use crate::holding::Part;
 use crate::rows::futures::{Coinm, Usdm};
 use crate::rows::{margin, options, pm, spot, Listed, Places};
 
+/// COIN-M takes the modes that the load of USD-M has just asked for, if they are not older.
+const SHARED_MODES_AGE: Duration = Duration::from_secs(60);
 /// Settings of symbols change seldom.
 const SYMBOLS_AGE: Duration = Duration::from_secs(300);
-/// Contracts change seldom too.
-const CONTRACTS_AGE: Duration = Duration::from_secs(3_600);
 
 /// What is loaded together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,7 +82,7 @@ impl Wallet {
     pub(crate) fn weight(self) -> u32 {
         let calls: &[Endpoint] = match self {
             Self::Spot => &[SPOT],
-            Self::Usdm | Self::Coinm => &[UM_ACCOUNT, UM_POSITIONS, CM_ACCOUNT, CM_RISK],
+            Self::Usdm | Self::Coinm => &[UM_ACCOUNT, UM_CONFIG, UM_POSITIONS, CM_ACCOUNT, CM_RISK],
             Self::Cross | Self::Isolated => &[CROSS, ISOLATED],
             Self::Options => &[OPT_ACCOUNT, OPT_POSITIONS],
             Self::Pm | Self::PmUm | Self::PmCm => &[
@@ -89,6 +90,7 @@ impl Wallet {
                 PM_BALANCE,
                 PM_UM_RISK,
                 PM_UM_ACCOUNT,
+                PM_UM_CONFIG,
                 PM_CM_RISK,
                 PM_CM_ACCOUNT,
             ],
@@ -119,14 +121,24 @@ pub(crate) struct Done {
 }
 
 /// What the key check has found.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Checked {
     /// The account's own number. Not for the log.
     pub(crate) uid: String,
     pub(crate) wallets: BTreeSet<Wallet>,
-    /// `None` if the futures cannot be read.
-    pub(crate) modes: Option<Modes>,
+    /// Wallets that the account has and that this program cannot read.
+    pub(crate) unread: BTreeSet<Wallet>,
     pub(crate) notes: Vec<String>,
+}
+
+/// Without the number of the account.
+impl fmt::Debug for Checked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Checked")
+            .field("wallets", &self.wallets)
+            .field("unread", &self.unread)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) enum Found {
@@ -136,6 +148,8 @@ pub(crate) enum Found {
         /// The number of the account, if the answer has it.
         uid: Option<String>,
         listed: Vec<Listed>,
+        /// The modes of the futures with which the rows were read, asked after them.
+        modes: Option<Modes>,
     },
     /// The wallet cannot be read.
     Left {
@@ -151,12 +165,12 @@ pub(crate) enum Problem {
     Refused(#[from] Refused),
 }
 
-pub(crate) async fn run_job(api: Arc<Api>, job: Job, modes: Option<Modes>) -> Done {
+pub(crate) async fn run_job(api: Arc<Api>, job: Job, contracts_age: Duration) -> Done {
     let result = match job {
         Job::Check => check(&api)
             .await
             .map(|checked| Found::Checked(Box::new(checked))),
-        Job::Load(wallet) => load(&api, wallet, modes).await,
+        Job::Load(wallet) => load(&api, wallet, contracts_age).await,
     };
     Done { job, result }
 }
@@ -182,17 +196,13 @@ async fn check(api: &Api) -> Result<Checked, Problem> {
     };
     checked.wallets.insert(Wallet::Spot);
     match kind {
-        AccountKind::Classic => classic_wallets(api, products, &mut checked).await?,
-        AccountKind::Portfolio => portfolio_wallets(api, products, &mut checked).await?,
+        AccountKind::Classic => classic_wallets(products, &mut checked),
+        AccountKind::Portfolio => portfolio_wallets(products, &mut checked),
     }
     Ok(checked)
 }
 
-async fn classic_wallets(
-    api: &Api,
-    products: Products,
-    checked: &mut Checked,
-) -> Result<(), Problem> {
+fn classic_wallets(products: Products, checked: &mut Checked) {
     if products.margin {
         checked.wallets.extend([Wallet::Cross, Wallet::Isolated]);
     }
@@ -201,42 +211,18 @@ async fn classic_wallets(
     }
     if products.futures {
         checked.wallets.extend([Wallet::Usdm, Wallet::Coinm]);
-        checked.modes = read_modes(api, &UM_CONFIG, modes, &mut checked.notes).await?;
     }
-    Ok(())
 }
 
 /// Never the calls of the classic futures or margin: they are not the account's any more.
-async fn portfolio_wallets(
-    api: &Api,
-    products: Products,
-    checked: &mut Checked,
-) -> Result<(), Problem> {
+fn portfolio_wallets(products: Products, checked: &mut Checked) {
     checked
         .wallets
         .extend([Wallet::Pm, Wallet::PmUm, Wallet::PmCm]);
-    checked.modes = read_modes(api, &PM_UM_CONFIG, portfolio_modes, &mut checked.notes).await?;
     if products.options {
+        checked.unread.insert(Wallet::Options);
         let note = "the options of portfolio margin are not read";
         checked.notes.push(note.to_string());
-    }
-    Ok(())
-}
-
-/// `None` if Binance refuses the key for this product.
-async fn read_modes(
-    api: &Api,
-    endpoint: &Endpoint,
-    read: fn(&Value) -> Result<Modes, Refused>,
-    notes: &mut Vec<String>,
-) -> Result<Option<Modes>, Problem> {
-    match api.ask(endpoint).await {
-        Ok(reply) => Ok(Some(read(&reply.body)?)),
-        Err(problem) if is_refused(&problem) => {
-            notes.push(format!("the futures are left out: {problem}"));
-            Ok(None)
-        }
-        Err(problem) => Err(problem.into()),
     }
 }
 
@@ -263,29 +249,17 @@ fn uid_of(body: &Value) -> Option<String> {
     Some(uid.to_string())
 }
 
-async fn load(api: &Api, wallet: Wallet, modes: Option<Modes>) -> Result<Found, Problem> {
+async fn load(api: &Api, wallet: Wallet, contracts_age: Duration) -> Result<Found, Problem> {
     let found = match wallet {
         Wallet::Spot => return spot_load(api).await,
-        Wallet::Usdm => match modes {
-            Some(modes) => usdm_load(api, modes).await,
-            None => return Ok(unknown_modes()),
-        },
-        Wallet::Coinm => match modes {
-            Some(modes) => coinm_load(api, modes).await,
-            None => return Ok(unknown_modes()),
-        },
+        Wallet::Usdm => usdm_load(api).await,
+        Wallet::Coinm => coinm_load(api, contracts_age).await,
         Wallet::Cross => margin_load(api, &CROSS, margin::cross).await,
         Wallet::Isolated => margin_load(api, &ISOLATED, margin::isolated).await,
         Wallet::Options => options_load(api).await,
         Wallet::Pm => pm_load(api).await,
-        Wallet::PmUm => match modes {
-            Some(modes) => pm_um_load(api, modes).await,
-            None => return Ok(unknown_modes()),
-        },
-        Wallet::PmCm => match modes {
-            Some(modes) => pm_cm_load(api, modes).await,
-            None => return Ok(unknown_modes()),
-        },
+        Wallet::PmUm => pm_um_load(api, contracts_age).await,
+        Wallet::PmCm => pm_cm_load(api, contracts_age).await,
     };
     match found {
         Err(Problem::Api(problem)) if is_refused(&problem) => Ok(Found::Left {
@@ -295,10 +269,22 @@ async fn load(api: &Api, wallet: Wallet, modes: Option<Modes>) -> Result<Found, 
     }
 }
 
-fn unknown_modes() -> Found {
-    Found::Left {
-        reason: "the position mode is not known".to_string(),
-    }
+/// The modes of the futures. USD-M asks them with every load, after the rows: the client can
+/// change them at any time, and they decide what the rows mean. COIN-M shares the answer.
+async fn shared_modes(
+    api: &Api,
+    endpoint: &Endpoint,
+    read: fn(&Value) -> Result<Modes, Refused>,
+) -> Result<Modes, Problem> {
+    Ok(read(&*api.ask_seldom(endpoint, SHARED_MODES_AGE).await?)?)
+}
+
+async fn new_modes(
+    api: &Api,
+    endpoint: &Endpoint,
+    read: fn(&Value) -> Result<Modes, Refused>,
+) -> Result<Modes, Problem> {
+    Ok(read(&*api.ask_anew(endpoint).await?)?)
 }
 
 /// Without the spot wallet there is no number of the account, so a refusal stops the login.
@@ -312,40 +298,45 @@ async fn spot_load(api: &Api) -> Result<Found, Problem> {
         asked: reply.asked,
         uid: Some(uid),
         listed: vec![listed],
+        modes: None,
     })
 }
 
-async fn usdm_load(api: &Api, modes: Modes) -> Result<Found, Problem> {
+async fn usdm_load(api: &Api) -> Result<Found, Problem> {
     let symbols = api.ask_seldom(&UM_SYMBOLS, SYMBOLS_AGE).await?;
     let account = api.ask(&UM_ACCOUNT).await?;
+    let mode = new_modes(api, &UM_CONFIG, modes).await?;
     let positions = api.ask(&UM_POSITIONS).await?;
     let answers = Usdm {
         account: &account.body,
         positions: &positions.body,
         symbols: &symbols,
-        modes,
+        modes: mode,
     };
     Ok(Found::Loaded {
         asked: account.asked,
         uid: None,
         listed: answers.read(&|coin| api.shared.settings.places(coin)),
+        modes: Some(mode),
     })
 }
 
-async fn coinm_load(api: &Api, modes: Modes) -> Result<Found, Problem> {
-    let contracts = api.ask_public(&CM_CONTRACTS, CONTRACTS_AGE).await?;
+async fn coinm_load(api: &Api, age: Duration) -> Result<Found, Problem> {
+    let contracts = api.ask_public(&CM_CONTRACTS, age).await?;
     let account = api.ask(&CM_ACCOUNT).await?;
+    let mode = shared_modes(api, &UM_CONFIG, modes).await?;
     let risk = api.ask(&CM_RISK).await?;
     let answers = Coinm {
         account: &account.body,
         risk: &risk.body,
         contracts: &contracts,
-        modes,
+        modes: mode,
     };
     Ok(Found::Loaded {
         asked: account.asked,
         uid: None,
         listed: answers.read(&|coin| api.shared.settings.places(coin)),
+        modes: Some(mode),
     })
 }
 
@@ -360,6 +351,7 @@ async fn margin_load(
         asked: reply.asked,
         uid: None,
         listed: vec![read(&reply.body, &places)],
+        modes: None,
     })
 }
 
@@ -367,10 +359,12 @@ async fn options_load(api: &Api) -> Result<Found, Problem> {
     let account = api.ask(&OPT_ACCOUNT).await?;
     let positions = api.ask(&OPT_POSITIONS).await?;
     let places = |coin: &str| api.shared.settings.places(coin);
+    let now_ms = api.exchange_ms(positions.asked)?;
     Ok(Found::Loaded {
         asked: account.asked,
         uid: None,
-        listed: options::read(&account.body, &positions.body, &places),
+        listed: options::read(&account.body, &positions.body, now_ms, &places),
+        modes: None,
     })
 }
 
@@ -382,40 +376,45 @@ async fn pm_load(api: &Api) -> Result<Found, Problem> {
         asked: account.asked,
         uid: None,
         listed: vec![pm::coins(&account.body, &balance.body, &places)],
+        modes: None,
     })
 }
 
-async fn pm_um_load(api: &Api, modes: Modes) -> Result<Found, Problem> {
-    let info = api.ask_public(&UM_INFO, CONTRACTS_AGE).await?;
+async fn pm_um_load(api: &Api, age: Duration) -> Result<Found, Problem> {
+    let info = api.ask_public(&UM_INFO, age).await?;
     let risk = api.ask(&PM_UM_RISK).await?;
+    let mode = new_modes(api, &PM_UM_CONFIG, portfolio_modes).await?;
     let margins = margins_of(api, &PM_UM_ACCOUNT).await?;
     let answers = pm::Um {
         risk: &risk.body,
         margins: margins.as_ref(),
         info: &info,
-        modes,
+        modes: mode,
     };
     Ok(Found::Loaded {
         asked: risk.asked,
         uid: None,
         listed: answers.read(&|coin| api.shared.settings.places(coin)),
+        modes: Some(mode),
     })
 }
 
-async fn pm_cm_load(api: &Api, modes: Modes) -> Result<Found, Problem> {
-    let contracts = api.ask_public(&CM_CONTRACTS, CONTRACTS_AGE).await?;
+async fn pm_cm_load(api: &Api, age: Duration) -> Result<Found, Problem> {
+    let contracts = api.ask_public(&CM_CONTRACTS, age).await?;
     let risk = api.ask(&PM_CM_RISK).await?;
+    let mode = shared_modes(api, &PM_UM_CONFIG, portfolio_modes).await?;
     let margins = margins_of(api, &PM_CM_ACCOUNT).await?;
     let answers = pm::Cm {
         risk: &risk.body,
         margins: margins.as_ref(),
         contracts: &contracts,
-        modes,
+        modes: mode,
     };
     Ok(Found::Loaded {
         asked: risk.asked,
         uid: None,
         listed: vec![answers.read(&|coin| api.shared.settings.places(coin))],
+        modes: Some(mode),
     })
 }
 
@@ -426,5 +425,19 @@ async fn margins_of(api: &Api, endpoint: &Endpoint) -> Result<Option<Value>, Pro
         Ok(reply) => Ok(Some(reply.body)),
         Err(ApiError::Unreadable { .. } | ApiError::Failed { .. }) => Ok(None),
         Err(problem) => Err(problem.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_number_of_the_account_is_not_in_the_debug_text() {
+        let checked = Checked {
+            uid: "100200301".to_string(),
+            ..Checked::default()
+        };
+        assert!(!format!("{checked:?}").contains("100200301"));
     }
 }

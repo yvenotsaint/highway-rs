@@ -2,6 +2,8 @@ use std::net::SocketAddr;
 
 use hw_crypto_priv::{Secret, Signer};
 
+use hw_crypto_priv::{Directory, Settings};
+
 use super::*;
 
 #[test]
@@ -122,4 +124,61 @@ fn an_error_with_status_200_and_nonsense_are_no_answers() {
     let refused = read("/x", 200, b"{\"code\":-2015,\"msg\":\"HIDDEN\"}");
     let text = refused.unwrap_err().to_string();
     assert!(!text.contains("HIDDEN"), "{text}");
+}
+
+fn shared(network: &str) -> Shared {
+    let folder = std::env::temp_dir().join(format!(
+        "hw-binance-priv-hosts-{}-{network}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&folder).unwrap();
+    let accounts = folder.join("accounts.toml");
+    std::fs::write(
+        &accounts,
+        "[[account]]\ncode = \"1\"\nowner = \"C001\"\naccount = \"BN_1\"\n",
+    )
+    .unwrap();
+    let text = format!(
+        "network = \"{network}\"\naccounts = \"{}\"\n[[login]]\nname = \"a\"\nregion = \"global\"\n\
+         key_file = \"/nonexistent\"\nshm_path = \"/dev/shm/x.ring\"\nsource_id = 1\n",
+        accounts.display()
+    );
+    let settings = folder.join("settings.toml");
+    std::fs::write(&settings, text).unwrap();
+    let settings = Settings::load(&settings, &EXCHANGE).unwrap();
+    let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    Shared::new(settings, directory).unwrap()
+}
+
+#[test]
+fn the_mainnet_has_every_host_and_checks_the_rights() {
+    let shared = shared("mainnet");
+    let names: Vec<Host> = VENUES.iter().map(|venue| shared.hosts[venue]).collect();
+    let expected = [
+        "api.binance.com",
+        "api.binance.com",
+        "fapi.binance.com",
+        "dapi.binance.com",
+        "eapi.binance.com",
+        "papi.binance.com",
+    ];
+    assert_eq!(names, expected.map(Host::Exchange));
+    assert_eq!(shared.stream_url, "wss://ws-api.binance.com:443/ws-api/v3");
+    assert!(shared.checks_rights());
+}
+
+#[test]
+fn demo_has_only_demo_hosts() {
+    let shared = shared("demo");
+    let names: Vec<Host> = shared.hosts.values().copied().collect();
+    let expected = [
+        "demo-api.binance.com",
+        "demo-api.binance.com",
+        "demo-fapi.binance.com",
+        "demo-dapi.binance.com",
+    ];
+    assert_eq!(names, expected.map(Host::Exchange));
+    assert_eq!(shared.stream_url, "wss://demo-ws-api.binance.com/ws-api/v3");
+    assert!(!shared.checks_rights());
 }

@@ -5,13 +5,14 @@
 
 mod follow;
 mod jobs;
+mod memory;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use hw_crypto_priv::{ClaimError, Load, Part as _, Row, Schedule, State, Table};
+use hw_crypto_priv::{ClaimError, Load, Part as _, Schedule, Table};
 use hw_publisher::Publisher;
 use log::{info, warn};
 use thiserror::Error;
@@ -20,7 +21,8 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use self::follow::Follow;
 use self::jobs::{run_job, Checked, Done, Found, Job, Problem, Wallet};
-use crate::access::Refused;
+use self::memory::Memory;
+use crate::access::{Modes, Refused};
 use crate::api::{Api, ApiError};
 use crate::holding::{Holding, Part, PARTS};
 use crate::rows::futures::outside_totals;
@@ -48,6 +50,10 @@ pub(crate) struct Pace {
     pub(crate) settle: Duration,
     /// Before the stream is tried again: at first, at most, and if Binance refuses it.
     pub(crate) stream_retry: [Duration; 3],
+    /// A stream without a message, a ping or a pong for so long is dead.
+    pub(crate) silence: Duration,
+    /// The list of contracts is asked for again after so long.
+    pub(crate) contracts: Duration,
 }
 
 pub(crate) const PACE: Pace = Pace {
@@ -64,6 +70,8 @@ pub(crate) const PACE: Pace = Pace {
         Duration::from_secs(60),
         Duration::from_secs(600),
     ],
+    silence: Duration::from_secs(60),
+    contracts: Duration::from_secs(3_600),
 };
 
 const OUTSIDE_TOTALS: &str =
@@ -114,6 +122,13 @@ pub(crate) struct Session {
     jobs: JoinSet<Done>,
     seen: BTreeMap<Wallet, Seen>,
     follow: Follow,
+    memory: Memory,
+    /// The modes of the futures that the published rows were read with.
+    modes: Option<Modes>,
+    /// Loads of each wallet since it was begun, to know whether another one is wanted soon.
+    loads: BTreeMap<Wallet, u32>,
+    /// Jobs that Binance has refused: they are not to be hurried.
+    refused: BTreeSet<Job>,
     /// Numbers the loads, so that each is newer than the one before.
     marks: u64,
     /// What was last logged, so that it is not repeated.
@@ -136,6 +151,10 @@ impl Session {
             jobs: JoinSet::new(),
             seen: BTreeMap::new(),
             follow: Follow::new(pace),
+            memory: Memory::default(),
+            modes: None,
+            loads: BTreeMap::new(),
+            refused: BTreeSet::new(),
             marks: 0,
             problems: BTreeMap::new(),
             pace,
@@ -191,11 +210,11 @@ impl Session {
             self.distrust();
         }
         self.watch_age();
-        let modes = self.checked.as_ref().and_then(|checked| checked.modes);
         for (job, schedule) in &mut self.schedules {
             if schedule.due().is_some_and(|due| due <= now) {
                 schedule.begin();
-                self.jobs.spawn(run_job(Arc::clone(&self.api), *job, modes));
+                self.jobs
+                    .spawn(run_job(Arc::clone(&self.api), *job, self.pace.contracts));
             }
         }
     }
@@ -214,15 +233,14 @@ impl Session {
         }
     }
 
-    /// Until when an answer of now about `wallet` is good.
+    /// Until when an answer of now about `wallet` is good. A stream makes loads rarer, never
+    /// the age at which they are too old.
     fn good_until(&self, wallet: Wallet) -> Instant {
         let schedule = self.schedules.get(&Job::Load(wallet));
         let stretch = schedule.map_or(1, Schedule::stretch);
         let intervals = LONGEST_AGE_INTERVALS.saturating_mul(stretch);
-        later(
-            Instant::now(),
-            self.interval(wallet).saturating_mul(intervals),
-        )
+        let regular = regular_interval(self.pace.load, wallet, self.logins);
+        later(Instant::now(), regular.saturating_mul(intervals))
     }
 
     /// Nothing of this wallet is known any more. What it holds is stale.
@@ -241,11 +259,13 @@ impl Session {
     }
 
     /// The interval of the regular loads: the shortest step at which all logins together stay
-    /// below 45 percent of the limit of Binance. Longer while a stream tells the changes.
+    /// below 45 percent of the limit of Binance. Longer while a stream tells the changes, but
+    /// still within the age limit.
     fn interval(&self, wallet: Wallet) -> Duration {
         let regular = regular_interval(self.pace.load, wallet, self.logins);
         if wallet == Wallet::Spot && self.follow.is_ready() {
-            regular.max(self.pace.followed)
+            let longest = regular.saturating_mul(2);
+            regular.max(self.pace.followed.min(longest))
         } else {
             regular
         }
@@ -263,15 +283,20 @@ impl Session {
                 Ok(()) => self.succeeded(job),
                 Err(stop) => self.stop(job, &stop),
             },
-            Ok(Found::Loaded { asked, uid, listed }) => {
-                match uid.map_or(Ok(()), |uid| self.claim(&uid)) {
-                    Ok(()) => {
-                        self.succeeded(job);
+            Ok(Found::Loaded {
+                asked,
+                uid,
+                listed,
+                modes,
+            }) => match uid.map_or(Ok(()), |uid| self.claim(&uid)) {
+                Ok(()) => {
+                    self.succeeded(job);
+                    if self.keeps_modes(modes) {
                         self.load(job, asked, listed);
                     }
-                    Err(stop) => self.stop(job, &stop),
                 }
-            }
+                Err(stop) => self.stop(job, &stop),
+            },
             Ok(Found::Left { reason }) => self.left_out(job, reason),
             Err(Problem::Refused(refused)) => self.stop(job, &Stop::Refused(refused)),
             Err(Problem::Api(problem @ (ApiError::Key { .. } | ApiError::Signature { .. }))) => {
@@ -280,6 +305,33 @@ impl Session {
             Err(Problem::Api(problem)) => self.failed(job, problem.to_string()),
         }
         Ok(())
+    }
+
+    /// Whether rows that were read with these modes can be published. A new mode gives the
+    /// rows of all futures another meaning: they are stale until loaded with it.
+    fn keeps_modes(&mut self, modes: Option<Modes>) -> bool {
+        let Some(modes) = modes else {
+            return true;
+        };
+        if self
+            .modes
+            .replace(modes)
+            .is_none_or(|before| before == modes)
+        {
+            return true;
+        }
+        warn!(
+            "[{}] a mode of the futures has changed; loading them again",
+            self.api.name
+        );
+        let futures = [Wallet::Usdm, Wallet::Coinm, Wallet::PmUm, Wallet::PmCm];
+        for wallet in futures {
+            if self.schedules.contains_key(&Job::Load(wallet)) {
+                self.gap(wallet);
+                self.hurry(Job::Load(wallet));
+            }
+        }
+        false
     }
 
     /// Whose account it is, which Binance says.
@@ -302,10 +354,9 @@ impl Session {
         }
         self.trusted = Instant::now();
         self.follow.has_checked();
-        let is_same = self
-            .checked
-            .as_ref()
-            .is_some_and(|last| (&last.wallets, last.modes) == (&checked.wallets, checked.modes));
+        let is_same = self.checked.as_ref().is_some_and(|last| {
+            (&last.wallets, &last.unread) == (&checked.wallets, &checked.unread)
+        });
         if let Output::Account(table) = &mut self.output {
             checked
                 .notes
@@ -318,13 +369,19 @@ impl Session {
         if self.checked.is_some() {
             warn!("[{name}] the kind of the account has changed; loading it again");
         }
-        let wallets = checked.wallets.clone();
+        let (wallets, unread) = (checked.wallets.clone(), checked.unread.clone());
         self.checked = Some(checked);
         // Answers from before can mean something else.
         self.stop_loads();
         if let Output::Account(table) = &mut self.output {
             table.begin();
         }
+        self.begin_wallets(&wallets, &unread);
+        Ok(())
+    }
+
+    /// Schedule the loads of the wallets that the account has, and account for the others.
+    fn begin_wallets(&mut self, wallets: &BTreeSet<Wallet>, unread: &BTreeSet<Wallet>) {
         // Portfolio margin has its positions in the parts of the futures.
         let loaded: BTreeSet<Part> = wallets.iter().flat_map(|w| w.parts()).copied().collect();
         for wallet in Wallet::ALL {
@@ -337,11 +394,12 @@ impl Session {
                     is_stale: false,
                 };
                 self.seen.insert(wallet, seen);
+            } else if unread.contains(&wallet) {
+                self.gap(wallet);
             } else {
                 self.without(wallet, &loaded);
             }
         }
-        Ok(())
     }
 
     /// The account has no such wallet, so nothing is in it. Unless something was in it a moment
@@ -368,17 +426,14 @@ impl Session {
             return;
         };
         self.marks = self.marks.saturating_add(1);
-        let is_single_asset = self
-            .checked
-            .as_ref()
-            .and_then(|checked| checked.modes)
-            .is_some_and(|modes| !modes.multi_assets);
+        let is_single_asset = self.modes.is_some_and(|modes| !modes.multi_assets);
         let until = self.good_until(wallet);
         let Output::Account(table) = &mut self.output else {
             return;
         };
         let mut in_doubt = false;
         let mut is_different = false;
+        let mut is_overruled = false;
         for mut part in listed {
             if is_single_asset && is_outside_totals(wallet, &part) {
                 table.report(OUTSIDE_TOTALS.to_string());
@@ -387,7 +442,7 @@ impl Session {
             if part.mark.is_none() {
                 part.rows.iter_mut().for_each(|row| row.mark = Some(mark));
             }
-            keep_unproven(table, &mut part, mark);
+            is_overruled |= self.memory.prepare(table, &mut part, asked, mark);
             part.notes.into_iter().for_each(|note| table.report(note));
             let load = Load {
                 asked,
@@ -398,17 +453,37 @@ impl Session {
             is_different |= corrections.sizes > 0;
             in_doubt |= table.is_in_doubt(part.part);
         }
-        let is_loaded = table.is_loaded();
         if let Some(seen) = self.seen.get_mut(&wallet) {
             seen.until = until;
             seen.is_stale = false;
         }
-        if in_doubt || !is_loaded {
+        if self.wants_another(wallet) || in_doubt {
             self.hurry(job);
         }
-        if wallet == Wallet::Spot && self.follow.has_lost(asked, is_different) {
-            let reason = "a load shows another balance than the stream".to_string();
-            self.end_stream(End::Lost(reason));
+        if wallet == Wallet::Spot {
+            self.check_stream(asked, is_different, is_overruled);
+        }
+    }
+
+    /// Whether what has just been loaded needs one more load soon: some parts are complete only
+    /// after two.
+    fn wants_another(&mut self, wallet: Wallet) -> bool {
+        let loads = self.loads.entry(wallet).or_default();
+        *loads = loads.saturating_add(1);
+        let wanted = wallet.parts().iter().map(|part| part.looks()).max();
+        *loads < wanted.unwrap_or(1)
+    }
+
+    fn check_stream(&mut self, asked: Instant, is_different: bool, is_overruled: bool) {
+        let reason = if is_overruled {
+            "the loads contradict the stream"
+        } else if self.follow.has_lost(asked, is_different) {
+            "a load shows another balance than the stream"
+        } else {
+            return;
+        };
+        if self.follow.is_ready() {
+            self.end_stream(End::Lost(reason.to_string()));
         }
     }
 
@@ -420,6 +495,7 @@ impl Session {
         if let Some(schedule) = self.schedules.get_mut(&job) {
             // Asking again soon is of no use.
             schedule.refused();
+            self.refused.insert(job);
         }
         if let Output::Account(table) = &mut self.output {
             table.report(format!("{wallet:?} is left out: {reason}"));
@@ -475,6 +551,7 @@ impl Session {
             return;
         };
         listed.notes.into_iter().for_each(|note| table.report(note));
+        self.memory.heard(&listed.rows);
         listed.rows.into_iter().for_each(|row| table.update(row));
     }
 
@@ -494,12 +571,16 @@ impl Session {
     }
 
     fn hurry(&mut self, job: Job) {
+        if self.refused.contains(&job) {
+            return;
+        }
         if let Some(schedule) = self.schedules.get_mut(&job) {
             schedule.hurry();
         }
     }
 
     fn succeeded(&mut self, job: Job) {
+        self.refused.remove(&job);
         let used = match job {
             Job::Check => 0,
             Job::Load(wallet) => self.api.shared.used_percent(wallet.pool()),
@@ -533,6 +614,7 @@ impl Session {
         self.distrust();
         if let Some(schedule) = self.schedules.get_mut(&Job::Check) {
             schedule.refused();
+            self.refused.insert(Job::Check);
         }
         let unknown = self.api.shared.directory.unknown_count();
         if let Output::Waiting(Some(out)) = &mut self.output {
@@ -553,6 +635,8 @@ impl Session {
         self.jobs = JoinSet::new();
         self.follow.stop();
         self.seen.clear();
+        self.loads.clear();
+        self.refused.retain(|job| *job == Job::Check);
         self.schedules.retain(|job, _| *job == Job::Check);
         if let Some(check) = self.schedules.get_mut(&Job::Check) {
             check.cancelled();
@@ -564,26 +648,6 @@ impl Session {
             warn!("[{}] {problem}", self.api.name);
             self.problems.insert(job, problem);
         }
-    }
-}
-
-/// Keep what the answer lacks and proves nothing about, as holdings that nobody knows.
-fn keep_unproven(table: &Table<Holding>, listed: &mut Listed, mark: u64) {
-    let named: BTreeSet<Holding> = listed.rows.iter().map(|row| row.holding.clone()).collect();
-    let missing = table.missing(listed.part, &named);
-    let kept = missing
-        .into_iter()
-        .filter(|holding| listed.unproven.keeps(holding));
-    for holding in kept {
-        let item = hw_crypto_priv::Holding::item(&holding);
-        listed.notes.push(format!(
-            "{item} is missing, which proves nothing; it is stale"
-        ));
-        listed.rows.push(Row {
-            holding,
-            mark: Some(mark),
-            state: State::Unclear,
-        });
     }
 }
 

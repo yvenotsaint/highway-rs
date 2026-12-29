@@ -67,6 +67,11 @@ pub(crate) struct Listed {
     pub(crate) mark: Option<u64>,
     /// Problems for the log, without amounts.
     pub(crate) notes: Vec<String>,
+    /// The zero of the cash coin of spot was added, because the answer does not list it.
+    pub(crate) is_cash_filled: bool,
+    /// The time of the exchange, if options that have expired by then and are missing may be
+    /// counted as gone.
+    pub(crate) lapses_at: Option<u64>,
 }
 
 impl Listed {
@@ -78,6 +83,8 @@ impl Listed {
             unproven: Unproven::Nothing,
             mark: None,
             notes: Vec::new(),
+            is_cash_filled: false,
+            lapses_at: None,
         }
     }
 
@@ -130,9 +137,17 @@ pub(crate) fn list<'a>(body: &'a Value, field: Option<&str>) -> Option<&'a Vec<V
     list.as_array()
 }
 
-/// An amount or a price. `None` if the field is empty: not given.
+/// The largest number of 64 bits, at 8 places. Binance writes it where it means that there is
+/// no end; it is no amount.
+const ENDLESS: &str = "92233720368.54775807";
+
+/// An amount or a price. `None` if it is not given: an empty field, or an endless one.
 pub(crate) fn field(row: &Value, name: &str, places: u8) -> Result<Option<i64>, BadNumber> {
-    amount(text(row, name).ok_or(BadNumber)?, places)
+    let text = text(row, name).ok_or(BadNumber)?;
+    if text == ENDLESS {
+        return Ok(None);
+    }
+    amount(text, places)
 }
 
 /// An amount that must be given.

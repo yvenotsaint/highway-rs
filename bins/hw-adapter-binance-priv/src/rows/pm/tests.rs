@@ -72,6 +72,8 @@ fn coins_and_totals_have_every_field() {
                          "accountMaintMargin": "10"});
     let listed = coins(&account, &balance, &|_| 8);
     assert_eq!(listed.unproven, Unproven::All);
+    // Nothing says that these are all.
+    assert!(!listed.is_whole);
     let usdt = found(&listed, "CASH_PM_USDT");
     for (key, value) in [
         (KEY_CASH_CURRENT, 120 * UNIT),

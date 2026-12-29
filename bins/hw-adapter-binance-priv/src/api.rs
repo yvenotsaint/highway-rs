@@ -576,6 +576,12 @@ impl Api {
         })
     }
 
+    /// Like [`Api::ask`], and keeps the answer for [`Api::ask_seldom`].
+    pub(crate) async fn ask_anew(&self, endpoint: &Endpoint) -> Result<Arc<Value>, ApiError> {
+        let reply = self.ask(endpoint).await?;
+        Ok(self.private.put(endpoint, reply.body).await)
+    }
+
     /// Like [`Api::ask`], but an answer that is not older than `oldest` is used again.
     pub(crate) async fn ask_seldom(
         &self,

@@ -2,12 +2,15 @@
 
 use std::time::Duration;
 
+use hw_crypto_priv::test_support::Seen;
 use hw_types::complete_load::CASH;
 use hw_types::keys::KEY_CASH_CURRENT;
 use serde_json::{json, Value};
 
-use super::fake::{Bench, Setup, StreamAnswer};
-use super::{live, LONG, UNIT};
+use super::fake::{
+    reply, Bench, Setup, StreamAnswer, SELDOM_LOADED, SELDOM_LOADED_WITH_AGE, SHORT_SILENCE,
+};
+use super::{live, stale, LONG, UNIT};
 use crate::api::{CM_ACCOUNT, SPOT};
 
 /// Longer than every interval, age and retry of these tests.
@@ -48,7 +51,12 @@ async fn an_event_is_published_at_once_and_orders_are_dropped() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_difference_only_causes_a_load() {
-    let mut bench = Bench::start(Setup::default()).await;
+    // No regular load can bring the new balance.
+    let setup = Setup {
+        pace: &SELDOM_LOADED,
+        ..Setup::default()
+    };
+    let mut bench = Bench::start(setup).await;
     bench
         .wait(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT, live(2 * UNIT))
         .await;
@@ -124,7 +132,12 @@ async fn a_stream_without_the_filter_is_asked_again_without_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_stream_of_an_empty_account_is_no_fault() {
-    let mut bench = Bench::start(Setup::empty()).await;
+    // Several times as long as the silence that would end a connection without pongs.
+    let setup = Setup {
+        pace: &SHORT_SILENCE,
+        ..Setup::empty()
+    };
+    let mut bench = Bench::start(setup).await;
     bench
         .wait(0, "CASH_SPOT_USDT", KEY_CASH_CURRENT, live(0))
         .await;
@@ -134,4 +147,51 @@ async fn a_silent_stream_of_an_empty_account_is_no_fault() {
     assert_eq!(bench.see(0, "CASH_SPOT_USDT", KEY_CASH_CURRENT), live(0));
     assert_eq!(bench.hubs[0].complete().map(|c| c & CASH), Some(CASH));
     assert_eq!(bench.count(CM_ACCOUNT.call.path), 0);
+}
+
+/// A stream event that claims to be newer than anything a load can say.
+fn from_the_future(free: &str) -> Value {
+    json!({"e": "outboundAccountPosition", "u": Bench::now_ms() + 3_600_000,
+           "B": [{"a": "BTC", "f": free, "l": "0"}]})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn loads_win_over_a_message_that_they_contradict_three_times() {
+    for claimed in ["9", "0"] {
+        let mut bench = Bench::start(Setup::default()).await;
+        bench
+            .wait(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT, live(2 * UNIT))
+            .await;
+        bench.wait_subscriptions(1).await;
+        bench.settle(Duration::from_millis(300)).await;
+        bench.send(&from_the_future(claimed));
+        let told = match claimed {
+            "0" => Some(Seen::Closed),
+            _ => live(9 * UNIT),
+        };
+        bench.wait(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT, told).await;
+        bench
+            .wait(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT, live(2 * UNIT))
+            .await;
+        bench.wait_subscriptions(2).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_does_not_keep_old_balances_live_while_the_loads_fail() {
+    let setup = Setup {
+        pace: &SELDOM_LOADED_WITH_AGE,
+        ..Setup::default()
+    };
+    let mut bench = Bench::start(setup).await;
+    bench
+        .wait(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT, live(2 * UNIT))
+        .await;
+    bench.wait_subscriptions(1).await;
+    bench.settle(Duration::from_millis(300)).await;
+    let broken = reply(503, &json!({"code": -1007}));
+    bench.change(|state| state.instead.push((SPOT.call.path, 0, broken)));
+    bench
+        .wait(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT, stale(2 * UNIT))
+        .await;
 }

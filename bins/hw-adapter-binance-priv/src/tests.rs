@@ -1,6 +1,7 @@
 //! The whole program against an invented Binance on this computer.
 
 mod fake;
+mod faults;
 mod stream;
 
 use std::time::Duration;
@@ -50,8 +51,8 @@ async fn every_wallet_is_published_with_its_items() {
     for (item, key, value) in items {
         bench.wait(0, item, key, live(value)).await;
     }
-    // COIN-M does not say what a missing row means, so neither kind of it is complete.
-    bench.wait_complete(0, LIMITS).await;
+    // Every contract that exists is listed, so everything of the futures is complete.
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
     let names = bench.hubs[0].names("PRIV.C001.BN_1.POS_BTCUSD_PERP");
     let expected = Names {
         code: "BTCUSD_PERP".into(),

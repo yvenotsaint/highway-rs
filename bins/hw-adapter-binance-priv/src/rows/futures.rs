@@ -181,15 +181,16 @@ impl Usdm<'_> {
             (KEY_MARK_PRICE, field(row, "markPrice", PLACES)),
             (KEY_POS_LIQ_PRICE, field(row, "liquidationPrice", PLACES)),
         ];
-        // With every coin as margin, Binance does not say in what these two are.
-        if !self.modes.multi_assets {
-            fields.push((KEY_POS_IM, field(row, "positionInitialMargin", money)));
-            fields.push((KEY_POS_MM, field(row, "maintMargin", money)));
-        }
-        if let Some(settings) = settings {
-            let leverage = whole(settings, "leverage");
-            fields.push((KEY_POS_LEVERAGE, leverage.map(Some)));
-        }
+        // With every coin as margin, Binance does not say in what these two are. What was
+        // said before must not stay, so they are cleared.
+        let margin = |name| match self.modes.multi_assets {
+            true => Ok(None),
+            false => field(row, name, money),
+        };
+        fields.push((KEY_POS_IM, margin("positionInitialMargin")));
+        fields.push((KEY_POS_MM, margin("maintMargin")));
+        let leverage = settings.map_or(Ok(None), leverage);
+        fields.push((KEY_POS_LEVERAGE, leverage));
         open(money, fields)
     }
 }
@@ -219,10 +220,11 @@ fn limits(
     listed.unproven = positions.unproven.clone();
     for (symbol, rows) in open_rows {
         let mut fields: Vec<Field> = Vec::new();
-        if let Some(settings) = symbols.get(symbol) {
-            let limit = field(settings, "maxNotionalValue", PLACES);
-            fields.push((KEY_LIMIT_VALUE, limit));
-        }
+        // A symbol that the settings lack has no limit; an old one must not stay.
+        let limit = symbols.get(symbol).map_or(Ok(None), |settings| {
+            field(settings, "maxNotionalValue", PLACES)
+        });
+        fields.push((KEY_LIMIT_VALUE, limit));
         // With both sides open, nothing says how they count against the limit.
         if let [row] = rows.as_slice() {
             let used = need(row, "notional", PLACES)
@@ -241,6 +243,11 @@ fn limits(
         listed.push(holding, open(PLACES, fields));
     }
     listed
+}
+
+/// Binance has been seen to send 0, which is none.
+fn leverage(row: &Value) -> Result<Option<i64>, BadNumber> {
+    whole(row, "leverage").map(|leverage| (leverage > 0).then_some(leverage))
 }
 
 fn label(row: &Value, name: &str) -> Label {
@@ -312,10 +319,10 @@ impl Coinm<'_> {
             return refused(&COINM_PARTS, "COIN-M: an answer has not the known form");
         };
         let mut coins = coins(Part::CoinmCoins, assets, places);
-        let positions = self.positions(positions, &margin_coins(contracts), places);
-        // Nothing says which of them an answer lists.
-        coins.is_whole = false;
-        vec![coins, positions]
+        coins.unproven = Unproven::All;
+        let mut held = self.positions(positions, &margin_coins(contracts), places);
+        held.is_whole &= lists_all(positions, contracts);
+        vec![coins, held]
     }
 
     fn positions(
@@ -325,14 +332,14 @@ impl Coinm<'_> {
         places: Places<'_>,
     ) -> Listed {
         let mut listed = Listed::new(Part::CoinmPositions);
-        // Binance does not say what a missing row means here.
-        listed.is_whole = false;
+        let mut seen = BTreeSet::new();
         let risk = list(self.risk, None);
         for row in rows {
             let Some(found) = side(row, self.modes.hedge) else {
                 listed.gap("COIN-M: a position of an unknown symbol or side");
                 continue;
             };
+            seen.insert(found.symbol.to_string());
             let Some(slot) = found.slot else {
                 continue;
             };
@@ -343,8 +350,24 @@ impl Coinm<'_> {
             let part = Part::CoinmPositions;
             listed.push(holding(part, found.symbol, slot, currency), state);
         }
+        listed.unproven = Unproven::SidesOf {
+            symbols: seen,
+            hedge: self.modes.hedge,
+        };
         listed
     }
+}
+
+/// Whether the positions have a row of every contract that exists. Binance lists each of them,
+/// also with nothing in it. So a contract that is in neither has been delivered, and one that
+/// exists and is missing makes the list not whole.
+fn lists_all(positions: &[Value], contracts: &[Value]) -> bool {
+    let listed: BTreeSet<&str> = positions
+        .iter()
+        .filter_map(|row| code(row, "symbol"))
+        .collect();
+    let is_listed = |row| code(row, "symbol").is_some_and(|symbol| listed.contains(symbol));
+    !contracts.is_empty() && contracts.iter().all(is_listed)
 }
 
 /// The coin of each contract whose size is known.
@@ -388,7 +411,7 @@ fn coin_position(
         (KEY_POS_VM, field(row, "unrealizedProfit", money)),
         (KEY_POS_IM, field(row, "positionInitialMargin", money)),
         (KEY_POS_MM, field(row, "maintMargin", money)),
-        (KEY_POS_LEVERAGE, whole(row, "leverage").map(Some)),
+        (KEY_POS_LEVERAGE, leverage(row)),
         (KEY_MARK_PRICE, price("markPrice")),
         (KEY_POS_LIQ_PRICE, price("liquidationPrice")),
     ];

@@ -21,9 +21,6 @@ use crate::rows::{spot, Listed};
 /// Events that wait for the reader, and news that wait for the session.
 const MAX_WAITING: usize = 1_000;
 const MAX_NEWS: usize = 64;
-const PING_INTERVAL: Duration = Duration::from_secs(20);
-/// The exchange and this program ping every 20 s.
-const LONGEST_SILENCE: Duration = Duration::from_secs(60);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(60);
 /// For the answer to the subscription.
@@ -67,12 +64,13 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
-    pub(crate) fn start(api: Arc<Api>) -> Self {
+    /// It pings three times in `silence`, after which the connection is dead.
+    pub(crate) fn start(api: Arc<Api>, silence: Duration) -> Self {
         let name = format!("binance-priv {}", api.name);
         let url = api.shared.stream_url.clone();
         let mut config = ManagedWsConfig::new(name, url, PingStrategy::ControlPing);
-        config.ping_interval = PING_INTERVAL;
-        config.read_idle_timeout = LONGEST_SILENCE;
+        config.ping_interval = silence.checked_div(3).unwrap_or(silence);
+        config.read_idle_timeout = silence;
         // Only for attempts that do not connect. After a connection, the session decides.
         config.initial_backoff = FIRST_RETRY;
         config.max_backoff = LAST_RETRY;

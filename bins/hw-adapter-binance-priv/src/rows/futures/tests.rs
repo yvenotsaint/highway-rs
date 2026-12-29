@@ -144,7 +144,10 @@ fn with_every_coin_as_margin_the_totals_are_in_dollars_and_positions_have_no_mar
         ("CASH_TOTAL_USDM_USDT".to_string(), &State::Closed)
     );
     let position = &all[1].rows[0].state;
-    assert!(!has(position, KEY_POS_IM) && !has(position, KEY_POS_MM));
+    // Cleared, so that what was said before the mode changed does not stay.
+    for key in [KEY_POS_IM, KEY_POS_MM] {
+        assert!(has(position, key) && get(position, key).is_none(), "{key}");
+    }
 }
 
 #[test]
@@ -271,7 +274,9 @@ fn coin_m_sizes_are_contracts_and_money_is_the_coin() {
     let [coins, positions] = all.as_slice() else {
         panic!();
     };
-    assert!(!coins.is_whole && !positions.is_whole);
+    // A coin that is missing proves nothing. Every contract that exists is listed.
+    assert_eq!(coins.unproven, Unproven::All);
+    assert!(positions.is_whole);
     assert_eq!(states(coins)[0].0, "CASH_COINM_BTC");
     let found = states(positions);
     assert_eq!(found[0].0, "POS_BTCUSD_PERP");
@@ -299,4 +304,49 @@ fn coin_m_sizes_are_contracts_and_money_is_the_coin() {
     assert_eq!(get(eth, KEY_MARK_PRICE), None);
     assert_eq!(found[2].1, &State::Unclear);
     assert_eq!(found[3].1, &State::Closed);
+}
+
+/// Binance writes the largest number of 64 bits where it means that there is no end.
+#[test]
+fn an_endless_margin_is_no_amount_and_a_missing_setting_clears() {
+    let endless = "92233720368.54775807";
+    let mut row = json!({
+        "symbol": "ETHUSDT", "positionSide": "BOTH", "positionAmt": "-1", "entryPrice": "1",
+        "markPrice": "1", "unRealizedProfit": "0", "liquidationPrice": "0", "notional": "-1",
+        "marginAsset": "USDT", "positionInitialMargin": endless, "maintMargin": "1",
+    });
+    let modes = Modes {
+        hedge: false,
+        multi_assets: false,
+    };
+    let account = json!({"assets": []});
+    let read = |row: &Value, symbols: Value| {
+        let positions = json!([row]);
+        let answers = Usdm {
+            account: &account,
+            positions: &positions,
+            symbols: &symbols,
+            modes,
+        };
+        let mut all = answers.read(&|_| 8);
+        let limits = all.pop().unwrap();
+        let positions = all.pop().unwrap();
+        (
+            positions.rows[0].state.clone(),
+            limits.rows[0].state.clone(),
+        )
+    };
+    let tags = |state: &State| match state {
+        State::Open(values) => values.clone(),
+        other => panic!("{other:?}"),
+    };
+    let endless_leverage = json!([{"symbol": "ETHUSDT", "leverage": 0}]);
+    let (position, _) = read(&row, endless_leverage);
+    assert!(tags(&position).contains(&(KEY_POS_IM, None)));
+    assert!(tags(&position).contains(&(KEY_POS_LEVERAGE, None)));
+    // The symbol is not in the settings: what was said before must go.
+    row["positionInitialMargin"] = json!("1");
+    let (position, limit) = read(&row, json!([]));
+    assert!(tags(&position).contains(&(KEY_POS_LEVERAGE, None)));
+    assert!(tags(&limit).contains(&(KEY_LIMIT_VALUE, None)));
 }

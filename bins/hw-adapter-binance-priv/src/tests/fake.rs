@@ -26,7 +26,7 @@ use crate::session::Pace;
 use crate::{run, sessions};
 
 /// Everything happens at once, but in the same order as usual.
-static FAST: Pace = Pace {
+pub(super) static FAST: Pace = Pace {
     beat: Duration::from_millis(10),
     check: Duration::from_millis(700),
     longest_trust: Duration::from_secs(600),
@@ -40,6 +40,39 @@ static FAST: Pace = Pace {
         Duration::from_millis(400),
         Duration::from_millis(900),
     ],
+    silence: Duration::from_secs(20),
+    contracts: Duration::from_millis(300),
+};
+
+/// The key is checked once, so that only the loads can tell what changes.
+pub(super) static SELDOM_CHECKED: Pace = Pace {
+    check: Duration::from_secs(600),
+    ..FAST
+};
+
+/// Loads come so seldom that only the stream and what it asks for bring news.
+pub(super) static SELDOM_LOADED: Pace = Pace {
+    load: Duration::from_secs(600),
+    followed: Duration::from_secs(600),
+    check: Duration::from_secs(600),
+    ..FAST
+};
+
+/// Loads are regular, but a stream could make them come very seldom.
+pub(super) static SELDOM_LOADED_WITH_AGE: Pace = Pace {
+    followed: Duration::from_secs(600),
+    check: Duration::from_secs(600),
+    ..FAST
+};
+
+pub(super) static SHORT_SILENCE: Pace = Pace {
+    silence: Duration::from_millis(900),
+    ..FAST
+};
+
+pub(super) static SHORT_TRUST: Pace = Pace {
+    longest_trust: Duration::from_millis(2_000),
+    ..FAST
 };
 
 pub(super) const UIDS: [u64; 3] = [100_200_301, 100_200_302, 100_200_399];
@@ -116,6 +149,8 @@ pub(super) struct Account {
     pub(super) option_positions: Value,
     /// The answer of `portfolio/account`. Null: not a portfolio margin account.
     pub(super) portfolio: Value,
+    /// The wallet balance and margin balance that the totals of USD-M have.
+    pub(super) um_equity: &'static str,
 }
 
 impl Account {
@@ -136,6 +171,7 @@ impl Account {
             um_positions: vec![um_position("ETHUSDT", "BOTH", "-2.500")],
             cm_positions: vec![cm_position("BTCUSD_PERP", "40")],
             portfolio: Value::Null,
+            um_equity: "500",
             cross: json!({
                 "userAssets": [{"asset": "BNB", "free": "3", "locked": "0", "borrowed": "1",
                                 "interest": "0", "netAsset": "2"}],
@@ -170,6 +206,9 @@ pub(super) struct Setup {
     pub(super) is_demo: bool,
     pub(super) is_ed25519: bool,
     pub(super) stream: StreamAnswer,
+    pub(super) pace: &'static Pace,
+    /// The symbols of COIN-M that `exchangeInfo` lists.
+    pub(super) contracts: Vec<&'static str>,
 }
 
 // ASSUMED: a filter is taken as a JSON object, or refused with status 400.
@@ -190,6 +229,8 @@ impl Default for Setup {
             is_demo: false,
             is_ed25519: false,
             stream: StreamAnswer::Accepted,
+            pace: &FAST,
+            contracts: vec!["BTCUSD_PERP"],
         }
     }
 }
@@ -290,12 +331,9 @@ impl State {
         }
         if asked.path == api::CM_CONTRACTS.call.path {
             assert_eq!(asked.header("x-mbx-apikey"), "");
-            return reply(
-                200,
-                &json!({"symbols": [
-                    {"symbol": "BTCUSD_PERP", "contractSize": 100, "marginAsset": "BTC"},
-                ]}),
-            );
+            let entry = |symbol: &&str| json!({"symbol": symbol, "contractSize": 100, "marginAsset": "BTC"});
+            let symbols: Vec<Value> = self.contracts.iter().map(entry).collect();
+            return reply(200, &json!({ "symbols": symbols }));
         }
         let Some(number) = self.signer_of(asked) else {
             return reply(400, &json!({"code": -1022, "msg": "HIDDEN text"}));
@@ -329,11 +367,15 @@ impl State {
             }]),
             _ if path == api::PM_UM_CONFIG.call.path => account.config.clone(),
             _ if path == api::PM_UM_RISK.call.path => values(&account.um_positions),
-            _ if path == api::PM_UM_ACCOUNT.call.path => json!({"positions": [{
-                "symbol": "ETHUSDT", "positionSide": "BOTH",
-                "positionAmt": account.um_positions.first().map_or("0", |_| "-2.500"),
-                "initialMargin": "775", "maintMargin": "31",
-            }]}),
+            _ if path == api::PM_UM_ACCOUNT.call.path => {
+                let margins = |row: &Value| {
+                    json!({"symbol": row["symbol"], "positionSide": row["positionSide"],
+                           "positionAmt": row["positionAmt"], "initialMargin": "775",
+                           "maintMargin": "31"})
+                };
+                let positions: Vec<Value> = account.um_positions.iter().map(margins).collect();
+                json!({ "positions": positions })
+            }
             _ if path == api::PM_CM_RISK.call.path => json!([]),
             _ if path == api::PM_CM_ACCOUNT.call.path => json!({"positions": []}),
             _ if path == api::SPOT.call.path => json!({
@@ -345,8 +387,8 @@ impl State {
                 {"symbol": "ETHUSDT", "leverage": 20, "maxNotionalValue": "1000000"},
             ]),
             _ if path == api::UM_ACCOUNT.call.path => json!({
-                "totalWalletBalance": "500", "totalUnrealizedProfit": "0",
-                "totalMarginBalance": "500", "availableBalance": "400",
+                "totalWalletBalance": account.um_equity, "totalUnrealizedProfit": "0",
+                "totalMarginBalance": account.um_equity, "availableBalance": "400",
                 "totalInitialMargin": "100", "totalMaintMargin": "10",
                 "assets": [futures_coin("USDT", "500")],
             }),
@@ -519,6 +561,7 @@ impl Bench {
             subscriptions: Vec::new(),
             connections: BTreeMap::new(),
         }));
+        let pace = lock(&state).pace;
         let answers = Arc::clone(&state);
         let exchange = FakeExchange::start(move |asked| lock(&answers).answer(asked));
         let exchange = exchange.await.unwrap();
@@ -528,7 +571,7 @@ impl Bench {
         let settings = Settings::load(&folder.join("settings.toml"), &EXCHANGE).unwrap();
         let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
         let shared = Shared::at(settings, directory, exchange.host(), stream.address()).unwrap();
-        let program = tokio::spawn(run(sessions(shared, &FAST).unwrap()));
+        let program = tokio::spawn(run(sessions(shared, pace).unwrap()));
         Self {
             hubs,
             state,

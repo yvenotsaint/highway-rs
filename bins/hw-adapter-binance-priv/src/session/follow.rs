@@ -52,7 +52,7 @@ impl Follow {
     /// Start it if that is due.
     pub(super) fn start(&mut self, api: &Arc<Api>) {
         if self.stream.is_none() && !self.is_unchecked && self.due <= Instant::now() {
-            self.stream = Some(Stream::start(Arc::clone(api)));
+            self.stream = Some(Stream::start(Arc::clone(api), self.pace.silence));
         }
     }
 

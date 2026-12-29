@@ -31,8 +31,9 @@ pub(crate) fn coins(account: &Value, balance: &Value, places: Places<'_>) -> Lis
         return Listed::unreadable(Part::PmCoins, note.to_string());
     };
     let mut listed = Listed::new(Part::PmCoins);
-    // Nothing says which coins the answer lists.
+    // Nothing says which coins the answer lists, so it is never whole.
     listed.unproven = Unproven::All;
+    listed.is_whole = false;
     for row in rows {
         let Some(name) = code(row, "asset") else {
             listed.gap("portfolio margin: a balance of an unknown coin");
@@ -233,7 +234,9 @@ impl Cm<'_> {
             modes: self.modes,
         };
         let listed = futures.read(places).pop();
-        listed.unwrap_or_else(|| Listed::new(Part::CoinmPositions))
+        let mut listed = listed.unwrap_or_else(|| Listed::new(Part::CoinmPositions));
+        listed.is_whole = false;
+        listed
     }
 }
 

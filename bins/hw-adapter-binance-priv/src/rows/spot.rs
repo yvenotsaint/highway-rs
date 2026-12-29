@@ -41,6 +41,11 @@ pub(crate) fn balance(row: &Value, name: &str, fields: [&str; 2], places: u8) ->
 /// An answer can lack what happened this long before it was asked for, and no longer.
 const LONGEST_LAG_MS: u64 = 10_000;
 
+/// Whether this is the coin that stands for the cash of the spot wallet.
+pub(crate) fn is_cash(holding: &Holding) -> bool {
+    matches!(holding, Holding::Coin { part: Part::Spot, coin } if coin == CASH_COIN)
+}
+
 /// The order mark of a change that the exchange dates with `u`.
 pub(crate) fn event_mark(row: &Value) -> Option<u64> {
     row.get("u")?.as_u64()
@@ -71,6 +76,7 @@ pub(crate) fn account(body: &Value, asked_ms: u64, places: Places<'_>) -> Listed
         let zeros = serde_json::json!({"free": "0", "locked": "0"});
         let state = balance(&zeros, CASH_COIN, ["free", "locked"], places(CASH_COIN));
         listed.push(coin(CASH_COIN), state);
+        listed.is_cash_filled = true;
     }
     listed.rows.iter_mut().for_each(|row| row.mark = Some(mark));
     listed

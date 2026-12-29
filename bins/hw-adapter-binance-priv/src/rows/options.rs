@@ -7,6 +7,7 @@ use hw_types::keys::{
     KEY_POS_CURRENT, KEY_POS_IM, KEY_POS_MM, KEY_POS_VM,
 };
 use serde_json::Value;
+use time::{Date, Month};
 
 use super::{code, exact, field, list, need, open, text, Listed, Places};
 use crate::holding::{Holding, Label, Part};
@@ -15,8 +16,44 @@ use crate::holding::{Holding, Label, Part};
 const MONEY: &str = "USDT";
 
 /// The answers of `marginAccount` and `position`.
-pub(crate) fn read(account: &Value, positions: &Value, places: Places<'_>) -> Vec<Listed> {
-    vec![coins(account, places), held(positions, places)]
+pub(crate) fn read(
+    account: &Value,
+    positions: &Value,
+    now_ms: u64,
+    places: Places<'_>,
+) -> Vec<Listed> {
+    let mut held = held(positions, places);
+    // Only an answer that was understood whole says what is missing.
+    held.lapses_at = held.notes.is_empty().then_some(now_ms);
+    vec![coins(account, places), held]
+}
+
+/// Whether the holding is an option whose day of expiry is over. The symbol has that day, as in
+/// `BTC-270326-100000-C`.
+pub(crate) fn has_expired(holding: &Holding, now_ms: u64) -> bool {
+    let Holding::Position {
+        part: Part::OptionPositions,
+        symbol,
+        ..
+    } = holding
+    else {
+        return false;
+    };
+    expiry_day_end(symbol).is_some_and(|end| end <= now_ms / 1_000)
+}
+
+/// The first second after the day of expiry, in UTC.
+fn expiry_day_end(symbol: &str) -> Option<u64> {
+    let digits = symbol.split('-').nth(1)?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number = |from, to| digits.get(from..to)?.parse::<u8>().ok();
+    let year = 2_000_i32.checked_add(i32::from(number(0, 2)?))?;
+    let month = Month::try_from(number(2, 4)?).ok()?;
+    let day = Date::from_calendar_date(year, month, number(4, 6)?).ok()?;
+    let start = day.next_day()?.midnight().assume_utc().unix_timestamp();
+    u64::try_from(start).ok()
 }
 
 fn coins(body: &Value, places: Places<'_>) -> Listed {
@@ -145,7 +182,7 @@ mod tests {
             "asset": "USDT", "marginBalance": "10000", "equity": "10010", "available": "9000",
             "initialMargin": "300", "maintMargin": "80", "unrealizedPNL": "10",
         }]});
-        let all = read(&account, &json!([row("SHORT", "-0.10")]), &|_| 8);
+        let all = read(&account, &json!([row("SHORT", "-0.10")]), 0, &|_| 8);
         assert!(all.iter().all(|listed| !listed.is_whole));
         let coin = &all[0].rows[0].state;
         assert_eq!(get(coin, KEY_CASH_CURRENT), Some(10_000 * UNIT));
