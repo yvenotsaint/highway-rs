@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-- **`hw-adapter-hyperliquid-priv` is new**: balances and positions of a Hyperliquid account under `PRIV.<ENTITY>.<ACCOUNT>.*`, also those on the markets of builders (HIP-3). It is read only and needs the address, no key. Orders and fills are not published. See "Account Data of Hyperliquid" in `docs/05-adapters-and-ops.md`.
-- `hw-publisher` is new. It is the publisher of the ASTS Bridge adapters, moved into a crate of its own so that other adapters can use it. `Publisher::is_loading` is new. `hw_adapter_moex_asts::publisher` still works.
 - `hw-core` gives up on stuck clients sooner and holds less for them. **Clients must log in within 10 seconds** and are disconnected when they take none of their waiting output for 30 seconds. Until now, connections that never logged in stayed for good and could use up `max_sessions`.
 - `hw-core` reports lost trades with one `SlowConsumer` and one `Gap` for each instrument once the client reads again, no longer with two for every trade. Those notices alone could take up 22 MB for one stuck client at the default capacity.
+- **`hw-adapter-hyperliquid-priv` is new**: balances and positions of a Hyperliquid account under `PRIV.<ENTITY>.<ACCOUNT>.*`, also those on the markets of builders (HIP-3). It is read only and needs the address, no key. Orders and fills are not published. See "Account Data of Hyperliquid" in `docs/05-adapters-and-ops.md`.
+- `hw-publisher` is new. It is the publisher of the ASTS Bridge adapters, moved into a crate of its own so that other adapters can use it. `Publisher::is_loading` is new. `hw_adapter_moex_asts::publisher` still works.
 
 ## 0.6.1
 
