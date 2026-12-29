@@ -23,6 +23,8 @@ pub struct Schedule {
     stretch: u32,
     last: Option<Instant>,
     due: Instant,
+    /// Nothing is due before this, because the key was refused.
+    held: Option<Instant>,
     /// The next wait after a failure.
     retry: Duration,
     is_running: bool,
@@ -39,6 +41,7 @@ impl Schedule {
             stretch: 1,
             last: None,
             due: Instant::now(),
+            held: None,
             retry: FIRST_RETRY,
             is_running: false,
         }
@@ -47,7 +50,8 @@ impl Schedule {
     /// When the next load is due. `None` while one is running.
     #[must_use]
     pub fn due(&self) -> Option<Instant> {
-        (!self.is_running).then_some(self.due)
+        let due = self.held.map_or(self.due, |held| self.due.max(held));
+        (!self.is_running).then_some(due)
     }
 
     /// A load begins.
@@ -80,6 +84,7 @@ impl Schedule {
     /// [`Budget`](crate::Budget).
     pub fn succeeded(&mut self, used_percent: u32) {
         self.is_running = false;
+        self.held = None;
         self.retry = FIRST_RETRY;
         self.stretch = match used_percent {
             ..BUSY => 1,
@@ -100,10 +105,12 @@ impl Schedule {
         self.is_running = false;
     }
 
-    /// The exchange does not accept the key or the signature. Asking again soon is of no use.
+    /// The exchange does not accept the key or the signature. Asking again soon is of no use:
+    /// for 10 minutes nothing is due, whatever else is called, except [`Schedule::succeeded`].
     pub fn refused(&mut self) {
         self.is_running = false;
         self.due = later(Instant::now(), REFUSED_RETRY);
+        self.held = Some(self.due);
     }
 
     /// How much older than usual the data may get, because the loads are slower.
@@ -198,5 +205,36 @@ mod tests {
         assert_eq!(wait(&schedule), seconds(1));
         schedule.refused();
         assert_eq!(wait(&schedule), seconds(600));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_shortens_the_wait_after_a_refusal() {
+        let mut schedule = Schedule::new(seconds(60), seconds(2));
+        schedule.begin();
+        schedule.refused();
+        // Messages keep coming, a stream begins, and another request brings no answer.
+        for _ in 0..3 {
+            tokio::time::advance(seconds(100)).await;
+            schedule.hurry();
+            schedule.set_interval(seconds(10));
+        }
+        assert_eq!(wait(&schedule), seconds(300));
+        schedule.failed();
+        assert_eq!(wait(&schedule), seconds(300));
+        tokio::time::advance(seconds(300)).await;
+        assert_eq!(wait(&schedule), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn success_ends_the_wait_after_a_refusal() {
+        let mut schedule = Schedule::new(seconds(60), seconds(2));
+        schedule.begin();
+        schedule.refused();
+        tokio::time::advance(seconds(5)).await;
+        schedule.begin();
+        schedule.succeeded(0);
+        tokio::time::advance(seconds(2)).await;
+        schedule.hurry();
+        assert_eq!(wait(&schedule), Duration::ZERO);
     }
 }
