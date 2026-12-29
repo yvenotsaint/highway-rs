@@ -3,8 +3,8 @@
 //! `hw-adapter-moex-asts-priv`: cash and positions of the MOEX ASTS Bridge, read only.
 //!
 //! The configuration names the tables and columns, because they differ between the markets.
-//! The values go to `PRIV.<ENTITY>.<ACCOUNT>.CASH_<CURRENCY>_<SETTLE>` and
-//! `PRIV.<ENTITY>.<ACCOUNT>.POS_<CODE>_<SETTLE>`. The program cannot send orders: nothing in
+//! The values go to `PRIV.<OWNER>.<ACCOUNT>.CASH_<CURRENCY>_<SETTLE>` and
+//! `PRIV.<OWNER>.<ACCOUNT>.POS_<CODE>_<SETTLE>`. The program cannot send orders: nothing in
 //! it, nor in `hw-mtesrl`, calls the function of the library that would.
 //!
 //! It has not been run against the exchange, only against a stand-in for the library.
@@ -113,8 +113,12 @@ mod tests {
     #[test]
     fn the_example_file_is_valid() {
         let text = include_str!("../../../deploy/hw-adapter-moex-asts-priv.example.toml");
-        let config: Config = toml::from_str(text).unwrap();
-        assert!(HoldingsMapper::new(&config.private).is_ok());
+        let deploy = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
+        let text = text
+            .replace("/etc/highway", deploy)
+            .replace("asts-priv.accounts.toml", "asts-priv.accounts.example.toml");
+        let config: Config = toml::from_str(&text).unwrap();
+        HoldingsMapper::new(&config.private).unwrap();
         assert!(config.session.is_some());
     }
 }
