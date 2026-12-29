@@ -23,6 +23,7 @@ members = [
     "bins/hw-access-admin",
     "bins/hw-tap",
     "bins/hw-client-gateway",
+    "bins/hw-gateway-load",
     "bins/hw-http-gateway",
     "bins/hw-eod-marks",
     "bins/hw-adapter-sim",

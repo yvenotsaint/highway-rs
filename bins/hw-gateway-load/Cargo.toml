@@ -1,0 +1,16 @@
+[package]
+name = "hw-gateway-load"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Load test for hw-client-gateway with many simulated clients"
+
+[dependencies]
+anyhow   = { workspace = true }
+clap     = { workspace = true }
+hw-access = { workspace = true }
+hw-proto = { workspace = true }
+hw-types = { workspace = true }
+mio      = { workspace = true }
