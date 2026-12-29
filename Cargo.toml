@@ -30,6 +30,7 @@ members = [
     "bins/hw-adapter-databento",
     "bins/hw-adapter-binance",
     "bins/hw-adapter-bybit",
+    "bins/hw-adapter-bybit-priv",
     "bins/hw-adapter-hyperliquid",
     "bins/hw-adapter-hyperliquid-priv",
     "bins/hw-adapter-okx",

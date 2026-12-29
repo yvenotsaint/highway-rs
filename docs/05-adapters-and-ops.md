@@ -159,7 +159,7 @@ shm_path = "/dev/shm/hw-in-asts-priv-2.ring"
 capacity = 4096
 ```
 
-- **`hw-adapter-okx-priv` is different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
+- **`hw-adapter-okx-priv` and `hw-adapter-bybit-priv` are different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
 - **Give each pair of `owner` and `account` to one adapter only**, also if one login has the money of a client and another one the securities. Otherwise both write the same `ACCOUNT` record, and it can say that the account is complete when it is not. Use two names, such as `MXS_1` and `MXS_2`. Nothing checks this.
 - **If two logins see the same account of the exchange**, put it into the accounts file of one of them.
 - **A ring takes one program.** A second one ends with an error that names the process of the first. This does not work on Windows, and not with adapters or programs of version 0.7.0 and older.
@@ -168,7 +168,7 @@ capacity = 4096
 
 ### Borrowed Money
 
-`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. Only `hw-adapter-okx-priv` sends it.
+`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. Only `hw-adapter-okx-priv` and `hw-adapter-bybit-priv` send it.
 
 **Do not subtract `CASH_DEBT` from `CASH_CURRENT`.** Many exchanges count borrowed money in the balance, but not every debt: one that comes from losses or fees was never added to it. `CASH_EQUITY` is what belongs to the client, where the exchange sends it.
 
@@ -437,6 +437,51 @@ Examples of all three files are in `deploy/`: `hw-adapter-okx-priv.example.toml`
 - The margin of a single position, for the same reason. The totals have it.
 - Money in trading bots, copy trading and earn products, and positions of bots and of copied traders. The log says so if OKX reports any. Bot money is part of `CASH_EQUITY`.
 - Event contracts.
+
+## Account Data of Bybit
+
+`hw-adapter-bybit-priv` publishes the balances and positions of any number of Bybit accounts. It works like the program for OKX: every account needs a key of its own that **can only read**, and the program can send nothing but seven requests that read. Orders and fills are not published.
+
+> **It has never run with a real key.** Its tests use an invented exchange on the same computer. Try it with a demo account first, and compare what it shows with the page of Bybit.
+
+```bash
+hw-adapter-bybit-priv --config /etc/highway/hw-adapter-bybit-priv.toml
+```
+
+`hw-core` needs an entry in `[[adapters]]` for each account, as for OKX. Examples of the three files are in `deploy/`: `hw-adapter-bybit-priv.example.toml`, `hw-adapter-bybit-priv.accounts.example.toml` and `hw-adapter-bybit-priv.key.example.toml`.
+
+**The account** must be a unified account of version 2.0. Older ones are refused.
+
+**The key**
+
+- Make a **read-only** key of the type "system-generated", for positions, options, spot and the wallet. The program refuses every key that can write.
+- It also refuses a read-only key with rights that it does not need: withdrawals, Bybit Pay, P2P, cards, affiliates, block trades, posts, FIX, and every right that it does not know.
+- **Bind it to the address of the server.** Without that the login does not start, unless `allow_unbound_key = true` is set. Such a key ends after 90 days, and the log warns 14 days before. Keys for the demo and the testnet do not need an address.
+- `region` is the site where the account is registered: `global` (bybit.com), `tr`, `kz`, `ge`, `ae`, `eu`, `id`, `jp` or `hk`. A key works only there. Ask Bybit first whether `eu` gives keys for a program of your own. The demo is only at `global`.
+- A sub-account needs a key of its own.
+- The program asks every 30 seconds what the key can do and which margin mode the account has. If the key got more rights, or Bybit refuses it, all holdings of the account become `STALE`, and it checks again after 10 minutes.
+
+**The accounts file** says whose account each `uid` is, as for OKX. All account names begin with `BY_`.
+
+| Path | Values |
+|---|---|
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<SYMBOL>`, such as `POS_BTCUSDT` | `POS_CURRENT` (negative if short), `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` (unrealised profit), `POS_LIQ_PRICE`, `POS_LEVERAGE`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_UTA_<COIN>`, the unified account | `CASH_CURRENT`, `CASH_BLOCKED` (only spot orders), `CASH_EQUITY`, `CASH_DEBT`, `POS_IM`, `POS_MM`, and with isolated margin `CASH_AVAIL` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_FUND_<COIN>`, the funding wallet | `CASH_CURRENT`, `CASH_AVAIL` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_UTA_USD`, the whole unified account in dollars | `CASH_CURRENT`, `CASH_EQUITY`, `CASH_COLLATERAL`, `CASH_AVAIL`, `POS_IM`, `POS_MM`, `POS_VM` (without options) |
+
+- **The unit of a size depends on the contract.** Linear contracts and options count in the coin, inverse contracts such as `BTCUSD` in dollars. Profit and margins are in the currency of the settlement: USDT, USDC, or the coin for inverse contracts. `NameInfo` has both.
+- **In hedge mode** a position ends with `_L` or `_S`, for the long and the short side.
+- **With isolated margin there is no total.** If there was one before, it stays `STALE`. `CASH_UTA_USDT` is then always there, also with 0.
+- **With portfolio margin** Bybit gives no margin, leverage or liquidation price for a single position, and no margin for a single coin. These fields are then missing, or 0 if they had a value before. **`POS_LIQ_PRICE` 0 or missing does not mean that a position cannot be liquidated.**
+- **`CASH_CURRENT` contains coins that were borrowed for spot margin.** `CASH_EQUITY` is what belongs to the client.
+- **Totals and coins are two views of the same money.** Never add them up.
+- **How fresh the values are.** There is no stream yet. Positions and the unified account are loaded every 10 seconds, the funding wallet every 60 seconds. They become `STALE` after 30 and 180 seconds without a good answer. Do not use them for the risk check of an order.
+- **A closed holding becomes 0** when two loads in a row lack it. That takes up to about 20 seconds, in the funding wallet about 70. An error never closes anything.
+- **A key without the right for a part** makes that part `STALE`. The rest goes on.
+- **The request limit.** Bybit counts all requests from one address: 600 in 5 seconds. The program uses at most 300, for all accounts together. One account needs about 35 in a minute. With more than about 70 accounts the loads become slower, and the times above longer. If Bybit blocks the address, the program asks nothing for 10 minutes, and everything becomes `STALE`.
+
+**Not shown:** money in earn products, trading bots, copy trading and loans, the greeks of options, and the funding wallet of the demo. Bybit does not say whether its balances contain stocks.
 
 ## Databento
 

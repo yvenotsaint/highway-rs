@@ -4,7 +4,7 @@
 
 - **Clients can read what the exchange itself calls a holding**: the exact code, its name, the currency and the unit, in the new message `NameInfo` (0x25). Only a `Subscribe` with the new bit `CLASS_NAMES` (8) gets it, so older clients see no change. With that bit alone a client gets a list of its holdings. The three adapters for account data send names; `hw-adapter-moex-asts-priv` takes `unit` for a table of positions. `hw-core` keeps the names in `registry.snap`, which older versions can still read. `hw-tap --names` prints them.
 - **Each account has a record that says whether it is complete**: `PRIV.<OWNER>.<ACCOUNT>.ACCOUNT` has the state, the number of holdings, the time of the last full load and an update number, in `STATUS` and the new keys `COUNT` (122), `UPDATE_NO` (123) and `LOADED_AT` (124). With them a client can see that holdings are missing, and when all of them are from one moment. Chapter 5 describes the record, chapter 4 the rule.
-- **The new key `CASH_DEBT` (125)** is for everything that an account owes in a currency, with interest. `hw-adapter-okx-priv` sends it.
+- **The new key `CASH_DEBT` (125)** is for everything that an account owes in a currency, with interest. `hw-adapter-okx-priv` and `hw-adapter-bybit-priv` send it.
 - **Operators see how many codes the accounts file lacks**, in `PRIV.OPS.SOURCE_<SOURCE_ID>.FEED` of each adapter for account data.
 - **The owner `OPS` is reserved.** An accounts file or `--entity` with it is refused. Clients that read `PRIV.*` get the new paths too.
 - `hw-gateway` no longer sends a newer value of one instrument before an older one of another that still waits for room.
@@ -16,6 +16,7 @@
 - `AccountMap` of `hw-accounts` has the new function `accounts`.
 - `hw-crypto-priv` also has the table of what an account holds. It decides which of two states is newer, closes a holding only when a message or repeated whole loads say so, and marks everything else in doubt as `STALE`. With it come item names that are never cut silently, exact sizes, the times of regular loads, and stand-ins for `hw-core` and an exchange behind the feature `test-support`.
 - **New program `hw-adapter-okx-priv`**: balances and positions of any number of OKX accounts, each with a key that can only read. It refuses keys with more rights, and publishes only accounts that are in its accounts file. It follows the stream of each account and loads everything again every 60 seconds. Without the stream it loads every 10 seconds, also while an account has nothing that OKX would repeat. **It has never run with a real key.** See [chapter 5](docs/05-adapters-and-ops.md).
+- **New program `hw-adapter-bybit-priv`**: balances and positions of any number of unified Bybit accounts, each with a read-only key. It loads positions and coins every 10 seconds and has no stream yet. **It has never run with a real key.** See [chapter 5](docs/05-adapters-and-ops.md).
 
 ## 0.7.0
 
