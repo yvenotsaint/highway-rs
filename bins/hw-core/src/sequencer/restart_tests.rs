@@ -9,7 +9,8 @@ use hw_ring::{BroadcastReader, ReadOutcome};
 use hw_types::account::account_status::{COMPLETE as IS_COMPLETE, INCOMPLETE, LOADING};
 use hw_types::complete_load::{self, CASH, POSITIONS};
 use hw_types::keys::{
-    KEY_CASH_CURRENT, KEY_COUNT, KEY_DECIMALS, KEY_POS_CURRENT, KEY_STATUS, KEY_UPDATE_NO,
+    KEY_CASH_CURRENT, KEY_CASH_DEBT, KEY_COUNT, KEY_DECIMALS, KEY_POS_CURRENT, KEY_STATUS,
+    KEY_UPDATE_NO,
 };
 
 use super::*;
@@ -192,6 +193,25 @@ fn a_holding_sold_during_a_short_crash_is_closed_after_the_load() {
     set(&mut adapter, &[(SOLD, 3)]);
     hub.pass(&mut adapter);
     assert_eq!(hub.state(SOLD), is(3, LIVE));
+}
+
+#[test]
+fn a_closed_holding_has_no_debt_left() {
+    let mut hub = Hub::new("debt");
+    let mut adapter = hub.adapter();
+    adapter.begin_load();
+    set(&mut adapter, &[(KEPT, 5), (MONEY, 100)]);
+    let money = adapter.instrument(MONEY, InstrumentClass::Unknown).unwrap();
+    adapter.set(money, &[(KEY_CASH_DEBT, Some(40))]);
+    adapter.end_load(COMPLETE);
+    hub.pass(&mut adapter);
+    assert_eq!(hub.record(MONEY).get_slot(KEY_CASH_DEBT), Some(40));
+
+    // The loan is paid back and the balance is gone while the adapter is down.
+    let mut adapter = hub.adapter();
+    hub.load(&mut adapter, &[(KEPT, 5)], COMPLETE);
+    assert_eq!(hub.state(MONEY), is(0, CLOSED));
+    assert_eq!(hub.record(MONEY).get_slot(KEY_CASH_DEBT), Some(0));
 }
 
 #[test]

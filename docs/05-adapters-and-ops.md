@@ -132,6 +132,12 @@ Every adapter for account data publishes one record for each account, and one fo
 - **No client can have the owner `OPS`.** The adapters do not start with it.
 - An account has its record from its first holding on. Clients that read `PRIV.*` see these paths too, and each takes one instrument of `max_instruments`.
 
+### Borrowed Money
+
+`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. No adapter sends it yet.
+
+**Do not subtract `CASH_DEBT` from `CASH_CURRENT`.** Many exchanges count borrowed money in the balance, but not every debt: one that comes from losses or fees was never added to it. `CASH_EQUITY` is what belongs to the client, where the exchange sends it.
+
 ### Changing the password of a MOEX login
 
 The exchange gives a new login a first password that must be changed before the login is used. The adapters cannot do that. Change it once by hand, as follows, and do not start an adapter before.
