@@ -3,27 +3,44 @@
 //! From rows with cash or positions to values under `PRIV.*`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use ahash::RandomState;
 use anyhow::{bail, ensure, Context, Result};
 use hashbrown::{HashMap, HashSet};
+use hw_accounts::{Account, AccountMap, CodeDisplay, CodeType, Scope, UnknownCodes};
 use hw_adapter_moex_asts::publisher::InstrumentRef;
 use hw_adapter_moex_asts::record::{bad, number, text};
 use hw_adapter_moex_asts::{Absent, Mapper, Publisher, Record, Request, Scale};
 use hw_mtesrl::{BadValue, Value};
 use hw_types::keys as key;
 use hw_types::keys::KeyId;
-use hw_types::{complete_load, InstrumentClass, InstrumentPath};
-use log::error;
-use serde::Deserialize;
+use hw_types::{complete_load, InstrumentClass};
+use log::{error, info, warn};
+use serde::de::{Error, IgnoredAny};
+use serde::{Deserialize, Deserializer};
 
 /// The `[private]` part of the configuration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HoldingsConfig {
-    /// The second part of every path.
-    entity: String,
+    /// The file that says whose account each code of the exchange is.
+    accounts: PathBuf,
+    /// Write codes that are not in that file into the log as they are, not shortened.
+    #[serde(default)]
+    log_full_codes: bool,
+    /// The setting of earlier versions, only to say what to do instead.
+    #[serde(default, rename = "entity", deserialize_with = "refuse_entity")]
+    _entity: (),
     tables: Vec<TableConfig>,
+}
+
+fn refuse_entity<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    IgnoredAny::deserialize(deserializer)?;
+    Err(D::Error::custom(
+        "`entity` is no longer used: remove it, and set `accounts` to a file that names the \
+         owner of every account, see deploy/hw-adapter-moex-asts-priv.accounts.example.toml",
+    ))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -116,6 +133,20 @@ impl Kind {
         }
     }
 
+    fn code_type(self) -> CodeType {
+        match self {
+            Self::Cash => CodeType::Money,
+            Self::Position => CodeType::Securities,
+        }
+    }
+
+    fn may_publish(self, account: &Account) -> bool {
+        match (self, account.scope()) {
+            (Self::Cash, Scope::Full | Scope::Limits) | (Self::Position, Scope::Full) => true,
+            (Self::Position, Scope::Limits) => false,
+        }
+    }
+
     fn complete_load(self) -> u64 {
         match self {
             Self::Cash => complete_load::CASH,
@@ -133,6 +164,8 @@ struct Source {
 /// What a row says.
 struct Holding {
     path: String,
+    /// The account of the exchange, as it writes it.
+    code: String,
     values: BTreeMap<KeyId, Option<i64>>,
     /// A value could not be read. Only a whole row, or a new load, makes it good again.
     broken: bool,
@@ -144,12 +177,27 @@ struct Place {
     rows: BTreeSet<RowId>,
 }
 
-/// What identifies a row: the number of its table and the key fields. A table without key
-/// fields is identified by the path.
+/// What identifies a row: the number of its table and the key fields. Without key fields it is
+/// the path, and which of the rows with that path it is in a full load.
 type RowId = (usize, Vec<u8>);
 
+fn id_without_key(index: usize, path: &str, count_before: usize) -> RowId {
+    // No path has a `#`.
+    (index, format!("{path}#{count_before}").into_bytes())
+}
+
+/// How many rows without a key each path has had so far in a full load.
+type PathCounts = HashMap<String, usize, RandomState>;
+
 pub(crate) struct HoldingsMapper {
-    entity: String,
+    accounts: AccountMap,
+    unknown: UnknownCodes,
+    /// Rows of which nothing may be published. A change of one may lack its account.
+    hidden: HashSet<RowId, RandomState>,
+    /// Paths that lost a row to another account and must be published again.
+    left: Vec<String>,
+    /// Requests whose rows have come since the last load began.
+    loaded: BTreeSet<usize>,
     sources: Vec<Source>,
     requests: Vec<Request>,
     holdings: HashMap<RowId, Holding, RandomState>,
@@ -163,14 +211,27 @@ pub(crate) struct HoldingsMapper {
 impl HoldingsMapper {
     pub(crate) fn new(config: &HoldingsConfig) -> Result<Self> {
         ensure!(!config.tables.is_empty(), "no [[private.tables]]");
-        InstrumentPath::parse(&format!("PRIV.{}.A.A", config.entity)).context("entity")?;
+        let accounts = AccountMap::load_money_and_securities(&config.accounts)?;
+        info!(
+            "[private] the accounts file has {} codes",
+            accounts.code_count()
+        );
+        let display = if config.log_full_codes {
+            CodeDisplay::Full
+        } else {
+            CodeDisplay::Shortened
+        };
         let sources = config
             .tables
             .iter()
             .map(|table| Source::new(table).with_context(|| format!("table {}", table.name)))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            entity: config.entity.clone(),
+            accounts,
+            unknown: UnknownCodes::new(display),
+            hidden: HashSet::with_hasher(RandomState::new()),
+            left: Vec::new(),
+            loaded: BTreeSet::new(),
             requests: sources.iter().map(Source::request).collect(),
             sources,
             holdings: HashMap::with_hasher(RandomState::new()),
@@ -188,20 +249,36 @@ impl HoldingsMapper {
         }
     }
 
-    /// Remember what a row says. Returns which row it was.
+    /// Remember what a row says. Returns which row it was, or `None` if nothing of it may be
+    /// published. `counts` is there in a full load.
     fn on_row(
         &mut self,
         index: usize,
         row: &dyn Record,
+        counts: Option<&mut PathCounts>,
         publisher: &mut Publisher,
-    ) -> Result<RowId, BadValue> {
-        let id = self.identify(index, row, publisher)?;
+    ) -> Result<Option<RowId>, BadValue> {
+        let is_change = counts.is_none();
+        let Some(id) = self.identify(index, row, counts, publisher)? else {
+            return Ok(None);
+        };
+        let is_ambiguous = is_change && row.key().is_none() && self.has_twin(index, &id);
         let Some((source, holding)) = self.sources.get(index).zip(self.holdings.get_mut(&id))
         else {
-            return Ok(id);
+            return Ok(Some(id));
         };
+        if is_ambiguous {
+            // Only loading the table again tells which rows there are now.
+            holding.broken = true;
+            let table = &source.table.name;
+            self.report(format!(
+                "{table}: a change fits several rows, because the table has no key fields; the \
+                 holding is stale"
+            ));
+            return Ok(Some(id));
+        }
         if holding.broken && !row.is_complete() {
-            return Ok(id);
+            return Ok(Some(id));
         }
         match source.read(row) {
             Ok(values) => {
@@ -214,7 +291,74 @@ impl HoldingsMapper {
                 self.report(format!("{table}: {problem}; the holding is stale"));
             }
         }
-        Ok(id)
+        Ok(Some(id))
+    }
+
+    /// Whether the last full load had more rows of a table without key fields with this path.
+    fn has_twin(&self, index: usize, id: &RowId) -> bool {
+        let holding = self.holdings.get(id);
+        holding.is_some_and(|holding| {
+            let second = id_without_key(index, &holding.path, 1);
+            self.holdings.contains_key(&second)
+        })
+    }
+
+    /// The account of a row and its path. `None` if nothing of it may be published.
+    fn place_of(
+        &mut self,
+        index: usize,
+        row: &dyn Record,
+    ) -> Result<Option<(String, String)>, BadValue> {
+        let Some(source) = self.sources.get(index) else {
+            return Err(bad("", "a row of an unknown table"));
+        };
+        let kind = source.table.kind;
+        let code = account_code(row, &source.table.account)?;
+        let Some(account) = self.accounts.find(kind.code_type(), &code) else {
+            if let Some(shown) = self.unknown.record(kind.code_type(), &code) {
+                let (table, count) = (&source.table.name, self.unknown.count());
+                warn!(
+                    "[private] {table}: account {shown} is not in the accounts file; nothing of \
+                     it is published (unknown codes so far: {count})"
+                );
+            }
+            return Ok(None);
+        };
+        if !kind.may_publish(account) {
+            return Ok(None);
+        }
+        let path = source.path(account, row)?;
+        Ok(Some((code, path)))
+    }
+
+    /// The account of a row, if the row says it. A change may lack it.
+    fn code_in(&self, index: usize, row: &dyn Record) -> Option<String> {
+        let source = self.sources.get(index)?;
+        account_code(row, &source.table.account).ok()
+    }
+
+    /// Whether a known row still belongs to its account. If the key fields do not include the
+    /// account, a row can go over to another one, whose owner must not get the old values.
+    fn is_same_account(&mut self, index: usize, id: &RowId, row: &dyn Record) -> bool {
+        let new = self.code_in(index, row);
+        let Some(holding) = self.holdings.get_mut(id) else {
+            return false;
+        };
+        if new.is_none_or(|code| code == holding.code) {
+            return true;
+        }
+        if !row.is_complete() {
+            // The rest of the row is missing, so load the table again.
+            holding.broken = true;
+            return true;
+        }
+        if let Some(old) = self.holdings.remove(id) {
+            if let Some(place) = self.places.get_mut(&old.path) {
+                place.rows.remove(id);
+            }
+            self.left.push(old.path);
+        }
+        false
     }
 
     /// Find the holding of a row, or make it. A change may lack the columns of the path, and
@@ -223,20 +367,32 @@ impl HoldingsMapper {
         &mut self,
         index: usize,
         row: &dyn Record,
+        counts: Option<&mut PathCounts>,
         publisher: &mut Publisher,
-    ) -> Result<RowId, BadValue> {
+    ) -> Result<Option<RowId>, BadValue> {
         let key = row.key().map(|key| (index, key));
-        if let Some(id) = key.as_ref().filter(|id| self.holdings.contains_key(*id)) {
-            return Ok(id.clone());
+        if let Some(id) = &key {
+            if self.is_same_account(index, id, row) {
+                return Ok(key);
+            }
+            if self.hidden.contains(id) && self.code_in(index, row).is_none() {
+                return Ok(None);
+            }
         }
-        let Some(source) = self.sources.get(index) else {
-            return Err(bad("", "a row of an unknown table"));
+        let Some((code, path)) = self.place_of(index, row)? else {
+            self.hidden.extend(key);
+            return Ok(None);
         };
-        let path = source.path(&self.entity, row)?;
-        let id = key.unwrap_or_else(|| (index, path.clone().into_bytes()));
+        let id = key.unwrap_or_else(|| {
+            let count = counts.map(|counts| {
+                let count = counts.entry(path.clone()).or_default();
+                std::mem::replace(count, count.saturating_add(1))
+            });
+            id_without_key(index, &path, count.unwrap_or(0))
+        });
         if !self.places.contains_key(&path) {
             let Some(instrument) = publisher.instrument(&path, InstrumentClass::Unknown) else {
-                return Err(bad(&source.table.item, "does not make a valid path"));
+                return Err(bad("", "a row does not make a valid path"));
             };
             let rows = BTreeSet::new();
             self.places.insert(path.clone(), Place { instrument, rows });
@@ -246,10 +402,11 @@ impl HoldingsMapper {
         }
         self.holdings.entry(id.clone()).or_insert_with(|| Holding {
             path,
+            code,
             values: BTreeMap::new(),
             broken: false,
         });
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// Forget the holdings of a table that are not among `present`. Returns their paths.
@@ -330,6 +487,9 @@ impl Mapper for HoldingsMapper {
     fn begin_load(&mut self) {
         self.holdings.clear();
         self.places.clear();
+        self.hidden.clear();
+        self.left.clear();
+        self.loaded.clear();
         self.reported.clear();
         self.has_unknown_rows = false;
     }
@@ -344,9 +504,13 @@ impl Mapper for HoldingsMapper {
         let mut present = HashSet::new();
         let mut changed = BTreeSet::new();
         let mut all_known = true;
+        // Without key fields, two rows with one path are two rows only if both came at once.
+        let is_first = self.loaded.insert(request);
+        let mut counts = (is_first || replaces).then(PathCounts::default);
         for row in rows.iter().filter(|row| !row.is_empty()) {
-            match self.on_row(request, *row, publisher) {
-                Ok(id) => {
+            match self.on_row(request, *row, counts.as_mut(), publisher) {
+                Ok(None) => {}
+                Ok(Some(id)) => {
                     changed.extend(self.holdings.get(&id).map(|holding| holding.path.clone()));
                     present.insert(id);
                 }
@@ -362,6 +526,7 @@ impl Mapper for HoldingsMapper {
         if replaces && !rows.is_empty() && all_known {
             changed.extend(self.keep_only(request, &present));
         }
+        changed.append(&mut self.left.drain(..).collect());
         for path in &changed {
             self.publish(path, publisher);
         }
@@ -424,8 +589,7 @@ impl Source {
         }
     }
 
-    fn path(&self, entity: &str, row: &dyn Record) -> Result<String, BadValue> {
-        let account = segment(row, &self.table.account)?;
+    fn path(&self, account: &Account, row: &dyn Record) -> Result<String, BadValue> {
         let item = segment(row, &self.table.item)?;
         let settle = match &self.table.settle {
             Settle::Column(column) => segment(row, column)?,
@@ -437,10 +601,9 @@ impl Source {
             Settle::Label(label) => label.clone(),
         };
         let prefix = self.layout.prefix;
-        let path = format!("PRIV.{entity}.{account}.{prefix}_{item}_{settle}");
-        match InstrumentPath::parse(&path) {
+        match account.path(&format!("{prefix}_{item}_{settle}")) {
             Ok(path) => Ok(path.as_str().to_string()),
-            Err(_) => Err(bad(&self.table.account, "does not make a valid path")),
+            Err(_) => Err(bad(&self.table.item, "does not make a valid path")),
         }
     }
 
@@ -483,8 +646,18 @@ fn total<'a>(rows: impl Iterator<Item = &'a Holding>) -> Option<BTreeMap<KeyId, 
     Some(total)
 }
 
-/// A column as a part of a path. Characters that a path cannot have become `_`. A plus becomes
-/// `__`, because accounts can differ in nothing but a plus and a minus.
+/// An account as the exchange writes it, without the blanks that fill the column up.
+fn account_code(row: &dyn Record, column: &str) -> Result<String, BadValue> {
+    match row.value(column)? {
+        Some(Value::Number(number)) if number.scale == 0 => Ok(number.mantissa.to_string()),
+        _ => text(row, column)?
+            .map(str::to_string)
+            .ok_or_else(|| bad(column, "no value, but it says whose row it is")),
+    }
+}
+
+/// A column as a part of a path. Characters that a path cannot have become `_`, and a plus
+/// becomes `__`.
 fn segment(row: &dyn Record, column: &str) -> Result<String, BadValue> {
     let clean = |text: &str| {
         let letters = text.chars().map(|c| match c {

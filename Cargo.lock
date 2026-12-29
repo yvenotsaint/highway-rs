@@ -1111,6 +1111,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hashbrown 0.15.5",
+ "hw-accounts",
  "hw-adapter-moex-asts",
  "hw-lvc",
  "hw-mtesrl",

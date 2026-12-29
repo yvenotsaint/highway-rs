@@ -1,0 +1,27 @@
+# Whose account each account of the exchange is, for hw-adapter-moex-asts-priv.
+# All values are invented. The adapter reads the file once, at its start, and does not start if
+# anything in it is wrong. Only the adapter should be able to read it.
+#
+# Nothing is published of an account that is not here. The log says that there is one.
+
+# Tables of the kind "cash" look for an account with the type "money", tables of the kind
+# "position" for one with the type "securities". The two may share an owner and account.
+[[account]]
+code = "EXAMPLE-BANK1"  # exactly as the exchange sends it: case and signs count
+type = "money"
+owner = "C001"          # the client, 2 to 12 letters, digits or _
+account = "MXS_1"       # 1 to 16 letters, digits or _
+
+[[account]]
+code = "EXAMPLE-ACC1"
+type = "securities"
+owner = "C001"
+account = "MXS_1"
+
+# The firm itself: publish its money, but no positions.
+[[account]]
+code = "EXAMPLE-FIRM"
+type = "money"
+owner = "FIRM"
+account = "MXS_1"
+scope = "limits"

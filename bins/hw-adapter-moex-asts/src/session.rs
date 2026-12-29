@@ -262,6 +262,7 @@ impl Open {
             return Ok(None);
         };
         let table = find_table(structure, request)?.clone();
+        info!("[session] {}", describe_key(&table));
         let values: Vec<(&str, &str)> = request
             .params
             .iter()
@@ -429,6 +430,18 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+/// Which columns tell the rows of a table apart. The exchange's guide does not say it for
+/// every table.
+fn describe_key(table: &Table) -> String {
+    let key = table.fields.iter().filter(|field| field.is_key());
+    let names: Vec<&str> = key.map(|field| field.name.as_str()).collect();
+    if names.is_empty() {
+        format!("{}: no key fields", table.name)
+    } else {
+        format!("{}: key fields {}", table.name, names.join(", "))
     }
 }
 
