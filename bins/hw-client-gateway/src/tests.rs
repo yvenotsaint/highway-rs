@@ -1,5 +1,8 @@
 //! The store on its own, and the whole program against a real gateway of the hub.
 
+mod clients;
+mod protocol;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +22,7 @@ use hw_types::{
 };
 
 use crate::feed::Feed;
+use crate::server::Settings;
 use crate::shared::Shared;
 use crate::store::{Applied, Limits, Store, StoreError};
 
@@ -150,6 +154,14 @@ fn a_loss_at_the_hub_is_reported() {
         };
         assert_eq!(store.apply(0, &msg, 1), Ok(expected));
     }
+    // Clients hear of the loss, but not twice.
+    let mut told = store.ring.reader_from(1);
+    let mut next = || match told.try_read() {
+        hw_ring::ReadOutcome::Record(slot) => slot.as_status().map(|s| s.status),
+        _ => None,
+    };
+    let (gap, online) = (SourceStatus::Gap.as_u8(), SourceStatus::Online.as_u8());
+    assert_eq!([next(), next(), next()], [Some(gap), Some(online), None]);
 }
 
 fn level(action: u8, level: u8, price: i64) -> BookLevelOp {
@@ -265,6 +277,7 @@ fn policy() -> RbacPolicy {
 /// The program, without its command line.
 struct Program {
     admin: SocketAddr,
+    pub(crate) clients: SocketAddr,
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<anyhow::Result<()>>>,
@@ -272,6 +285,18 @@ struct Program {
 
 impl Program {
     fn start(hub: SocketAddr, token: &str) -> Self {
+        let settings = Settings {
+            max_clients: 100,
+            max_per_address: 100,
+            origins: vec!["https://desk.example".into()],
+            allow_anonymous: false,
+        };
+        Self::with(hub, token, settings)
+    }
+
+    fn with(hub: SocketAddr, token: &str, settings: Settings) -> Self {
+        let clients_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let clients = clients_listener.local_addr().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let admin = listener.local_addr().unwrap();
         let shared = Arc::new(Shared::new(LIMITS));
@@ -281,10 +306,16 @@ impl Program {
             token: token.into(),
         };
         let (its_shared, its_stop) = (Arc::clone(&shared), Arc::clone(&stop));
-        let thread =
-            std::thread::spawn(move || crate::run(&feed, &listener, &its_shared, &its_stop));
+        let program = crate::Program {
+            feed,
+            admin: listener,
+            clients: clients_listener,
+            settings,
+        };
+        let thread = std::thread::spawn(move || crate::run(program, &its_shared, &its_stop));
         Self {
             admin,
+            clients,
             shared,
             stop,
             thread: Some(thread),

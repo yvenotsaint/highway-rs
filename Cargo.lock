@@ -1223,16 +1223,21 @@ dependencies = [
 name = "hw-client-gateway"
 version = "0.6.1"
 dependencies = [
+ "ahash",
  "anyhow",
  "clap",
+ "hashbrown 0.15.5",
+ "httparse",
  "hw-gateway",
  "hw-lvc",
  "hw-proto",
  "hw-ring",
  "hw-types",
  "log",
+ "mio",
  "signal-hook",
  "thiserror 2.0.21",
+ "tungstenite",
 ]
 
 [[package]]

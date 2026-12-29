@@ -3,8 +3,8 @@
 //! `hw-client-gateway`: serves the public data of `hw-core` to many clients, as a program of its
 //! own, so that no client can slow or stop the hub.
 //!
-//! It is one ordinary TCP client of the hub and keeps the last values and books itself. So far
-//! it has this store, `/healthz`, `/readyz` and `/metrics`; clients cannot connect yet.
+//! It is one ordinary TCP client of the hub and keeps the last values and books itself. Clients
+//! connect to it with websockets. The operator has `/healthz`, `/readyz` and `/metrics`.
 
 // CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
 // rather than in Cargo.toml because that table would bind the test targets too.
@@ -41,17 +41,23 @@
 )]
 
 mod admin;
+mod auth;
+mod books;
+mod client;
 mod feed;
+mod server;
 mod shared;
 mod store;
+mod subs;
 #[cfg(test)]
 mod tests;
+mod wire;
 
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -61,6 +67,7 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
 use crate::feed::Feed;
+use crate::server::{Checks, Server, Settings};
 use crate::shared::Shared;
 use crate::store::Limits;
 
@@ -77,6 +84,22 @@ struct Cli {
     /// it the gateway logs in as an unknown client.
     #[arg(long)]
     hub_token_file: Option<PathBuf>,
+    /// Address of the websockets, which are at `/v2/stream`. They are not encrypted.
+    #[arg(long, default_value = "127.0.0.1:7492")]
+    bind: SocketAddr,
+    /// Clients at the same time.
+    #[arg(long, default_value_t = 2_500)]
+    max_clients: usize,
+    /// Clients with the same address. Behind a proxy all of them have the address of the proxy.
+    #[arg(long, default_value_t = 100)]
+    max_clients_per_address: usize,
+    /// A web page that may connect, such as `https://example.org`. Can be given several times.
+    /// Programs that are not web pages may always.
+    #[arg(long)]
+    allow_origin: Vec<String>,
+    /// Let clients in without a token that `hw-core` knows.
+    #[arg(long)]
+    allow_anonymous: bool,
     /// Address of `/healthz`, `/readyz` and `/metrics`. Not meant for clients.
     #[arg(long, default_value = "127.0.0.1:7491")]
     admin_bind: SocketAddr,
@@ -147,31 +170,77 @@ fn main() -> Result<()> {
     if !admin.local_addr()?.ip().is_loopback() {
         warn!("the admin pages have no login and are open to the network");
     }
+    let clients = TcpListener::bind(cli.bind)
+        .with_context(|| format!("bind the address for clients {}", cli.bind))?;
+    info!("websockets on ws://{}{}", clients.local_addr()?, wire::PATH);
+    if !clients.local_addr()?.ip().is_loopback() {
+        warn!("connections of clients are not encrypted; put a TLS proxy in front");
+    }
+    if cli.allow_anonymous {
+        warn!("clients need no token");
+    }
     let stop = stop_on_signal()?;
-    let feed = Feed {
-        addr: cli.hub,
-        token,
+    let program = Program {
+        feed: Feed {
+            addr: cli.hub,
+            token,
+        },
+        admin,
+        clients,
+        settings: Settings {
+            max_clients: cli.max_clients,
+            max_per_address: cli.max_clients_per_address,
+            origins: cli.allow_origin,
+            allow_anonymous: cli.allow_anonymous,
+        },
     };
-    run(&feed, &admin, &Shared::new(limits), &stop)
+    run(program, &Shared::new(limits), &stop)
 }
 
+struct Program {
+    feed: Feed,
+    admin: TcpListener,
+    clients: TcpListener,
+    settings: Settings,
+}
+
+/// Tokens that wait to be checked, and answers that wait to be read.
+const MAX_CHECKS: usize = 1024;
+
 /// Run until `stop` is set or one of the parts ends.
-fn run(feed: &Feed, admin: &TcpListener, shared: &Shared, stop: &AtomicBool) -> Result<()> {
+fn run(program: Program, shared: &Shared, stop: &AtomicBool) -> Result<()> {
+    let Program {
+        feed,
+        admin,
+        clients,
+        settings,
+    } = &program;
+    let (ask, asked) = mpsc::sync_channel(MAX_CHECKS);
+    let (answer, verdicts) = mpsc::sync_channel(MAX_CHECKS);
+    let checks = Checks { ask, verdicts };
+    let clients = clients.try_clone()?;
     thread::scope(|scope| {
-        let pages = thread::Builder::new()
-            .name("admin".into())
-            .spawn_scoped(scope, || {
-                let _stop = StopAtEnd(stop);
-                admin::run(admin, shared, stop)
-            })?;
+        let part = |name: &str| thread::Builder::new().name(name.into());
+        let pages = part("admin").spawn_scoped(scope, || {
+            let _stop = StopAtEnd(stop);
+            admin::run(admin, shared, stop)
+        })?;
+        let server = part("clients").spawn_scoped(scope, move || {
+            let _stop = StopAtEnd(stop);
+            Server::new(settings, shared, checks).run(clients, stop)
+        })?;
+        let auth = part("auth").spawn_scoped(scope, move || {
+            let _stop = StopAtEnd(stop);
+            auth::run(&feed.addr, &asked, &answer, stop);
+        })?;
         {
             let _stop = StopAtEnd(stop);
             feed.run(shared, stop);
         }
-        pages
-            .join()
-            .map_err(|_| anyhow!("the admin thread panicked"))?
-            .context("the admin pages failed")
+        let ended = |_| anyhow!("a thread panicked");
+        auth.join().map_err(ended)?;
+        server.join().map_err(ended)?.context("serving clients")?;
+        pages.join().map_err(ended)?.context("the admin pages")
     })
 }
 
