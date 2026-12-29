@@ -733,6 +733,7 @@ fn a_path_that_is_too_long_sends_no_data() {
     };
     let mut mapper = SpectraFastMapper::new(ShmSpscProducer::open(&shm).unwrap());
     mapper.on_message(&index(&long), Origin::Direct);
+    drop(mapper);
     let mut mapper = AstsFastMapper::new(
         SourceId::FastAstsFond,
         AstsBookMode::Obr,

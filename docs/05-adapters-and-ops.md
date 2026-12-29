@@ -5,7 +5,7 @@
 See `bins/hw-adapter-sim/src/main.rs` for a complete zero-`tokio` reference implementation (`market.rs` next to it only makes up the prices):
 
 1. Declare an `[[adapters]]` ring entry in `hw-core`'s TOML config (pick any custom `source_id` in `100..=65535`).
-2. Attach with `ShmSpscProducer::open(&shm_path)` and call `register_adapter(now_ns())`.
+2. Attach with `ShmSpscProducer::open(&shm_path)`, which refuses a ring that another program writes to, and call `register_adapter(now_ns())`.
 3. Emit `BusSlot::path_reg(...)` for each instrument using an adapter-local ID (`hw-core` remaps it to a canonical global `InstrumentId` in O(1)). IDs start at 1 and must be below 16,777,216. If a path is refused, `hw-core` logs a warning and ignores the records with that ID.
 4. Push `BusSlot::kv_update`, `BusSlot::book_delta`, or `BusSlot::trade` records and call `prod.heartbeat(now_ns())` at least once per second. Set `LAST_IN_TXN` on the last book record of every update.
 5. If `push` returns `false`, the ring is full and the record was not taken. Keep it and send it again, or the hub's book stays wrong. `has_room()` tells it before.
@@ -131,6 +131,39 @@ Every adapter for account data publishes one record for each account, and one fo
 - **`FEED` is for operators.** `COUNT` is the number of codes that the exchange has sent since the start and that the accounts file lacks. Set an alert on more than 0. The codes themselves are only in the log. `STATUS` is 3 if any account has 3. Give only operators the right to read `PRIV.OPS.*`.
 - **No client can have the owner `OPS`.** The adapters do not start with it.
 - An account has its record from its first holding on. Clients that read `PRIV.*` see these paths too, and each takes one instrument of `max_instruments`.
+
+### Several Adapters for Account Data
+
+One `hw-core` can take the account data of many logins, for example of three ASTS logins, two Plaza2 logins and four Hyperliquid accounts. Start one program for each login, or for each address of Hyperliquid. If one stops, only its own accounts become stale.
+
+| Each program needs its own | ASTS | Plaza2 | Hyperliquid |
+|---|---|---|---|
+| Ring | `--shm-path` | `ring` in its config | `--shm-path` |
+| Source id | `--source-id` | `source_id` in its config | `--source-id` |
+| Login | `[session]` in its config | a client file for each login in `environment`, and an `app_name` | `--address` |
+| Accounts | file named by `accounts` | file named by `accounts` | `--entity` and `--account` |
+| Other file | | | `--known-file` |
+
+```toml
+# In the config of hw-core: one entry for each program.
+[[adapters]]
+name = "asts-priv-1"
+source_id = 101
+shm_path = "/dev/shm/hw-in-asts-priv-1.ring"
+capacity = 4096
+
+[[adapters]]
+name = "asts-priv-2"
+source_id = 102
+shm_path = "/dev/shm/hw-in-asts-priv-2.ring"
+capacity = 4096
+```
+
+- **Give each pair of `owner` and `account` to one adapter only**, also if one login has the money of a client and another one the securities. Otherwise both write the same `ACCOUNT` record, and it can say that the account is complete when it is not. Use two names, such as `MXS_1` and `MXS_2`. Nothing checks this.
+- **If two logins see the same account of the exchange**, put it into the accounts file of one of them.
+- **A ring takes one program.** A second one ends with an error that names the process of the first. This does not work on Windows, and not with adapters or programs of version 0.7.0 and older.
+- **A source id that several adapters have** makes the data of all of them stale when one stops. `hw-core` warns about it when it starts.
+- `hw-core` reads its list of adapters only when it starts, so a new entry needs a restart. You can declare more rings than you use: one without a program does no harm.
 
 ### Borrowed Money
 

@@ -1,6 +1,6 @@
 //! The hot loop: the only writer of the last-value store and the broadcast ring.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -124,6 +124,24 @@ fn find_shared_sources(adapters: &mut [AdapterLink]) {
     }
 }
 
+/// One text for each source id that several adapters have.
+fn shared_source_warnings(adapters: &[AdapterLink]) -> Vec<String> {
+    let mut by_id: BTreeMap<u16, Vec<&str>> = BTreeMap::new();
+    for link in adapters {
+        by_id.entry(link.source_id).or_default().push(&link.name);
+    }
+    let shared = by_id.into_iter().filter(|(_, names)| names.len() > 1);
+    shared
+        .map(|(id, names)| {
+            format!(
+                "the adapters {} have the same source_id {id}: when one stops, the instruments of \
+                 all of them become STALE. Give each adapter for account data its own",
+                names.join(", ")
+            )
+        })
+        .collect()
+}
+
 /// What to do while no adapter has records.
 struct Idle {
     busy_spin: bool,
@@ -159,6 +177,9 @@ impl Sequencer {
             rounds: 0,
         };
         find_shared_sources(adapters);
+        for warning in shared_source_warnings(adapters) {
+            warn!("{warning}");
+        }
         let mut last_check = Instant::now();
         // ORDERING: a plain stop flag; no other data is published through it.
         while !shutdown.load(Ordering::Relaxed) {

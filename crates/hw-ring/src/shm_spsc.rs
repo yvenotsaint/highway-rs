@@ -6,7 +6,7 @@
 //! - Cache line 2 (bytes 128..192): consumer cache line (`head`)
 //! - Bytes 192..: `capacity` contiguous 128-byte `BusSlot` records
 
-use std::fs::{Metadata, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::num::TryFromIntError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -32,6 +32,9 @@ pub enum RingError {
     InvalidCapacity(usize),
     #[error("SHM ring magic mismatch")]
     BadMagic,
+    /// A ring takes only one writer. `pid` is 0 if the other one has just started.
+    #[error("another program already writes to this ring (process {pid})")]
+    InUse { pid: u32 },
     #[error("SHM ring file too small")]
     Truncated,
 }
@@ -308,6 +311,8 @@ pub struct ShmSpscProducer {
     path: PathBuf,
     file_id: Option<FileId>,
     _mapping: MmapRaw,
+    /// Holds the lock of the ring. The system releases it when the process ends, however it does.
+    _lock: File,
 }
 
 /// Tells files apart, also after another file took over the path.
@@ -325,13 +330,37 @@ fn file_id(_: &Metadata) -> Option<FileId> {
     None
 }
 
+/// Lock `file` against other producers. Returns whether that worked, without waiting.
+#[cfg(unix)]
+fn try_lock(file: &File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open as long as `file` is borrowed, and `flock` takes no pointer.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+/// Other systems have no such lock here, so the operator must see to it.
+#[cfg(not(unix))]
+fn try_lock(_: &File) -> std::io::Result<bool> {
+    Ok(true)
+}
+
 impl ShmSpscProducer {
-    /// Attach to an existing SHM SPSC ring created by `hw-core`.
+    /// Attach to an existing SHM SPSC ring created by `hw-core`, and keep every other producer
+    /// out until this one is dropped. Producers older than this lock do not respect it.
     ///
     /// # Errors
     ///
     /// `Io` if the file cannot be opened or mapped, `BadMagic` if it is not a ring, and
-    /// `Truncated` if it is shorter than its header says or its capacity is invalid.
+    /// `Truncated` if it is shorter than its header says or its capacity is invalid. `InUse` if
+    /// another producer has it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RingError> {
         let path = path.as_ref();
         let file = OpenOptions::new().read(true).write(true).open(path)?;
@@ -347,13 +376,19 @@ impl ShmSpscProducer {
         let header = unsafe { RingView::read_static_header(mapping.as_ptr()) };
         let capacity = validate_header(&header, len)?;
         // SAFETY: page-aligned, at least `total_bytes(capacity)` long as just validated,
-        // and kept alive by `_mapping`. One producer per ring is the caller's protocol.
+        // and kept alive by `_mapping`. The lock below keeps other producers out, and until
+        // then this one only reads an atomic.
         let view = unsafe { RingView::new(mapping.as_mut_ptr(), capacity) };
+        if !try_lock(&file)? {
+            let pid = view.producer().adapter_pid.load(Ordering::Acquire);
+            return Err(RingError::InUse { pid });
+        }
         Ok(Self {
             view,
             path: path.to_path_buf(),
             file_id: file_id(&metadata),
             _mapping: mapping,
+            _lock: file,
         })
     }
 
@@ -418,12 +453,12 @@ mod tests {
     use hw_types::{flags, keys::KEY_BID, InstrumentClass, SourceId};
 
     #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot map files; heap_ring_* run the same RingView code")]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri cannot map files; heap_ring_* run the same RingView code"
+    )]
     fn shm_spsc_round_trip_and_backpressure() {
-        let path = std::env::temp_dir().join(format!(
-            "hw-spsc-test-{}.ring",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("hw-spsc-test-{}.ring", std::process::id()));
         let mut consumer = ShmSpscConsumer::create(&path, 8, SourceId::AstsEq as u16).unwrap();
         let mut producer = ShmSpscProducer::open(&path).unwrap();
 
@@ -473,11 +508,30 @@ mod tests {
         assert!(producer.push(BusSlot::default()));
         assert!(new.pop().is_none());
         assert!(old.pop().is_some());
+        // The lock belongs to the file, so the producer of the old ring is not in the way.
         assert!(!ShmSpscProducer::open(&path).unwrap().ring_replaced());
 
         // No ring at all: there is nothing to attach to yet.
         std::fs::remove_file(&path).unwrap();
         assert!(!producer.ring_replaced());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "Miri cannot map files")]
+    fn a_ring_takes_only_one_producer_at_a_time() {
+        let path = std::env::temp_dir().join(format!("hw-one-writer-{}.ring", std::process::id()));
+        let _consumer = ShmSpscConsumer::create(&path, 8, 1).unwrap();
+        let first = ShmSpscProducer::open(&path).unwrap();
+        first.register_adapter(1);
+        let mine = std::process::id();
+        for _ in 0..2 {
+            let second = ShmSpscProducer::open(&path);
+            assert!(matches!(second, Err(RingError::InUse { pid }) if pid == mine));
+        }
+        drop(first);
+        assert!(ShmSpscProducer::open(&path).is_ok());
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn header(magic: u64, capacity: u64) -> StaticHeader {

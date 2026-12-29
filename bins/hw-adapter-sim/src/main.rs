@@ -51,7 +51,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use hw_ring::ShmSpscProducer;
+use hw_ring::{RingError, ShmSpscProducer};
 use hw_types::keys::{KEY_DECIMALS, KEY_LOTSIZE, KEY_MINSTEP, KEY_NUMTRADES, KEY_VOLTODAY};
 use hw_types::{flags, BusSlot, KeyId, SourceId, MAX_BOOK_OPS_PER_SLOT};
 
@@ -206,6 +206,7 @@ fn run_until_hub_restarts(cli: &Cli) -> Result<()> {
     let ring = loop {
         match ShmSpscProducer::open(&cli.shm) {
             Ok(ring) => break ring,
+            Err(error @ RingError::InUse { .. }) => return Err(error.into()),
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     };

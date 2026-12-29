@@ -78,6 +78,11 @@ pub(crate) async fn run(endpoints: Endpoints, mut account: Account) -> Result<()
         }
         // It may wait a moment for room in the ring.
         tokio::task::block_in_place(|| account.out.service());
+        if let Some(pid) = account.out.ring_user() {
+            bail!(
+                "process {pid} already writes to this ring: give each adapter its own --shm-path"
+            );
+        }
     }
 }
 

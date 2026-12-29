@@ -1481,6 +1481,7 @@ dependencies = [
  "criterion",
  "crossbeam-utils",
  "hw-types",
+ "libc",
  "loom",
  "memmap2",
  "thiserror 2.0.21",
