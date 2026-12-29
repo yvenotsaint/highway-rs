@@ -45,6 +45,10 @@ pub mod complete_load {
     pub const POSITIONS: u64 = 1 << 0;
     /// `PRIV.*.*.CASH_*`
     pub const CASH: u64 = 1 << 1;
+    /// `PRIV.*.*.DUE_*`
+    pub const DUE: u64 = 1 << 2;
+    /// `PRIV.*.*.LIMIT_*`
+    pub const LIMITS: u64 = 1 << 3;
 }
 
 /// Identifies the producing adapter / source.

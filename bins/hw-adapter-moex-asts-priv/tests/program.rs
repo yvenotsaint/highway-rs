@@ -138,6 +138,8 @@ fn cash_and_positions_come_under_private_paths() {
         (DOLLARS, key::KEY_CASH_CURRENT, -700),
         (SHARES, key::KEY_POS_CURRENT, 500),
         (SHARES, key::KEY_POS_NET_OBLIG, 20),
+        (ROUBLES, key::KEY_AMT_DECIMALS, 2),
+        (SHARES, key::KEY_QTY_DECIMALS, 0),
     ] {
         assert_eq!(hub.value(path, key), Some(value), "{path} {key}");
         assert!(!hub.is_stale(path));
@@ -403,6 +405,261 @@ fn nothing_is_published_of_an_unknown_account_or_the_positions_of_a_firm() {
     }
 }
 
+/// The exchange's own date and time.
+fn clock() -> Table {
+    table("CLOCK", 3).field(date("DAY"))
+}
+
+fn today(day: &str) -> Row {
+    clock().full(&[("DAY", day)])
+}
+
+/// What is due; every update brings the whole table.
+fn dues() -> Table {
+    table("DUES", 3)
+        .field(char("BANKACC", 12).key())
+        .field(char("CURRENCY", 4).key())
+        .field(date("DATE").key())
+        .field(decimal("DEBIT", 16))
+        .field(decimal("CREDIT", 16))
+}
+
+fn due(day: &str, debit: &str) -> Row {
+    dues().full(&[
+        ("BANKACC", "ACC-1"),
+        ("CURRENCY", "RUB"),
+        ("DATE", day),
+        ("DEBIT", debit),
+        ("CREDIT", "1.00"),
+    ])
+}
+
+fn due_stage(name: &str, rows: &[Row], day: &str) -> Stage {
+    let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+    let tables = "trade_date = { table = 'CLOCK', column = 'DAY' }
+        [[private.tables]]
+        name = 'DUES'
+        kind = 'due'
+        account = 'BANKACC'
+        item = 'CURRENCY'
+        date = 'DATE'
+        values = { oblig_buy = 'DEBIT', oblig_sell = 'CREDIT' }";
+    let config = config(name, tables);
+    let mut stage = Stage::start(
+        name,
+        program,
+        100,
+        &config,
+        &[dues(), clock()],
+        |exchange| {
+            exchange.open(&dues(), "", rows).unwrap();
+            exchange.open(&clock(), "", &[today(day)]).unwrap();
+        },
+    );
+    stage.hub.wait("the first load", is_loaded);
+    stage
+}
+
+fn tag(number: usize) -> String {
+    format!("PRIV.C001.MXS_1.DUE_T{number}_RUB")
+}
+
+/// The date and the net amount of a tag.
+fn owes(hub: &Hub, number: usize) -> (Option<i64>, Option<i64>) {
+    let value = |key| hub.value(&tag(number), key);
+    (value(key::KEY_DUE_DATE), value(key::KEY_CASH_NET_OBLIG))
+}
+
+#[test]
+fn what_is_due_moves_up_with_the_trading_day_and_needs_no_new_paths() {
+    let rows = [due("20350615", "3.00"), due("20350618", "5.50")];
+    let mut stage = due_stage("priv-due", &rows, "20350615");
+    let hub = &stage.hub;
+    assert_eq!(owes(hub, 0), (Some(20_350_615), Some(-200)));
+    // Nothing is due on the 16th and 17th, so `T1` is the 18th.
+    assert_eq!(owes(hub, 1), (Some(20_350_618), Some(-450)));
+    assert_eq!(hub.value(&tag(0), key::KEY_AMT_DECIMALS), Some(2));
+    assert_eq!(vouched(hub), complete_load::DUE);
+    assert_eq!(hub.ids.len(), 2);
+
+    // The day changes before the amounts do: nothing is due today, and yesterday has no tag.
+    let update = Refresh::new().table(&clock(), "", &[today("20350616")]);
+    stage.exchange.refresh(&update).unwrap();
+    stage.hub.wait("the new day", |h| {
+        owes(h, 0) == (Some(20_350_616), Some(0)) && !h.is_stale(&tag(0))
+    });
+    assert_eq!(owes(&stage.hub, 1), (Some(20_350_618), Some(-450)));
+    let log = stage.log();
+    assert!(log.contains("before the trading date"), "{log}");
+
+    // 30 more days, each with amounts for that day and the two after it.
+    for day in 1..=28 {
+        let name = |day: i64| (20_350_700 + day).to_string();
+        let rows = [
+            due(&name(day), "2.00"),
+            due(&name(day + 1), "3.00"),
+            due(&name(day + 2), "4.00"),
+        ];
+        let update = Refresh::new()
+            .table(&clock(), "", &[today(&name(day))])
+            .table(&dues(), "", &rows);
+        stage.exchange.refresh(&update).unwrap();
+        stage.hub.wait("the next day", |h| {
+            let is = |number: i64, net| {
+                let place = usize::try_from(number).unwrap();
+                owes(h, place) == (Some(20_350_700 + day + number), Some(net))
+            };
+            is(0, -100) && is(1, -200) && is(2, -300)
+        });
+    }
+    assert_eq!(stage.hub.ids.len(), 3);
+
+    // Fewer days than before: the last tags are closed.
+    let update = Refresh::new().table(&dues(), "", &[due("20350728", "9.00")]);
+    stage.exchange.refresh(&update).unwrap();
+    stage.hub.wait("the last tag", |h| is_deleted(h, &tag(2)));
+    assert!(is_deleted(&stage.hub, &tag(1)) && !is_deleted(&stage.hub, &tag(0)));
+    assert_eq!(owes(&stage.hub, 0).1, Some(-800));
+}
+
+#[test]
+fn without_a_trading_date_what_is_due_is_stale_and_nothing_is_closed() {
+    let mut stage = due_stage("priv-due-clock", &[due("20350615", "3.00")], "20350615");
+    // The date is gone, also when the table is loaded again.
+    stage.exchange.open(&clock(), "", &[today("0")]).unwrap();
+    let update = Refresh::new().table(&clock(), "", &[today("0")]);
+    stage.exchange.refresh(&update).unwrap();
+    stage.hub.wait("the mark", |h| h.is_stale(&tag(0)));
+    let log = stage.log();
+    assert!(log.contains("CLOCK: no trading date"), "{log}");
+    stage.hub.marks.clear();
+    stage.exchange.refresh(&Refresh::new().fail(-5)).unwrap();
+    stage.hub.wait("the second load", is_loaded);
+    assert_eq!(vouched(&stage.hub), 0);
+    assert!(stage.hub.is_stale(&tag(0)) && !is_deleted(&stage.hub, &tag(0)));
+}
+
+/// Of several rows with one day nobody knows which is right. The other days are not affected.
+#[test]
+fn a_day_with_several_types_needs_the_type_in_the_path_or_a_sum() {
+    let sides = |debit| [("DEBIT", debit), ("CREDIT", "0.00")];
+    let rows = [
+        dated_row("ACC-1", "20350615", "A", &sides("3.00")),
+        dated_row("ACC-1", "20350615", "B", &sides("4.00")),
+        dated_row("ACC-1", "20350616", "A", &sides("5.00")),
+    ];
+    let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+    let start = |name: &str, more: &str| {
+        let settings = format!("kind = 'due'\ndate = 'DATE'\n{more}");
+        let tables = dated_config("OWED", &settings).replace("kind = 'cash'\n", "");
+        let config = config(name, &tables);
+        let mut stage = Stage::start(name, program, 100, &config, &[dated("OWED")], |exchange| {
+            exchange.open(&dated("OWED"), "", &rows).unwrap();
+        });
+        stage.hub.wait("the first load", is_loaded);
+        stage
+    };
+    let stage = start("priv-due-twice", "");
+    let log = stage.log();
+    assert!(log.contains("several rows have the same path"), "{log}");
+    assert_eq!(owes(&stage.hub, 0), (None, None));
+    assert_eq!(owes(&stage.hub, 1), (Some(20_350_616), Some(-500)));
+
+    let stage = start("priv-due-sum", "sum = true");
+    assert_eq!(owes(&stage.hub, 0), (Some(20_350_615), Some(-700)));
+
+    let stage = start("priv-due-type", "type = 'TYPE'");
+    let net = |path: &str| {
+        let path = format!("PRIV.C001.MXS_1.{path}");
+        stage.hub.value(&path, key::KEY_CASH_NET_OBLIG)
+    };
+    assert_eq!(net("DUE_T0_RUB_A"), Some(-300));
+    assert_eq!(net("DUE_T0_RUB_B"), Some(-400));
+    assert_eq!(net("DUE_T1_RUB_A"), Some(-500));
+    assert_eq!(stage.hub.ids.len(), 3);
+}
+
+fn limits() -> Table {
+    table("LIMITS", 1)
+        .field(char("BANKACC", 12).key())
+        .field(char("CURRENCY", 4).key())
+        .field(decimal("MAX", 16))
+        .field(char("ISSET", 1))
+}
+
+fn limit(account: &str, max: &str, is_set: &str) -> Row {
+    limits().full(&[
+        ("BANKACC", account),
+        ("CURRENCY", "RUB"),
+        ("MAX", max),
+        ("ISSET", is_set),
+    ])
+}
+
+#[test]
+fn a_limit_is_published_with_its_places_and_whether_it_is_set() {
+    let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+    let tables = "[[private.tables]]
+        name = 'LIMITS'
+        kind = 'limit'
+        account = 'BANKACC'
+        item = 'CURRENCY'
+        set = 'ISSET'
+        decimals = 4
+        values = { value = 'MAX' }";
+    let config = config("priv-limit", tables);
+    let known = [limits()];
+    let mut stage = Stage::start("priv-limit", program, 100, &config, &known, |exchange| {
+        let rows = [limit("ACC-1", "10.1234", "Y"), limit("FIRM", "7.00", "N")];
+        exchange.open(&limits(), "", &rows).unwrap();
+    });
+    stage.hub.wait("the first load", is_loaded);
+    let (mine, firm) = ("PRIV.C001.MXS_1.LIMIT_RUB", "PRIV.FIRM.MXS_1.LIMIT_RUB");
+    let hub = &stage.hub;
+    assert_eq!(hub.value(mine, key::KEY_LIMIT_VALUE), Some(101_234));
+    assert_eq!(hub.value(mine, key::KEY_AMT_DECIMALS), Some(4));
+    assert_eq!(hub.value(mine, key::KEY_STATUS), Some(1));
+    assert_eq!(hub.value(firm, key::KEY_STATUS), Some(0));
+    assert_eq!(hub.value(firm, key::KEY_LIMIT_VALUE), None);
+    assert_eq!(vouched(hub), complete_load::LIMITS);
+
+    let rows = [limit("ACC-1", "10.1234", "N"), limit("FIRM", "7.00", "Y")];
+    let update = Refresh::new().table(&limits(), "", &rows);
+    stage.exchange.refresh(&update).unwrap();
+    stage.hub.wait("the change", |h| {
+        h.value(firm, key::KEY_LIMIT_VALUE) == Some(70_000)
+            && h.value(mine, key::KEY_STATUS) == Some(0)
+    });
+    assert_eq!(stage.hub.value(mine, key::KEY_LIMIT_VALUE), Some(0));
+}
+
+/// Before, it was rounded, and nobody could see it.
+#[test]
+fn an_amount_with_too_many_places_is_stale() {
+    let row = |debit| dated_row("ACC-1", "20350615", "A", &[("DEBIT", debit)]);
+    let program = env!("CARGO_BIN_EXE_hw-adapter-moex-asts-priv");
+    let tables = dated_config("OWED", "settle = { label = 'T0' }");
+    let config = config("priv-fine", &tables);
+    let known = [dated("OWED")];
+    let mut stage = Stage::start("priv-fine", program, 100, &config, &known, |exchange| {
+        exchange.open(&dated("OWED"), "", &[row("1.500")]).unwrap();
+    });
+    stage.hub.wait("the first load", is_loaded);
+    let debit = |h: &Hub| h.value(ROUBLES, key::KEY_CASH_OBLIG_BUY);
+    assert_eq!(debit(&stage.hub), Some(150));
+    assert_eq!(stage.hub.value(ROUBLES, key::KEY_AMT_DECIMALS), Some(2));
+    stage
+        .exchange
+        .open(&dated("OWED"), "", &[row("1.505")])
+        .unwrap();
+    let update = Refresh::new().table(&dated("OWED"), "", &[row("1.505")]);
+    stage.exchange.refresh(&update).unwrap();
+    stage.hub.wait("the mark", |h| h.is_stale(ROUBLES));
+    assert_eq!(debit(&stage.hub), Some(150));
+    let log = stage.log();
+    assert!(log.contains("more decimal places"), "{log}");
+}
+
 /// The key of this table does not say whose row it is.
 #[test]
 fn a_row_that_goes_to_another_account_takes_no_values_along() {
@@ -573,6 +830,22 @@ fn an_old_config_or_a_bad_accounts_file_ends_the_program() {
         (
             good.replace("priv-refused.accounts", "priv-refused.type"),
             "line 2: this adapter needs type = ",
+        ),
+        (
+            good.replace("kind = 'cash'", "kind = 'due'"),
+            "date is missing",
+        ),
+        (
+            good.replace("kind = 'cash'", "kind = 'limit'\n    sum = true"),
+            "limits cannot be added up",
+        ),
+        (
+            good.replace("settle = { column = 'TAG' }", ""),
+            "settle is missing",
+        ),
+        (
+            good.replace("name = 'MONEY'", "name = 'MONEY'\n    set = 'TAG'"),
+            "set needs kind",
         ),
     ] {
         let path = format!("{file}.config.toml");

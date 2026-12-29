@@ -198,6 +198,8 @@ pub const KEY_LOW24H: KeyId = 118;
 pub const KEY_VOL24H: KeyId = 119;
 /// In the currency of the price.
 pub const KEY_VAL24H: KeyId = 120;
+/// The day on which the amounts of `PRIV.*.*.DUE_*` are due, as `YYYYMMDD`.
+pub const KEY_DUE_DATE: KeyId = 121;
 
 /// Static canonical key dictionary.
 pub static KEY_DICT: &[KeyDef] = &[
@@ -329,6 +331,7 @@ pub static KEY_DICT: &[KeyDef] = &[
     KeyDef { id: KEY_LOW24H, name: "LOW24H", aliases: &[], class: KeyClass::Live, value_type: ValueType::Px },
     KeyDef { id: KEY_VOL24H, name: "VOL24H", aliases: &[], class: KeyClass::Live, value_type: ValueType::Qty },
     KeyDef { id: KEY_VAL24H, name: "VAL24H", aliases: &[], class: KeyClass::Live, value_type: ValueType::Amt },
+    KeyDef { id: KEY_DUE_DATE, name: "DUE_DATE", aliases: &[], class: KeyClass::Live, value_type: ValueType::Date },
 ];
 
 /// Look up a canonical `KeyId` by name or alias (case-insensitive).

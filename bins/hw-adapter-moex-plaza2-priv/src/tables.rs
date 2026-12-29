@@ -20,6 +20,7 @@ pub(crate) struct MoneyColumns {
     free: DecimalColumn,
     blocked: DecimalColumn,
     pledged: DecimalColumn,
+    is_limited: Option<IntColumn>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,11 +28,13 @@ pub(crate) struct Money {
     pub(crate) code: String,
     /// Money and pledges at the end of the day before.
     pub(crate) opening: Option<Decimal>,
-    /// All that counts for trading: money and pledges.
+    /// The trading limit: all money and pledges.
     pub(crate) limit: Option<Decimal>,
     pub(crate) free: Option<Decimal>,
     pub(crate) blocked: Option<Decimal>,
     pub(crate) pledged: Option<Decimal>,
+    /// Whether the exchange checks the limit. `None` if it does not say.
+    pub(crate) is_limited: Option<bool>,
 }
 
 pub(crate) fn bind_money(binder: &Binder<'_>) -> Result<MoneyColumns, SchemeError> {
@@ -42,6 +45,7 @@ pub(crate) fn bind_money(binder: &Binder<'_>) -> Result<MoneyColumns, SchemeErro
         free: binder.decimal("money_free")?,
         blocked: binder.decimal("money_blocked")?,
         pledged: binder.decimal("money_pledge_amount")?,
+        is_limited: binder.int_if_present("limits_set")?,
     })
 }
 
@@ -56,6 +60,11 @@ impl Columns for MoneyColumns {
             free: self.free.get(row),
             blocked: self.blocked.get(row),
             pledged: self.pledged.get(row),
+            is_limited: self
+                .is_limited
+                .as_ref()
+                .and_then(|column| column.get(row))
+                .map(|flag| flag != 0),
         })
     }
 }

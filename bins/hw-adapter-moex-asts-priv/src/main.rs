@@ -43,7 +43,9 @@
     )
 )]
 
+mod due;
 mod holdings;
+mod tables;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -54,7 +56,8 @@ use hw_adapter_moex_asts::{config, log_to_stderr, replay, session};
 use hw_adapter_moex_asts::{Publisher, SessionConfig, Stop};
 use serde::Deserialize;
 
-use crate::holdings::{HoldingsConfig, HoldingsMapper};
+use crate::holdings::HoldingsMapper;
+use crate::tables::HoldingsConfig;
 
 #[derive(Parser, Debug)]
 #[command(

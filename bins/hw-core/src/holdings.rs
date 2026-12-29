@@ -7,11 +7,14 @@
 use std::collections::BTreeSet;
 
 use hw_lvc::{InstrumentRegistry, KvRecord};
-use hw_types::keys::{KEY_DECIMALS, KEY_QTY_DECIMALS, KEY_SEQ, KEY_SRC_STATUS, KEY_UPDATETIME};
+use hw_types::keys::{
+    KEY_AMT_DECIMALS, KEY_DECIMALS, KEY_QTY_DECIMALS, KEY_SEQ, KEY_SRC_STATUS, KEY_UPDATETIME,
+};
 use hw_types::{complete_load, is_private_path, InstrumentId, KeyId};
 
 /// Keys that say nothing about the size of a holding. The hub sets most of them itself.
-const NOT_CLEARED: [KeyId; 5] = [
+const NOT_CLEARED: [KeyId; 6] = [
+    KEY_AMT_DECIMALS,
     KEY_DECIMALS,
     KEY_QTY_DECIMALS,
     KEY_SEQ,
@@ -35,6 +38,10 @@ fn kind_of(item: &str) -> u64 {
         complete_load::POSITIONS
     } else if item.starts_with("CASH_") {
         complete_load::CASH
+    } else if item.starts_with("DUE_") {
+        complete_load::DUE
+    } else if item.starts_with("LIMIT_") {
+        complete_load::LIMITS
     } else {
         0
     }

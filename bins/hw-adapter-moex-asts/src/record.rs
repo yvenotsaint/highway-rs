@@ -43,8 +43,10 @@ pub(crate) fn as_record(row: &impl Record) -> &dyn Record {
 /// How a column becomes a whole number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scale {
-    /// Digits after the decimal point.
+    /// Digits after the decimal point. A finer number is rounded.
     Digits(u8),
+    /// The same, but a finer number is an error.
+    Exact(u8),
     /// A price: as many digits as the `DECIMALS` of the security.
     Price,
     /// `HHMMSS` to `HHMMSSmmm`.
@@ -91,6 +93,20 @@ pub fn number(
     };
     let whole = match scale {
         Scale::Digits(digits) => number.at_scale(digits),
+        Scale::Exact(digits) => {
+            let whole = number.at_scale(digits);
+            let back = whole.and_then(|mantissa| {
+                Number {
+                    mantissa,
+                    scale: digits,
+                }
+                .at_scale(number.scale)
+            });
+            if whole.is_some() && number.scale > digits && back != Some(number.mantissa) {
+                return Err(bad(column, "more decimal places than `decimals` allows"));
+            }
+            whole
+        }
         Scale::Price => number.at_scale(known()?),
         Scale::Time => number.at_scale(0).and_then(|time| time.checked_mul(1000)),
         Scale::Letter => None,
@@ -130,11 +146,15 @@ mod tests {
 
     #[test]
     fn numbers_get_the_scale_of_their_key() {
-        let row = row(r#"{"P":"12.345","Q":7,"T":"93015","S":"T","N":null,"L":"9e9"}"#);
+        let row = row(r#"{"P":"12.345","Q":7,"T":"93015","S":"T","N":null,"L":"9e9","Z":"5.00"}"#);
         let get = |column, scale| number(&row, column, scale, Some(2)).ok();
         assert_eq!(get("P", Scale::Price), Some(Some(Some(1235))));
         assert_eq!(get("P", Scale::Digits(4)), Some(Some(Some(123_450))));
         assert_eq!(get("Q", Scale::Digits(0)), Some(Some(Some(7))));
+        assert_eq!(get("P", Scale::Exact(3)), Some(Some(Some(12_345))));
+        assert_eq!(get("P", Scale::Exact(4)), Some(Some(Some(123_450))));
+        assert_eq!(get("P", Scale::Exact(2)), None);
+        assert_eq!(get("Z", Scale::Exact(0)), Some(Some(Some(5))));
         assert_eq!(get("T", Scale::Time), Some(Some(Some(93_015_000))));
         assert_eq!(get("S", Scale::Letter), Some(Some(Some(84))));
         assert_eq!(get("N", Scale::Price), Some(Some(None)));
