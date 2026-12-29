@@ -104,6 +104,7 @@ fn default_spsc_capacity() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hw_access::{AccessError, AccessPolicy, TokenHash};
     use hw_gateway::rbac::sha256_hex;
     use hw_gateway::{RbacConfigError, RbacPolicy};
 
@@ -133,6 +134,25 @@ mod tests {
         let hash = sha256_hex(b"example");
         let filled_in = text.replace("REPLACE_WITH_THE_SHA256_OF_YOUR_SECRET", &hash);
         assert!(check(&filled_in).is_ok());
+    }
+
+    /// An unchanged copy must not let anybody in.
+    #[test]
+    fn the_access_example_needs_tokens_of_your_own() {
+        let text = include_str!("../../../deploy/access.example.toml");
+        assert!(matches!(
+            AccessPolicy::from_text(text),
+            Err(AccessError::MalformedHash { .. })
+        ));
+        let filled_in = ["THE_ADMIN_TOKEN", "ALICES_TOKEN", "THE_GATEWAY_TOKEN"]
+            .iter()
+            .fold(text.to_owned(), |text, owner| {
+                let placeholder = format!("REPLACE_WITH_THE_SHA256_OF_{owner}");
+                text.replace(&placeholder, &sha256_hex(owner.as_bytes()))
+            });
+        let policy = AccessPolicy::from_text(&filled_in).unwrap();
+        let gateway = policy.login(&TokenHash::of("THE_GATEWAY_TOKEN")).unwrap();
+        assert!(gateway.view.shows_all_market_data());
     }
 
     #[test]

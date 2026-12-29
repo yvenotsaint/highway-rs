@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,7 +28,7 @@ const LISTENER_TOKEN: Token = Token(0);
 const MAX_READS_PER_PASS: usize = 64;
 
 /// Tokens of the sessions to close at the end of a loop pass. May hold one twice.
-type Closing = SmallVec<[usize; 8]>;
+pub(crate) type Closing = SmallVec<[usize; 8]>;
 
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
@@ -72,6 +72,8 @@ pub struct GatewayServer {
     /// Queued output above which a session is closed.
     close_limit: usize,
     timeouts: Timeouts,
+    /// New access rules, if they can change.
+    pub(crate) policy_updates: Option<Receiver<RbacPolicy>>,
 }
 
 impl GatewayServer {
@@ -94,6 +96,7 @@ impl GatewayServer {
             run_id: start_time_ns(),
             close_limit: close_limit(cap),
             timeouts: Timeouts::default(),
+            policy_updates: None,
         }
     }
 
@@ -101,6 +104,14 @@ impl GatewayServer {
     #[must_use]
     pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
         self.timeouts = timeouts;
+        self
+    }
+
+    /// Take new access rules from `updates` while running. They also apply to the sessions that
+    /// are connected.
+    #[must_use]
+    pub fn with_policy_updates(mut self, updates: Receiver<RbacPolicy>) -> Self {
+        self.policy_updates = Some(updates);
         self
     }
 
@@ -152,22 +163,35 @@ impl GatewayServer {
                 polled => polled?,
             }
 
-            let mut closing = Closing::new();
-            for event in &events {
-                if event.token() == LISTENER_TOKEN {
-                    self.accept_clients(&listener, poll.registry(), &mut sessions);
-                } else {
-                    self.serve_client(event, &mut sessions, &mut closing);
-                }
-            }
-            self.resume_input(&mut sessions, &mut closing);
-            self.drain_ring(&mut sessions);
-            self.flush_sessions(&mut sessions, &mut closing);
-            for tok in closing {
-                self.close_session(tok, poll.registry(), &mut sessions);
-            }
+            self.serve_pass(&events, &listener, poll.registry(), &mut sessions);
         }
         Ok(())
+    }
+
+    /// Handle what one poll reported and what is waiting, and close the sessions that ended.
+    fn serve_pass(
+        &mut self,
+        events: &Events,
+        listener: &TcpListener,
+        registry: &Registry,
+        sessions: &mut Sessions,
+    ) {
+        let mut closing = Closing::new();
+        // Before clients are read and records sent, which both depend on the rules.
+        self.apply_policy_update(sessions, &mut closing);
+        for event in events {
+            if event.token() == LISTENER_TOKEN {
+                self.accept_clients(listener, registry, sessions);
+            } else {
+                self.serve_client(event, sessions, &mut closing);
+            }
+        }
+        self.resume_input(sessions, &mut closing);
+        self.drain_ring(sessions);
+        self.flush_sessions(sessions, &mut closing);
+        for tok in closing {
+            self.close_session(tok, registry, sessions);
+        }
     }
 
     fn accept_clients(
@@ -229,7 +253,7 @@ impl GatewayServer {
     /// Serve the input of every session that has some, as far as its output has room.
     fn resume_input(&mut self, sessions: &mut Sessions, closing: &mut Closing) {
         for (&tok, sess) in sessions.iter_mut() {
-            if sess.input_waiting && !self.serve_input(tok, sess) {
+            if sess.input_waiting && !sess.is_closing && !self.serve_input(tok, sess) {
                 closing.push(tok);
             }
         }
@@ -264,7 +288,7 @@ impl GatewayServer {
     /// Encode conflated state that is due, flush every socket and give up on stuck clients.
     fn flush_sessions(&self, sessions: &mut Sessions, closing: &mut Closing) {
         let now = Instant::now();
-        for (&tok, sess) in sessions.iter_mut() {
+        for (&tok, sess) in sessions.iter_mut().filter(|(_, sess)| !sess.is_closing) {
             sess.report_lost_trades();
             sess.flush_dirty(&self.lvc, now);
             if sess.flush_pending().is_err() {
@@ -294,6 +318,15 @@ impl GatewayServer {
             self.unindex(tok, inst);
         }
         debug!("client disconnected session={tok}");
+    }
+
+    /// Fan `inst` out to the session behind `tok`.
+    pub(crate) fn index(&mut self, tok: usize, inst: InstrumentId) {
+        if let Some(list) = self.sub_index.get_mut(table_index(inst)) {
+            if !list.contains(&tok) {
+                list.push(tok);
+            }
+        }
     }
 
     /// Stop the fan-out of `inst` to the session behind `tok`.

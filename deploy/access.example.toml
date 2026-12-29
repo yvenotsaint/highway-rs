@@ -1,0 +1,44 @@
+# Who sees which topics. In the hub's config:
+#
+#   [rbac]
+#   mode = "enforced"
+#   access_file = "/etc/highway/access.toml"
+#
+# A change of this file applies within about half a second, also to connected clients.
+# The rules are described in docs/04-protocol-and-rbac.md. All names here are invented.
+#
+# hw-core does not start until every REPLACE_WITH_... is a real hash. Make a token of your
+# own for each, give the token to its user, and put only the hash here:
+#   openssl rand -hex 32
+#   printf '%s' 'the-token' | sha256sum        # on macOS: shasum -a 256
+
+version = 1
+
+# Market data that no rule mentions: "show" or "hide". Private data is always hidden then.
+default = "hide"
+
+# For unknown tokens. Without this section they are refused.
+[anonymous]
+show = ["SIM.SPOT.*"]
+
+[[admin]]
+name = "ops"
+token_sha256 = ["REPLACE_WITH_THE_SHA256_OF_THE_ADMIN_TOKEN"]
+
+[[group]]
+name = "equities"
+show = ["MOEX.*"]
+hide = ["MOEX.RFUD.*"]
+
+[[user]]
+name = "alice"
+token_sha256 = ["REPLACE_WITH_THE_SHA256_OF_ALICES_TOKEN"] # several while one is replaced
+groups = ["equities"]
+show = ["PRIV.C001.*"]
+hide = ["MOEX.TQBR.SBER"]
+
+# A gateway logs in as a user of its own. It must see all public data.
+[[user]]
+name = "gateway"
+token_sha256 = ["REPLACE_WITH_THE_SHA256_OF_THE_GATEWAY_TOKEN"]
+show = ["*"]

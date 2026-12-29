@@ -13,7 +13,7 @@ Every TCP frame starts with a 6-byte little-endian header:
 - **Client frames:** `Login (0x01)`, `Subscribe (0x10)`, `Unsubscribe (0x11)`, `Heartbeat (0x40)`
 - **Server frames:** `LoginAck (0x02)`, `SubAck (0x12)`, `KvBatch (0x20)`, `PathInfo (0x21)`, `BookSnap (0x22)`, `BookDelta (0x23)`, `Trade (0x24)`, `Status (0x30)`, `Heartbeat (0x40)`
 
-**Status of an instrument.** The value `SRC_STATUS` (key 34) says whether the values of an instrument are live: 0 is `ONLINE`, 1 is `STALE`. Subscribe to this key to hear of every change. A `KvBatch` with the flag `STALE` (4) carries values that are stale. A `Status` frame with an instrument goes only to the sessions that subscribe to it. One with instrument 0 is about a whole source and goes to every session.
+**Status of an instrument.** The value `SRC_STATUS` (key 34) says whether the values of an instrument are live: 0 is `ONLINE`, 1 is `STALE`. Subscribe to this key to hear of every change. A `KvBatch` with the flag `STALE` (4) carries values that are stale. A `Status` frame with an instrument goes only to the sessions that subscribe to it. One with instrument 0 is about a whole source and goes to every session; with an access file (below) only to those that may hear of the source.
 
 **Instruments that come later.** A `Subscribe` also covers instruments that are registered after it, for a pattern such as `BYBIT.OPT.*` as well as for a full name that does not exist yet. The session then gets a `PathInfo` for the new instrument, its stored values if there are any, and from then on its data. There is no second `SubAck`, whose count is that of the moment of the `Subscribe`. So a `PathInfo` can arrive at any time. A session can have 4,096 different subscriptions of this kind; any further ones cover only what exists when they arrive, and the log of `hw-core` says so.
 
@@ -83,3 +83,33 @@ When the gateway closes a connection it says why:
 - `hw-core` does not start if a token is empty or missing, if a `token_sha256` is not 64 hexadecimal digits, or if a token has a role that does not exist.
 - Only account feeds write private paths. `hw-adapter-contrib` refuses a contributed value under `PRIV.*` with `400`, also through `hw-http-gateway`, and at its start leaves out stored ones. Contributed values may use `PRIVATE.*`, which `scope_contrib_reads` protects.
 - Unauthorized paths are silently excluded from `SubAck`, `PathInfo`, and the reverse subscription index — ensuring zero existence leakage and zero hot-path overhead.
+- All of the above is `[rbac]`, in which market data is open to every session. An access file replaces it.
+
+## Access file (`hw-access`)
+
+With `access_file` under `[rbac]`, one file says who sees which topics, market data included:
+
+```toml
+[rbac]
+mode = "enforced"
+access_file = "/etc/highway/access.toml"
+```
+
+`hw-core` does not start if the file is faulty, or if `roles`, `tokens`, `mode = "open"`, `scope_contrib_reads = true` or `allow_anonymous_market_data = false` are set as well. A relative path is relative to the working directory. `deploy/access.example.toml` shows the format: `version`, `default` (`"show"` or `"hide"`), users and groups with `show` and `hide` lists, `[anonymous]` for unknown tokens (without it they are refused) and admins. A topic is a whole path or a parent ending in `*`.
+
+**Which rule wins.** First the user's own rules, the most specific that fits. If none fits, the rules of all their groups together, the most specific. If two disagree on the same topic, it is hidden. If nothing fits, `default` holds. `PRIV.*` and `PRIVATE.*` are hidden unless a rule names them: `show = ["*"]` does not include them, `hide = ["*"]` does.
+
+**Changes.** `hw-core` reads the file every 250 ms and takes a change that two reads in a row find, so it applies within about half a second, also to connected clients. A faulty or missing file is logged once, and the rules before it stay in force.
+
+What a client notices:
+
+- A right that is taken away ends the values, books, trades and status of the instrument. The client gets one last `KvBatch` with the flag `STALE` and `SRC_STATUS = 1`, if it subscribes to that key, and one `Status` with `STALE`. Nothing follows.
+- If older output still waits for the client, the connection is closed instead. It connects again and gets its new view.
+- A user who is removed or disabled is disconnected.
+- A right that is given applies to earlier subscriptions: the client gets a `PathInfo` and the stored state, without a new `Subscribe` or `SubAck`.
+- A hidden path is answered like one that does not exist.
+- The `known_token` byte of `LoginAck` is 1 only for a user who may see all market data.
+
+The gateways do not read the file themselves. `hw-client-gateway` asks the hub and so accepts only a user who sees all market data. `hw-http-gateway` does not ask: whoever holds its token sees all that it serves, so do not give it to a restricted user.
+
+**What a client can still infer.** Instrument numbers and sequence numbers are shared by all sessions of a hub, so a gap in them shows that the hub has other instruments or other traffic, but never which. A session with a stale instrument may get its `SRC_STATUS` again when another source goes stale.

@@ -14,7 +14,7 @@ use log::warn;
 use mio::net::TcpStream;
 use smallvec::SmallVec;
 
-use crate::rbac::SessionAcl;
+use crate::rbac::{Credential, SessionAcl};
 
 const INITIAL_OUT_BUF_CAP: usize = 64 * 1024;
 const HIGH_WATERMARK_BYTES: usize = 768 * 1024;
@@ -78,6 +78,12 @@ impl SubEntry {
     }
 }
 
+/// What an accepted login was, to check it again when the rules change.
+pub(crate) struct Login {
+    pub(crate) token: Credential,
+    pub(crate) client_name: String,
+}
+
 /// A pattern that a session has subscribed to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Pattern {
@@ -106,6 +112,10 @@ pub(crate) struct Session {
     pub(crate) logged_out_since: Instant,
     pub(crate) authenticated: bool,
     pub(crate) acl: SessionAcl,
+    /// `None` while not logged in.
+    pub(crate) login: Option<Login>,
+    /// The connection ends with this loop pass, and nothing more is read or written.
+    pub(crate) is_closing: bool,
     pub(crate) patterns: Vec<Pattern>,
     requests: HashMap<InstrumentId, Requests, RandomState>,
     /// `inst -> SubEntry` for this session's subscriptions: its `requests` together.
@@ -142,6 +152,8 @@ impl Session {
             logged_out_since: now,
             authenticated: false,
             acl: SessionAcl::market_only("unauthenticated", false),
+            login: None,
+            is_closing: false,
             patterns: Vec::new(),
             requests: HashMap::with_hasher(RandomState::new()),
             subs: HashMap::with_hasher(RandomState::new()),
@@ -264,6 +276,25 @@ impl Session {
         self.dirty.remove(&inst);
         self.dirty_books.remove(&inst);
         self.lost_trades.remove(&inst);
+    }
+
+    /// Forget everything that could still be read or sent, before the connection is closed.
+    /// Returns the instruments that were subscribed.
+    #[cold]
+    pub(crate) fn shut(&mut self) -> Vec<InstrumentId> {
+        self.is_closing = true;
+        self.authenticated = false;
+        self.login = None;
+        self.input_waiting = false;
+        self.in_buf.clear();
+        self.out_buf.clear();
+        self.out_head = 0;
+        self.patterns.clear();
+        let subscribed: Vec<InstrumentId> = self.subs.keys().copied().collect();
+        for &inst in &subscribed {
+            self.remove_sub(inst);
+        }
+        subscribed
     }
 
     /// Queue `mask` for the next conflated flush.

@@ -5,7 +5,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use hw_lvc::{load_snapshot, save_snapshot, InstrumentRegistry, Lvc};
 use hw_ring::{BroadcastRing, ShmSpscConsumer};
 use log::{info, warn};
 
+use super::access_file::{load_rules, Follower};
 use super::config::{AdapterRingConfig, CoreConfig, NodeConfig};
 use super::sequencer::{AdapterLink, Sequencer};
 
@@ -32,7 +33,7 @@ pub(crate) fn run_core(
         "starting hw-core node={} profile={} idle={} instruments={}",
         cfg.node.name, cfg.runtime.profile, cfg.runtime.idle_strategy, cfg.node.instrument_capacity
     );
-    let rbac = RbacPolicy::from_config(&cfg.rbac).context("the access rules under [rbac]")?;
+    let (rbac, watcher) = load_rules(&cfg.rbac)?;
     // Before the rings: a second hub must not take the rings of the first one, and one
     // without clients is of no use.
     let listener = TcpListener::bind(cfg.gateway.tcp)
@@ -50,9 +51,10 @@ pub(crate) fn run_core(
         busy_spin: cfg.runtime.idle_strategy == "busy_spin",
     };
 
+    let mut follower = Follower::start(watcher, &shutdown)?;
     let gateway = spawn_gateway(
         &cfg,
-        rbac,
+        (rbac, follower.updates.take()),
         &store,
         listener,
         Arc::clone(&shutdown),
@@ -64,6 +66,7 @@ pub(crate) fn run_core(
     if snapshotter.join().is_err() {
         warn!("snapshot thread panicked");
     }
+    Follower::join(follower);
     gateway
         .join()
         .map_err(|_| anyhow!("the client gateway panicked"))?
@@ -167,7 +170,7 @@ impl Drop for StopAtEnd {
 
 fn spawn_gateway(
     cfg: &CoreConfig,
-    rbac: RbacPolicy,
+    (rbac, updates): (RbacPolicy, Option<Receiver<RbacPolicy>>),
     store: &Store,
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
@@ -186,8 +189,11 @@ fn spawn_gateway(
         .spawn(move || {
             // Also if it panics: nobody is served any more, so the hub ends.
             let _stop = StopAtEnd(Arc::clone(&shutdown));
-            GatewayServer::new(gateway_cfg, lvc, registry, &bcast)
-                .run_on(listener, shutdown, on_bound)
+            let mut server = GatewayServer::new(gateway_cfg, lvc, registry, &bcast);
+            if let Some(updates) = updates {
+                server = server.with_policy_updates(updates);
+            }
+            server.run_on(listener, shutdown, on_bound)
         })?;
     Ok(handle)
 }
@@ -454,6 +460,7 @@ mod tests {
                 mode: RbacMode::Enforced,
                 allow_anonymous_market_data: true,
                 scope_contrib_reads: false,
+                access_file: None,
                 roles: vec![
                     RoleConfig {
                         name: "treasury_desk1".into(),

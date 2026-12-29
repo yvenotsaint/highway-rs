@@ -59,5 +59,5 @@ pub use policy::{AccessPolicy, HashError, Identity, TokenHash};
 pub use sha256::sha256_hex;
 pub use store::{new_token, Revision, Store, StoreError};
 pub use topic::{is_protected_path, Topic, TopicError};
-pub use view::{Decision, Reason, Rule, View};
+pub use view::{Decision, Differences, Reason, Rule, View};
 pub use watch::{Change, Watcher, POLL_INTERVAL};
