@@ -16,4 +16,4 @@
 
 ## Where Redis Still Fits
 
-Highway uses Redis where Redis shines: `hw-contrib` optionally persists low-frequency user-contributed curves and marks in `RedisContribStore` (with AOF), offloading relational databases while feeding updates into `hw-core` over SHM.
+Highway uses Redis where Redis shines: `hw-contrib` optionally persists low-frequency user-contributed curves and marks in `RedisContribStore` (with AOF), offloading relational databases while feeding updates into `hw-core` over SHM. Contributed values cannot use the paths of account data (`PRIV.*`).
