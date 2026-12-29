@@ -160,3 +160,20 @@ async fn a_message_about_another_account_is_not_published() {
     world.tell(0, CHANGES, changes(vec![other]));
     world.wait(0, "POS_BTC-PERPETUAL", stale(-5_000)).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_is_renewed_before_it_ends_and_nothing_gets_stale() {
+    let mut world = World::new().await;
+    world.change(|fake| fake.lifetime = 2);
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.wait_loaded(1).await;
+    // Twice, so that the second connection has been used and replaced.
+    world.wait_asked(0, "public/auth", 2).await;
+    for number in [0, 1] {
+        assert_eq!(world.see(number, "POS_BTC-PERPETUAL"), live(-5_000));
+        assert_eq!(world.hubs[number].complete(), Some(POSITIONS | CASH));
+    }
+    assert!(!logged("no new connection"));
+    world.check_log();
+}

@@ -49,6 +49,8 @@ pub(super) struct Fake {
     pub(super) channels: BTreeMap<usize, Vec<String>>,
     /// A channel that is not accepted.
     pub(super) refused_channel: Option<&'static str>,
+    /// How long a token lives, in seconds.
+    pub(super) lifetime: u64,
     nonces: BTreeSet<String>,
 }
 
@@ -150,6 +152,7 @@ impl Fake {
             signatures: Vec::new(),
             channels: BTreeMap::new(),
             refused_channel: None,
+            lifetime: 31_536_000,
             nonces: BTreeSet::new(),
         }
     }
@@ -184,7 +187,7 @@ impl Fake {
             let number = self.login(params).ok_or(13004_i64)?;
             self.connections.insert(connection, number);
             return Ok(
-                json!({"access_token": "HIDDEN-TOKEN", "expires_in": 31_536_000,
+                json!({"access_token": "HIDDEN-TOKEN", "expires_in": self.lifetime,
                 "refresh_token": "HIDDEN-TOKEN", "scope": self.clients[number].scope}),
             );
         }
