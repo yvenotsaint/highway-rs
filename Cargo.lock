@@ -1330,6 +1330,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-crypto-priv"
+version = "0.7.0"
+dependencies = [
+ "base64 0.22.1",
+ "hw-accounts",
+ "hw-crypto",
+ "nix",
+ "reqwest",
+ "ring",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
 name = "hw-eod-marks"
 version = "0.7.0"
 dependencies = [

@@ -1,0 +1,28 @@
+[package]
+name = "hw-crypto-priv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Keys, signing, clock and request limits for highway-rs adapters that read crypto accounts"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+base64.workspace = true
+hw-accounts.workspace = true
+hw-crypto.workspace = true
+nix = { workspace = true, features = ["user"] }
+reqwest.workspace = true
+ring.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "test-util"] }
