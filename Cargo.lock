@@ -1182,6 +1182,7 @@ version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
+ "hw-accounts",
  "hw-cgate",
  "hw-lvc",
  "hw-plaza2",
