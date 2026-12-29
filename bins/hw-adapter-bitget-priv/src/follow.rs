@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hw_crypto_priv::{Row, State, Values};
+use hw_crypto_priv::{Row, State};
 use hw_types::keys::KEY_POS_CURRENT;
 use tokio::time::Instant;
 
@@ -58,19 +58,59 @@ impl Follow {
     }
 }
 
-/// The last change of each position, and what the messages have said since the loads.
-#[derive(Default)]
-pub(crate) struct Changes {
-    /// The time of change and the size of each open position.
-    open: BTreeMap<Holding, (u64, Option<i64>)>,
-    /// When the last message about a holding came.
-    heard: BTreeMap<Holding, Instant>,
-    /// Loads in a row that have shown an older change.
-    older: BTreeMap<Holding, u32>,
+/// What the table has been given of a holding.
+#[derive(Clone, Copy)]
+struct Known {
+    mark: u64,
+    status: Status,
+    size: Option<i64>,
 }
 
-fn size_of(values: &Values) -> Option<i64> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Open,
+    /// Open, but a value was not understood.
+    Unclear,
+    /// A row has said so. The table takes nothing with the same mark after that.
+    Ended,
+    /// Loads lack it.
+    Gone,
+}
+
+impl Status {
+    fn is_there(self) -> bool {
+        matches!(self, Self::Open | Self::Unclear)
+    }
+}
+
+/// The marks that the table has, and what the messages have said since the loads.
+///
+/// **The loads decide.** The table keeps what has the newer mark, so a load that stays older than
+/// a message would never count again. After a few of them it gets a newer mark.
+#[derive(Default)]
+pub(crate) struct Changes {
+    seen: BTreeMap<Holding, Known>,
+    /// When the last message that was used about a holding came.
+    heard: BTreeMap<Holding, Instant>,
+    /// Loads in a row that are behind.
+    older: BTreeMap<Holding, u32>,
+    /// Holdings whose loads have been taken although they are behind, until a message comes.
+    adopted: BTreeSet<Holding>,
+}
+
+fn size_of(row: &Row<Holding>) -> Option<i64> {
+    let State::Open(values) = &row.state else {
+        return None;
+    };
     values.iter().find(|(key, _)| *key == KEY_POS_CURRENT)?.1
+}
+
+fn status_of(row: &Row<Holding>) -> Status {
+    match row.state {
+        State::Open(_) => Status::Open,
+        State::Unclear => Status::Unclear,
+        State::Closed => Status::Ended,
+    }
 }
 
 /// The rows of one message that may be used.
@@ -80,10 +120,23 @@ pub(crate) struct Sorted {
     pub(crate) is_doubtful: bool,
 }
 
+/// What the rows of a load say against what is known.
+#[derive(Default)]
+pub(crate) struct Judged {
+    /// Holdings whose loads have now been behind so often that they are taken.
+    pub(crate) contradicted: BTreeSet<Holding>,
+    /// Holdings whose row the table will not take.
+    pub(crate) behind: BTreeSet<Holding>,
+    /// Open holdings that were not known.
+    pub(crate) opened: usize,
+    /// Holdings that the rows report as closed.
+    pub(crate) closed: usize,
+}
+
 impl Changes {
     /// Two open rows of one holding cannot both be true, and an end that is not newer than the
     /// open position is the end of another one, as when a position turns around.
-    pub(crate) fn sort(&mut self, rows: Vec<Row<Holding>>) -> Sorted {
+    pub(crate) fn sort(&self, rows: Vec<Row<Holding>>) -> Sorted {
         let mut is_doubtful = false;
         let mut open: BTreeMap<Holding, Row<Holding>> = BTreeMap::new();
         let mut ended = Vec::new();
@@ -96,81 +149,169 @@ impl Changes {
                 row.state = State::Unclear;
                 row.mark = None;
             }
-            is_doubtful |= row.state == State::Unclear;
+            is_doubtful |= row.state == State::Unclear || self.has_other_size(&row);
             open.insert(row.holding.clone(), row);
         }
         let mut kept = Vec::new();
         for row in ended {
             let newest = open.get(&row.holding).and_then(|open| open.mark);
-            let known = self.open.get(&row.holding).map(|(mark, _)| *mark);
-            if row.mark <= newest.max(known) {
+            let known = self.seen.get(&row.holding);
+            let known = known.filter(|known| known.status.is_there());
+            if row.mark <= newest.max(known.map(|known| known.mark)) {
                 is_doubtful = true;
                 continue;
             }
-            self.open.remove(&row.holding);
             kept.push(row);
         }
-        for row in open.into_values() {
-            is_doubtful |= self.note_open(&row);
-            kept.push(row);
-        }
-        let now = Instant::now();
-        for row in &kept {
-            if self.heard.len() < MOST_REMEMBERED || self.heard.contains_key(&row.holding) {
-                self.heard.insert(row.holding.clone(), now);
-            }
-        }
+        kept.extend(open.into_values());
         Sorted {
             rows: kept,
             is_doubtful,
         }
     }
 
-    /// Returns whether the size differs from the one of the same change.
-    fn note_open(&mut self, row: &Row<Holding>) -> bool {
-        let (Holding::Contract { .. }, Some(mark)) = (&row.holding, row.mark) else {
-            return false;
-        };
-        let size = match &row.state {
-            State::Open(values) => size_of(values),
-            State::Unclear | State::Closed => None,
-        };
-        let known = self.open.get(&row.holding).copied();
-        if known.is_some_and(|(newest, _)| newest > mark) {
-            return false;
-        }
-        if self.open.len() < MOST_REMEMBERED || known.is_some() {
-            self.open.insert(row.holding.clone(), (mark, size));
-        }
-        known.is_some_and(|(newest, old)| {
-            newest == mark && old.zip(size).is_some_and(|(a, b)| a != b)
+    /// Whether the size differs from the one of the same change.
+    fn has_other_size(&self, row: &Row<Holding>) -> bool {
+        let known = self.seen.get(&row.holding);
+        known.is_some_and(|known| {
+            let sizes = known.size.zip(size_of(row));
+            Some(known.mark) == row.mark && sizes.is_some_and(|(old, new)| old != new)
         })
     }
 
-    /// Take the rows of a load. Returns the positions that the loads have shown as older than
-    /// the messages so often that nobody can say which is right.
-    pub(crate) fn load(&mut self, rows: &[Row<Holding>]) -> BTreeSet<Holding> {
-        let mut contradicted = BTreeSet::new();
-        for row in rows {
-            let known = self.open.get(&row.holding).map(|(mark, _)| *mark);
-            if known
-                .zip(row.mark)
-                .is_none_or(|(newest, mark)| mark >= newest)
-            {
-                self.older.remove(&row.holding);
-                self.note_open(row);
-                continue;
+    /// Whether the table takes this row of a message. Only then it counts as heard.
+    pub(crate) fn accept(&mut self, row: &Row<Holding>) -> bool {
+        if let Some(mark) = row.mark {
+            let is_ignored = self.seen.get(&row.holding).is_some_and(|known| {
+                let is_ended = known.status == Status::Ended && row.state != State::Closed;
+                mark < known.mark || (mark == known.mark && is_ended)
+            });
+            if is_ignored {
+                return false;
             }
-            let count = self.older.entry(row.holding.clone()).or_default();
-            *count = count.saturating_add(1);
-            if *count == OLDER_LOADS {
-                contradicted.insert(row.holding.clone());
-            }
+            self.record(row, mark);
+        } else {
+            self.unclear(&row.holding);
         }
-        contradicted
+        self.older.remove(&row.holding);
+        self.adopted.remove(&row.holding);
+        if self.heard.len() < MOST_REMEMBERED || self.heard.contains_key(&row.holding) {
+            self.heard.insert(row.holding.clone(), Instant::now());
+        }
+        true
     }
 
-    /// Whether a message about `holding` has come after `asked`.
+    fn record(&mut self, row: &Row<Holding>, mark: u64) {
+        if self.seen.len() < MOST_REMEMBERED || self.seen.contains_key(&row.holding) {
+            let known = Known {
+                mark,
+                status: status_of(row),
+                size: size_of(row),
+            };
+            self.seen.insert(row.holding.clone(), known);
+        }
+    }
+
+    /// Look at the rows of a load that was asked for at `asked`, before the table gets them.
+    /// Those that have to count although they are behind get a newer mark.
+    pub(crate) fn load(&mut self, rows: &mut [Row<Holding>], asked: Instant) -> Judged {
+        let mut judged = Judged::default();
+        for row in rows {
+            let Some(mark) = row.mark else {
+                continue;
+            };
+            let known = self.seen.get(&row.holding).copied();
+            let mark = match known {
+                Some(known) => self.judge(row, mark, known, asked, &mut judged),
+                None => Some(mark),
+            };
+            let Some(mark) = mark else {
+                judged.behind.insert(row.holding.clone());
+                continue;
+            };
+            row.mark = Some(mark);
+            let was_there = known.is_some_and(|known| known.status.is_there());
+            let is_there = status_of(row).is_there();
+            judged.opened = judged
+                .opened
+                .saturating_add(usize::from(is_there && !was_there));
+            judged.closed = judged
+                .closed
+                .saturating_add(usize::from(!is_there && was_there));
+            self.record(row, mark);
+        }
+        judged
+    }
+
+    /// The mark with which the table gets the row of a load, or `None` if it will not take it.
+    fn judge(
+        &mut self,
+        row: &Row<Holding>,
+        mark: u64,
+        known: Known,
+        asked: Instant,
+        judged: &mut Judged,
+    ) -> Option<u64> {
+        let is_reopening = known.status == Status::Ended && row.state != State::Closed;
+        let is_behind = mark < known.mark || (mark == known.mark && is_reopening);
+        // A load says nothing about what a message has told after it was asked for.
+        let is_heard = self.is_heard_since(&row.holding, asked);
+        if !is_behind {
+            self.older.remove(&row.holding);
+            if mark > known.mark {
+                self.adopted.remove(&row.holding);
+            }
+            return (!is_heard || mark > known.mark).then_some(mark);
+        }
+        if is_heard {
+            return None;
+        }
+        let newer = u64::from(is_reopening);
+        if self.adopted.contains(&row.holding) {
+            return Some(known.mark.saturating_add(newer));
+        }
+        let count = self.older.entry(row.holding.clone()).or_default();
+        *count = count.saturating_add(1);
+        if *count < OLDER_LOADS {
+            return None;
+        }
+        self.older.remove(&row.holding);
+        self.adopted.insert(row.holding.clone());
+        judged.contradicted.insert(row.holding.clone());
+        Some(known.mark.saturating_add(1))
+    }
+
+    /// A row without a mark has made it unclear.
+    pub(crate) fn unclear(&mut self, holding: &Holding) {
+        if let Some(known) = self.seen.get_mut(holding) {
+            if known.status.is_there() {
+                known.status = Status::Unclear;
+            }
+        }
+    }
+
+    /// The mark that the table has of an open holding whose values are understood.
+    pub(crate) fn open_mark(&self, holding: &Holding) -> Option<u64> {
+        let known = self.seen.get(holding)?;
+        (known.status == Status::Open).then_some(known.mark)
+    }
+
+    /// The loads have shown that it is closed.
+    pub(crate) fn gone(&mut self, holding: &Holding) {
+        if let Some(known) = self.seen.get_mut(holding) {
+            known.status = Status::Gone;
+        }
+    }
+
+    /// Everything is loaded anew. The table keeps its marks, and there is no message any more that
+    /// a load could be behind.
+    pub(crate) fn restart(&mut self) {
+        self.heard.clear();
+        self.older.clear();
+        self.adopted = self.seen.keys().cloned().collect();
+    }
+
+    /// Whether a message about `holding` has been used after `asked`.
     pub(crate) fn is_heard_since(&self, holding: &Holding, asked: Instant) -> bool {
         self.heard.get(holding).is_some_and(|at| *at > asked)
     }
@@ -198,15 +339,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_end_that_is_not_newer_than_the_open_position_is_not_used() {
+    fn accept(changes: &mut Changes, rows: Vec<Row<Holding>>) -> Sorted {
+        let sorted = changes.sort(rows);
+        sorted.rows.iter().for_each(|row| {
+            changes.accept(row);
+        });
+        sorted
+    }
+
+    #[tokio::test]
+    async fn an_end_that_is_not_newer_than_the_open_position_is_not_used() {
         let mut changes = Changes::default();
         // A turn from long to short in one message, in both orders.
         for rows in [
             [row(5, None), row(5, Some(-1))],
             [row(5, Some(-1)), row(5, None)],
         ] {
-            let sorted = changes.sort(rows.into());
+            let sorted = accept(&mut changes, rows.into());
             assert_eq!(sorted.rows, [row(5, Some(-1))]);
             assert!(sorted.is_doubtful);
         }
@@ -214,24 +363,69 @@ mod tests {
         assert_eq!(changes.sort(vec![row(6, None)]).rows, [row(6, None)]);
     }
 
-    #[test]
-    fn two_open_rows_or_two_sizes_of_one_change_are_doubtful() {
+    #[tokio::test]
+    async fn two_open_rows_or_two_sizes_of_one_change_are_doubtful() {
         let mut changes = Changes::default();
-        let sorted = changes.sort(vec![row(5, Some(1)), row(5, Some(2))]);
+        let sorted = accept(&mut changes, vec![row(5, Some(1)), row(5, Some(2))]);
         assert_eq!(sorted.rows.len(), 1);
         assert_eq!(sorted.rows[0].state, State::Unclear);
-        assert!(!changes.sort(vec![row(7, Some(1))]).is_doubtful);
-        assert!(changes.sort(vec![row(7, Some(2))]).is_doubtful);
+        assert!(!accept(&mut changes, vec![row(7, Some(1))]).is_doubtful);
+        assert!(accept(&mut changes, vec![row(7, Some(2))]).is_doubtful);
     }
 
-    #[test]
-    fn three_older_loads_in_a_row_are_a_contradiction() {
+    /// The mark with which the table gets a row of a load.
+    fn load(changes: &mut Changes, mark: u64, size: Option<i64>) -> Option<u64> {
+        let mut rows = [row(mark, size)];
+        let judged = changes.load(&mut rows, Instant::now());
+        judged.behind.is_empty().then(|| rows[0].mark.unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_third_load_that_is_behind_is_taken_and_so_are_the_next() {
         let mut changes = Changes::default();
-        changes.sort(vec![row(5, Some(1))]);
-        assert!(changes.load(&[row(4, Some(1))]).is_empty());
-        assert!(changes.load(&[row(5, Some(1))]).is_empty());
-        for expected in [0, 0, 1, 0] {
-            assert_eq!(changes.load(&[row(4, Some(1))]).len(), expected);
+        for (message, size) in [(5, Some(1)), (10, None), (20, Some(2))] {
+            assert!(changes.accept(&row(message, size)));
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            assert_eq!(load(&mut changes, 1, Some(3)), None);
+            assert_eq!(load(&mut changes, 1, Some(3)), None);
+            assert_eq!(load(&mut changes, 1, Some(3)), Some(message + 1));
+            assert_eq!(load(&mut changes, 1, Some(9)), Some(message + 1));
+            // The loads have closed it, and show it again.
+            assert_eq!(load(&mut changes, 1, None), Some(message + 1));
+            assert_eq!(load(&mut changes, 1, Some(9)), Some(message + 2));
+            assert!(!changes.accept(&row(message, Some(4))));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_load_that_was_asked_for_before_a_message_does_not_count() {
+        let mut changes = Changes::default();
+        let early = Instant::now();
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert!(changes.accept(&row(5, Some(1))));
+        for _ in 0..5 {
+            let judged = changes.load(&mut [row(4, Some(1))], early);
+            assert!(judged.contradicted.is_empty());
+        }
+        // After a restart of the loads there is nothing to be behind.
+        changes.restart();
+        assert_eq!(load(&mut changes, 4, Some(1)), Some(5));
+    }
+
+    /// A row with only a debt would make the values look understood again.
+    #[tokio::test]
+    async fn a_holding_that_is_not_understood_has_no_mark_to_add_to() {
+        let mut changes = Changes::default();
+        let mut unclear = row(5, Some(1));
+        assert!(changes.accept(&unclear));
+        assert_eq!(changes.open_mark(&unclear.holding), Some(5));
+        unclear.state = State::Unclear;
+        for mark in [Some(6), None] {
+            assert!(changes.accept(&row(5, Some(1))) || mark.is_none());
+            unclear.mark = mark;
+            assert!(changes.accept(&unclear));
+            assert_eq!(changes.open_mark(&unclear.holding), None, "{mark:?}");
+            assert!(changes.accept(&row(6, Some(1))));
         }
     }
 

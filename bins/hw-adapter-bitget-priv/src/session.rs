@@ -12,6 +12,7 @@ use anyhow::{bail, Result};
 use hw_accounts::Scope;
 use hw_crypto_priv::{ClaimError, Load, Part as _, Row, Schedule, State, Table};
 use hw_publisher::Publisher;
+use hw_types::keys::KEY_CASH_DEBT;
 use log::{info, warn};
 use serde_json::Value;
 use thiserror::Error;
@@ -46,6 +47,10 @@ pub(crate) struct Pace {
     pub(crate) start: Duration,
     /// Of the stream.
     pub(crate) watch: Watch,
+    /// Before something that the exchange has refused is asked for again.
+    pub(crate) refused: Duration,
+    /// Balances move between two loads, so they are not logged every time.
+    pub(crate) balance_log: Duration,
     /// Before the stream is tried again: at first, at most, and if it is refused.
     pub(crate) stream_retry: [Duration; 3],
     /// The first so many logins have a stream, the others only loads. The exchange takes 100
@@ -62,6 +67,8 @@ pub(crate) const PACE: Pace = Pace {
     gap: Duration::from_secs(2),
     cash_gap: Duration::from_secs(5),
     start: Duration::from_millis(500),
+    refused: Duration::from_secs(600),
+    balance_log: Duration::from_secs(300),
     watch: Watch {
         ping: Duration::from_secs(30),
         silence: Duration::from_secs(45),
@@ -132,6 +139,11 @@ pub(crate) struct Session {
     /// `None` until the stream is ready.
     follow: Option<Follow>,
     changes: Changes,
+    /// Jobs that the exchange has refused, and until when. Nothing hurries them.
+    held: BTreeMap<Job, Instant>,
+    /// Changes of balances without a message, and when they were last logged.
+    balance_misses: usize,
+    balances_logged: Option<Instant>,
     /// When to start the next one, and the wait after that.
     stream_due: Instant,
     stream_wait: Duration,
@@ -167,6 +179,9 @@ impl Session {
             stream: None,
             follow: None,
             changes: Changes::default(),
+            held: BTreeMap::new(),
+            balance_misses: 0,
+            balances_logged: None,
             stream_due: now,
             stream_wait: first_wait(pace),
             stream_end: None,
@@ -227,6 +242,12 @@ impl Session {
         let needs_address =
             self.api.shared.net != Net::Demo && !self.api.shared.settings.allows_unbound_key;
         for (job, schedule) in &mut self.schedules {
+            if self.held.get(job).is_some_and(|until| *until > now) {
+                if let (Job::Load(part), Output::Account(table)) = (*job, &mut self.output) {
+                    table.check_silence(part, schedule.stretch());
+                }
+                continue;
+            }
             let mut question = Question::default();
             if let (Job::Load(part), Output::Account(table)) = (*job, &mut self.output) {
                 table.check_silence(part, schedule.stretch());
@@ -284,9 +305,7 @@ impl Session {
             ApiError::Denied { .. } if job == Job::Check => self.stop(job, &Stop::Key(problem)),
             ApiError::Denied { .. } => {
                 self.failed(job, problem.to_string());
-                if let Some(schedule) = self.schedules.get_mut(&job) {
-                    schedule.refused();
-                }
+                self.hold(job);
             }
             ApiError::Moving { .. } => {
                 self.log(job, problem.to_string());
@@ -300,6 +319,11 @@ impl Session {
             | ApiError::Failed { .. }
             | ApiError::Unreadable { .. } => self.failed(job, problem.to_string()),
         }
+    }
+
+    fn hold(&mut self, job: Job) {
+        self.held
+            .insert(job, later(Instant::now(), self.pace.refused));
     }
 
     /// The exchange has told what the key may do and whose it is.
@@ -362,22 +386,36 @@ impl Session {
     }
 
     fn load(&mut self, job: Job, asked: Instant, mut listed: Listed, proof: &Proof) {
-        let (Job::Load(part), Output::Account(table)) = (job, &mut self.output) else {
+        let Job::Load(part) = job else {
             return;
         };
-        for note in listed.notes {
+        let was_loaded = self.loaded.contains_key(&part);
+        let was_fresh = is_recent(&self.loaded, &self.schedules, part);
+        let Output::Account(table) = &mut self.output else {
+            return;
+        };
+        for note in std::mem::take(&mut listed.notes) {
             table.report(note);
         }
         self.absence.note_loans(&listed.loans);
-        let contradicted = self.changes.load(&listed.rows);
+        let judged = self.changes.load(&mut listed.rows, asked);
         let found: BTreeSet<Holding> = listed.rows.iter().map(|row| row.holding.clone()).collect();
-        let mut missing = table.missing(part, &found);
-        // A load says nothing about what a message has told after it was asked for.
-        missing.retain(|holding| !self.changes.is_heard_since(holding, asked));
-        let unclear = self
-            .absence
-            .judge(part, listed.is_whole, &listed.rows, missing, proof);
+        let missing = table.missing(part, &found);
+        let unclear = judge_missing(
+            &mut self.changes,
+            &mut self.absence,
+            (part, asked),
+            &listed,
+            missing,
+            proof,
+        );
         let is_in_doubt = !unclear.is_empty();
+        // Only lists bring the debts, so they count also from a row that is behind.
+        let debts = if listed.is_whole && was_fresh {
+            debts_of(&listed.rows, &judged.behind, &self.changes)
+        } else {
+            Vec::new()
+        };
         listed.rows.extend(unclear);
         self.loaded.insert(part, asked);
         let corrections = table.load(
@@ -388,16 +426,23 @@ impl Session {
                 is_whole: listed.is_whole,
             },
         );
-        contradicted.iter().for_each(|holding| table.doubt(holding));
+        debts.into_iter().for_each(|row| table.update(row));
         if is_in_doubt {
             self.hurry(job);
         }
-        self.compare(part, asked, corrections.sizes, contradicted.len());
+        let lost = Lost {
+            sizes: corrections.sizes,
+            // The first load of a part finds everything.
+            opened: if was_loaded { judged.opened } else { 0 },
+            closed: corrections.closed.saturating_add(judged.closed),
+        };
+        self.compare(part, asked, lost, judged.contradicted.len());
     }
 
-    /// Whether the stream has lost something, or says something else than the loads.
-    fn compare(&mut self, part: Part, asked: Instant, sizes: usize, contradicted: usize) {
-        if contradicted > 0 {
+    /// Whether the stream has lost something, or says something else than the loads. Only
+    /// positions can show that: money moves all the time between two loads.
+    fn compare(&mut self, part: Part, asked: Instant, lost: Lost, contradicted: usize) {
+        if part.is_positions() && contradicted > 0 {
             let reason = format!("{contradicted} positions are older in the loads than in it");
             self.end_stream(End::Lost(reason));
             return;
@@ -406,17 +451,41 @@ impl Session {
         let Some(follow) = self.follow.as_mut().filter(|_| part != Part::Funding) else {
             return;
         };
-        let is_lost = follow.compare(part, asked, sizes);
-        if sizes > 0 {
+        if asked < follow.since() {
+            return;
+        }
+        if !part.is_positions() {
+            self.note_balances(lost.total().saturating_add(contradicted));
+            return;
+        }
+        let is_lost = follow.compare(part, asked, lost.total());
+        if lost.total() > 0 {
             info!(
-                "[{}] {sizes} sizes of {part:?} had no message; {} since the stream began",
+                "[{}] {part:?} had no message for {} sizes, {} new and {} gone; {} in all since \
+                 the stream began",
                 self.api.name,
+                lost.sizes,
+                lost.opened,
+                lost.closed,
                 follow.missed()
             );
         }
         if is_lost {
             let reason = format!("two loads of {part:?} differ from the stream");
             self.end_stream(End::Lost(reason));
+        }
+    }
+
+    fn note_balances(&mut self, count: usize) {
+        self.balance_misses = self.balance_misses.saturating_add(count);
+        let wait = self.pace.balance_log;
+        let is_due = self.balances_logged.is_none_or(|at| at.elapsed() >= wait);
+        if count > 0 && is_due {
+            info!(
+                "[{}] {} balances have changed without a message so far",
+                self.api.name, self.balance_misses
+            );
+            self.balances_logged = Some(Instant::now());
         }
     }
 
@@ -499,7 +568,7 @@ impl Session {
         }
         let sorted = self.changes.sort(listed.rows);
         for row in sorted.rows {
-            if is_fresh(&self.loaded, &self.schedules, &row) {
+            if is_fresh(&self.loaded, &self.schedules, &row) && self.changes.accept(&row) {
                 table.update(row);
             }
         }
@@ -546,6 +615,7 @@ impl Session {
     }
 
     fn succeeded(&mut self, job: Job) {
+        self.held.remove(&job);
         let used = self.api.used_percent();
         if let Some(schedule) = self.schedules.get_mut(&job) {
             schedule.succeeded(used);
@@ -586,9 +656,7 @@ impl Session {
             format!("stopped: {problem}; checking again in 10 minutes"),
         );
         self.distrust();
-        if let Some(schedule) = self.schedules.get_mut(&Job::Check) {
-            schedule.refused();
-        }
+        self.hold(Job::Check);
         let unknown = self.api.shared.directory.unknown_count();
         if let Output::Waiting(Some(out)) = &mut self.output {
             out.set_unknown_codes(unknown);
@@ -611,7 +679,7 @@ impl Session {
         // Its messages also mean something else after a change of the mode.
         self.stream = None;
         self.follow = None;
-        self.changes = Changes::default();
+        self.changes.restart();
         self.schedules.retain(|job, _| *job == Job::Check);
         if let Some(check) = self.schedules.get_mut(&Job::Check) {
             check.cancelled();
@@ -626,6 +694,55 @@ impl Session {
     }
 }
 
+/// What a load shows that no message has told.
+#[derive(Clone, Copy)]
+struct Lost {
+    sizes: usize,
+    opened: usize,
+    closed: usize,
+}
+
+impl Lost {
+    fn total(self) -> usize {
+        self.sizes
+            .saturating_add(self.opened)
+            .saturating_add(self.closed)
+    }
+}
+
+/// Rows for the `missing` holdings that are not proven to be gone; the others are noted.
+fn judge_missing(
+    changes: &mut Changes,
+    absence: &mut Absence,
+    (part, asked): (Part, Instant),
+    listed: &Listed,
+    mut missing: BTreeSet<Holding>,
+    proof: &Proof,
+) -> Vec<Row<Holding>> {
+    // A load says nothing about what a message has told after it was asked for.
+    missing.retain(|holding| !changes.is_heard_since(holding, asked));
+    let unclear = absence.judge(part, listed.is_whole, &listed.rows, missing.clone(), proof);
+    unclear.iter().for_each(|row| {
+        missing.remove(&row.holding);
+        changes.unclear(&row.holding);
+    });
+    if listed.is_whole {
+        missing.iter().for_each(|holding| changes.gone(holding));
+    }
+    unclear
+}
+
+/// Whether the last good load of `part` is young enough.
+fn is_recent(
+    loaded: &BTreeMap<Part, Instant>,
+    schedules: &BTreeMap<Job, Schedule>,
+    part: Part,
+) -> bool {
+    let stretch = schedules.get(&Job::Load(part)).map_or(1, Schedule::stretch);
+    let longest = part.longest_silence().saturating_mul(stretch);
+    loaded.get(&part).is_some_and(|at| at.elapsed() <= longest)
+}
+
 /// Whether a row of a message may be published.
 fn is_fresh(
     loaded: &BTreeMap<Part, Instant>,
@@ -633,9 +750,28 @@ fn is_fresh(
     row: &Row<Holding>,
 ) -> bool {
     let part = hw_crypto_priv::Holding::part(&row.holding);
-    let stretch = schedules.get(&Job::Load(part)).map_or(1, Schedule::stretch);
-    let longest = part.longest_silence().saturating_mul(stretch);
-    row.state == State::Closed || loaded.get(&part).is_some_and(|at| at.elapsed() <= longest)
+    row.state == State::Closed || is_recent(loaded, schedules, part)
+}
+
+/// Rows with only the debt of each coin whose own row is not taken.
+fn debts_of(
+    rows: &[Row<Holding>],
+    behind: &BTreeSet<Holding>,
+    changes: &Changes,
+) -> Vec<Row<Holding>> {
+    let debt = |row: &Row<Holding>| {
+        let State::Open(values) = &row.state else {
+            return None;
+        };
+        let debt = values.iter().find(|(key, _)| *key == KEY_CASH_DEBT)?;
+        Some(Row {
+            holding: row.holding.clone(),
+            mark: Some(changes.open_mark(&row.holding)?),
+            state: State::Open(vec![*debt]),
+        })
+    };
+    let of_behind = rows.iter().filter(|row| behind.contains(&row.holding));
+    of_behind.filter_map(debt).collect()
 }
 
 /// Never ends without a stream. It can be cancelled without a loss.

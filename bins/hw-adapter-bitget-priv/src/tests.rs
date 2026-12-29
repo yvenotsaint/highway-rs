@@ -11,7 +11,7 @@ use std::time::Duration;
 use hw_crypto_priv::test_support::{Asked, FakeExchange, FakeStream, Hub, Reply, Seen};
 use hw_crypto_priv::{Call, Credentials, KeySource};
 use hw_types::complete_load::{CASH, POSITIONS as ALL_POSITIONS};
-use hw_types::keys::{KEY_CASH_CURRENT, KEY_CASH_EQUITY, KEY_POS_CURRENT};
+use hw_types::keys::{KEY_CASH_CURRENT, KEY_CASH_DEBT, KEY_CASH_EQUITY, KEY_POS_CURRENT};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
@@ -33,6 +33,8 @@ const FAST: Pace = Pace {
         ping: Duration::from_secs(1),
         silence: Duration::from_secs(10),
     },
+    refused: Duration::from_secs(600),
+    balance_log: Duration::from_secs(300),
     stream_retry: [
         Duration::from_millis(50),
         Duration::from_millis(500),
@@ -101,6 +103,8 @@ struct Bitget {
     is_mute: bool,
     /// How many logins were tried.
     logins: usize,
+    /// Changes the accounts before an answer to the first key.
+    each: Option<fn(&mut Client, &str)>,
 }
 
 fn reply(code: &str, data: &Value) -> Reply {
@@ -220,6 +224,9 @@ impl Bitget {
             return reply("40009", &Value::Null);
         };
         self.asked.push((number, text.clone()));
+        if let Some(each) = self.each.filter(|_| number == 0) {
+            each(&mut self.clients[0], &text);
+        }
         let instead = self.instead.as_ref();
         if let Some((.., reply)) = instead.filter(|(p, n, _)| text.starts_with(p) && *n == number) {
             return reply.clone();
@@ -409,6 +416,7 @@ impl World {
             stream_code: None,
             is_mute: false,
             logins: 0,
+            each: None,
         }));
         let state = Arc::clone(&bitget);
         let answer = move |asked: &Asked| state.lock().unwrap().answer(asked);
@@ -783,6 +791,10 @@ async fn answers_that_are_wrong_make_stale_and_never_close() {
     }
     world.wait(0, "CASH_UTA_USDT", stale(100)).await;
     assert_eq!(world.see(0, "CASH_TOTAL_UTA_USD"), stale(103));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = world.asked(0, ASSETS.path);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.asked(0, ASSETS.path), asked);
     assert_eq!(world.see(0, "POS_ACMEUSDT_L"), live(5));
     assert_eq!(world.see(1, "CASH_UTA_USDT"), live(100));
     world.change(|bitget| bitget.instead = None);
@@ -1002,37 +1014,109 @@ fn streamed(symbol: &str, side: &str, size: &str, time: u64) -> Value {
     })
 }
 
-/// The loads still show the old position, so only the message can bring the new size. Later
-/// loads that are older do not take it back, and after three of them nobody knows which is right.
+/// The loads keep the older time of the change. After three of them they are taken: loads
+/// decide, a newer message still wins, and it all works again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_brings_a_change_and_older_loads_do_not_take_it_back() {
+async fn loads_that_stay_older_than_a_message_decide() {
     let mut world = started().await;
-    let first = world.wait_connected(0, None).await;
-    let change = json!([streamed("ACMEUSDT", "long", "6", 2)]);
-    world.send(first, "position", exchange_ms(), &change);
-    world.wait(0, "POS_ACMEUSDT_L", live(6)).await;
-    // A message with one row says nothing about the others.
-    assert_eq!(world.see(0, "POS_ACMEPERP_S"), live(-7));
-    world.wait(0, "POS_ACMEUSDT_L", stale(6)).await;
-    world.wait_logged("are older in the loads").await;
-    world.wait_connected(0, Some(first)).await;
+    let mut connection = world.wait_connected(0, None).await;
+    for (size, time) in [(6, 10), (7, 20), (8, 30)] {
+        let change = json!([streamed("ACMEUSDT", "long", &size.to_string(), time)]);
+        world.send(connection, "position", exchange_ms(), &change);
+        world.wait(0, "POS_ACMEUSDT_L", live(size)).await;
+        // A message with one row says nothing about the others.
+        assert_eq!(world.see(0, "POS_ACMEPERP_S"), live(-7));
+        world.wait(0, "POS_ACMEUSDT_L", live(5)).await;
+        connection = world.wait_connected(0, Some(connection)).await;
+    }
+    // The next change of the loads counts at once, although its time is older too.
     world.change(|bitget| {
-        bitget.clients[0].positions[0] = position("USDT-FUTURES", "ACMEUSDT", "long", "6", 2);
+        bitget.clients[0].positions[0] = position("USDT-FUTURES", "ACMEUSDT", "long", "9", 1);
     });
-    world.wait(0, "POS_ACMEUSDT_L", live(6)).await;
+    world.wait(0, "POS_ACMEUSDT_L", live(9)).await;
     assert_eq!(world.see(1, "POS_ACMEUSDT_L"), live(5));
+    world.wait_logged("are older in the loads").await;
     world.check();
 }
 
+/// An end that the loads never confirm must not hide the position for ever.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_end_in_a_message_closes_and_an_older_load_does_not_open_again() {
+async fn an_end_that_the_loads_do_not_confirm_is_taken_back() {
     let mut world = started().await;
-    let first = world.wait_connected(0, None).await;
-    let end = json!([streamed("ACMEUSDT", "long", "0", 3)]);
-    world.send(first, "position", exchange_ms(), &end);
-    world.wait(0, "POS_ACMEUSDT_L", CLOSED).await;
-    world.wait_asked(0, &POSITIONS, 9).await;
-    assert_eq!(world.see(0, "POS_ACMEUSDT_L"), CLOSED);
+    let mut connection = world.wait_connected(0, None).await;
+    for time in [10, 20] {
+        let end = json!([streamed("ACMEUSDT", "long", "0", time)]);
+        world.send(connection, "position", exchange_ms(), &end);
+        world.wait(0, "POS_ACMEUSDT_L", CLOSED).await;
+        world.wait(0, "POS_ACMEUSDT_L", live(5)).await;
+        connection = world.wait_connected(0, Some(connection)).await;
+    }
+    world.check();
+}
+
+/// A message that is too old to be used is no sign that the position is still there, and it
+/// must not let a list that lacks it close it without proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_is_not_used_does_not_stand_in_for_a_proof() {
+    let mut world = started().await;
+    let connection = world.wait_connected(0, None).await;
+    world.change(|bitget| {
+        let one = "/api/v3/position/current-position?category=USDT-FUTURES&symbol";
+        bitget.instead = Some((one, 0, reply("45001", &Value::Null)));
+        bitget.clients[0].positions.remove(0);
+    });
+    let old = json!([streamed("ACMEUSDT", "long", "6", 0)]);
+    let before = world.asked(0, POSITIONS.path);
+    for _ in 0..3_000 {
+        if world.asked(0, POSITIONS.path) >= before + 18 {
+            break;
+        }
+        world.send(connection, "position", exchange_ms(), &old);
+        assert_ne!(world.see(0, "POS_ACMEUSDT_L"), CLOSED);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    world.wait(0, "POS_ACMEUSDT_L", stale(5)).await;
+    world.check();
+}
+
+fn account_message(balance: &str) -> Value {
+    json!([{
+        "totalEquity": balance, "effEquity": balance, "unrealisedPnL": "0", "imr": "0",
+        "mmr": "0",
+        "coin": [{"coin": "USDT", "equity": balance, "balance": balance,
+                  "balanceOriginal": balance, "borrow": "0", "debts": "0", "available": balance,
+                  "locked": "0", "usdValue": balance}],
+    }])
+}
+
+/// The time of a message can be ahead of what we take for the time of a load. The loads still
+/// decide, and only they bring the debts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_from_the_future_does_not_freeze_coins_totals_or_debts() {
+    let mut world = started().await;
+    let connection = world.wait_connected(0, None).await;
+    let message = account_message("150");
+    world.send(connection, "account", exchange_ms() + 60_000, &message);
+    world.wait(0, "CASH_UTA_USDT", live(150)).await;
+    world.change(|bitget| {
+        let coin = &mut bitget.clients[0].coins[0];
+        coin["loan"] = json!("40");
+        coin["balanceOriginal"] = json!("140");
+    });
+    let path = "PRIV.C1.BG_1.CASH_UTA_USDT";
+    let owed = Some(Seen::Live(40 * UNIT));
+    for _ in 0..1_500 {
+        world.hubs[0].drain();
+        if world.hubs[0].see(path, KEY_CASH_DEBT) == owed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(world.hubs[0].see(path, KEY_CASH_DEBT), owed);
+    world.wait(0, "CASH_UTA_USDT", live(140)).await;
+    world.wait(0, "CASH_TOTAL_UTA_USD", live(103)).await;
+    // Balances never cost the stream.
+    assert_eq!(world.connection(0), Some(connection));
     world.check();
 }
 
@@ -1040,14 +1124,17 @@ async fn an_end_in_a_message_closes_and_an_older_load_does_not_open_again() {
 async fn a_message_about_the_account_brings_coins_and_totals() {
     let mut world = started().await;
     let first = world.wait_connected(0, None).await;
-    // Later than every load for a minute.
+    // The lists fail for a moment, so only the message can bring this.
+    world.change(|bitget| {
+        bitget.instead = Some((ASSETS.path, 0, reply("45001", &Value::Null)));
+    });
     let account = json!([{
         "totalEquity": "150", "effEquity": "150", "unrealisedPnL": "0", "imr": "0", "mmr": "0",
         "coin": [{"coin": "USDT", "equity": "150", "balance": "150", "balanceOriginal": "150",
                   "borrow": "0", "debts": "0", "available": "150", "locked": "0",
                   "usdValue": "150"}],
     }]);
-    world.send(first, "account", exchange_ms() + 60_000, &account);
+    world.send(first, "account", exchange_ms(), &account);
     world.wait(0, "CASH_UTA_USDT", live(150)).await;
     assert_eq!(world.see(0, "CASH_TOTAL_UTA_USD"), live(150));
     assert_eq!(world.see(0, "CASH_UTA_ACME"), live(3));
@@ -1135,4 +1222,149 @@ async fn further_logins_use_loads_only() {
     world.wait_asked(1, &POSITIONS, 6).await;
     assert_eq!(world.connection(1), None);
     assert_eq!(world.stream.count(), 1);
+}
+
+/// Money moves all the time between two loads. That is no sign of a lost message.
+#[tokio::test(flavor = "multi_thread")]
+async fn balances_that_move_do_not_restart_the_stream() {
+    let world = started().await;
+    let connection = world.wait_connected(0, None).await;
+    world.change(|bitget| {
+        bitget.each = Some(|client, asked| {
+            if asked.starts_with(ASSETS.path) {
+                let coin = &mut client.coins[0];
+                let next = coin["balance"].as_str().unwrap().parse::<u64>().unwrap() + 1;
+                for name in [
+                    "balance",
+                    "balanceOriginal",
+                    "equity",
+                    "available",
+                    "usdValue",
+                ] {
+                    coin[name] = json!(next.to_string());
+                }
+            }
+        });
+    });
+    world.wait_asked(0, &ASSETS, 6).await;
+    assert_eq!(world.connection(0), Some(connection));
+    world.check();
+}
+
+/// Positions that come and go without any message are lost messages too.
+#[tokio::test(flavor = "multi_thread")]
+async fn openings_and_closings_without_a_message_restart_the_stream() {
+    let world = started().await;
+    let connection = world.wait_connected(0, None).await;
+    world.change(|bitget| {
+        bitget.each = Some(|client, asked| {
+            let list = "/api/v3/position/current-position?category=USDT-FUTURES";
+            if asked == list {
+                if client
+                    .positions
+                    .iter()
+                    .any(|row| row["symbol"] == "BETAUSDT")
+                {
+                    client.positions.retain(|row| row["symbol"] != "BETAUSDT");
+                } else {
+                    client
+                        .positions
+                        .push(position("USDT-FUTURES", "BETAUSDT", "long", "1", 2));
+                }
+            }
+        });
+    });
+    world.wait_connected(0, Some(connection)).await;
+    world.wait_logged("had no message").await;
+    world.check();
+}
+
+/// The list fails after a good load, for longer than the age limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_fails_for_long_makes_stale_closes_nothing_and_recovers() {
+    let mut world = started().await;
+    world.change(|bitget| {
+        let list = "/api/v3/position/current-position?category=USDT-FUTURES";
+        bitget.instead = Some((list, 0, reply("45001", &Value::Null)));
+    });
+    for _ in 0..1_500 {
+        let seen = world.see(0, "POS_ACMEUSDT_L");
+        if seen == stale(5) {
+            break;
+        }
+        assert_eq!(seen, live(5));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    world.wait(0, "POS_ACMEUSDT_L", stale(5)).await;
+    assert_eq!(world.see(0, "POS_ACMEPERP_S"), live(-7));
+    world.change(|bitget| bitget.instead = None);
+    world.wait(0, "POS_ACMEUSDT_L", live(5)).await;
+    world.check();
+}
+
+/// Nothing hurries a request that the exchange has refused: not a message, not a new stream and
+/// not the end of one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_permission_is_not_hurried() {
+    let world = started().await;
+    let first = world.wait_connected(0, None).await;
+    world.change(|bitget| bitget.instead = Some((ASSETS.path, 0, reply("40014", &json!([])))));
+    world.wait_asked(0, &ASSETS, 1).await;
+    // What was on its way arrives.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = world.asked(0, ASSETS.path);
+    world.send(first, "account", exchange_ms(), &account_message("100"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    world.stream.cut(first);
+    world.wait_connected(0, Some(first)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.asked(0, ASSETS.path), asked);
+    world.check();
+}
+
+/// After the pause the request is made again, and no sooner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_permission_is_asked_again_after_the_pause() {
+    const SHORT: Pace = Pace {
+        refused: Duration::from_secs(3),
+        ..FAST
+    };
+    let mut world = World::new().await;
+    world.pace = &SHORT;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|bitget| bitget.instead = Some((ASSETS.path, 0, reply("40014", &json!([])))));
+    world.wait_asked(0, &ASSETS, 1).await;
+    let refused = std::time::Instant::now();
+    world.change(|bitget| bitget.instead = None);
+    world.wait_asked(0, &ASSETS, 1).await;
+    assert!(refused.elapsed() >= Duration::from_millis(2_500));
+    world.wait(0, "CASH_UTA_USDT", live(100)).await;
+    world.check();
+}
+
+/// Each connection that is lost soon makes the next one wait longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_streams_are_started_again_ever_later() {
+    const SLOW: Pace = Pace {
+        stream_retry: [
+            Duration::from_millis(400),
+            Duration::from_secs(30),
+            Duration::from_secs(600),
+        ],
+        streams: 1,
+        ..FAST
+    };
+    let mut world = World::new().await;
+    world.pace = &SLOW;
+    world.start("mainnet", [true, true]).await;
+    let mut connection = world.wait_connected(0, None).await;
+    // At least half of 400 ms, then of twice as much each time.
+    for least in [200, 400, 800, 1_600] {
+        let lost = std::time::Instant::now();
+        world.stream.cut(connection);
+        connection = world.wait_connected(0, Some(connection)).await;
+        assert!(lost.elapsed() >= Duration::from_millis(least), "{least}");
+    }
+    world.check();
 }

@@ -475,9 +475,37 @@ fn later(from: Instant, wait: Duration) -> Instant {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hw_crypto_priv::test_support::{FakeExchange, Reply};
     use hw_crypto_priv::Signer;
 
     use super::*;
+
+    #[tokio::test]
+    async fn the_time_is_asked_again_after_five_minutes() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        let server = FakeExchange::start(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let now = hw_crypto::now_ns() / 1_000_000;
+            Reply {
+                status: 200,
+                body: format!(r#"{{"code":"00000","data":{{"serverTime":"{now}"}}}}"#),
+            }
+        })
+        .await
+        .unwrap();
+        let rest = rest_for(server.host()).unwrap();
+        let clock = Clock::default();
+        for (later, expected) in [(0, 1), (0, 1), (290, 1), (20, 2)] {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(later)).await;
+            tokio::time::resume();
+            clock.measure(&rest, Net::Mainnet).await.unwrap();
+            assert_eq!(count.load(Ordering::SeqCst), expected, "{later}");
+        }
+    }
 
     #[test]
     fn the_program_only_reads() {
