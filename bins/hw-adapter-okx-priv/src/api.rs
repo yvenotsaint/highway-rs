@@ -1,10 +1,12 @@
 //! What the program asks OKX, and what the answers say.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::bail;
+use hw_crypto::ws::ConnectPace;
 use hw_crypto::Network;
 use hw_crypto_priv::{
     Answer, Budget, Call, ClockError, Credentials, Directory, Exchange, ExchangeClock, Host, Login,
@@ -18,7 +20,8 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use crate::instruments::Instruments;
+use crate::instruments::{InstrumentId, Instruments};
+use crate::rows::Lookup;
 
 pub(crate) const EXCHANGE: Exchange = Exchange {
     name: "okx",
@@ -58,6 +61,9 @@ const MEASURE_INTERVAL: Duration = Duration::from_secs(600);
 const MEASURE_RETRY: Duration = Duration::from_secs(10);
 /// OKX refuses a request whose time is 30 s off.
 const NOTABLE_MS: u64 = 5_000;
+
+/// OKX takes 3 new connections in a second from one address, also those for public data.
+const CONNECT_GAP: Duration = Duration::from_millis(500);
 
 /// Why there is no data. No text has anything that the exchange wrote, except its code.
 #[derive(Debug, Error)]
@@ -102,9 +108,12 @@ pub(crate) struct Shared {
     pub(crate) settings: Settings,
     pub(crate) directory: Directory,
     pub(crate) instruments: Instruments,
+    /// Keeps the starts of all streams apart.
+    pub(crate) connects: ConnectPace,
     clock: Clock,
     /// Instead of the hosts of the exchange, for tests.
     host: Option<Host>,
+    stream_url: Option<String>,
 }
 
 impl Shared {
@@ -116,14 +125,18 @@ impl Shared {
             settings,
             directory,
             instruments: Instruments::default(),
+            connects: ConnectPace::new(CONNECT_GAP),
             clock: Clock::new(),
             host: None,
+            stream_url: None,
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn at(mut self, host: Host) -> Self {
+    pub(crate) fn at(mut self, host: Host, stream: std::net::SocketAddr) -> Self {
         self.host = Some(host);
+        self.stream_url = Some(format!("ws://{stream}/ws/v5/private"));
+        self.connects = ConnectPace::new(Duration::ZERO);
         self
     }
 
@@ -141,13 +154,28 @@ fn host_of(region: &str) -> Host {
     })
 }
 
+/// Where the stream is. The demo has hosts of its own.
+fn stream_url_of(region: &str, is_demo: bool) -> String {
+    let host = match (region, is_demo) {
+        ("eea", false) => "wseea.okx.com",
+        ("eea", true) => "wseeapap.okx.com",
+        ("us", false) => "wsus.okx.com",
+        ("us", true) => "wsuspap.okx.com",
+        (_, false) => "ws.okx.com",
+        (_, true) => "wspap.okx.com",
+    };
+    // Without a port: OKX ends 8443.
+    format!("wss://{host}/ws/v5/private")
+}
+
 /// The requests of one login.
 pub(crate) struct Api {
     pub(crate) name: String,
     pub(crate) shared: Arc<Shared>,
     credentials: Credentials,
+    stream_url: String,
     private: Rest,
-    pub(crate) public: Rest,
+    public: Rest,
 }
 
 impl Api {
@@ -158,12 +186,48 @@ impl Api {
     ) -> Result<Self, RestError> {
         let host = shared.host.unwrap_or_else(|| host_of(login.region));
         let rest = |budget| Rest::new(host, budget, &[]);
+        let stream_url = shared.stream_url.clone();
+        let stream_url =
+            stream_url.unwrap_or_else(|| stream_url_of(login.region, shared.is_demo()));
         Ok(Self {
             name: login.name.clone(),
             credentials,
+            stream_url,
             private: rest(Arc::new(Budget::new(REQUESTS, WINDOW)))?,
             public: rest(Arc::clone(&shared.clock.budget))?,
             shared,
+        })
+    }
+
+    pub(crate) fn stream_url(&self) -> &str {
+        &self.stream_url
+    }
+
+    /// For the login of the stream.
+    pub(crate) fn credentials(&self) -> &Credentials {
+        &self.credentials
+    }
+
+    /// The time of the exchange in milliseconds since 1970.
+    pub(crate) async fn time(&self) -> Result<u64, ApiError> {
+        self.shared.clock.measure(&self.public).await?;
+        Ok(self.shared.clock.time.now_ms()?)
+    }
+
+    /// The exchange has refused it.
+    pub(crate) async fn distrust_time(&self) {
+        self.shared.clock.distrust().await;
+    }
+
+    /// Get what [`Api::lookup`] needs for these instruments.
+    pub(crate) async fn learn(&self, needed: &BTreeSet<InstrumentId>) {
+        self.shared.instruments.learn(&self.public, needed).await;
+    }
+
+    pub(crate) fn lookup<T>(&self, work: impl FnOnce(&Lookup<'_>) -> T) -> T {
+        work(&Lookup {
+            instrument: &|id| self.shared.instruments.get(id),
+            places: &|coin| self.shared.settings.places(coin),
         })
     }
 
@@ -379,6 +443,20 @@ mod tests {
         assert_eq!(iso_time(1_709_164_800_007), "2024-02-29T00:00:00.007Z");
         let text = text_to_sign("2026-12-29T12:00:00.000Z", &CONFIG);
         assert_eq!(text, "2026-12-29T12:00:00.000ZGET/api/v5/account/config");
+    }
+
+    #[test]
+    fn every_region_has_hosts_of_its_own() {
+        let mut urls = BTreeSet::new();
+        for region in EXCHANGE.regions {
+            for is_demo in [false, true] {
+                let url = stream_url_of(region, is_demo);
+                assert_eq!(url.contains("pap.okx.com"), is_demo, "{url}");
+                assert!(!url.contains(":8443"));
+                urls.insert(url);
+            }
+        }
+        assert_eq!(urls.len(), 6);
     }
 
     #[test]

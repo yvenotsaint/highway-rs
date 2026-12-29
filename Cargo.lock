@@ -1353,6 +1353,7 @@ name = "hw-crypto-priv"
 version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "hw-accounts",
  "hw-crypto",
  "hw-lvc",
@@ -1367,6 +1368,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "xxhash-rust",
  "zeroize",

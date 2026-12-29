@@ -5,14 +5,18 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use futures_util::{SinkExt, StreamExt};
 use hw_lvc::{KvRecord, Lvc};
 use hw_ring::{RingError, ShmSpscConsumer};
 use hw_types::{BusSlot, KeyId, Names, RecordKind, SourceStatus};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_tungstenite::accept_async;
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::rest::Host;
 
@@ -289,4 +293,123 @@ async fn serve(mut stream: TcpStream, answer: &mut impl FnMut(&Asked) -> Reply) 
     stream
         .write_all(format!("{head}\r\n\r\n{body}").as_bytes())
         .await
+}
+
+/// What a connection of the [`FakeStream`] has to do. `None` ends it.
+type Orders = UnboundedReceiver<Option<String>>;
+type Connections = Arc<Mutex<Vec<UnboundedSender<Option<String>>>>>;
+
+/// The stream of an exchange on this computer, without TLS. It ends when it is dropped.
+pub struct FakeStream {
+    address: SocketAddr,
+    connections: Connections,
+    server: JoinHandle<()>,
+}
+
+impl FakeStream {
+    /// `answer` gets the number of the connection, from 0, and every text that comes. Its texts
+    /// are sent back.
+    ///
+    /// # Errors
+    /// If there is no free port.
+    pub async fn start(
+        answer: impl FnMut(usize, &str) -> Vec<String> + Send + 'static,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let connections = Connections::default();
+        let all = Arc::clone(&connections);
+        let answer = Arc::new(Mutex::new(answer));
+        let server = tokio::spawn(async move {
+            let mut tasks = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let (sender, orders) = unbounded_channel();
+                let mut senders = all.lock().unwrap_or_else(PoisonError::into_inner);
+                let number = senders.len();
+                senders.push(sender);
+                drop(senders);
+                let answer = Arc::clone(&answer);
+                let answer = move |text: &str| {
+                    let mut answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
+                    answer(number, text)
+                };
+                tasks.spawn(serve_stream(stream, orders, answer));
+            }
+        });
+        Ok(Self {
+            address,
+            connections,
+            server,
+        })
+    }
+
+    /// Where it is.
+    #[must_use]
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// How many connections there were.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.connections().len()
+    }
+
+    /// Send a text on a connection, if it is still there.
+    pub fn send(&self, connection: usize, text: &str) {
+        self.order(connection, Some(text.to_string()));
+    }
+
+    /// End a connection without a farewell.
+    pub fn cut(&self, connection: usize) {
+        self.order(connection, None);
+    }
+
+    fn order(&self, connection: usize, order: Option<String>) {
+        if let Some(sender) = self.connections().get(connection) {
+            // It may have ended by itself.
+            drop(sender.send(order));
+        }
+    }
+
+    fn connections(&self) -> std::sync::MutexGuard<'_, Vec<UnboundedSender<Option<String>>>> {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for FakeStream {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn serve_stream(
+    stream: TcpStream,
+    mut orders: Orders,
+    mut answer: impl FnMut(&str) -> Vec<String>,
+) {
+    let Ok(mut socket) = accept_async(stream).await else {
+        return;
+    };
+    loop {
+        let texts = tokio::select! {
+            // CANCEL-SAFE: `recv` and `next` lose nothing when the other one wins.
+            order = orders.recv() => match order {
+                Some(Some(text)) => vec![text],
+                Some(None) | None => return,
+            },
+            message = socket.next() => match message {
+                Some(Ok(Message::Text(text))) => answer(&text),
+                Some(Ok(_)) => Vec::new(),
+                Some(Err(_)) | None => return,
+            },
+        };
+        for text in texts {
+            if socket.send(Message::Text(text)).await.is_err() {
+                return;
+            }
+        }
+    }
 }

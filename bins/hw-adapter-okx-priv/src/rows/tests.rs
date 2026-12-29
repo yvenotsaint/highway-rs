@@ -199,7 +199,7 @@ fn usdt(changes: Value) -> Value {
 }
 
 fn read_balance(coins: Value) -> Listed {
-    lookup(|lookup| balance(&[account(coins)], lookup)).unwrap()
+    lookup(|lookup| balance(&[account(coins)], true, lookup)).unwrap()
 }
 
 #[test]
@@ -260,14 +260,16 @@ fn a_coin_is_gone_only_if_nothing_of_it_is_left() {
 
 #[test]
 fn an_answer_without_an_account_is_no_balance() {
-    let none = |data: &[Value]| lookup(|lookup| balance(data, lookup)).is_none();
+    let none = |data: &[Value]| lookup(|lookup| balance(data, true, lookup)).is_none();
     assert!(none(&[]));
     assert!(none(&[json!({"totalEq": "0"})]));
     assert!(none(&[account(json!([])), account(json!([]))]));
     let mut damaged = account(json!([]));
     damaged["totalEq"] = json!("");
-    let listed = lookup(|lookup| balance(&[damaged], lookup)).unwrap();
+    let listed = lookup(|lookup| balance(&[damaged.clone()], true, lookup)).unwrap();
     assert_eq!(listed.rows[0].state, State::Unclear);
+    let listed = lookup(|lookup| balance(&[damaged], false, lookup)).unwrap();
+    assert!(listed.rows.is_empty());
     assert!(!read_balance(json!([usdt(json!({"ccy": ""}))])).is_whole);
 }
 
