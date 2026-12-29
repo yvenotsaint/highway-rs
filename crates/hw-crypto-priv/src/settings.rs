@@ -1,6 +1,6 @@
 //! The settings file of a program.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::num::NonZeroU16;
@@ -10,6 +10,7 @@ use hw_crypto::Network;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::number::PLACES;
 use crate::text::line_of;
 
 /// What is fixed for an exchange, as constants in its adapter.
@@ -59,6 +60,7 @@ pub struct Login {
 /// network  = "mainnet"      # or "testnet" or "demo"
 /// accounts = "/etc/highway/okx-accounts.toml"
 /// # allow_unbound_key = true  # only a warning if a key is not bound to our addresses
+/// # places = { PEPE = 2 }     # fewer decimal places, for coins with very large amounts
 ///
 /// [[login]]
 /// name      = "a1"          # only for the log
@@ -78,6 +80,8 @@ pub struct Settings {
     pub allows_unbound_key: bool,
     /// At least one.
     pub logins: Vec<Login>,
+    /// See [`Settings::places`].
+    places: BTreeMap<String, u8>,
 }
 
 /// Why the settings cannot be used.
@@ -96,12 +100,18 @@ pub enum SettingsError {
     /// left out, because the parser quotes the file, and somebody may have put a key there.
     #[error(
         "settings, line {line}: not readable; there are network (\"mainnet\", \"testnet\" or \
-         \"demo\"), accounts, allow_unbound_key, and in each [[login]] name, region, key_file, \
+         \"demo\"), accounts, allow_unbound_key, places, and in each [[login]] name, region, key_file, \
          shm_path and source_id (1 to 65535)"
     )]
     Syntax {
         /// Where the parser stopped. 1 if it does not say.
         line: usize,
+    },
+    /// More places than usual would leave less room for the amount.
+    #[error("places: {coin} must have 0 to {PLACES}")]
+    BadPlaces {
+        /// The coin.
+        coin: String,
     },
     /// There is no login.
     #[error("the settings have no [[login]]")]
@@ -144,6 +154,8 @@ struct File {
     #[serde(default)]
     allow_unbound_key: bool,
     #[serde(default)]
+    places: BTreeMap<String, u8>,
+    #[serde(default)]
     login: Vec<Entry>,
 }
 
@@ -174,6 +186,10 @@ impl Settings {
         let file: File = toml::from_str(text).map_err(|e| SettingsError::Syntax {
             line: line_of(text, &e),
         })?;
+        if let Some((coin, _)) = file.places.iter().find(|(_, places)| **places > PLACES) {
+            let coin = coin.clone();
+            return Err(SettingsError::BadPlaces { coin });
+        }
         let is_single = file.login.len() == 1;
         let mut logins = Vec::new();
         for (number, entry) in (1..).zip(file.login) {
@@ -197,7 +213,15 @@ impl Settings {
             accounts: file.accounts,
             allows_unbound_key: file.allow_unbound_key,
             logins,
+            places: file.places,
         })
+    }
+
+    /// The decimal places of amounts in `coin`. They stay the same while the program runs, so
+    /// that a client never joins an amount with the places of another one.
+    #[must_use]
+    pub fn places(&self, coin: &str) -> u8 {
+        self.places.get(coin).copied().unwrap_or(PLACES)
     }
 }
 
@@ -285,6 +309,13 @@ mod tests {
     }
 
     #[test]
+    fn a_coin_can_have_fewer_places() {
+        let text = format!("{HEAD}places = {{ PEPE = 2 }}\n{}", entry("a1", "eea", 1));
+        let settings = Settings::parse(&text, &EXCHANGE).unwrap();
+        assert_eq!((settings.places("PEPE"), settings.places("BTC")), (2, 8));
+    }
+
+    #[test]
     fn only_a_single_login_can_do_without_a_key_file() {
         let one = entry("a1", "eea", 1).replace("key_file = \"/k1\"\n", "");
         let settings = Settings::parse(&format!("{HEAD}{one}"), &EXCHANGE).unwrap();
@@ -306,6 +337,7 @@ mod tests {
             (line("source_id = 2", "source_id = 1"), "the same source_id"),
             (line("source_id = 2", "source_id = 0"), "line 14"),
             (line("a2", "a 2"), "number 2"),
+            (format!("{HEAD}places = {{ PEPE = 9 }}\n{good}"), "PEPE"),
             (line("eea", "moon"), "global, eea"),
             // A network that is spelled wrong must not become the real one.
             (HEAD.replace("demo", "demoo"), "line 1"),

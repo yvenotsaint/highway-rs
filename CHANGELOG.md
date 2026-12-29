@@ -13,6 +13,7 @@
 - **The log of the crypto adapters shows only the host of a websocket, no longer the whole address**, because an address can contain a key.
 - **New crate `hw-crypto-priv`** for adapters that read the accounts of a crypto exchange: settings, key files, signing, the time of the exchange, one limit for the requests of all logins, and whose account it is. No program uses it yet.
 - `AccountMap` of `hw-accounts` has the new function `accounts`.
+- `hw-crypto-priv` also has the table of what an account holds. It decides which of two states is newer, closes a holding only when a message or repeated whole loads say so, and marks everything else in doubt as `STALE`. With it come item names that are never cut silently, exact sizes, the times of regular loads, and stand-ins for `hw-core` and an exchange behind the feature `test-support`. Still no program uses it.
 
 ## 0.7.0
 
