@@ -669,10 +669,13 @@ async fn a_new_mode_of_the_account_loads_everything_again() {
         long["posSide"] = json!("long");
         okx.clients[0].positions = vec![long];
     });
+    // The stream can be faster than the check of the account.
+    world
+        .wait_logged("the mode of the account has changed")
+        .await;
     world.wait(0, "POS_BTC-USDT-SWAP_L", live(5)).await;
     world.wait(0, "POS_BTC-USDT-SWAP", CLOSED).await;
     world.wait_loaded(0).await;
-    assert!(logged("the mode of the account has changed"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
