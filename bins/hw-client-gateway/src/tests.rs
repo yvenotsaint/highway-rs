@@ -1,5 +1,6 @@
 //! The store on its own, and the whole program against a real gateway of the hub.
 
+mod access;
 mod clients;
 mod protocol;
 
@@ -10,6 +11,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use hw_access::Watcher;
 use hw_gateway::{
     GatewayConfig, GatewayServer, RbacConfig, RbacMode, RbacPolicy, RoleConfig, TokenConfig,
 };
@@ -296,6 +298,10 @@ impl Program {
     }
 
     fn with(hub: SocketAddr, token: &str, settings: Settings) -> Self {
+        Self::launch(hub, token, settings, None)
+    }
+
+    fn launch(hub: SocketAddr, token: &str, settings: Settings, access: Option<Watcher>) -> Self {
         let clients_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let clients = clients_listener.local_addr().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -312,6 +318,7 @@ impl Program {
             admin: listener,
             clients: clients_listener,
             settings,
+            access,
         };
         let thread = std::thread::spawn(move || crate::run(program, &its_shared, &its_stop));
         Self {

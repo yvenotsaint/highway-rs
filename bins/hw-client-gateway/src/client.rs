@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 
 use ahash::RandomState;
 use hashbrown::HashMap;
+use hw_access::{Identity, TokenHash};
 use hw_proto::{
     decode_client_msg, encode_book_snap, encode_heartbeat, encode_kv_batch, encode_login_ack,
     encode_path_info, encode_status, encode_sub_ack, encode_trade, ClientMsg,
 };
+use hw_types::keys::KEY_SRC_STATUS;
 use hw_types::{flags, InstrumentId, KeyId, SourceId, SourceStatus, TradePayload};
 use log::warn;
 use mio::net::TcpStream;
@@ -77,11 +79,21 @@ pub(crate) struct Context<'a> {
     pub(crate) now: Instant,
 }
 
+/// Who a client is under the access file. The token itself is not kept.
+pub(crate) struct Login {
+    pub(crate) identity: Identity,
+    pub(crate) token: TokenHash,
+}
+
 pub(crate) struct Client {
     pub(crate) stream: TcpStream,
     pub(crate) peer: IpAddr,
     id: u32,
     phase: Phase,
+    /// Set with an access file, once the login is accepted. Without it everything is shown.
+    pub(crate) login: Option<Login>,
+    /// The connection is to be dropped: nothing can follow what is written.
+    is_cut: bool,
     /// When the current phase started.
     since: Instant,
     /// Input may be waiting that no event will announce again.
@@ -112,6 +124,8 @@ impl Client {
             peer,
             id,
             phase: Phase::Handshake,
+            login: None,
+            is_cut: false,
             since: now,
             readable: true,
             input: Vec::new(),
@@ -141,6 +155,53 @@ impl Client {
 
     pub(crate) fn is_closing(&self) -> bool {
         self.phase == Phase::Closing
+    }
+
+    /// Whether the client may learn of `path`.
+    fn shows(&self, path: &str) -> bool {
+        let login = self.login.as_ref();
+        login.is_none_or(|login| login.identity.view.shows(path))
+    }
+
+    /// Write what is queued now. `false` if some of it stays.
+    pub(crate) fn flush_all(&mut self) -> bool {
+        self.output.seal();
+        // A failed write leaves output waiting, and the next flush reports the error.
+        self.output.write_to(&mut self.stream).is_ok() && self.output.pending() == 0
+    }
+
+    /// End the connection without sending what waits.
+    pub(crate) fn cut(&mut self, reason: CloseReason, now: Instant) {
+        if self.output.drop_unsent() {
+            self.output.close(reason);
+        } else {
+            self.is_cut = true;
+        }
+        self.closed_for = Some(reason);
+        self.enter(Phase::Closing, now);
+    }
+
+    /// Stop serving the instruments that the client may no longer see. Returns them.
+    pub(crate) fn hide_instruments(&mut self) -> Vec<(InstrumentId, Wanted)> {
+        let Some(login) = &self.login else {
+            return Vec::new();
+        };
+        let view = &login.identity.view;
+        let hidden = self.subs.hide(|path| view.shows(path));
+        self.lost.retain(|&inst, _| self.subs.get(inst).is_some());
+        hidden
+    }
+
+    /// The last word about an instrument that the client loses: without it, its last values
+    /// would look live.
+    pub(crate) fn tell_hidden(&mut self, inst: InstrumentId, wanted: Wanted, seq: u64) {
+        let stale = SourceStatus::Stale;
+        if wanted.wants_status() {
+            let value = [(KEY_SRC_STATUS, i64::from(stale.as_u8()))];
+            encode_kv_batch(&mut self.output.batch, inst, seq, flags::STALE, &value);
+        }
+        let source = SourceId::System.as_u16();
+        encode_status(&mut self.output.batch, source, inst, stale);
     }
 
     fn enter(&mut self, phase: Phase, now: Instant) {
@@ -303,7 +364,9 @@ impl Client {
             self.charge(WILDCARD_COST, cx.now)?;
         }
         let seq = cx.store.ring.latest_seq();
-        let found = cx.store.resolve(&request.pattern);
+        let mut found = cx.store.resolve(&request.pattern);
+        // Before anything counts them, so that a hidden path is like one that does not exist.
+        found.retain(|(_, path)| self.shows(path));
         let new = self.subs.add(request, &found, cx.now)?;
         // Always fits: instrument ids are `u32`.
         let count = u32::try_from(found.len()).unwrap_or(u32::MAX);
@@ -330,6 +393,9 @@ impl Client {
 
     /// A new instrument. Returns whether this client gets it.
     pub(crate) fn registered(&mut self, inst: InstrumentId, path: &Arc<str>, now: Instant) -> bool {
+        if !self.shows(path) {
+            return false;
+        }
         match self.subs.registered(inst, path, now) {
             Ok(true) => {
                 encode_path_info(&mut self.output.batch, inst, path);
@@ -411,6 +477,9 @@ impl Client {
         let is_empty = self.output.pending() == 0;
         if taken > 0 || is_empty {
             self.last_progress = now;
+        }
+        if self.is_cut {
+            return Err(io::ErrorKind::ConnectionAborted.into());
         }
         let in_phase = now.saturating_duration_since(self.since);
         match self.phase {
