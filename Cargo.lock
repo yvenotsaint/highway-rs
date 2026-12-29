@@ -1310,6 +1310,7 @@ dependencies = [
  "mio",
  "serde",
  "smallvec",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

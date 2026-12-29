@@ -32,7 +32,8 @@ pub(crate) fn run_core(
         "starting hw-core node={} profile={} idle={} instruments={}",
         cfg.node.name, cfg.runtime.profile, cfg.runtime.idle_strategy, cfg.node.instrument_capacity
     );
-    // Before anything else: a second hub must not take the rings of the first one, and one
+    let rbac = RbacPolicy::from_config(&cfg.rbac).context("the access rules under [rbac]")?;
+    // Before the rings: a second hub must not take the rings of the first one, and one
     // without clients is of no use.
     let listener = TcpListener::bind(cfg.gateway.tcp)
         .with_context(|| format!("bind the client gateway to {}", cfg.gateway.tcp))?;
@@ -49,7 +50,14 @@ pub(crate) fn run_core(
         busy_spin: cfg.runtime.idle_strategy == "busy_spin",
     };
 
-    let gateway = spawn_gateway(&cfg, &store, listener, Arc::clone(&shutdown), on_bound)?;
+    let gateway = spawn_gateway(
+        &cfg,
+        rbac,
+        &store,
+        listener,
+        Arc::clone(&shutdown),
+        on_bound,
+    )?;
     let snapshotter = spawn_snapshotter(cfg.node, store, Arc::clone(&shutdown))?;
     sequencer.run(&mut adapters, &shutdown);
 
@@ -159,6 +167,7 @@ impl Drop for StopAtEnd {
 
 fn spawn_gateway(
     cfg: &CoreConfig,
+    rbac: RbacPolicy,
     store: &Store,
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
@@ -168,7 +177,7 @@ fn spawn_gateway(
         bind_addr: cfg.gateway.tcp,
         max_sessions: cfg.gateway.max_sessions,
         heartbeat_ms: cfg.gateway.heartbeat_ms,
-        rbac: RbacPolicy::from_config(&cfg.rbac),
+        rbac,
     };
     let (registry, lvc) = (Arc::clone(&store.registry), Arc::clone(&store.lvc));
     let bcast = Arc::clone(&store.bcast);

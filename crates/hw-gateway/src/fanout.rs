@@ -311,6 +311,7 @@ fn is_within_depth(op: &BookLevelOp, depth: u8) -> bool {
 #[inline(always)]
 fn send_trade(sess: &mut Session, hdr: &Hdr, trade: &TradePayload) {
     if sess.has_room() {
+        sess.report_lost_trade(hdr.inst);
         encode_trade(
             &mut sess.out_buf,
             hdr.inst,
@@ -323,8 +324,6 @@ fn send_trade(sess: &mut Session, hdr: &Hdr, trade: &TradePayload) {
             trade.decimals,
         );
     } else {
-        for status in [SourceStatus::SlowConsumer, SourceStatus::Gap] {
-            encode_status(&mut sess.out_buf, hdr.source, hdr.inst, status);
-        }
+        sess.note_lost_trade(hdr.inst, hdr.source);
     }
 }
