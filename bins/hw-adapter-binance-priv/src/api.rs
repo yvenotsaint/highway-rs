@@ -194,9 +194,16 @@ pub(crate) const PM_UM_CONFIG: Endpoint = at(Venue::Portfolio, "/papi/v1/um/acco
 /// Public: the coin of the margin of each USD-M contract.
 pub(crate) const UM_INFO: Endpoint = at(Venue::Usdm, "/fapi/v1/exchangeInfo", 1);
 
+pub(crate) const EARN_FLEXIBLE: Endpoint =
+    at(Venue::Sapi, "/sapi/v1/simple-earn/flexible/position", 150);
+pub(crate) const EARN_LOCKED: Endpoint =
+    at(Venue::Sapi, "/sapi/v1/simple-earn/locked/position", 150);
+/// Rows of one page. More than the documents show.
+const PAGE_SIZE: u32 = 100;
+
 /// Everything that the program can ask. All of it only reads.
 #[cfg(test)]
-pub(crate) const CALLS: [Endpoint; 24] = [
+pub(crate) const CALLS: [Endpoint; 26] = [
     TIME,
     PERMISSIONS,
     INFO,
@@ -221,6 +228,8 @@ pub(crate) const CALLS: [Endpoint; 24] = [
     PM_CM_ACCOUNT,
     PM_UM_CONFIG,
     UM_INFO,
+    EARN_FLEXIBLE,
+    EARN_LOCKED,
 ];
 
 const WINDOW: Duration = Duration::from_secs(60);
@@ -557,10 +566,20 @@ impl Api {
 
     /// Ask for something of the account, with a signature.
     pub(crate) async fn ask(&self, endpoint: &Endpoint) -> Result<Reply, ApiError> {
+        self.ask_with(endpoint, "").await
+    }
+
+    /// One page of a list, counted from 1.
+    pub(crate) async fn ask_page(&self, endpoint: &Endpoint, page: u32) -> Result<Reply, ApiError> {
+        let parameters = format!("current={page}&size={PAGE_SIZE}&");
+        self.ask_with(endpoint, &parameters).await
+    }
+
+    async fn ask_with(&self, endpoint: &Endpoint, parameters: &str) -> Result<Reply, ApiError> {
         self.shared.measure().await?;
         let clock = &self.shared.clock.time;
         let sign = || {
-            let query = self.signed_query(clock.now_ms()?);
+            let query = self.signed_query(parameters, clock.now_ms()?);
             Request::new(query).header("X-MBX-APIKEY", self.credentials.key().expose())
         };
         let rest = self.shared.rest(endpoint.venue)?;
@@ -646,8 +665,8 @@ impl Api {
     }
 
     /// The query of a signed request. The signature comes last.
-    fn signed_query(&self, now_ms: u64) -> String {
-        let query = format!("recvWindow={RECV_WINDOW_MS}&timestamp={now_ms}");
+    fn signed_query(&self, parameters: &str, now_ms: u64) -> String {
+        let query = format!("{parameters}recvWindow={RECV_WINDOW_MS}&timestamp={now_ms}");
         format!("{query}&signature={}", self.signature(&query, true))
     }
 

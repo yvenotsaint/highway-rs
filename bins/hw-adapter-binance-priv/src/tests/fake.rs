@@ -151,6 +151,11 @@ pub(super) struct Account {
     pub(super) portfolio: Value,
     /// The wallet balance and margin balance that the totals of USD-M have.
     pub(super) um_equity: &'static str,
+    /// The rows of Simple Earn, of which each page of this exchange has one.
+    pub(super) earn_flexible: Vec<Value>,
+    pub(super) earn_locked: Vec<Value>,
+    /// Each page tells a larger total than the one before.
+    pub(super) earn_total_grows: bool,
 }
 
 impl Account {
@@ -172,6 +177,9 @@ impl Account {
             cm_positions: vec![cm_position("BTCUSD_PERP", "40")],
             portfolio: Value::Null,
             um_equity: "500",
+            earn_flexible: Vec::new(),
+            earn_locked: Vec::new(),
+            earn_total_grows: false,
             cross: json!({
                 "userAssets": [{"asset": "BNB", "free": "3", "locked": "0", "borrowed": "1",
                                 "interest": "0", "netAsset": "2"}],
@@ -308,7 +316,11 @@ impl State {
         } else {
             expected.to_hex()
         };
-        let time = signed.strip_prefix("recvWindow=5000&timestamp=")?;
+        let paged = signed
+            .strip_prefix("current=")
+            .and_then(|rest| rest.split_once("&size=100&"));
+        let rest = paged.map_or(signed, |(_, rest)| rest);
+        let time = rest.strip_prefix("recvWindow=5000&timestamp=")?;
         let time: u64 = time.parse().ok()?;
         let now = exchange_ms();
         let is_in_window = time < now + 1_000 && time + 5_000 > now;
@@ -343,7 +355,32 @@ impl State {
         if let Some((.., reply)) = found {
             return reply.clone();
         }
-        self.account_answer(number, &asked.path)
+        let page = asked
+            .query
+            .strip_prefix("current=")
+            .and_then(|rest| rest.split_once('&'))
+            .and_then(|(page, _)| page.parse().ok());
+        match page {
+            Some(page) => self.earn_page(number, &asked.path, page),
+            None => self.account_answer(number, &asked.path),
+        }
+    }
+
+    // ASSUMED: a page has `rows` and `total`, and `current` counts the pages from 1.
+    fn earn_page(&self, number: usize, path: &str, page: usize) -> Reply {
+        let account = &self.accounts[number];
+        let all = if path == api::EARN_FLEXIBLE.call.path {
+            &account.earn_flexible
+        } else {
+            &account.earn_locked
+        };
+        let rows: Vec<Value> = all.get(page - 1).cloned().into_iter().collect();
+        let grown = if account.earn_total_grows {
+            page - 1
+        } else {
+            0
+        };
+        reply(200, &json!({"rows": rows, "total": all.len() + grown}))
     }
 
     // ASSUMED: the answers have these forms. The documents do not show in full those of

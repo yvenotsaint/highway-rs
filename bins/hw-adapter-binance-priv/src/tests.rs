@@ -1,5 +1,6 @@
 //! The whole program against an invented Binance on this computer.
 
+mod earn;
 mod fake;
 mod faults;
 mod stream;

@@ -23,9 +23,11 @@ pub(crate) enum Part {
     OptionPositions,
     /// The coins and totals of portfolio margin. Its positions are in the parts of the futures.
     PmCoins,
+    EarnFlexible,
+    EarnLocked,
 }
 
-pub(crate) const PARTS: [Part; 11] = [
+pub(crate) const PARTS: [Part; 13] = [
     Part::Spot,
     Part::UsdmCoins,
     Part::UsdmPositions,
@@ -37,6 +39,8 @@ pub(crate) const PARTS: [Part; 11] = [
     Part::OptionCoins,
     Part::OptionPositions,
     Part::PmCoins,
+    Part::EarnFlexible,
+    Part::EarnLocked,
 ];
 
 impl Part {
@@ -50,6 +54,8 @@ impl Part {
             Self::Isolated => "ISO",
             Self::OptionCoins | Self::OptionPositions => "OPT",
             Self::PmCoins => "PM",
+            Self::EarnFlexible => "EARNF",
+            Self::EarnLocked => "EARNL",
         }
     }
 }
@@ -65,7 +71,9 @@ impl hw_crypto_priv::Part for Part {
             | Self::Cross
             | Self::Isolated
             | Self::OptionCoins
-            | Self::PmCoins => Kind::Cash,
+            | Self::PmCoins
+            | Self::EarnFlexible
+            | Self::EarnLocked => Kind::Cash,
         }
     }
 
@@ -75,7 +83,9 @@ impl hw_crypto_priv::Part for Part {
             Self::UsdmPositions
             | Self::UsdmLimits
             | Self::CoinmPositions
-            | Self::OptionPositions => 2,
+            | Self::OptionPositions
+            | Self::EarnFlexible
+            | Self::EarnLocked => 2,
             Self::Spot
             | Self::UsdmCoins
             | Self::CoinmCoins
@@ -246,6 +256,8 @@ mod tests {
             (total, "CASH_TOTAL_USDM_USD"),
             (coin(Part::Cross), "CASH_CROSS_USDT"),
             (coin(Part::PmCoins), "CASH_PM_USDT"),
+            (coin(Part::EarnFlexible), "CASH_EARNF_USDT"),
+            (coin(Part::EarnLocked), "CASH_EARNL_USDT"),
             (coin(Part::OptionCoins), "CASH_OPT_USDT"),
             (
                 Holding::Isolated {

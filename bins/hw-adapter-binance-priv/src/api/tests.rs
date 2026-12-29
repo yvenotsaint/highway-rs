@@ -35,6 +35,8 @@ fn the_program_only_reads() {
             "/papi/v1/cm/account",
             "/papi/v1/um/accountConfig",
             "/fapi/v1/exchangeInfo",
+            "/sapi/v1/simple-earn/flexible/position",
+            "/sapi/v1/simple-earn/locked/position",
         ]
     );
     for endpoint in CALLS {

@@ -3,6 +3,7 @@
 //! Amounts and sizes are texts. An empty one means that the value is not given, and is not zero.
 //! A missing field means that the form of the answer has changed.
 
+pub(crate) mod earn;
 pub(crate) mod futures;
 pub(crate) mod margin;
 pub(crate) mod options;
