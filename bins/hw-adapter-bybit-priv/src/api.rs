@@ -1,14 +1,16 @@
 //! What the program asks Bybit, and what the answers say.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use anyhow::bail;
 use hw_crypto::ws::ConnectPace;
 use hw_crypto::Network;
+pub(crate) use hw_crypto_priv::Call;
 use hw_crypto_priv::{
-    Answer, Budget, Call, ClockError, Credentials, Directory, Exchange, ExchangeClock, Host, Login,
+    Answer, Budget, ClockError, Credentials, Directory, Exchange, ExchangeClock, Host, Login,
     Refusal, Request, Rest, RestError, Settings,
 };
 use log::warn;
@@ -70,6 +72,11 @@ const NOTABLE_MS: u64 = 1_000;
 const CONNECT_GAP: Duration = Duration::from_secs(1);
 /// How long the login of a stream can be on its way.
 const LOGIN_WINDOW_MS: u64 = 10_000;
+
+/// A request that the key may not send, or that makes no sense, is not sent again for so long.
+const HOLD: Duration = Duration::from_secs(600);
+/// Refused requests that are remembered.
+const MAX_HELD: usize = 1_000;
 
 /// More would be more holdings than the table takes.
 const MAX_PAGES: usize = 100;
@@ -233,6 +240,9 @@ fn public_host_of(network: Network, region: &str) -> Option<&'static str> {
     }
 }
 
+/// A path and its query.
+type Question = (&'static str, String);
+
 /// The requests of one login.
 pub(crate) struct Api {
     pub(crate) name: String,
@@ -241,6 +251,8 @@ pub(crate) struct Api {
     credentials: Credentials,
     private: Rest,
     public: Rest,
+    /// The requests that were refused, with the code, and when they may be sent again.
+    held: std::sync::Mutex<BTreeMap<Question, (i64, Instant)>>,
 }
 
 impl Api {
@@ -261,6 +273,7 @@ impl Api {
             credentials,
             private: rest(host_of(network, login.region))?,
             public: rest(public_host_of(network, login.region))?,
+            held: std::sync::Mutex::default(),
             shared,
         })
     }
@@ -311,8 +324,37 @@ impl Api {
         self.shared.budget.used_percent()
     }
 
-    /// Ask for something of the account. The query is sent as it is.
+    /// Ask for something of the account, unless it was refused lately. The query is sent as it is.
     pub(crate) async fn ask(&self, call: &Call, query: &str) -> Result<Reply, ApiError> {
+        self.check_held(call.path, query)?;
+        let reply = self.send(call, query).await;
+        self.hold_refused(query, &reply);
+        reply
+    }
+
+    fn check_held(&self, path: &'static str, query: &str) -> Result<(), ApiError> {
+        let now = Instant::now();
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|_, (_, until)| *until > now);
+        match held.get(&(path, query.to_string())) {
+            Some((code, _)) => Err(ApiError::Refused { path, code: *code }),
+            None => Ok(()),
+        }
+    }
+
+    /// Whatever asks for it again, be it a message or the next load, gets the same answer.
+    fn hold_refused<T>(&self, query: &str, answer: &Result<T, ApiError>) {
+        let Err(ApiError::Refused { path, code }) = answer else {
+            return;
+        };
+        let until = later(Instant::now(), HOLD);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.len() < MAX_HELD {
+            held.insert((path, query.to_string()), (*code, until));
+        }
+    }
+
+    async fn send(&self, call: &Call, query: &str) -> Result<Reply, ApiError> {
         self.shared.clock.measure(&self.public).await?;
         let mut asked_ms = 0;
         let sign = || {
@@ -332,13 +374,22 @@ impl Api {
         })
     }
 
-    /// Ask for all pages of the positions in `category`.
+    /// Ask for all pages of the positions in `category`, unless one was refused lately.
     pub(crate) async fn list(&self, category: &str, query: &str) -> Result<List, ApiError> {
+        // The later pages have other queries.
+        let name = format!("category={category}&{query}");
+        self.check_held(POSITIONS.path, &name)?;
+        let list = self.pages(category, query).await;
+        self.hold_refused(&name, &list);
+        list
+    }
+
+    async fn pages(&self, category: &str, query: &str) -> Result<List, ApiError> {
         let path = POSITIONS.path;
         let mut pages = Pages::new(path, category);
         let mut first = None;
         while let Some(query) = pages.next_query(query)? {
-            let reply = self.ask(&POSITIONS, &query).await?;
+            let reply = self.send(&POSITIONS, &query).await?;
             first.get_or_insert(reply.asked);
             pages.add(reply.result)?;
         }
@@ -461,10 +512,11 @@ fn read(path: &'static str, answer: &Answer) -> Result<Value, ApiError> {
 fn refusal(path: &'static str, status: u16, code: i64) -> ApiError {
     match code {
         -1 | 10_002 => ApiError::Time { path, code },
-        // A wrong parameter, no permission for this, or not for this kind of account.
-        10_001 | 10_005 | 10_017 => ApiError::Refused { path, code },
+        // A wrong parameter, no permission for this, or a contract that is gone.
+        10_001 | 10_005 | 10_029 | 110_023 => ApiError::Refused { path, code },
         10_018 => ApiError::Blocked { path, code },
-        -2_015 | 10_003 | 10_004 | 10_007..=10_010 | 10_024 | 10_027 | 10_028 | 33_004 => {
+        // Also if the account is not of the kind for which the paths are.
+        -2_015 | 10_003 | 10_004 | 10_007..=10_010 | 10_017 | 10_024 | 10_027 | 10_028 | 33_004 => {
             ApiError::Key { path, code }
         }
         _ => ApiError::Failed { path, status, code },
@@ -605,7 +657,22 @@ mod tests {
         let hosts: Vec<_> = networks.into_iter().flat_map(of).flatten().collect();
         assert_eq!(hosts.len(), 9 + 3 + 1);
         assert_eq!(hosts.iter().collect::<BTreeSet<_>>().len(), hosts.len());
-        assert!(of(Network::Mainnet).all(|host| host.is_some()));
+        assert_eq!(
+            of(Network::Mainnet).flatten().collect::<Vec<_>>(),
+            [
+                "api.bybit.com",
+                "api.bybit.tr",
+                "api.bybit.kz",
+                "api.bybitgeorgia.ge",
+                "api.bybit.ae",
+                "api.bybit.eu",
+                "api.bybit.id",
+                "api.manepa.jp",
+                "api.spark-fintech.com",
+            ]
+        );
+        // Half of what Bybit allows.
+        assert_eq!((REQUESTS.get(), WINDOW.as_secs()), (300, 5));
         // No key goes there.
         assert_eq!(
             public_host_of(Network::Demo, "global"),
@@ -616,19 +683,37 @@ mod tests {
             let regions = EXCHANGE.regions.iter();
             regions.filter_map(move |region| stream_host_of(network, region))
         };
-        let streams: BTreeSet<_> = networks.into_iter().flat_map(of).collect();
-        assert_eq!(streams.len(), 7 + 1 + 1);
+        assert_eq!(
+            networks.into_iter().flat_map(of).collect::<Vec<_>>(),
+            [
+                "stream.bybit.com",
+                "stream.bybit.tr",
+                "stream.bybit.kz",
+                "stream.bybitgeorgia.ge",
+                "stream.bybit.id",
+                "stream.manepa.jp",
+                "stream.spark-fintech.com",
+                "stream-testnet.bybit.com",
+                "stream-demo.bybit.com",
+            ]
+        );
         assert_eq!(stream_host_of(Network::Mainnet, "eu"), None);
     }
 
     #[test]
     fn codes_are_sorted_by_what_helps() {
         let of = |code| refusal("/x", 200, code);
-        for key in [10_003, 10_004, 10_010, 33_004, -2_015] {
+        let keys = [
+            -2_015, 10_003, 10_004, 10_007, 10_008, 10_009, 10_010, 10_017, 10_024, 10_027, 10_028,
+            33_004,
+        ];
+        for key in keys {
             assert!(matches!(of(key), ApiError::Key { .. }), "{key}");
         }
         assert!(matches!(of(10_002), ApiError::Time { .. }));
-        assert!(matches!(of(10_005), ApiError::Refused { .. }));
+        for refused in [10_001, 10_005, 10_029, 110_023] {
+            assert!(matches!(of(refused), ApiError::Refused { .. }), "{refused}");
+        }
         assert!(matches!(of(10_018), ApiError::Blocked { .. }));
         for busy in [10_000, 10_006, 10_016, 99_999] {
             assert!(matches!(of(busy), ApiError::Failed { .. }), "{busy}");

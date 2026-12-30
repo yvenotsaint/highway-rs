@@ -24,6 +24,8 @@ pub(crate) struct Listed {
     pub(crate) is_whole: bool,
     /// Problems for the log, without amounts.
     pub(crate) notes: Vec<String>,
+    /// Symbols of linear contracts that nobody knows, from a message.
+    pub(crate) unknown: Vec<String>,
 }
 
 impl Listed {
@@ -33,6 +35,7 @@ impl Listed {
             rows: Vec::new(),
             is_whole: true,
             notes: Vec::new(),
+            unknown: Vec::new(),
         }
     }
 
@@ -62,6 +65,7 @@ impl Listed {
         self.rows.extend(new);
         self.is_whole &= later.is_whole;
         self.notes.extend(later.notes);
+        self.unknown.extend(later.unknown);
     }
 }
 
@@ -150,6 +154,9 @@ pub(crate) fn changed_positions(rows: &[Value], lookup: &Lookup<'_>) -> Listed {
             None => None,
         };
         let Some((category, settle)) = category.zip(settle) else {
+            listed
+                .unknown
+                .extend(code(row, "symbol").map(str::to_string));
             listed.lack("a message about a contract that is not known; loading the positions");
             continue;
         };
@@ -198,12 +205,13 @@ fn position_state(
     else {
         return Err(BadNumber);
     };
-    if !matches!(text(row, "positionStatus"), Some("Normal" | "Liq" | "Adl")) {
-        return Err(BadNumber);
-    }
     let size = signed_size(row, slot)?;
     if size == 0 {
+        // It has no status then.
         return Ok(State::Closed);
+    }
+    if !matches!(text(row, "positionStatus"), Some("Normal" | "Liq" | "Adl")) {
+        return Err(BadNumber);
     }
     let price = match category {
         Category::Linear => (lookup.price_places)(symbol),
@@ -252,8 +260,8 @@ pub(crate) fn unified(
     let accounts = result.get("list").and_then(Value::as_array);
     let accounts = accounts.map_or(&[][..], Vec::as_slice);
     let mut listed = balances(accounts, is_isolated, asked_ms, lookup);
-    if is_isolated && listed.is_whole {
-        keep_dollars(&mut listed, asked_ms, (lookup.places)(DOLLARS));
+    if is_isolated {
+        keep_dollars(&mut listed, asked_ms, lookup);
     }
     listed
 }
@@ -271,9 +279,8 @@ pub(crate) fn changed_balances(
     listed
         .rows
         .retain(|row| row.holding != Holding::Total || is_filled(&row.state));
-    let dollars = Holding::Unified(DOLLARS.into());
-    if is_isolated && listed.rows.iter().any(|row| row.holding == dollars) {
-        keep_dollars(&mut listed, created_ms, (lookup.places)(DOLLARS));
+    if is_isolated {
+        keep_dollars(&mut listed, created_ms, lookup);
     }
     listed
 }
@@ -324,20 +331,55 @@ fn balances(accounts: &[Value], is_isolated: bool, time_ms: u64, lookup: &Lookup
 
 const DOLLARS: &str = "USDT";
 
-/// `hw-core` closes old holdings only if the account has something, and here there is no total.
-fn keep_dollars(listed: &mut Listed, asked_ms: u64, places: u8) {
-    let holding = Holding::Unified(DOLLARS.into());
-    let mut same = listed.rows.iter_mut().filter(|row| row.holding == holding);
+/// `hw-core` closes old holdings only if the account has something, and an isolated account has no
+/// total. So its dollars stay, also if there are none.
+pub(crate) fn no_dollars(asked_ms: u64, lookup: &Lookup<'_>) -> Row<Holding> {
+    let places = (lookup.places)(DOLLARS);
     let mut values = decimals(PLACES, places, places);
     values.push((KEY_CASH_CURRENT, Some(0)));
-    match same.next() {
-        Some(row) if row.state == State::Closed => row.state = State::Open(values),
-        Some(_) => {}
-        None => listed.rows.push(Row {
-            holding,
-            mark: Some(asked_ms),
-            state: State::Open(values),
-        }),
+    Row {
+        holding: Holding::Unified(DOLLARS.into()),
+        mark: Some(asked_ms),
+        state: State::Open(values),
+    }
+}
+
+fn keep_dollars(listed: &mut Listed, time_ms: u64, lookup: &Lookup<'_>) {
+    let kept = no_dollars(time_ms, lookup);
+    let mut same = listed.rows.iter_mut();
+    let same = same.find(|row| row.holding == kept.holding);
+    if let Some(row) = same.filter(|row| row.state == State::Closed) {
+        *row = kept;
+    }
+}
+
+/// What the exchange last said about the dollars. A list that lacks them does not say that there
+/// are none.
+#[derive(Debug, Default)]
+pub(crate) struct Dollars {
+    /// When that was, and whether there were any.
+    last: Option<(u64, bool)>,
+}
+
+impl Dollars {
+    pub(crate) fn note(&mut self, row: &Row<Holding>, lookup: &Lookup<'_>) {
+        let nothing = no_dollars(0, lookup);
+        let Some(mark) = row.mark.filter(|_| row.holding == nothing.holding) else {
+            return;
+        };
+        if self.last.is_none_or(|(last, _)| last <= mark) {
+            let is_empty = row.state == State::Closed || row.state == nothing.state;
+            self.last = Some((mark, !is_empty));
+        }
+    }
+
+    pub(crate) fn are_there(&self) -> bool {
+        self.last.is_some_and(|(_, are_there)| are_there)
+    }
+
+    /// The answers have lacked them for long enough.
+    pub(crate) fn forget(&mut self) {
+        self.last = None;
     }
 }
 
@@ -353,6 +395,43 @@ fn is_empty(values: &Values) -> bool {
         && may_lack
             .into_iter()
             .all(|key| matches!(has(key), None | Some(0)))
+}
+
+/// The answer to a question for one coin has a row also if the account does not have the coin. All
+/// its amounts are empty then. In any other answer an empty amount says nothing.
+pub(crate) fn drop_empty_coins(result: &mut Value) {
+    let is_of_wallet = result.get("balance").is_some();
+    let place = if is_of_wallet {
+        "/balance"
+    } else {
+        "/list/0/coin"
+    };
+    if let Some(coins) = result.pointer_mut(place).and_then(Value::as_array_mut) {
+        coins.retain(|row| !has_only_empty_amounts(row, is_of_wallet));
+    }
+}
+
+fn has_only_empty_amounts(row: &Value, is_of_wallet: bool) -> bool {
+    let empty: &[&str] = if is_of_wallet {
+        &["walletBalance", "transferBalance"]
+    } else {
+        &["walletBalance", "equity", "borrowAmount", "locked"]
+    };
+    // Some of them can be 0 all the same.
+    let nothing = [
+        "accruedInterest",
+        "bonus",
+        "spotBorrow",
+        "totalOrderIM",
+        "totalPositionIM",
+        "totalPositionMM",
+        "unrealisedPnl",
+        "usdValue",
+    ];
+    empty.iter().all(|name| text(row, name) == Some(""))
+        && nothing
+            .iter()
+            .all(|name| matches!(optional(row, name, PLACES), Ok(None | Some(0))))
 }
 
 /// `names` of the exchange for the keys, all with the same places.

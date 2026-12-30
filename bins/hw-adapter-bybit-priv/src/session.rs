@@ -17,11 +17,12 @@ use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::access::{check, Access, Refused};
-use crate::api::{later, Api, ApiError, ACCOUNT, FUNDING, KEY, UNIFIED};
-use crate::follow::Follow;
-use crate::holding::{Category, Holding, Part};
+use crate::api::{later, Api, ApiError, ACCOUNT, KEY};
+use crate::follow::{Follow, Worth};
+use crate::holding::{Holding, Part};
 use crate::link::{Link, Retry};
-use crate::rows::{changed_balances, changed_positions, funding, positions, unified, Listed};
+use crate::load::{load, Loaded, Question, Turn};
+use crate::rows::{changed_balances, changed_positions, no_dollars, Dollars};
 use crate::stream::{Changes, End, News, Topic};
 
 /// How often everything happens.
@@ -40,6 +41,8 @@ pub(crate) struct Pace {
     /// Between two loads of one part. Two that both lack a holding close it, and Bybit does not say
     /// how old an answer can be.
     pub(crate) gap: Duration,
+    /// All questions for single holdings in one load.
+    pub(crate) proofs: Duration,
     /// Between the starts of two logins.
     pub(crate) start: Duration,
     /// So long after a load has shown a new size, the stream must have told it too.
@@ -54,6 +57,7 @@ pub(crate) const PACE: Pace = Pace {
     trading: Duration::from_secs(10),
     funding: Duration::from_secs(60),
     gap: Duration::from_secs(5),
+    proofs: Duration::from_secs(5),
     start: Duration::from_millis(250),
     patience: Duration::from_secs(10),
     stream_retry: Retry {
@@ -73,7 +77,7 @@ enum Job {
 #[derive(Debug, Clone)]
 enum Task {
     Check,
-    Load(Part, Access),
+    Load(Question),
 }
 
 const PARTS: [Part; 5] = [
@@ -95,8 +99,7 @@ struct Done {
 enum Found {
     /// The answers about the key and the account.
     Config(Value, Value),
-    /// What a part has, and when it was asked for.
-    Rows(Instant, Listed),
+    Part(Loaded),
 }
 
 /// Why nothing may be published any more.
@@ -117,7 +120,6 @@ enum Output {
 }
 
 pub(crate) struct Session {
-    api: Arc<Api>,
     pace: &'static Pace,
     output: Output,
     /// The last check. `None` while the key is not trusted.
@@ -128,10 +130,15 @@ pub(crate) struct Session {
     jobs: JoinSet<Done>,
     link: Link,
     follow: Follow,
+    dollars: Dollars,
+    /// Who is asked for next, of the holdings that the lists lack.
+    turns: BTreeMap<Part, Turn>,
     /// The parts without a good load for too long.
     silent: BTreeSet<Part>,
     /// What was last logged, so that it is not repeated.
     problems: BTreeMap<Job, String>,
+    /// The last field, so that the ring is free when nobody has this any more.
+    api: Arc<Api>,
 }
 
 impl Session {
@@ -148,6 +155,8 @@ impl Session {
             jobs: JoinSet::new(),
             link: Link::new(&pace.stream_retry),
             follow: Follow::default(),
+            dollars: Dollars::default(),
+            turns: BTreeMap::new(),
             silent: BTreeSet::new(),
             problems: BTreeMap::new(),
             pace,
@@ -213,7 +222,15 @@ impl Session {
             }
             let task = match (*job, &self.access) {
                 (Job::Check, _) => Task::Check,
-                (Job::Load(part), Some(access)) => Task::Load(part, access.clone()),
+                (Job::Load(part), Some(access)) => Task::Load(Question {
+                    part,
+                    access: access.clone(),
+                    known: open_of(&self.output, part),
+                    // A short disturbance is no reason to give a currency up.
+                    may_lack: self.problems.contains_key(job),
+                    proofs: self.pace.proofs,
+                    turn: self.turns.get(&part).cloned().unwrap_or_default(),
+                }),
                 (Job::Load(_), None) => continue,
             };
             schedule.begin();
@@ -233,9 +250,12 @@ impl Session {
                 Ok(()) => self.succeeded(job),
                 Err(stop) => self.stop(job, &stop),
             },
-            Ok(Found::Rows(asked, listed)) => {
-                self.succeeded(job);
-                self.load(job, asked, listed);
+            Ok(Found::Part(loaded)) => {
+                match &loaded.problem {
+                    None => self.succeeded(job),
+                    Some(problem) => self.half_succeeded(job, problem.to_string()),
+                }
+                self.load(job, loaded);
             }
             Err(problem @ ApiError::Key { .. }) => self.stop(job, &Stop::Key(problem)),
             Err(problem) => self.failed(job, problem.to_string()),
@@ -286,6 +306,7 @@ impl Session {
         // Answers from before mean something else.
         self.stop_loads();
         self.silent.clear();
+        self.turns.clear();
         for part in parts {
             let interval = match part {
                 Part::Linear | Part::Inverse | Part::Options | Part::Unified => self.pace.trading,
@@ -296,26 +317,22 @@ impl Session {
         }
     }
 
-    fn load(&mut self, job: Job, asked: Instant, listed: Listed) {
+    fn load(&mut self, job: Job, mut loaded: Loaded) {
+        let open = match job {
+            Job::Load(part) => open_of(&self.output, part),
+            Job::Check => return,
+        };
+        let is_isolated = self.is_isolated();
+        self.complete(job, &mut loaded, &open);
         let (Job::Load(part), Output::Account(table)) = (job, &mut self.output) else {
             return;
         };
-        for note in listed.notes {
+        self.turns.extend(loaded.turn.map(|turn| (part, turn)));
+        for note in loaded.listed.notes {
             table.report(note);
         }
-        let (mut rows, is_whole) = (listed.rows, listed.is_whole);
-        let is_total_known = || {
-            let open = table.missing(part, &BTreeSet::new());
-            open.contains(&Holding::Total)
-        };
-        if !rows.iter().any(|row| row.holding == Holding::Total) && is_total_known() {
-            // An isolated account has none. That does not mean that it has no money.
-            rows.push(Row {
-                holding: Holding::Total,
-                mark: None,
-                state: State::Unclear,
-            });
-        }
+        let (mut rows, is_whole) = (loaded.listed.rows, loaded.listed.is_whole);
+        let asked = loaded.asked;
         self.follow.load(asked, &mut rows, self.pace.patience);
         self.silent.remove(&part);
         table.load(
@@ -326,9 +343,52 @@ impl Session {
                 is_whole,
             },
         );
+        let nothing = no_dollars_of(&self.api, loaded.asked_ms);
+        let is_unified = part == Part::Unified;
+        if is_unified && !open_in(table, part).contains(&nothing.holding) {
+            // Enough answers have lacked them.
+            self.dollars.forget();
+            if is_isolated && is_whole {
+                table.update(nothing);
+            }
+        }
         if !table.is_loaded() || table.is_in_doubt(part) {
             self.hurry(job);
         }
+    }
+
+    fn is_isolated(&self) -> bool {
+        let access = self.access.as_ref();
+        access.is_some_and(|access| access.modes.is_isolated())
+    }
+
+    /// Add what the exchange does not say, but what has to be said about the `open` holdings.
+    fn complete(&mut self, job: Job, loaded: &mut Loaded, open: &BTreeSet<Holding>) {
+        let is_isolated = self.is_isolated();
+        let rows = &mut loaded.listed.rows;
+        let mut unclear = std::mem::take(&mut loaded.doubtful);
+        if !rows.iter().any(|row| row.holding == Holding::Total) {
+            // An isolated account has none. That does not mean that it has no money.
+            unclear.insert(Holding::Total);
+        }
+        // What was closed in the meantime stays closed.
+        rows.extend(unclear.intersection(open).map(|holding| Row {
+            holding: holding.clone(),
+            mark: None,
+            state: State::Unclear,
+        }));
+        if job != Job::Load(Part::Unified) {
+            return;
+        }
+        let nothing = no_dollars_of(&self.api, loaded.asked_ms);
+        let is_told = rows.iter().any(|row| row.holding == nothing.holding);
+        let may_be_there = open.contains(&nothing.holding) && self.dollars.are_there();
+        if is_isolated && loaded.listed.is_whole && !is_told && !may_be_there {
+            rows.push(nothing);
+        }
+        let dollars = &mut self.dollars;
+        self.api
+            .lookup(|lookup| rows.iter().for_each(|row| dollars.note(row, lookup)));
     }
 
     fn hurry(&mut self, job: Job) {
@@ -387,9 +447,25 @@ impl Session {
         for note in listed.notes {
             table.report(note);
         }
+        for symbol in listed.unknown {
+            self.api.shared.contracts.seek(self.api.region, &symbol);
+            self.follow.unknown(symbol, created_ms);
+        }
         for row in listed.rows {
             let holding = row.holding.clone();
-            self.follow.message(&row);
+            let is_of_use = match self.follow.message(&row) {
+                Worth::New => true,
+                // It must not outweigh the loads that have come since.
+                Worth::Repeated => {
+                    let part = holding.part();
+                    !table.is_in_doubt(part) && open_in(table, part).contains(&holding)
+                }
+                Worth::Disputed => false,
+            };
+            if !is_of_use {
+                continue;
+            }
+            self.api.lookup(|lookup| self.dollars.note(&row, lookup));
             table.update(row);
             if self.silent.contains(&holding.part()) {
                 // Without loads nobody would notice that it is old.
@@ -415,11 +491,21 @@ impl Session {
         self.hurry(Job::Check);
     }
 
-    fn succeeded(&mut self, job: Job) {
+    /// Some currencies are missing. The next load may lack them as well.
+    fn half_succeeded(&mut self, job: Job, problem: String) {
+        self.rest(job);
+        self.log(job, problem);
+    }
+
+    fn rest(&mut self, job: Job) {
         let used = self.api.used_percent();
         if let Some(schedule) = self.schedules.get_mut(&job) {
             schedule.succeeded(used);
         }
+    }
+
+    fn succeeded(&mut self, job: Job) {
+        self.rest(job);
         if self.problems.remove(&job).is_some() {
             info!("[{}] {job:?} works again", self.api.name);
         }
@@ -480,6 +566,22 @@ impl Session {
     }
 }
 
+/// The holdings of `part` that are not closed.
+fn open_in(table: &Table<Holding>, part: Part) -> BTreeSet<Holding> {
+    table.missing(part, &BTreeSet::new())
+}
+
+fn open_of(output: &Output, part: Part) -> BTreeSet<Holding> {
+    match output {
+        Output::Account(table) => open_in(table, part),
+        Output::Waiting(_) => BTreeSet::new(),
+    }
+}
+
+fn no_dollars_of(api: &Api, asked_ms: u64) -> Row<Holding> {
+    api.lookup(|lookup| no_dollars(asked_ms, lookup))
+}
+
 fn report(table: &mut Table<Holding>, access: &Access) {
     if access.leads_trades {
         let note = "others copy the trades of the account, and those positions are not shown";
@@ -493,7 +595,7 @@ fn report(table: &mut Table<Holding>, access: &Access) {
 async fn run_job(api: Arc<Api>, job: Job, task: Task) -> Done {
     let result = match task {
         Task::Check => ask_config(&api).await,
-        Task::Load(part, access) => load(&api, part, &access).await,
+        Task::Load(question) => load(&api, &question).await.map(Found::Part),
     };
     Done { job, result }
 }
@@ -502,80 +604,4 @@ async fn ask_config(api: &Api) -> Result<Found, ApiError> {
     let key = api.ask(&KEY, "").await?.result;
     let account = api.ask(&ACCOUNT, "").await?.result;
     Ok(Found::Config(key, account))
-}
-
-async fn load(api: &Api, part: Part, access: &Access) -> Result<Found, ApiError> {
-    let is_isolated = access.modes.is_isolated();
-    let (call, query) = match part {
-        Part::Linear => return load_linear(api).await,
-        Part::Inverse => return load_positions(api, Category::Inverse, &[""]).await,
-        // Such an account cannot have any.
-        Part::Options if is_isolated => {
-            return Ok(Found::Rows(Instant::now(), Listed::empty()));
-        }
-        Part::Options => return load_positions(api, Category::Option, &[""]).await,
-        Part::Unified => (&UNIFIED, "accountType=UNIFIED"),
-        Part::Funding => (&FUNDING, "accountType=FUND"),
-    };
-    let started = Instant::now();
-    let reply = match api.ask(call, query).await {
-        Err(problem @ ApiError::Refused { .. }) => {
-            let mut listed = Listed::empty();
-            listed.lack(format!("{problem}; what it would tell is stale"));
-            return Ok(Found::Rows(started, listed));
-        }
-        reply => reply?,
-    };
-    let (result, asked_ms) = (reply.result, reply.asked_ms);
-    let listed = api.lookup(|lookup| match part {
-        Part::Funding => funding(&result, &access.uid, asked_ms, lookup),
-        Part::Linear | Part::Inverse | Part::Options | Part::Unified => {
-            unified(&result, is_isolated, asked_ms, lookup)
-        }
-    });
-    Ok(Found::Rows(reply.asked, listed))
-}
-
-/// Bybit lists linear positions for one currency at a time.
-async fn load_linear(api: &Api) -> Result<Found, ApiError> {
-    api.learn_contracts().await;
-    let (currencies, are_all) = api.shared.contracts.currencies(api.region);
-    let currencies: Vec<&str> = currencies.iter().map(String::as_str).collect();
-    let mut found = load_positions(api, Category::Linear, &currencies).await?;
-    if let (Found::Rows(_, listed), false) = (&mut found, are_all) {
-        listed.lack("the list of contracts is missing; there can be positions in other currencies");
-    }
-    Ok(found)
-}
-
-/// `currencies` has one empty text if they do not matter. All rows together are one load, as old
-/// as the first answer.
-async fn load_positions(
-    api: &Api,
-    category: Category,
-    currencies: &[&str],
-) -> Result<Found, ApiError> {
-    let mut asked = Instant::now();
-    let mut listed = Listed::empty();
-    for (number, currency) in currencies.iter().enumerate() {
-        let mut query = "limit=200".to_string();
-        if !currency.is_empty() {
-            query = format!("settleCoin={currency}&{query}");
-        }
-        let list = match api.list(category.name(), &query).await {
-            Err(problem @ ApiError::Refused { .. }) => {
-                let name = category.name();
-                listed.lack(format!("{name} {currency}: {problem}; these are stale"));
-                continue;
-            }
-            list => list?,
-        };
-        if number == 0 {
-            asked = list.asked;
-        }
-        for page in &list.pages {
-            listed.add(api.lookup(|lookup| positions(category, currency, page, lookup)));
-        }
-    }
-    Ok(Found::Rows(asked, listed))
 }

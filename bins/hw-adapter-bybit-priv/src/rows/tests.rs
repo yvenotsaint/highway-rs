@@ -333,13 +333,43 @@ fn an_isolated_account_has_free_coins_and_no_total() {
         "coin": "USDT", "walletBalance": "0", "equity": "0", "borrowAmount": "0", "locked": "0",
         "bonus": "0", "totalOrderIM": "0", "totalPositionIM": "0", "totalPositionMM": "0",
     });
-    for coins in [json!([]), json!([empty])] {
-        let listed = balance(&coins, true);
-        assert_eq!(listed.rows.len(), 1, "{coins}");
-        assert_eq!(value(&listed.rows[0], KEY_CASH_CURRENT), Some(0));
-    }
+    let listed = balance(&json!([empty]), true);
+    assert_eq!(listed.rows, [read(|lookup| no_dollars(ASKED, lookup))]);
+    assert_eq!(value(&listed.rows[0], KEY_CASH_CURRENT), Some(0));
+    // An answer without it says nothing.
+    assert_eq!(balance(&json!([]), true).rows, []);
     let listed = balance(&json!([empty]), false);
     assert_eq!(listed.rows[1].state, State::Closed);
+}
+
+#[test]
+fn only_the_newest_word_about_dollars_counts() {
+    let mut dollars = Dollars::default();
+    let mut note = |balance: Option<Value>, mark| {
+        let coins = balance.map_or(json!([]), |coin| json!([coin]));
+        let listed = read(|lookup| unified(&account(&coins), true, mark, lookup));
+        for row in &listed.rows {
+            read(|lookup| dollars.note(row, lookup));
+        }
+        dollars.are_there()
+    };
+    let mut empty = usdt();
+    for name in ["walletBalance", "equity", "borrowAmount", "locked"] {
+        empty[name] = json!("0");
+    }
+    for name in ["totalOrderIM", "totalPositionIM", "totalPositionMM"] {
+        empty[name] = json!("0");
+    }
+    assert!(!note(None, 1));
+    assert!(note(Some(usdt()), 5));
+    assert!(note(None, 6));
+    // An older answer.
+    assert!(note(Some(empty.clone()), 4));
+    assert!(!note(Some(empty), 7));
+    // One that nobody understands is no zero.
+    let mut odd = usdt();
+    odd["equity"] = json!(1);
+    assert!(note(Some(odd), 8));
 }
 
 #[test]
@@ -368,6 +398,62 @@ fn an_empty_text_in_a_balance_is_not_zero() {
     let listed = balance(&json!([nothing]), false);
     assert_eq!(value(&listed.rows[1], KEY_CASH_EQUITY), None);
     assert!(!balance(&json!([{"walletBalance": "1"}]), false).is_whole);
+}
+
+/// The real answer for a symbol without a position.
+#[test]
+fn a_size_of_zero_is_closed_whatever_the_status() {
+    let row = json!({
+        "positionIdx": 0, "symbol": "ACMEUSDT", "side": "", "size": "0", "avgPrice": "",
+        "positionStatus": "", "seq": -1, "updatedTime": "", "unrealisedPnl": "", "liqPrice": "",
+    });
+    let listed = linear(row);
+    assert_eq!(
+        (&listed.rows[0].state, listed.rows[0].mark),
+        (&State::Closed, None)
+    );
+    assert_eq!(linear(with_status("")).rows[0].state, State::Unclear);
+}
+
+fn with_status(status: &str) -> Value {
+    let mut row = short();
+    row["positionStatus"] = json!(status);
+    row
+}
+
+/// The real answer to a question for a coin that the account does not have.
+#[test]
+fn only_a_question_for_one_coin_tells_that_there_is_none() {
+    let nothing = json!({
+        "coin": "ACME", "walletBalance": "", "equity": "", "borrowAmount": "",
+        "accruedInterest": "", "locked": "", "usdValue": "", "spotBorrow": "0",
+    });
+    let unified_of = |coin: &Value| account(&json!([coin]));
+    // In the whole wallet it is not understood.
+    let listed = balance(&json!([nothing]), false);
+    assert_eq!(listed.rows[1].state, State::Unclear);
+    let mut answer = unified_of(&nothing);
+    drop_empty_coins(&mut answer);
+    assert_eq!(answer["list"][0]["coin"], json!([]));
+    for (name, value) in [
+        ("equity", "1"),
+        ("locked", "0"),
+        ("spotBorrow", "1"),
+        ("accruedInterest", "x"),
+    ] {
+        let mut odd = nothing.clone();
+        odd[name] = json!(value);
+        let mut answer = unified_of(&odd);
+        drop_empty_coins(&mut answer);
+        let listed = read(|lookup| unified(&answer, false, ASKED, lookup));
+        assert_eq!(listed.rows[1].state, State::Unclear, "{name}");
+    }
+    let mut wallet = json!({"accountType": "FUND", "balance": [
+        {"coin": "ACME", "walletBalance": "", "transferBalance": ""},
+        {"coin": "BTC", "walletBalance": "1", "transferBalance": ""},
+    ]});
+    drop_empty_coins(&mut wallet);
+    assert_eq!(wallet["balance"].as_array().unwrap().len(), 1);
 }
 
 #[test]

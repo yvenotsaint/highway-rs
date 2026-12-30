@@ -18,12 +18,29 @@ const CLOCK_ERROR_MS: u64 = 1_000;
 /// As many as the table takes.
 const MAX_HOLDINGS: usize = 20_000;
 
-/// The last message about a holding.
+/// Symbols whose messages could not be used.
+const MAX_UNUSED: usize = 1_000;
+
+/// The newest word about a holding.
 struct Told {
     mark: u64,
+    /// When a message came, or when a load was asked for.
     at: Instant,
-    /// Loads in a row that were asked for later and are older all the same.
-    old_loads: u32,
+    by_message: bool,
+    size: Option<i64>,
+    is_closed: bool,
+    /// Loads in a row that were asked for later and contradict it.
+    disputes: u32,
+}
+
+/// What a message is worth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Worth {
+    New,
+    /// It says what the last one has said.
+    Repeated,
+    /// So it does, but a load after that one has said something else.
+    Disputed,
 }
 
 #[derive(Default)]
@@ -35,6 +52,8 @@ pub(crate) struct Follow {
     ready_ms: Option<u64>,
     /// New sizes that only a load has told, with their marks, and when a message is overdue.
     owed: BTreeMap<Holding, (u64, Instant)>,
+    /// When the last message came about a contract that nobody knew, in the time of the exchange.
+    unused: BTreeMap<String, u64>,
 }
 
 impl Follow {
@@ -43,14 +62,23 @@ impl Follow {
     pub(crate) fn begin(&mut self, now_ms: Option<u64>) {
         self.ready_ms = now_ms;
         self.owed.clear();
+        self.unused.clear();
     }
 
     pub(crate) fn end(&mut self) {
         self.begin(None);
     }
 
+    /// The stream has told something about `symbol`, but nobody knows the contract.
+    pub(crate) fn unknown(&mut self, symbol: String, created_ms: u64) {
+        self.owed.retain(|holding, _| symbol_of(holding) != symbol);
+        if self.unused.len() < MAX_UNUSED || self.unused.contains_key(&symbol) {
+            self.unused.insert(symbol, created_ms);
+        }
+    }
+
     /// The stream has told this.
-    pub(crate) fn message(&mut self, row: &Row<Holding>) {
+    pub(crate) fn message(&mut self, row: &Row<Holding>) -> Worth {
         let size = size_of(row);
         let is_known = size.is_some() && self.sizes.get(&row.holding).copied() == size;
         let is_told = |(mark, _): &(u64, Instant)| is_known || row.mark >= Some(*mark);
@@ -58,45 +86,55 @@ impl Follow {
             self.owed.remove(&row.holding);
         }
         let Some(mark) = row.mark else {
-            return;
+            return Worth::New;
         };
-        if self.told.get(&row.holding).is_some_and(|t| t.mark > mark) {
-            return;
+        if let Some(told) = self.told.get(&row.holding) {
+            if told.by_message && told.mark == mark && told.size == size {
+                return match told.disputes {
+                    0 => Worth::Repeated,
+                    _ => Worth::Disputed,
+                };
+            }
+            if told.mark > mark {
+                return Worth::New;
+            }
         }
         self.remember(row, size);
+        self.tell(row, Told::new(row, mark, Instant::now(), true));
+        Worth::New
+    }
+
+    fn tell(&mut self, row: &Row<Holding>, told: Told) {
         if self.told.len() < MAX_HOLDINGS || self.told.contains_key(&row.holding) {
-            let at = Instant::now();
-            let told = Told {
-                mark,
-                at,
-                old_loads: 0,
-            };
             self.told.insert(row.holding.clone(), told);
         }
     }
 
     /// A load that was asked for at that time has these rows. The stream has `patience` to tell
-    /// the same. If loads are older than a message again and again, the message was wrong, and
-    /// their rows get a mark that counts.
+    /// the same. If loads contradict a newer word again and again, that one was wrong, and their
+    /// rows get a mark that counts.
     pub(crate) fn load(&mut self, asked: Instant, rows: &mut [Row<Holding>], patience: Duration) {
         for row in rows {
             let Some(mark) = row.mark else {
                 continue;
             };
             let told = self.told.get_mut(&row.holding);
-            let is_old = told.is_some_and(|told| told.is_newer(mark, asked));
+            let is_old = told.is_some_and(|told| told.outweighs(row, mark, asked));
             if is_old {
                 row.mark = self.corrected(&row.holding).or(row.mark);
                 continue;
             }
             self.owe(row, mark, patience);
+            if self.told.get(&row.holding).is_none_or(|t| t.mark < mark) {
+                self.tell(row, Told::new(row, mark, asked, false));
+            }
         }
     }
 
     /// The mark for a load that has to be believed.
     fn corrected(&self, holding: &Holding) -> Option<u64> {
         let told = self.told.get(holding)?;
-        let is_believed = told.old_loads >= OLD_LOADS;
+        let is_believed = told.disputes >= OLD_LOADS;
         is_believed.then(|| told.mark.saturating_add(1))
     }
 
@@ -107,7 +145,9 @@ impl Follow {
         };
         let before = self.sizes.get(&row.holding).copied().unwrap_or(0);
         self.remember(row, Some(size));
-        let told = self.told.get(&row.holding).map(|told| told.mark);
+        let told = self.told.get(&row.holding).filter(|told| told.by_message);
+        let told = told.map(|told| told.mark);
+        let told = told.max(self.unused.get(symbol_of(&row.holding)).copied());
         let is_after_start = self
             .ready_ms
             .is_some_and(|ready| mark > ready.saturating_add(CLOCK_ERROR_MS));
@@ -134,16 +174,41 @@ impl Follow {
 }
 
 impl Told {
-    /// Whether a load with this mark is older than the message, although it was asked for later.
-    fn is_newer(&mut self, mark: u64, asked: Instant) -> bool {
-        if mark >= self.mark {
-            self.old_loads = 0;
-            return false;
+    fn new(row: &Row<Holding>, mark: u64, at: Instant, by_message: bool) -> Self {
+        Self {
+            mark,
+            at,
+            by_message,
+            size: size_of(row),
+            is_closed: row.state == State::Closed,
+            disputes: 0,
         }
-        if asked > self.at {
-            self.old_loads = self.old_loads.saturating_add(1);
+    }
+
+    /// Whether this row of a load does not count against it. The table never opens again what was
+    /// closed with the same mark.
+    fn outweighs(&mut self, row: &Row<Holding>, mark: u64, asked: Instant) -> bool {
+        let is_closed = row.state == State::Closed;
+        let is_same_time = mark == self.mark;
+        let outweighs = mark < self.mark || (is_same_time && self.is_closed && !is_closed);
+        let has_other_size = is_same_time && size_of(row).is_some_and(|s| Some(s) != self.size);
+        if !outweighs && !has_other_size {
+            self.disputes = 0;
+        } else if asked > self.at {
+            self.disputes = self.disputes.saturating_add(1);
+        } else {
+            // It was asked for before.
         }
-        true
+        self.is_closed |= is_same_time && is_closed;
+        outweighs
+    }
+}
+
+/// Empty for everything that is no contract.
+fn symbol_of(holding: &Holding) -> &str {
+    match holding {
+        Holding::Contract { symbol, .. } => symbol,
+        Holding::Unified(_) | Holding::Funding(_) | Holding::Total => "",
     }
 }
 
@@ -210,6 +275,9 @@ mod tests {
         load(&mut follow, 6, AFTER);
         follow.begin(Some(READY));
         assert!(!is_deaf_later(&follow).await);
+        let mut follow = Follow::default();
+        load(&mut follow, 6, 1);
+        follow.begin(Some(READY));
         // It changed before the stream was ready.
         load(&mut follow, 7, READY);
         // Only its prices or its leverage are new.
@@ -260,7 +328,71 @@ mod tests {
         let marks = [90; 4].map(|mark| load(&mut follow, 4, mark));
         assert_eq!(marks, [Some(90), Some(90), Some(101), Some(101)]);
         // A newer one ends that.
-        assert_eq!(load(&mut follow, 4, 100), Some(100));
+        assert_eq!(load(&mut follow, 4, 101), Some(101));
         assert_eq!(load(&mut follow, 4, 90), Some(90));
+    }
+
+    async fn load_later(follow: &mut Follow, size: i64, mark: u64) -> Option<u64> {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        load(follow, size, mark)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_message_has_no_new_weight() {
+        let mut follow = Follow::default();
+        assert_eq!(follow.message(&row(5, 100)), Worth::New);
+        assert_eq!(follow.message(&row(5, 100)), Worth::Repeated);
+        for expected in [90, 90, 101, 101] {
+            assert_eq!(load_later(&mut follow, 4, 90).await, Some(expected));
+            assert_eq!(follow.message(&row(5, 100)), Worth::Disputed);
+        }
+        // Another size at the same time is something new.
+        assert_eq!(follow.message(&row(6, 100)), Worth::New);
+        assert_eq!(load_later(&mut follow, 4, 90).await, Some(90));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn loads_open_again_what_a_message_has_closed() {
+        for mark in [90, 100] {
+            let mut follow = Follow::default();
+            follow.message(&row(0, 100));
+            for expected in [mark, mark, 101] {
+                assert_eq!(load_later(&mut follow, 4, mark).await, Some(expected));
+            }
+        }
+        // With the same time and another size, the table takes the load at once.
+        let mut follow = Follow::default();
+        follow.message(&row(5, 100));
+        assert_eq!(load_later(&mut follow, 4, 100).await, Some(100));
+        assert_eq!(follow.message(&row(5, 100)), Worth::Disputed);
+    }
+
+    /// The exchange can begin its times anew.
+    #[tokio::test(start_paused = true)]
+    async fn loads_also_win_against_an_earlier_load() {
+        let mut follow = Follow::default();
+        follow.begin(Some(READY));
+        assert_eq!(load(&mut follow, 5, 100), Some(100));
+        for expected in [90, 90, 101] {
+            assert_eq!(load_later(&mut follow, 4, 90).await, Some(expected));
+        }
+        // A load is no message, so the stream still owes one.
+        load(&mut follow, 7, AFTER);
+        assert!(is_deaf_later(&follow).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_about_an_unknown_contract_owes_nothing() {
+        let mut follow = Follow::default();
+        follow.begin(Some(READY));
+        follow.unknown("ACMEUSDT".into(), AFTER);
+        load(&mut follow, 5, AFTER);
+        assert!(!is_deaf_later(&follow).await);
+        // The load was faster.
+        load(&mut follow, 6, AFTER + 5);
+        follow.unknown("ACMEUSDT".into(), AFTER + 5);
+        assert!(!is_deaf_later(&follow).await);
+        load(&mut follow, 7, AFTER + 9);
+        assert!(is_deaf_later(&follow).await);
     }
 }

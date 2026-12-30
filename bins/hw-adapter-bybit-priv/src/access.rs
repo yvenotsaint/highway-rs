@@ -95,8 +95,10 @@ pub(crate) fn check(key: &Value, account: &Value, needs_address: bool) -> Result
     if number(key, "readOnly")? != 1 {
         return Err(Refused::CanWrite);
     }
-    if key.get("isFixApi").and_then(Value::as_bool) != Some(false) {
-        return Err(Refused::Permission("FIX"));
+    match key.get("isFixApi") {
+        // A real answer does not have it, although the documentation names it.
+        None | Some(Value::Bool(false)) => {}
+        Some(_) => return Err(Refused::Permission("FIX")),
     }
     check_permissions(key.get("permissions"))?;
     let is_bound = is_bound(key.get("ips"))?;
@@ -174,10 +176,14 @@ mod tests {
         json!({
             "readOnly": 1, "userID": 70_000_001, "isMaster": false, "parentUid": "70000000",
             "uta": 1, "type": 1, "ips": ["203.0.113.7"], "deadlineDay": -2,
-            "expiredAt": "1970-01-01T00:00:00Z", "isFixApi": false, "newField": {},
+            "expiredAt": "1970-01-01T00:00:00Z", "newField": {},
+            // The areas of a real answer, and a new one.
             "permissions": {
                 "ContractTrade": ["Order", "Position"], "Spot": ["SpotTrade"],
-                "Wallet": ["AccountTransfer"], "FiatBitPay": [], "NFT": [], "SomethingNew": [],
+                "Wallet": ["AccountTransfer"], "Options": ["OptionsTrade"],
+                "Derivatives": ["DerivativesTrade"], "Exchange": ["ExchangeHistory"],
+                "CopyTrading": [], "BlockTrade": [], "NFT": [], "Affiliate": [],
+                "SomethingNew": [],
             },
         })
     }
@@ -210,9 +216,10 @@ mod tests {
             let expected = Err(Refused::Unreadable("readOnly"));
             assert_eq!(with("readOnly", unknown), expected);
         }
-        for is_fix in [json!(true), Value::Null] {
+        for is_fix in [json!(true), json!("false"), json!(0), Value::Null] {
             assert_eq!(with("isFixApi", is_fix), Err(Refused::Permission("FIX")));
         }
+        assert!(with("isFixApi", json!(false)).is_ok());
     }
 
     #[test]
