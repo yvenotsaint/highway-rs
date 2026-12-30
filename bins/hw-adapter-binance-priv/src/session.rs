@@ -164,6 +164,8 @@ pub(crate) struct Session {
     /// Above 0 while there is money that is not read: how many overviews in a row have to find
     /// nothing before it is taken back.
     unread_left: u32,
+    /// Whether any overview has come since the program started.
+    has_overview: bool,
     /// Numbers the loads, so that each is newer than the one before.
     marks: u64,
     /// What was last logged, so that it is not repeated.
@@ -193,6 +195,7 @@ impl Session {
             refused: BTreeSet::new(),
             is_looked: false,
             unread_left: 0,
+            has_overview: false,
             marks: 0,
             problems: BTreeMap::new(),
             pace,
@@ -634,6 +637,7 @@ impl Session {
             .iter()
             .filter(|name| !overview::is_read(name, is_loaded))
             .collect();
+        self.has_overview = true;
         let had_unread = self.unread_left > 0;
         self.unread_left = if unread.is_empty() {
             self.unread_left.saturating_sub(1)
@@ -661,14 +665,14 @@ impl Session {
         table.load(Part::Unread, load);
     }
 
-    /// No overview has come, so what the last one has found stays. Without any, nothing is
-    /// known to be elsewhere.
+    /// No overview has come, so what the last one has found stays. Without any, nobody knows
+    /// whether there is money elsewhere.
     fn look_no_further(&mut self) {
         if self.is_looked {
             return;
         }
         self.is_looked = true;
-        if self.unread_left > 0 {
+        if self.unread_left > 0 || !self.has_overview {
             self.gap(Wallet::Overview);
         } else {
             self.without(Wallet::Overview, &BTreeSet::new());

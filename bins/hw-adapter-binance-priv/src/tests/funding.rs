@@ -177,9 +177,26 @@ async fn an_overview_that_fails(status: u16, code: i64) {
     setup.instead.push((OVERVIEW.call.path, 0, down));
     let mut bench = Bench::start(setup).await;
     bench.wait_asked(OVERVIEW.call.path, 1).await;
-    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    // Nobody knows whether there is money elsewhere.
+    bench.wait_complete(0, POSITIONS | LIMITS).await;
     bench.settle(LONG).await;
-    assert_eq!(bench.hubs[0].complete(), Some(POSITIONS | CASH | LIMITS));
+    assert_eq!(bench.hubs[0].complete(), Some(POSITIONS | LIMITS));
+    assert_eq!(
+        bench.see(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT),
+        live(2 * UNIT)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_good_overview_makes_the_cash_complete() {
+    let mut setup = funded();
+    setup.pace = &OFTEN_LOOKED;
+    let down = reply(500, &json!({"code": -1000, "msg": "HIDDEN text"}));
+    setup.instead.push((OVERVIEW.call.path, 0, down));
+    let mut bench = Bench::start(setup).await;
+    bench.wait_complete(0, POSITIONS | LIMITS).await;
+    bench.change(|state| state.instead.clear());
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
