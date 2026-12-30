@@ -137,12 +137,8 @@ impl GatewayServer {
             let Some((sess, sub)) = subscribed(sessions, *tok, inst) else {
                 continue;
             };
-            if sub.wants(stream_class::CLASS_BOOK) {
-                if sess.is_conflating() {
-                    sess.dirty_books.insert(inst);
-                } else {
-                    send_book_delta(sess, &slot.hdr, &delta, sub.book_depth);
-                }
+            if sub.wants(stream_class::CLASS_BOOK) && sess.takes_book_part(inst, slot.hdr.seq) {
+                send_book_delta(sess, &slot.hdr, &delta, sub.book_depth);
             }
             // Also notify KV-only subscribers when L1 BBO is in their key mask.
             let hit = sub.key_mask & BBO_MASK;

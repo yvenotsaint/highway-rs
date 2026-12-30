@@ -373,6 +373,7 @@ impl Lvc {
         let mut best_ask = None;
         book_cell.write_with(|book| {
             book.apply_delta(hdr.inst, hdr.seq, hdr.ts_recv, delta);
+            book.note_part(hdr.flags, hdr.ts_recv);
             best_bid = book.best_bid();
             best_ask = book.best_ask();
         });

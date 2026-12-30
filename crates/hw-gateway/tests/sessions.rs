@@ -23,6 +23,9 @@ use hw_types::{
     SourceId, SourceStatus,
 };
 
+#[path = "sessions/books.rs"]
+mod books;
+
 const PATH: &str = "MOEX.TQBR.TEST";
 
 struct Gateway {
@@ -175,13 +178,18 @@ impl Client {
                 Err(e) => panic!("bad frame from the gateway: {e}"),
             }
             assert!(Instant::now() < deadline, "no message from the gateway");
-            let mut chunk = [0u8; 4096];
-            match self.stream.read(&mut chunk) {
-                Ok(0) => panic!("connection closed"),
-                Ok(n) => self.received.extend_from_slice(&chunk[..n]),
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                Err(e) => panic!("read failed: {e}"),
-            }
+            self.receive();
+        }
+    }
+
+    /// Read what is there, or wait a moment for it.
+    fn receive(&mut self) {
+        let mut chunk = [0u8; 4096];
+        match self.stream.read(&mut chunk) {
+            Ok(0) => panic!("connection closed"),
+            Ok(n) => self.received.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => panic!("read failed: {e}"),
         }
     }
 

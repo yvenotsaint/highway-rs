@@ -10,12 +10,13 @@ use hw_lvc::Lvc;
 use hw_proto::{encode_book_snap, encode_kv_batch, encode_status};
 use hw_types::names::MAX_NAMES_LEN;
 use hw_types::path::MAX_PATH_LEN;
-use hw_types::{flags, stream_class, InstrumentId, KeyId, SourceStatus, MAX_SLOTS};
+use hw_types::{flags, stream_class, InstrumentId, KeyId, Seq, SourceStatus, MAX_SLOTS};
 use log::warn;
 use mio::net::TcpStream;
 use smallvec::SmallVec;
 
 use crate::rbac::{Credential, SessionAcl};
+use crate::server::wall_clock_ns;
 
 const INITIAL_OUT_BUF_CAP: usize = 64 * 1024;
 const HIGH_WATERMARK_BYTES: usize = 768 * 1024;
@@ -126,13 +127,32 @@ pub(crate) struct Session {
     pub(crate) subs: HashMap<InstrumentId, SubEntry, RandomState>,
     /// Dirty KV keys waiting for conflated flush (throttled or backpressured).
     dirty: HashMap<InstrumentId, u128, RandomState>,
-    /// Dirty books waiting for conflated `BookSnap` flush.
-    pub(crate) dirty_books: HashSet<InstrumentId, RandomState>,
+    books: BookQueue,
     /// Instruments with trades that found no room, and their sources. The client is told once
     /// there is room, so a client that does not read does not make the output grow.
     lost_trades: HashMap<InstrumentId, u16, RandomState>,
     /// Pre-allocated scratch buffer for encoding KV pairs without heap allocs.
     scratch_pairs: Vec<(KeyId, i64)>,
+}
+
+/// The books of a session that wait, and those that are ahead of the ring.
+#[derive(Default)]
+struct BookQueue {
+    /// Waiting for the conflated flush.
+    due: HashSet<InstrumentId, RandomState>,
+    /// Those that were due in the middle of an update. They are sent as soon as they are whole.
+    held: HashSet<InstrumentId, RandomState>,
+    /// The number of the last record in a book that was sent whole. The stored book is ahead of
+    /// the ring, so parts that it has already can still come from there.
+    sent: HashMap<InstrumentId, Seq, RandomState>,
+}
+
+impl BookQueue {
+    fn forget(&mut self, inst: InstrumentId) {
+        self.due.remove(&inst);
+        self.held.remove(&inst);
+        self.sent.remove(&inst);
+    }
 }
 
 /// What each request, by its id, asks for on an instrument. Without an id it cannot be ended on
@@ -162,7 +182,7 @@ impl Session {
             requests: HashMap::with_hasher(RandomState::new()),
             subs: HashMap::with_hasher(RandomState::new()),
             dirty: HashMap::with_hasher(RandomState::new()),
-            dirty_books: HashSet::with_hasher(RandomState::new()),
+            books: BookQueue::default(),
             lost_trades: HashMap::with_hasher(RandomState::new()),
             scratch_pairs: Vec::with_capacity(MAX_SLOTS),
         }
@@ -268,7 +288,7 @@ impl Session {
                 *mask &= rest.key_mask;
             }
             if !rest.wants(stream_class::CLASS_BOOK) {
-                self.dirty_books.remove(&inst);
+                self.books.forget(inst);
             }
         }
         for &inst in &ended {
@@ -282,8 +302,28 @@ impl Session {
         self.requests.remove(&inst);
         self.subs.remove(&inst);
         self.dirty.remove(&inst);
-        self.dirty_books.remove(&inst);
+        self.books.forget(inst);
         self.lost_trades.remove(&inst);
+    }
+
+    /// Whether the part `seq` of an update of a book is to be sent now. Not if the client has it
+    /// already, or gets it with a whole book that waits or has to wait now.
+    #[inline]
+    pub(crate) fn takes_book_part(&mut self, inst: InstrumentId, seq: Seq) -> bool {
+        if !self.books.sent.is_empty() {
+            if self.books.sent.get(&inst).is_some_and(|sent| seq <= *sent) {
+                return false;
+            }
+            self.books.sent.remove(&inst);
+        }
+        if self.books.held.contains(&inst) || self.books.due.contains(&inst) {
+            return false;
+        }
+        let is_direct = !self.is_conflating();
+        if !is_direct {
+            self.books.due.insert(inst);
+        }
+        is_direct
     }
 
     /// Forget everything that could still be read or sent, before the connection is closed.
@@ -408,7 +448,8 @@ impl Session {
 
     /// Encode everything marked dirty if the throttle interval has passed and there is room.
     pub(crate) fn flush_dirty(&mut self, lvc: &Lvc, now: Instant) {
-        let nothing_dirty = self.dirty.is_empty() && self.dirty_books.is_empty();
+        self.flush_held_books(lvc);
+        let nothing_dirty = self.dirty.is_empty() && self.books.due.is_empty();
         let interval = Duration::from_millis(u64::from(self.throttle_ms));
         if nothing_dirty
             || self.pending_bytes() >= HIGH_WATERMARK_BYTES
@@ -420,12 +461,24 @@ impl Session {
         for (inst, mask) in dirty_items {
             self.send_snapshot_from_lvc(lvc, inst, mask);
         }
-        let dirty_books: Vec<InstrumentId> = self.dirty_books.drain().collect();
+        let dirty_books: Vec<InstrumentId> = self.books.due.drain().collect();
         for inst in dirty_books {
             let depth_cap = self.subs.get(&inst).map_or(0, |s| s.book_depth);
             self.send_book_snapshot_from_lvc(lvc, inst, depth_cap);
         }
         self.last_flush = now;
+    }
+
+    /// Try the books again that were in the middle of an update.
+    fn flush_held_books(&mut self, lvc: &Lvc) {
+        if self.books.held.is_empty() || self.pending_bytes() >= HIGH_WATERMARK_BYTES {
+            return;
+        }
+        let held: Vec<InstrumentId> = self.books.held.drain().collect();
+        for inst in held {
+            let depth_cap = self.subs.get(&inst).map_or(0, |s| s.book_depth);
+            self.send_book_snapshot_from_lvc(lvc, inst, depth_cap);
+        }
     }
 
     /// Send the stored values of `mask`. Without room they follow once there is some.
@@ -467,7 +520,8 @@ impl Session {
         );
     }
 
-    /// Send the stored book. Without room it follows once there is some.
+    /// Send the stored book. Without room it follows once there is some, and in the middle of an
+    /// update when that has ended.
     pub(crate) fn send_book_snapshot_from_lvc(
         &mut self,
         lvc: &Lvc,
@@ -478,9 +532,14 @@ impl Session {
             return;
         };
         if !self.has_room() {
-            self.dirty_books.insert(inst);
+            self.books.due.insert(inst);
             return;
         }
+        if book.open_since != 0 && !book.is_whole(wall_clock_ns()) {
+            self.books.held.insert(inst);
+            return;
+        }
+        self.books.sent.insert(inst, book.seq);
         let depth = if depth_cap == 0 {
             lvc.book_depth()
         } else {

@@ -93,7 +93,7 @@ impl GatewayServer {
             sub_index: vec![SmallVec::new(); cap],
             known,
             next_token: 1,
-            run_id: start_time_ns(),
+            run_id: wall_clock_ns(),
             close_limit: close_limit(cap),
             timeouts: Timeouts::default(),
             policy_updates: None,
@@ -337,7 +337,8 @@ impl GatewayServer {
     }
 }
 
-fn start_time_ns() -> u64 {
+/// The time that adapters stamp their records with.
+pub(crate) fn wall_clock_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
