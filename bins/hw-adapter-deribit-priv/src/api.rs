@@ -83,6 +83,19 @@ const LISTS: NonZeroU32 = match NonZeroU32::new(4) {
 /// Deribit takes 32 connections from one address. They are opened one after another.
 const CONNECT_GAP: Duration = Duration::from_millis(500);
 
+/// Deribit takes 32 connections from one address, and a new token needs one more for a moment.
+const MOST_LOGINS: usize = 31;
+
+/// `Some` if so many logins cannot all keep their connections.
+pub(crate) fn connection_warning(logins: usize) -> Option<String> {
+    (logins > MOST_LOGINS).then(|| {
+        format!(
+            "{logins} logins: Deribit takes 32 connections from one address, and a renewal \
+             needs one more; at most {MOST_LOGINS} logins can do that"
+        )
+    })
+}
+
 /// What all logins have together.
 pub(crate) struct Shared {
     pub(crate) settings: Settings,
@@ -240,6 +253,15 @@ mod tests {
     use hw_crypto_priv::{KeySource, Signer};
 
     use super::*;
+
+    #[test]
+    fn more_than_31_logins_are_too_many_to_renew() {
+        assert_eq!(connection_warning(31), None);
+        let warning = connection_warning(32).unwrap();
+        assert!(warning.contains("32 logins") && warning.contains("31"));
+        let example = include_str!("../../../deploy/hw-adapter-deribit-priv.example.toml");
+        assert!(example.contains("31"));
+    }
 
     #[test]
     fn the_program_only_reads() {

@@ -68,7 +68,7 @@ use hw_publisher::Publisher;
 use log::warn;
 use tokio::task::JoinSet;
 
-use crate::api::{Shared, EXCHANGE};
+use crate::api::{connection_warning, Shared, EXCHANGE};
 use crate::login::Api;
 use crate::session::{Pace, Session, PACE};
 
@@ -92,6 +92,9 @@ async fn main() -> Result<()> {
     let directory = Directory::load(&settings.accounts, &EXCHANGE)?;
     if settings.allows_unbound_key {
         warn!("[deribit-priv] allow_unbound_key is set: a stolen key would work from everywhere");
+    }
+    if let Some(warning) = connection_warning(settings.logins.len()) {
+        warn!("[deribit-priv] {warning}");
     }
     let sessions = sessions(Shared::new(settings, directory)?, &PACE)?;
     unless_stopped(run(sessions)).await.unwrap_or(Ok(()))

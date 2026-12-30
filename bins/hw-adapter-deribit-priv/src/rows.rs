@@ -35,18 +35,32 @@ fn number(value: Option<&RawValue>, places: u8) -> Result<Option<i64>, BadNumber
 }
 
 /// A size. It must be exact, except for the noise of a sum of binary numbers: the exchange
-/// prints 0.1 + 0.2 as 0.30000000000000004, and a closed position as 5.5e-17. No lot is as
-/// small as 1e-10, so a size that is so close to one with 8 places is that one.
+/// prints 0.1 + 0.2 as 0.30000000000000004, and a closed position as 5.5e-17.
 fn exact(value: Option<&RawValue>) -> Result<Option<i64>, BadNumber> {
     text(value).map_or(Ok(None), |text| {
         let rounded = amount(text, PLACES)?;
-        is_noise_free(text).then_some(rounded).ok_or(BadNumber)
+        let is_noise = rounded.is_none_or(|rounded| is_noise_free(text, rounded));
+        is_noise.then_some(rounded).ok_or(BadNumber)
     })
 }
 
-/// Whether a number is within 1e-10 of one with 8 places. Decided on its digits, not through
-/// `f64`. `text` must be a number.
-fn is_noise_free(text: &str) -> bool {
+/// Digits below the last place that are looked at one by one, so that one unit of them is
+/// 1e-24.
+const BELOW: usize = 16;
+/// One of the 8th decimal place, in units of 1e-24.
+const ONE_PLACE: i128 = 10_000_000_000_000_000;
+const HALF_PLACE: i128 = ONE_PLACE / 2;
+/// The allowed noise in the same units: 1e-10 at least and 4e-9 at most.
+const LEAST_NOISE: i128 = 100_000_000_000_000;
+const MOST_NOISE: i128 = 4_000_000_000_000_000;
+/// 4e-15 of the size, for each unit of the 8th place of it.
+const NOISE_PER_UNIT: i128 = 40;
+
+/// Whether the number is so close to `rounded`, its value with 8 places, that the difference is
+/// only noise. Binary noise grows with the size, so 4e-15 of the size is allowed, within the two
+/// bounds: no lot is as small as that. Decided on the digits, not through `f64`. `text` must be
+/// a number.
+fn is_noise_free(text: &str, rounded: i64) -> bool {
     let body = text.trim_start_matches(['-', '+']);
     let (mantissa, exponent) = body.split_once(['e', 'E']).unwrap_or((body, "0"));
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -64,15 +78,23 @@ fn is_noise_free(text: &str) -> bool {
     let digits = whole.bytes().chain(fraction.bytes());
     let count = whole.len().saturating_add(fraction.len());
     let below = usize::try_from(shift.unsigned_abs()).unwrap_or(usize::MAX);
-    // What is below one unit: two digits of it and whether anything follows.
-    let zeros = below.saturating_sub(count).min(2);
-    let mut tail = std::iter::repeat_n(b'0', zeros).chain(digits.skip(count.saturating_sub(below)));
-    let first = tail.next().unwrap_or(b'0');
-    let second = tail.next().unwrap_or(b'0');
-    match (first, second) {
-        (b'0', b'0') | (b'9', b'9') => true,
-        (b'0', b'1') => tail.all(|digit| digit == b'0'),
-        _ => false,
+    let zeros = below.saturating_sub(count).min(BELOW);
+    let tail = std::iter::repeat_n(b'0', zeros).chain(digits.skip(count.saturating_sub(below)));
+    let mut tail = tail.map(|digit| i128::from(digit.saturating_sub(b'0')));
+    // What is below one unit of the 8th place, and whether anything follows that.
+    let part = (0..BELOW).fold(0_i128, |part, _| {
+        let digit = tail.next().unwrap_or(0);
+        part.saturating_mul(10).saturating_add(digit)
+    });
+    let has_more = tail.any(|digit| digit != 0);
+    let size = i128::from(rounded.unsigned_abs());
+    let allowed = size
+        .saturating_mul(NOISE_PER_UNIT)
+        .clamp(LEAST_NOISE, MOST_NOISE);
+    if part < HALF_PLACE {
+        part < allowed || (part == allowed && !has_more)
+    } else {
+        ONE_PLACE.saturating_sub(part) <= allowed
     }
 }
 

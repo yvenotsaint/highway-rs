@@ -49,6 +49,8 @@ pub(crate) struct Book {
     unknown: BTreeMap<Holding, u64>,
     /// Currencies whose question has failed: the wait, and when to ask again.
     retries: BTreeMap<String, (Duration, Instant)>,
+    /// The margin model of the last answer, for a message that does not name it.
+    model: Option<Family>,
     /// The positions of the last answer.
     listed: BTreeSet<Holding>,
 }
@@ -62,6 +64,7 @@ impl Book {
         self.accepted.clear();
         self.told.clear();
         self.unknown.clear();
+        self.model = None;
         self.listed.clear();
     }
 
@@ -157,6 +160,10 @@ impl Book {
 
     /// Take the balances of one currency from a message.
     pub(crate) fn coin_message(&mut self, table: &mut Table<Holding>, coin: Coin, mark: u64) {
+        let coin = match self.model {
+            Some(model) => coin.read_as(model),
+            None => coin,
+        };
         if !self.is_published(&coin) {
             return;
         }
@@ -226,11 +233,13 @@ impl Book {
         table.update(row(holding, mark, state));
     }
 
-    /// A message has changed something of `holding` that it does not tell.
+    /// A message has changed something of `holding` that it does not tell. Like after any
+    /// message, older answers do not count, unless that goes on for too long.
     fn doubt_since(&mut self, table: &mut Table<Holding>, holding: Holding, mark: u64) {
         table.doubt(&holding);
         self.told.remove(&holding);
-        self.unknown.insert(holding, mark);
+        self.touched.insert(holding.clone(), mark);
+        self.accepted.entry(holding).or_insert_with(Instant::now);
     }
 
     fn is_unknown_since(&self, holding: &Holding, mark: u64) -> bool {
@@ -272,6 +281,9 @@ impl Book {
     ) -> Vec<String> {
         for note in parsed.notes {
             table.report(note);
+        }
+        if !parsed.coins.is_empty() {
+            self.model = common_family(&parsed.coins);
         }
         let mut rows = self.coin_rows(&parsed.coins, at);
         rows.extend(self.cross_row(table, &parsed.coins, at));
@@ -392,7 +404,8 @@ impl Book {
         if is_newer && !is_overdue {
             return match self.with_blocked(&holding, blocked) {
                 Some(merged) => row(holding, at.newest, State::Open(merged)),
-                None => keep(holding),
+                // Changes nothing, and makes no item with no values.
+                None => row(holding, 0, State::Unclear),
             };
         }
         self.accepted.insert(holding.clone(), Instant::now());
@@ -454,7 +467,10 @@ fn common_family(coins: &[Coin]) -> Option<Family> {
     let family = coins.iter().find_map(|coin| coin.family)?;
     let is_cross = family == Family::Cross;
     let fits = |coin: &Coin| {
-        let is_silent = coin.is_model_absent && coin.cross_flag.is_none_or(|flag| flag == is_cross);
+        let is_silent = coin.silent.as_ref().is_some_and(|silent| {
+            let flag = silent.cross_flag;
+            flag.is_none_or(|flag| flag == is_cross)
+        });
         coin.family == Some(family) || is_silent
     };
     coins.iter().all(fits).then_some(family)

@@ -12,6 +12,8 @@ accounts = "/etc/highway/hw-adapter-deribit-priv.accounts.toml"
 # needs a restart.
 # places = { PEPE = 2 }
 
+# Deribit takes 32 connections from one address, and a new token needs one more for a moment:
+# with more than 31 accounts, not all can keep their connections.
 # One for each account. Without key_file, a single login takes its key from HW_DERIBIT_KEY and
 # HW_DERIBIT_SECRET, or HW_DERIBIT_PRIVATE_KEY_FILE.
 [[login]]

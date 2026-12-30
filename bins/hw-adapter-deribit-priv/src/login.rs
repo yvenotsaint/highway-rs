@@ -116,6 +116,10 @@ fn refused(problem: Refused) -> End {
 
 /// Connect, log in and check. `patience` is for each answer.
 pub(crate) async fn dial(api: Arc<Api>, patience: Duration) -> Result<Ready, End> {
+    // Without room for the calls of a login, a new connection would only sit there.
+    while let Some(wait) = api.budget.paused_for() {
+        tokio::time::sleep(wait).await;
+    }
     api.shared.connect_turn().await;
     let conn = Conn::open(api.shared.url()).await?;
     let mut dial = Dial {

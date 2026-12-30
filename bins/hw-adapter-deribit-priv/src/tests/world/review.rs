@@ -1,8 +1,10 @@
 //! Cases that a review of the program has asked for.
 
+use hw_crypto_priv::Credentials;
 use hw_types::keys::KEY_CASH_BLOCKED;
 
 use super::*;
+use crate::login::{dial, Api};
 
 const CHANGES: &str = "user.changes.any.any.100ms";
 const PORTFOLIO: &str = "user.portfolio.any";
@@ -95,6 +97,110 @@ async fn a_currency_whose_answer_cannot_be_read_is_asked_for_less_often() {
         .await;
     assert!(world.asked(0, "private/get_account_summary") <= proofs + 6);
     assert_eq!(world.asked(0, "public/auth"), 1);
+}
+
+/// A row as a message can have it, without `margin_model`. `dollars` is the total of a cross
+/// account.
+fn bare(balance: i64, dollars: Option<i64>) -> Value {
+    let mut row = coin("BTC", balance, "segregated_sm");
+    let fields = row.as_object_mut().unwrap();
+    fields.remove("margin_model");
+    fields.remove("cross_collateral_enabled");
+    if let Some(dollars) = dollars {
+        fields.insert("total_equity_usd".into(), json!(dollars));
+    }
+    row
+}
+
+/// Keep every answer of balances of a login back until a message has overtaken it.
+async fn overtaken(world: &World, number: usize, message: Value) {
+    world.instead("private/get_account_summaries", number, Instead::Hold);
+    world.wait_held().await;
+    world.tell(number, PORTFOLIO, message);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    world.release();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_without_a_margin_model_during_every_poll_keep_the_totals_live() {
+    let mut world = World::started().await;
+    for round in 0..4 {
+        overtaken(&world, 0, bare(55 + round, None)).await;
+        world.wait(0, "CASH_TOTAL_SEG_BTC", live(55 + round)).await;
+    }
+    world.usual();
+    for round in 0..4 {
+        overtaken(&world, 1, bare(2, Some(130_000 + round))).await;
+        world
+            .wait(1, "CASH_TOTAL_CROSS_USD", live(130_000 + round))
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_whose_shape_contradicts_the_model_makes_the_total_stale() {
+    let mut world = World::started().await;
+    for (number, item, message, before) in [
+        (0, "CASH_TOTAL_SEG_BTC", bare(55, Some(1)), 2),
+        (1, "CASH_TOTAL_CROSS_USD", bare(55, None), 126_000),
+    ] {
+        world.instead("private/get_account_summaries", number, Instead::Silence);
+        world.tell(number, PORTFOLIO, message);
+        world.wait(number, item, stale(before)).await;
+        world.usual();
+        world.wait(number, item, live(before)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contradicting_messages_that_never_stop_do_not_keep_a_total_stale_for_ever() {
+    let mut world = World::new().await;
+    world.pace = &ACCEPT_SOON;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let began = tokio::time::Instant::now();
+    let mut was_live = false;
+    let mut was_stale = false;
+    while !was_live && began.elapsed() < Duration::from_secs(8) {
+        overtaken(&world, 0, bare(55, Some(1))).await;
+        let total = world.see(0, "CASH_TOTAL_SEG_BTC");
+        was_live |= was_stale && total == live(2);
+        was_stale |= matches!(total, Some(Seen::Stale(_)));
+    }
+    assert!(was_stale && was_live, "{was_stale} {was_live}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_that_is_not_authorized_again_and_again_waits_longer_each_time() {
+    let world = World::started().await;
+    world.instead("private/get_account_summary", 0, Instead::Error(13_009));
+    world.change(|fake| {
+        fake.clients[0].summaries.remove(0);
+    });
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let logins = world.asked(0, "public/auth");
+    assert!((3..=10).contains(&logins), "{logins} logins");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_connection_is_opened_while_the_limit_of_the_login_is_held() {
+    let mut world = World::new().await;
+    let shared = std::sync::Arc::new(world.shared("mainnet", [true, true]));
+    let login = &shared.settings.logins[0];
+    let api = std::sync::Arc::new(Api {
+        name: login.name.clone(),
+        credentials: Credentials::load(&login.key, &EXCHANGE).unwrap(),
+        budget: shared.login_budget(),
+        shared: std::sync::Arc::clone(&shared),
+    });
+    api.budget
+        .pause(tokio::time::Instant::now(), Duration::from_secs(2));
+    let dialing = tokio::spawn(dial(api, Duration::from_secs(5)));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.socket.count(), 0);
+    assert!(dialing.await.unwrap().is_ok());
+    assert_eq!(world.socket.count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

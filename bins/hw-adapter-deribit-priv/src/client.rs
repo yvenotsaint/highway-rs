@@ -277,7 +277,24 @@ fn refusal(error: &RawValue) -> Option<Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use hw_crypto_priv::test_support::{FakeExchange, Reply};
+    use hw_crypto_priv::Host;
+
     use super::*;
+
+    #[tokio::test]
+    async fn too_many_connections_of_the_address_ask_for_a_wait() {
+        let refuse = |_: &_| Reply {
+            status: 429,
+            body: String::new(),
+        };
+        let server = FakeExchange::start(refuse).await.unwrap();
+        let Host::Loopback(address) = server.host() else {
+            panic!("not on this computer");
+        };
+        let refused = Conn::open(&format!("ws://{address}/ws/api/v2")).await;
+        assert!(matches!(refused, Err(End::Wait(wait, _)) if wait == CONNECTIONS_WAIT));
+    }
 
     #[test]
     fn messages_are_told_apart() {

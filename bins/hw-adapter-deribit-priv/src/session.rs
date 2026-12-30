@@ -62,6 +62,8 @@ pub(crate) struct Session {
     /// When the last wait for too many requests ends.
     refused_until: Instant,
     was_unauthorized: bool,
+    /// The last wait after 13009, and when it ends.
+    unauthorized: Option<(Duration, Instant)>,
     /// The number of the last request or message.
     number: u64,
     /// Sizes that a load has brought and no message had told.
@@ -92,6 +94,7 @@ impl Session {
             too_many: 0,
             refused_until: Instant::now(),
             was_unauthorized: false,
+            unauthorized: None,
             number: FIRST_NUMBER,
             untold: 0,
             problem: None,
@@ -403,7 +406,7 @@ impl Session {
         self.was_unauthorized = matches!(end, End::Unauthorized);
         match end {
             End::Lost(_) => self.backoff(),
-            End::Unauthorized if !was_unauthorized => self.backoff(),
+            End::Unauthorized if !was_unauthorized => self.wait_unauthorized(),
             End::Unauthorized | End::Refused(_) => self.pace.refused,
             End::Wait(wait, _) => *wait,
             End::TooMany(_) => {
@@ -420,6 +423,21 @@ impl Session {
                 wait
             }
         }
+    }
+
+    /// Soon the first time. If it comes back before a time of calm, although loads were good
+    /// in between, each wait is twice the last one.
+    fn wait_unauthorized(&mut self) -> Duration {
+        let now = Instant::now();
+        let calm = self.pace.calm;
+        let last = self.unauthorized;
+        let recent = last.filter(|(_, until)| now.saturating_duration_since(*until) < calm);
+        let wait = match recent {
+            Some((waited, _)) => waited.saturating_mul(2).min(self.pace.refused),
+            None => self.backoff(),
+        };
+        self.unauthorized = Some((wait, later(now, wait)));
+        wait
     }
 
     /// Between `retry[0]` and `retry[1]` at first, then twice as long each time.

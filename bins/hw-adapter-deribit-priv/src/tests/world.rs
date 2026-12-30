@@ -124,6 +124,12 @@ impl World {
     /// Start the program. `keys` says which logins have the right secret.
     async fn start(&mut self, network: &str, keys: [bool; 2]) {
         self.stop().await;
+        let sessions = crate::sessions(self.shared(network, keys), self.pace).unwrap();
+        self.program = Some(tokio::spawn(crate::run(sessions)));
+    }
+
+    /// The settings and files of such a start.
+    fn shared(&mut self, network: &str, keys: [bool; 2]) -> Shared {
         let account = |number: usize| {
             let (uid, owner) = (UIDS[number], number + 1);
             format!("[[account]]\ncode = \"{uid}\"\nowner = \"C{owner}\"\naccount = \"DB_1\"\n")
@@ -157,8 +163,7 @@ impl World {
         if let Some(credits) = self.credits {
             shared.credits = std::num::NonZeroU32::new(credits).unwrap();
         }
-        let sessions = crate::sessions(shared, self.pace).unwrap();
-        self.program = Some(tokio::spawn(crate::run(sessions)));
+        shared
     }
 
     /// It has given back its rings afterwards.

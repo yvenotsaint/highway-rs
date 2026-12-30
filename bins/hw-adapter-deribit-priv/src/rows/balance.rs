@@ -34,15 +34,48 @@ pub(crate) struct Coin {
     pub(crate) blocked: Option<i64>,
     /// The margin model, if the row has one that is known and agrees with its flags.
     pub(crate) family: Option<Family>,
-    /// The row has no `margin_model` at all.
-    pub(crate) is_model_absent: bool,
-    /// `cross_collateral_enabled`, if the row has it.
-    pub(crate) cross_flag: Option<bool>,
+    /// What else the row says if it has no `margin_model` at all.
+    pub(crate) silent: Option<Silent>,
     /// The margin account of this currency, in segregated models. `None` inside if it is not
     /// understood.
     pub(crate) own_total: Option<Values>,
     /// The margin account of everything, in cross models.
     cross: Option<Cross>,
+}
+
+/// A row without `margin_model`: what its shape says, and its totals in either model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Silent {
+    /// `cross_collateral_enabled`, if the row has it.
+    pub(crate) cross_flag: Option<bool>,
+    /// Which of the `total_*_usd` fields it has: the equity, or any of them.
+    dollars: (bool, bool),
+    own_total: Option<Values>,
+    cross: Cross,
+}
+
+impl Coin {
+    /// This row in a model that another answer has told, if its shape agrees: cross only with
+    /// the totals in dollars, segregated only without any of them. Unchanged otherwise, and if
+    /// the row names its model itself.
+    pub(crate) fn read_as(mut self, family: Family) -> Self {
+        let Some(silent) = &self.silent else {
+            return self;
+        };
+        let (has_equity, has_any) = silent.dollars;
+        let fits = match family {
+            Family::Cross => has_equity && silent.cross_flag != Some(false),
+            Family::Segregated => !has_any && silent.cross_flag != Some(true),
+        };
+        if fits {
+            self.family = Some(family);
+            match family {
+                Family::Cross => self.cross = Some(silent.cross.clone()),
+                Family::Segregated => self.own_total.clone_from(&silent.own_total),
+            }
+        }
+        self
+    }
 }
 
 /// The four amounts in dollars, and whether they are understood.
@@ -170,11 +203,32 @@ pub(crate) fn summary(raw: &RawValue, lookup: &Lookup<'_>) -> Option<Coin> {
         is_empty,
         blocked,
         family,
-        is_model_absent: row.margin_model.is_none(),
-        cross_flag: row.cross_collateral_enabled,
+        silent: row
+            .margin_model
+            .is_none()
+            .then(|| silent(&row, places, usd)),
         own_total: own_total.flatten(),
         cross,
     })
+}
+
+fn silent(row: &Row<'_>, places: u8, usd: u8) -> Silent {
+    let has_equity = row.total_equity_usd.is_some();
+    let others = [
+        row.total_margin_balance_usd,
+        row.total_initial_margin_usd,
+        row.total_maintenance_margin_usd,
+    ];
+    let has_any = has_equity || others.iter().any(Option::is_some);
+    Silent {
+        cross_flag: row.cross_collateral_enabled,
+        dollars: (has_equity, has_any),
+        own_total: own_total(row, places).ok(),
+        cross: Cross {
+            places: usd,
+            amounts: cross_amounts(row, usd).ok(),
+        },
+    }
 }
 
 fn family(row: &Row<'_>) -> Option<Family> {

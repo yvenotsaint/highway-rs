@@ -376,16 +376,70 @@ fn a_row_without_a_plain_currency_is_not_one() {
     }
 }
 
+/// The size that is published for this text; `None` if it is not understood.
+fn size(text: &str) -> Option<i64> {
+    let direction = if text.starts_with('-') { "sell" } else { "buy" };
+    let found = only(position("BTC-PERPETUAL", "future", direction, text));
+    match found {
+        Found::Unclear => None,
+        Found::Open(_) | Found::Flat(_) => value(&found, KEY_POS_CURRENT).flatten(),
+    }
+}
+
+/// The noise grows with the size: 1e-10 up to 25,000, then 4e-15 of the size, up to 4e-9.
+#[test]
+fn the_allowed_noise_grows_with_the_size() {
+    for (text, expected) in [
+        ("1234567.7999999998", 123_456_780_000_000),
+        ("-1234567.7999999998", -123_456_780_000_000),
+        // Small, middle and large, just inside.
+        ("2.0000000001", 200_000_000),
+        ("250000.000000001", 25_000_000_000_000),
+        ("-249999.999999999", -25_000_000_000_000),
+        ("5000000.000000004", 500_000_000_000_000),
+        ("4999999.999999996", 500_000_000_000_000),
+        ("90000000000.000000004", 9_000_000_000_000_000_000),
+    ] {
+        assert_eq!(size(text), Some(expected), "{text}");
+    }
+    for text in [
+        "2.00000000011",
+        "250000.0000000011",
+        "-249999.9999999989",
+        "5000000.0000000040001",
+        "4999999.9999999959999",
+        "-90000000000.0000000041",
+        "1.5e-10",
+    ] {
+        assert_eq!(size(text), None, "{text}");
+    }
+}
+
+/// What an exchange prints that adds 1234.1 again and again in binary. The error of such a sum
+/// grows with every step. Up to 317 steps it is within the noise. Near 1,000 it is up to
+/// 1.4e-8, more than the last decimal place, and then no rule can tell the sum that was meant
+/// from its neighbour: such a size is stale, or one unit of the 8th place off.
+#[test]
+fn running_sums_are_read_as_what_they_mean() {
+    let mut sum = 0.0_f64;
+    for times in 1..=1_000_i64 {
+        sum += 1234.1;
+        let text = serde_json::to_string(&sum).unwrap();
+        let expected = times * 123_410_000_000;
+        let read = size(&text);
+        let negative = size(&format!("-{text}"));
+        assert_eq!(negative, read.map(|size| -size), "{text}");
+        if times <= 317 {
+            assert_eq!(read, Some(expected), "{times}: {text}");
+        } else {
+            let off = read.map_or(0, |size| (size - expected).abs());
+            assert!(off <= 1, "{times}: {text}");
+        }
+    }
+}
+
 #[test]
 fn a_size_with_the_noise_of_binary_sums() {
-    let size = |text: &str| {
-        let direction = if text.starts_with('-') { "sell" } else { "buy" };
-        let found = only(position("BTC-PERPETUAL", "future", direction, text));
-        match found {
-            Found::Unclear => None,
-            Found::Open(_) | Found::Flat(_) => value(&found, KEY_POS_CURRENT).flatten(),
-        }
-    };
     for (text, expected) in [
         ("0.30000000000000004", 30_000_000),
         ("-0.30000000000000004", -30_000_000),
@@ -403,6 +457,7 @@ fn a_size_with_the_noise_of_binary_sums() {
         // A large size.
         ("90000000000.000000000001", 9_000_000_000_000_000_000),
         ("89999999999.99999999999999", 9_000_000_000_000_000_000),
+        ("90000000000.0000000002", 9_000_000_000_000_000_000),
     ] {
         assert_eq!(size(text), Some(expected), "{text}");
     }
@@ -414,7 +469,6 @@ fn a_size_with_the_noise_of_binary_sums() {
         "0.0000000002",
         "2e-9",
         "0.000000005",
-        "90000000000.0000000002",
         "1.00000000010000000001",
     ] {
         assert_eq!(size(text), None, "{text}");
