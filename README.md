@@ -73,6 +73,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-adapter-bitget` | Bitget Spot / Futures public adapter |
 | `hw-adapter-bitget-priv` | Balances and positions of Bitget unified accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-deribit` | Deribit Derivatives / Options public adapter |
+| `hw-adapter-deribit-priv` | Balances and positions of Deribit accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-databento` | Databento: definitions, order books, trades, statistics and the trading status of any dataset, live or from DBN files. Tested only with a made-up gateway, never on a live feed |
 | `hw-adapter-moex-fast` | MOEX FAST multicast adapter: equities, currency, derivatives (never run on a live feed) |
 | `hw-adapter-moex-plaza2` | MOEX futures and options over Plaza2 (CGate): instruments, statistics, books. Not yet run against MOEX |
