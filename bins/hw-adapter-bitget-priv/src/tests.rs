@@ -33,7 +33,6 @@ const FAST: Pace = Pace {
         ping: Duration::from_secs(1),
         silence: Duration::from_secs(10),
     },
-    refused: Duration::from_secs(600),
     balance_log: Duration::from_secs(300),
     stream_retry: [
         Duration::from_millis(50),
@@ -1319,27 +1318,6 @@ async fn a_refused_permission_is_not_hurried() {
     world.wait_connected(0, Some(first)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(world.asked(0, ASSETS.path), asked);
-    world.check();
-}
-
-/// After the pause the request is made again, and no sooner.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_permission_is_asked_again_after_the_pause() {
-    const SHORT: Pace = Pace {
-        refused: Duration::from_secs(3),
-        ..FAST
-    };
-    let mut world = World::new().await;
-    world.pace = &SHORT;
-    world.start("mainnet", [true, true]).await;
-    world.wait_loaded(0).await;
-    world.change(|bitget| bitget.instead = Some((ASSETS.path, 0, reply("40014", &json!([])))));
-    world.wait_asked(0, &ASSETS, 1).await;
-    let refused = std::time::Instant::now();
-    world.change(|bitget| bitget.instead = None);
-    world.wait_asked(0, &ASSETS, 1).await;
-    assert!(refused.elapsed() >= Duration::from_millis(2_500));
-    world.wait(0, "CASH_UTA_USDT", live(100)).await;
     world.check();
 }
 

@@ -47,8 +47,6 @@ pub(crate) struct Pace {
     pub(crate) start: Duration,
     /// Of the stream.
     pub(crate) watch: Watch,
-    /// Before something that the exchange has refused is asked for again.
-    pub(crate) refused: Duration,
     /// Balances move between two loads, so they are not logged every time.
     pub(crate) balance_log: Duration,
     /// Before the stream is tried again: at first, at most, and if it is refused.
@@ -67,7 +65,6 @@ pub(crate) const PACE: Pace = Pace {
     gap: Duration::from_secs(2),
     cash_gap: Duration::from_secs(5),
     start: Duration::from_millis(500),
-    refused: Duration::from_secs(600),
     balance_log: Duration::from_secs(300),
     watch: Watch {
         ping: Duration::from_secs(30),
@@ -139,8 +136,6 @@ pub(crate) struct Session {
     /// `None` until the stream is ready.
     follow: Option<Follow>,
     changes: Changes,
-    /// Jobs that the exchange has refused, and until when. Nothing hurries them.
-    held: BTreeMap<Job, Instant>,
     /// Changes of balances without a message, and when they were last logged.
     balance_misses: usize,
     balances_logged: Option<Instant>,
@@ -179,7 +174,6 @@ impl Session {
             stream: None,
             follow: None,
             changes: Changes::default(),
-            held: BTreeMap::new(),
             balance_misses: 0,
             balances_logged: None,
             stream_due: now,
@@ -242,12 +236,6 @@ impl Session {
         let needs_address =
             self.api.shared.net != Net::Demo && !self.api.shared.settings.allows_unbound_key;
         for (job, schedule) in &mut self.schedules {
-            if self.held.get(job).is_some_and(|until| *until > now) {
-                if let (Job::Load(part), Output::Account(table)) = (*job, &mut self.output) {
-                    table.check_silence(part, schedule.stretch());
-                }
-                continue;
-            }
             let mut question = Question::default();
             if let (Job::Load(part), Output::Account(table)) = (*job, &mut self.output) {
                 table.check_silence(part, schedule.stretch());
@@ -305,7 +293,7 @@ impl Session {
             ApiError::Denied { .. } if job == Job::Check => self.stop(job, &Stop::Key(problem)),
             ApiError::Denied { .. } => {
                 self.failed(job, problem.to_string());
-                self.hold(job);
+                self.refuse(job);
             }
             ApiError::Moving { .. } => {
                 self.log(job, problem.to_string());
@@ -321,9 +309,11 @@ impl Session {
         }
     }
 
-    fn hold(&mut self, job: Job) {
-        self.held
-            .insert(job, later(Instant::now(), self.pace.refused));
+    /// Nothing asks for it again for a long time, whatever else happens.
+    fn refuse(&mut self, job: Job) {
+        if let Some(schedule) = self.schedules.get_mut(&job) {
+            schedule.refused();
+        }
     }
 
     /// The exchange has told what the key may do and whose it is.
@@ -622,7 +612,6 @@ impl Session {
     }
 
     fn succeeded(&mut self, job: Job) {
-        self.held.remove(&job);
         let used = self.api.used_percent();
         if let Some(schedule) = self.schedules.get_mut(&job) {
             schedule.succeeded(used);
@@ -663,7 +652,7 @@ impl Session {
             format!("stopped: {problem}; checking again in 10 minutes"),
         );
         self.distrust();
-        self.hold(Job::Check);
+        self.refuse(Job::Check);
         let unknown = self.api.shared.directory.unknown_count();
         if let Output::Waiting(Some(out)) = &mut self.output {
             out.set_unknown_codes(unknown);
@@ -687,9 +676,8 @@ impl Session {
         self.stream = None;
         self.follow = None;
         self.changes.restart();
-        // A new start asks a refused request once more. Without that its part would never count
-        // as loaded, and the load would not end.
-        self.held.retain(|job, _| *job == Job::Check);
+        // The new schedules ask a refused request once more. Without that its part would never
+        // count as loaded, and the load would not end.
         self.schedules.retain(|job, _| *job == Job::Check);
         if let Some(check) = self.schedules.get_mut(&Job::Check) {
             check.cancelled();
