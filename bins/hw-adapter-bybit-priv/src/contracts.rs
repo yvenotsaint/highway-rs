@@ -22,6 +22,8 @@ const ALWAYS: [&str; 2] = ["USDT", "USDC"];
 /// Bybit has two. Each one costs a request in every load.
 const MAX_CURRENCIES: usize = 20;
 const MAX_CONTRACTS: usize = 100_000;
+/// Unknown symbols that have led to a question. Each one does so only once.
+const MAX_SOUGHT: usize = 1_000;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct List {
@@ -41,7 +43,23 @@ struct Contract {
 pub(crate) struct Contracts {
     known: Mutex<BTreeMap<&'static str, List>>,
     /// When each list may be asked for again.
-    due: tokio::sync::Mutex<BTreeMap<&'static str, Instant>>,
+    due: tokio::sync::Mutex<BTreeMap<&'static str, Due>>,
+    sought: Mutex<Sought>,
+}
+
+#[derive(Clone, Copy)]
+struct Due {
+    usually: Instant,
+    /// If somebody misses a contract.
+    earliest: Instant,
+}
+
+/// Contracts that a list lacks.
+#[derive(Default)]
+struct Sought {
+    symbols: BTreeSet<(&'static str, String)>,
+    /// The sites whose lists are wanted soon.
+    regions: BTreeSet<&'static str>,
 }
 
 impl Contracts {
@@ -72,6 +90,20 @@ impl Contracts {
         Some(contract.settle.clone())
     }
 
+    fn sought(&self) -> MutexGuard<'_, Sought> {
+        self.sought.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The list lacks this contract, so ask for it sooner. Some contracts are never in it, and one
+    /// question is enough for them.
+    pub(crate) fn seek(&self, region: &'static str, symbol: &str) {
+        let mut sought = self.sought();
+        let has_room = sought.symbols.len() < MAX_SOUGHT;
+        if has_room && sought.symbols.insert((region, symbol.to_string())) {
+            sought.regions.insert(region);
+        }
+    }
+
     /// Ask for the list of `region` if that is due.
     pub(crate) async fn learn(&self, region: &'static str, public: &Rest) {
         let done = tokio::time::timeout(PATIENCE, self.ask(region, public)).await;
@@ -85,15 +117,30 @@ impl Contracts {
         // Another login may be asking for the same.
         let mut due = self.due.lock().await;
         let now = Instant::now();
-        if due.get(region).is_some_and(|due| *due > now) {
+        let is_sought = self.sought().regions.contains(region);
+        let next = due.get(region).map(|wait| {
+            if is_sought {
+                wait.earliest
+            } else {
+                wait.usually
+            }
+        });
+        if next.is_some_and(|next| next > now) {
             return;
         }
-        due.insert(region, later(now, RETRY));
+        let earliest = later(now, RETRY);
+        let failed = Due {
+            usually: earliest,
+            earliest,
+        };
+        due.insert(region, failed);
+        self.sought().regions.remove(region);
         match contracts(public, Category::Linear.name()).await {
             Ok(pages) => match read(&pages) {
                 Some(list) => {
                     self.add(region, list);
-                    due.insert(region, later(now, INTERVAL));
+                    let usually = later(now, INTERVAL);
+                    due.insert(region, Due { usually, earliest });
                 }
                 None => warn!("[bybit-priv] the list of contracts is not understood"),
             },

@@ -5,8 +5,8 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Once, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Once, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use hw_crypto_priv::test_support::{Asked, FakeExchange, FakeStream, Hub, Reply, Seen};
 use hw_crypto_priv::{Credentials, KeySource};
@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::api::{ACCOUNT, CONTRACTS, FUNDING, KEY, POSITIONS, UNIFIED};
+use crate::holding::Category;
 use crate::link::Retry;
 
 /// Everything happens at once, but in the same order as usual.
@@ -86,6 +87,8 @@ struct Client {
     options: Vec<Value>,
     coins: Vec<Value>,
     funding: Vec<Value>,
+    /// Symbols and coins that the lists lack, although a question for one of them finds it.
+    unlisted: Vec<&'static str>,
 }
 
 struct Bybit {
@@ -96,12 +99,22 @@ struct Bybit {
     page: usize,
     /// The currencies in the list of contracts. Without any, there is no list.
     currencies: Vec<&'static str>,
+    /// Contracts that have just come into that list.
+    new_contracts: Vec<&'static str>,
+    /// There is an error for the positions in this currency.
+    broken: &'static str,
+    /// Questions for one symbol or one coin are refused.
+    refuses_one: bool,
+    /// Questions for one symbol or one coin have no answer at the moment.
+    busy_one: bool,
     /// The connections of the stream that are logged in, with the number of the key and the
     /// topics.
     streams: BTreeMap<usize, (usize, Vec<String>)>,
     /// The request on the stream that is refused.
     refused: &'static str,
     asked: Vec<String>,
+    /// The same with the number of the key, and when it came.
+    times: Vec<(usize, Instant, String)>,
     signatures: Vec<String>,
 }
 
@@ -137,9 +150,16 @@ fn coin(name: &str, balance: &str) -> Value {
 
 fn client(number: usize) -> Client {
     Client {
+        // The fields of a real answer, which has no `isFixApi`.
         key: json!({
-            "readOnly": 1, "userID": UIDS[number], "uta": 1, "ips": ["192.0.2.10"],
-            "isFixApi": false, "deadlineDay": -2, "permissions": {"ContractTrade": ["Position"]},
+            "readOnly": 1, "type": 1, "isMaster": true, "userID": UIDS[number], "uta": 1,
+            "ips": ["192.0.2.10"], "deadlineDay": -2,
+            "permissions": {
+                "ContractTrade": ["Order", "Position"], "Spot": ["SpotTrade"],
+                "Wallet": ["AccountTransfer"], "Options": ["OptionsTrade"],
+                "Derivatives": ["DerivativesTrade"], "CopyTrading": [], "BlockTrade": [],
+                "Exchange": ["ExchangeHistory"], "NFT": [], "Affiliate": [],
+            },
         }),
         account: json!({"unifiedMarginStatus": 5, "marginMode": "REGULAR_MARGIN"}),
         linear: vec![position("BTCUSDT", "5", 1), position("ETHUSDT", "-7", 1)],
@@ -147,6 +167,7 @@ fn client(number: usize) -> Client {
         options: vec![position("BTC-26MAR27-90000-C-USDT", "2", 1)],
         coins: vec![coin("USDT", "100")],
         funding: vec![json!({"coin": "ETH", "walletBalance": "2", "transferBalance": "2"})],
+        unlisted: Vec::new(),
     }
 }
 
@@ -175,6 +196,23 @@ fn parameter<'a>(asked: &'a Asked, name: &str) -> &'a str {
         .map_or("", |(_, value)| value)
 }
 
+impl Client {
+    fn is_unlisted(&self, name: &Value) -> bool {
+        self.unlisted.iter().any(|unlisted| name == unlisted)
+    }
+
+    /// Those of a wallet that an answer has. A coin that is asked for is always there.
+    fn coins(&self, asked: &Asked, all: &[Value]) -> Vec<Value> {
+        let name = parameter(asked, "coin");
+        if name.is_empty() {
+            let is_listed = |coin: &&Value| !self.is_unlisted(&coin["coin"]);
+            return all.iter().filter(is_listed).cloned().collect();
+        }
+        let found = all.iter().find(|coin| coin["coin"] == name);
+        vec![found.cloned().unwrap_or_else(|| coin(name, "0"))]
+    }
+}
+
 impl Bybit {
     fn answer(&mut self, asked: &Asked) -> Reply {
         assert_eq!(asked.method, "GET");
@@ -194,9 +232,23 @@ impl Bybit {
         };
         let time: u64 = asked.header("x-bapi-timestamp").parse().unwrap();
         assert!(time < exchange_ms() + 1_000 && time + 5_000 >= exchange_ms());
+        let text = format!("{}?{}", asked.path, asked.query);
+        self.times.push((number, Instant::now(), text));
         let instead = self.instead.as_ref();
         if let Some((.., reply)) = instead.filter(|(p, n, _)| (*p, *n) == (&asked.path, number)) {
             return reply.clone();
+        }
+        let is_one = ["symbol", "coin"]
+            .iter()
+            .any(|name| !parameter(asked, name).is_empty());
+        if is_one && self.refuses_one {
+            return reply(10_001, &json!({}));
+        }
+        if is_one && self.busy_one {
+            return reply(10_016, &json!({}));
+        }
+        if !self.broken.is_empty() && parameter(asked, "settleCoin") == self.broken {
+            return reply(10_016, &json!({}));
         }
         let client = &self.clients[number];
         let result = match &asked.path {
@@ -205,13 +257,14 @@ impl Bybit {
             path if path == POSITIONS.path => self.positions(asked, client),
             path if path == FUNDING.path => json!({
                 "accountType": parameter(asked, "accountType"),
-                "memberId": client.key["userID"].to_string(), "balance": client.funding,
+                "memberId": client.key["userID"].to_string(),
+                "balance": client.coins(asked, &client.funding),
             }),
             path => {
                 assert_eq!(path, UNIFIED.path);
                 json!({"list": [{
                     "accountType": parameter(asked, "accountType"), "totalEquity": "100",
-                    "coin": client.coins,
+                    "coin": client.coins(asked, &client.coins),
                 }]})
             }
         };
@@ -229,6 +282,8 @@ impl Bybit {
         };
         let mut rows: Vec<Value> = self.currencies.iter().flat_map(of).collect();
         rows.push(row("BTCPERP".to_string(), "USDC"));
+        let new = self.new_contracts.iter();
+        rows.extend(new.map(|symbol| row((*symbol).to_string(), "USDT")));
         reply(
             0,
             &json!({"category": "linear", "nextPageCursor": "", "list": rows}),
@@ -295,12 +350,26 @@ impl Bybit {
             "inverse" => &client.inverse,
             _ => &client.options,
         };
+        let symbol = parameter(asked, "symbol");
+        if !symbol.is_empty() {
+            let is_asked = |row: &&Value| row["symbol"] == symbol;
+            let mut found: Vec<Value> = rows.iter().filter(is_asked).cloned().collect();
+            if found.is_empty() {
+                // Bybit tells of a symbol without a position as well.
+                let mut empty = position(symbol, "0", 1);
+                empty["side"] = json!("");
+                found.push(empty);
+            }
+            return json!({"category": category, "nextPageCursor": "", "list": found});
+        }
+        let is_listed = |row: &&Value| !client.is_unlisted(&row["symbol"]);
+        let rows: Vec<&Value> = rows.iter().filter(is_listed).collect();
         if category != "linear" {
             assert_eq!(currency, "");
             return json!({"category": category, "nextPageCursor": "", "list": rows});
         }
         let is_asked = |row: &&Value| row["symbol"].as_str().unwrap().ends_with(currency);
-        let rows: Vec<&Value> = rows.iter().filter(is_asked).collect();
+        let rows: Vec<&Value> = rows.into_iter().filter(is_asked).collect();
         // Its cursors have percent signs.
         let start = parameter(asked, "cursor").trim_start_matches("X%2C");
         let start = start.parse().unwrap_or(0);
@@ -365,6 +434,8 @@ struct World {
     folder: Folder,
     server: FakeExchange,
     program: Option<JoinHandle<Result<()>>>,
+    /// What all sessions of the program use.
+    used: Weak<Shared>,
 }
 
 impl World {
@@ -379,9 +450,14 @@ impl World {
             instead: None,
             page: 200,
             currencies: vec!["USDT", "USDC"],
+            new_contracts: Vec::new(),
+            broken: "",
+            refuses_one: false,
+            busy_one: false,
             streams: BTreeMap::new(),
             refused: "",
             asked: Vec::new(),
+            times: Vec::new(),
             signatures: Vec::new(),
         }));
         let state = Arc::clone(&bybit);
@@ -397,12 +473,19 @@ impl World {
             folder: Folder::new(),
             server: FakeExchange::start(answer).await.unwrap(),
             program: None,
+            used: Weak::new(),
         }
     }
 
     /// Start the program. `keys` says which logins have the right secret.
     async fn start(&mut self, network: &str, keys: [bool; 2]) {
         self.stop().await;
+        let shared = Arc::new(self.shared(network, keys));
+        self.used = Arc::downgrade(&shared);
+        self.program = Some(tokio::spawn(run(sessions(&shared, self.pace).unwrap())));
+    }
+
+    fn shared(&self, network: &str, keys: [bool; 2]) -> Shared {
         let account = |number: usize| {
             let (uid, owner) = (UIDS[number], number + 1);
             format!("[[account]]\ncode = \"{uid}\"\nowner = \"C{owner}\"\naccount = \"BY_1\"\n")
@@ -430,8 +513,7 @@ impl World {
         let settings = Settings::load(&config, &EXCHANGE).unwrap();
         let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
         let shared = Shared::new(settings, directory).unwrap();
-        let shared = shared.at(self.server.host(), self.stream.address());
-        self.program = Some(tokio::spawn(run(sessions(shared, self.pace).unwrap())));
+        shared.at(self.server.host(), self.stream.address())
     }
 
     /// It has given back its rings afterwards.
@@ -439,6 +521,10 @@ impl World {
         if let Some(program) = self.program.take() {
             program.abort();
             assert!(program.await.unwrap_err().is_cancelled());
+            // Its sessions end a moment later.
+            while self.used.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
     }
 
@@ -540,6 +626,28 @@ impl World {
 
     fn asked(&self) -> Vec<String> {
         self.bybit.lock().unwrap().asked.clone()
+    }
+
+    /// When the first login has asked for this.
+    fn times(&self, text: &str) -> Vec<Instant> {
+        let bybit = self.bybit.lock().unwrap();
+        let of = bybit
+            .times
+            .iter()
+            .filter(|(number, _, asked)| *number == 0 && asked.contains(text));
+        of.map(|(_, at, _)| *at).collect()
+    }
+
+    /// Wait until the first login has asked for this so many times more.
+    async fn wait_asked(&self, text: &str, more: usize) {
+        let wanted = self.times(text).len() + more;
+        for _ in 0..1_000 {
+            if self.times(text).len() >= wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("`{text}` is not asked again");
     }
 
     async fn wait_loaded(&mut self, number: usize) {
@@ -755,17 +863,22 @@ async fn a_key_without_a_permission_makes_only_that_part_stale() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_blocked_address_is_left_alone() {
-    let mut world = World::new().await;
-    world.start("mainnet", [true, true]).await;
-    world.wait_loaded(0).await;
-    world.wait_loaded(1).await;
     let html = Reply {
         status: 403,
         body: "<html>HIDDEN</html>".to_string(),
     };
-    world.change(|bybit| bybit.instead = Some((UNIFIED.path, 0, html)));
+    is_left_alone(403, html).await;
+    is_left_alone(10_018, reply(10_018, &json!({}))).await;
+}
+
+async fn is_left_alone(code: i64, answer: Reply) {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.wait_loaded(1).await;
+    world.change(|bybit| bybit.instead = Some((UNIFIED.path, 0, answer)));
     world
-        .wait_logged("Bybit blocks this address, code 403")
+        .wait_logged(&format!("Bybit blocks this address, code {code}"))
         .await;
     // Those that were on their way may still come.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1102,6 +1215,314 @@ async fn a_message_does_not_hide_that_the_loads_fail() {
         bybit.clients[0].linear[0] = position("BTCUSDT", "6", 3);
     });
     world.wait(0, "POS_BTCUSDT", live(6)).await;
+}
+
+const LINEAR: &str = "category=linear&settleCoin=USDT&limit";
+const COINS: &str = "wallet-balance?accountType=UNIFIED";
+
+/// Loads that are far enough apart to look between them.
+const SLOW: Pace = Pace {
+    gap: Duration::from_secs(1),
+    trading: Duration::from_secs(1),
+    funding: Duration::from_secs(1),
+    ..FAST
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holding_is_gone_after_two_looks_with_a_gap() {
+    let mut world = World::new().await;
+    world.pace = &SLOW;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    // Only the lists can tell.
+    world.change(|bybit| bybit.refuses_one = true);
+    world.wait_asked(LINEAR, 1).await;
+    let before = world.times(LINEAR).len();
+    world.change(|bybit| bybit.clients[0].linear.clear());
+    world.wait(0, "POS_BTCUSDT", CLOSED).await;
+    let looks = world.times(LINEAR).split_off(before);
+    assert!(looks.len() >= 2, "{looks:?}");
+    let gap = looks[1].duration_since(looks[0]);
+    assert!(gap >= Duration::from_millis(900), "{gap:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holding_that_only_the_list_lacks_is_not_closed() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let names = [
+        "BTCUSDT",
+        "BTCUSD",
+        "BTC-26MAR27-90000-C-USDT",
+        "USDT",
+        "ETH",
+    ];
+    world.change(|bybit| bybit.clients[0].unlisted = names.to_vec());
+    world.wait_asked(LINEAR, 5).await;
+    world.wait_asked(FUNDING.path, 5).await;
+    for (item, size) in [
+        ("POS_BTCUSDT", 5),
+        ("POS_BTCUSD", 300),
+        ("POS_BTC-26MAR27-90000-C-USDT", 2),
+        ("CASH_UTA_USDT", 100),
+        ("CASH_FUND_ETH", 2),
+    ] {
+        assert_eq!(world.see(0, item), live(size), "{item}");
+    }
+    // It is asked for once more, and now the exchange says that nothing is left.
+    world.change(|bybit| {
+        let client = &mut bybit.clients[0];
+        client.linear.clear();
+        client.coins.clear();
+        client.funding.clear();
+    });
+    for gone in ["POS_BTCUSDT", "CASH_UTA_USDT", "CASH_FUND_ETH"] {
+        world.wait(0, gone, CLOSED).await;
+    }
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_answer_without_dollars_is_not_a_balance_of_zero() {
+    let mut world = World::new().await;
+    world.pace = &SLOW;
+    world.change(|bybit| {
+        bybit.clients[0].account["marginMode"] = json!("ISOLATED_MARGIN");
+        bybit.refuses_one = true;
+    });
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), live(100));
+    world.wait_asked(COINS, 1).await;
+    world.change(|bybit| bybit.clients[0].unlisted = vec!["USDT"]);
+    world.wait_asked(COINS, 1).await;
+    world.change(|bybit| bybit.clients[0].unlisted.clear());
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(world.see(0, "CASH_UTA_USDT"), live(100));
+    }
+    // An account without anything still has a balance.
+    world.change(|bybit| bybit.clients[0].coins.clear());
+    world.wait(0, "CASH_UTA_USDT", live(0)).await;
+    world.wait_asked(COINS, 4).await;
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), live(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_message_does_not_hide_the_loads() {
+    let mut world = World::new().await;
+    world.change(|bybit| bybit.clients[0].linear.push(position("SOLUSDT", "3", 1)));
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let connection = world.wait_connected(0, None).await;
+    let repeat = |world: &World| {
+        world.tell_position(connection, "BTCUSDT", "9", 1_000);
+        // As old as what the loads have.
+        world.tell_position(connection, "ETHUSDT", "0", 1);
+        world.tell_position(connection, "SOLUSDT", "8", 1);
+    };
+    repeat(&world);
+    world.wait(0, "POS_BTCUSDT", live(9)).await;
+    world.wait(0, "POS_ETHUSDT", CLOSED).await;
+    world.wait(0, "POS_SOLUSDT", live(8)).await;
+    for _ in 0..60 {
+        repeat(&world);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for _ in 0..10 {
+        repeat(&world);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(world.see(0, "POS_BTCUSDT"), live(5));
+        assert_eq!(world.see(0, "POS_ETHUSDT"), live(-7));
+        assert_eq!(world.see(0, "POS_SOLUSDT"), live(3));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_about_a_new_contract_does_not_end_the_stream() {
+    let mut world = World::new().await;
+    world.pace = &STRICT;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let connection = world.wait_connected(0, None).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let time = exchange_ms();
+    world.change(|bybit| bybit.clients[0].linear.push(position("NEWUSDT", "4", time)));
+    world.tell_position(connection, "NEWUSDT", "4", time);
+    world.wait(0, "POS_NEWUSDT", live(4)).await;
+    tokio::time::sleep(STRICT.patience * 4).await;
+    assert_eq!(world.connection(0), Some(connection));
+    // The list is asked for again long before the hour is over, and then messages are enough.
+    world.change(|bybit| bybit.new_contracts = vec!["NEWUSDT"]);
+    for _ in 0..1_000 {
+        let asked = world.asked();
+        let lists = asked.iter().filter(|path| path.starts_with(CONTRACTS.path));
+        if lists.count() > 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    world.wait_asked(LINEAR, 1).await;
+    world.tell_position(connection, "NEWUSDT", "0", time + 1);
+    world.wait(0, "POS_NEWUSDT", CLOSED).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_request_is_left_alone() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let connection = world.wait_connected(0, None).await;
+    world.change(|bybit| {
+        bybit.instead = Some((UNIFIED.path, 0, reply(10_005, &json!({}))));
+    });
+    world.wait(0, "CASH_UTA_USDT", stale(100)).await;
+    let before = world.times(COINS).len();
+    for _ in 0..20 {
+        // Each of them asks for a load.
+        let coins = json!([{"accountType": "UNIFIED", "coin": [coin("BTC", "3")]}]);
+        world.tell(connection, "wallet", &coins);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(world.times(COINS).len(), before);
+    assert_eq!(world.see(0, "POS_BTCUSDT"), live(5));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_for_one_currency_leaves_the_others() {
+    let mut world = World::new().await;
+    world.change(|bybit| bybit.clients[0].linear.push(position("SOLUSDC", "1", 1)));
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    // Whichever of them is asked for first.
+    for (broken, stays, item) in [
+        ("USDC", "BTCUSDT", "POS_SOLUSDC"),
+        ("USDT", "SOLUSDC", "POS_BTCUSDT"),
+    ] {
+        world.change(|bybit| {
+            bybit.broken = broken;
+            let rows = &mut bybit.clients[0].linear;
+            rows.retain(|row| row["symbol"] != stays);
+            rows.push(position(stays, "6", 2));
+        });
+        world.wait(0, &format!("POS_{stays}"), live(6)).await;
+        let size = if broken == "USDC" { 1 } else { 6 };
+        world.wait(0, item, stale(size)).await;
+        world.change(|bybit| bybit.broken = "");
+        world.wait(0, item, live(size)).await;
+    }
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_error_from_a_load_stops_the_account() {
+    for (code, part) in [(10_003, POSITIONS), (10_017, UNIFIED)] {
+        let mut world = World::new().await;
+        world.start("mainnet", [true, true]).await;
+        world.wait_loaded(0).await;
+        world.change(|bybit| bybit.instead = Some((part.path, 0, reply(code, &json!({})))));
+        for (item, size) in [
+            ("POS_BTCUSDT", 5),
+            ("CASH_UTA_USDT", 100),
+            ("CASH_FUND_ETH", 2),
+        ] {
+            world.wait(0, item, stale(size)).await;
+        }
+        // Nothing more for 10 minutes, but some may still be on their way.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = world.times("/v5/").len();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(world.times("/v5/").len(), before, "{code}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_key_is_not_tried_again_soon() {
+    let mut world = World::new().await;
+    world.change(|bybit| {
+        bybit.clients[0].key["readOnly"] = json!(0);
+        bybit.clients[1].key["ips"] = json!(["*"]);
+    });
+    world.start("mainnet", [true, true]).await;
+    world.wait_logged("the key must be read-only").await;
+    // The other one works, but from every address.
+    world
+        .wait_logged("the key is valid from every address")
+        .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(world.times(KEY.path).len(), 1);
+    for hub in &mut world.hubs {
+        hub.drain();
+        assert_eq!(hub.holdings().count(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_cannot_be_checked_is_not_trusted_for_long() {
+    const DOUBT: Pace = Pace {
+        longest_trust: Duration::from_secs(2),
+        ..FAST
+    };
+    let mut world = World::new().await;
+    world.pace = &DOUBT;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|bybit| bybit.instead = Some((KEY.path, 0, reply(10_016, &json!({})))));
+    world.wait(0, "POS_BTCUSDT", stale(5)).await;
+    assert_eq!(world.see(0, "CASH_FUND_ETH"), stale(2));
+    world
+        .wait_logged("the key could not be checked for too long")
+        .await;
+    world.change(|bybit| bybit.instead = None);
+    world.wait(0, "POS_BTCUSDT", live(5)).await;
+}
+
+/// Nobody can tell whether it is gone, if the question for it has no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_holding_without_an_answer_is_stale() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|bybit| {
+        bybit.busy_one = true;
+        bybit.clients[0].linear.remove(0);
+        bybit.clients[0].funding.clear();
+    });
+    world.wait(0, "POS_BTCUSDT", stale(5)).await;
+    world.wait(0, "CASH_FUND_ETH", stale(2)).await;
+    world.wait_asked(LINEAR, 4).await;
+    assert_eq!(world.see(0, "POS_BTCUSDT"), stale(5));
+    assert_eq!(world.see(0, "POS_ETHUSDT"), live(-7));
+    world.change(|bybit| bybit.busy_one = false);
+    world.wait(0, "POS_BTCUSDT", CLOSED).await;
+    world.wait(0, "CASH_FUND_ETH", CLOSED).await;
+    world.check_log();
+}
+
+/// A position that a message opens between two currencies is not missing in the load.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_is_as_old_as_its_first_answer() {
+    let world = World::new().await;
+    let shared = Arc::new(world.shared("mainnet", [true, true]));
+    let login = shared.settings.logins[0].clone();
+    let credentials = Credentials::load(&login.key, &EXCHANGE).unwrap();
+    let api = Api::new(Arc::clone(&shared), &login, credentials).unwrap();
+    let currencies = ["USDC", "USDT"];
+    let load = crate::load::load_positions(&api, Category::Linear, &currencies, false);
+    let loaded = load.await.unwrap();
+    let answered = world.times(POSITIONS.path);
+    assert_eq!(answered.len(), 2);
+    assert!(loaded.asked.into_std() <= answered[0]);
+}
+
+#[test]
+fn the_waits_are_those_of_the_guide() {
+    let seconds = |wait: Duration| wait.as_secs();
+    assert_eq!((seconds(PACE.trading), seconds(PACE.funding)), (10, 60));
+    assert_eq!((seconds(PACE.gap), seconds(PACE.check)), (5, 30));
+    assert_eq!(seconds(PACE.longest_trust), 900);
+    assert_eq!(seconds(PACE.patience), 10);
 }
 
 #[test]

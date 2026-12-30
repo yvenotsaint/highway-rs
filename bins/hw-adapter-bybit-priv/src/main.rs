@@ -51,6 +51,7 @@ mod contracts;
 mod follow;
 mod holding;
 mod link;
+mod load;
 mod rows;
 mod session;
 mod stream;
@@ -91,20 +92,20 @@ async fn main() -> Result<()> {
     if settings.allows_unbound_key {
         warn!("[bybit-priv] allow_unbound_key is set: a stolen key would work from everywhere");
     }
-    let sessions = sessions(Shared::new(settings, directory)?, &PACE)?;
+    let shared = Arc::new(Shared::new(settings, directory)?);
+    let sessions = sessions(&shared, &PACE)?;
     unless_stopped(run(sessions)).await.unwrap_or(Ok(()))
 }
 
 /// One session for each login. Any mistake in the settings ends the program before it asks the
 /// exchange for anything.
-fn sessions(shared: Shared, pace: &'static Pace) -> Result<Vec<Session>> {
-    let shared = Arc::new(shared);
+fn sessions(shared: &Arc<Shared>, pace: &'static Pace) -> Result<Vec<Session>> {
     let mut sessions = Vec::new();
     for (number, login) in (0..).zip(&shared.settings.logins) {
         let name = &login.name;
         let credentials = Credentials::load(&login.key, &EXCHANGE);
         let credentials = credentials.with_context(|| format!("login {name}"))?;
-        let api = Api::new(Arc::clone(&shared), login, credentials)?;
+        let api = Api::new(Arc::clone(shared), login, credentials)?;
         let out = Publisher::new(login.shm_path.clone(), login.source_id.get());
         sessions.push(Session::new(api, out, pace, number));
     }

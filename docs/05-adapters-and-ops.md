@@ -459,7 +459,7 @@ hw-adapter-bybit-priv --config /etc/highway/hw-adapter-bybit-priv.toml
 - **Bind it to the address of the server.** Without that the login does not start, unless `allow_unbound_key = true` is set. Such a key ends after 90 days, and the log warns 14 days before. Keys for the demo and the testnet do not need an address.
 - `region` is the site where the account is registered: `global` (bybit.com), `tr`, `kz`, `ge`, `ae`, `eu`, `id`, `jp` or `hk`. A key works only there. Ask Bybit first whether `eu` gives keys for a program of your own. The demo is only at `global`.
 - A sub-account needs a key of its own.
-- The program asks every 30 seconds what the key can do and which margin mode the account has. If the key got more rights, or Bybit refuses it, all holdings of the account become `STALE`, and it checks again after 10 minutes.
+- The program asks every 30 seconds what the key can do and which margin mode the account has. If the key got more rights, or Bybit refuses it, all holdings of the account become `STALE`, and it checks again after 10 minutes. They also become `STALE` if the key could not be checked for 15 minutes.
 
 **The accounts file** says whose account each `uid` is, as for OKX. All account names begin with `BY_`.
 
@@ -478,9 +478,10 @@ hw-adapter-bybit-priv --config /etc/highway/hw-adapter-bybit-priv.toml
 - **Totals and coins are two views of the same money.** Never add them up.
 - **How fresh the values are.** A stream brings a change of a position or of the balance of a coin at once. Bybit sends nothing when only prices move, so profits, margins, equity and totals come with the loads: positions and the unified account every 10 seconds, the funding wallet every 60 seconds. They become `STALE` after 30 and 180 seconds without a good answer, even if the stream goes on. Do not use them for the risk check of an order.
 - **Without the stream only the speed is lost.** The loads go on as before. The program gives the stream up and starts a new one if a load shows a new size of a position and the stream has not told it within 10 seconds. A quiet stream alone is normal. For the sites `ae` and `eu`, and for the testnet of `jp` and `hk`, Bybit documents no private stream, so the program uses none there.
-- **If the stream and the loads disagree**, the newer one counts. If three loads in a row are older than a message, the loads win.
-- **A closed holding becomes 0** as soon as the stream says so, or when two loads in a row lack it. That takes up to about 20 seconds, in the funding wallet about 70. An error never closes anything.
-- **A key without the right for a part** makes that part `STALE`. The rest goes on.
+- **If the stream and the loads disagree**, the newer one counts. If three loads in a row contradict a message, the loads win, also if the message comes again and again.
+- **A closed holding becomes 0** as soon as the stream says so, or when two loads in a row lack it, at least 5 seconds apart. That takes up to about 20 seconds, in the funding wallet about 70. After each of these loads the program also asks for that symbol or coin alone, and closes nothing that Bybit still shows there. An error never closes anything.
+- **A key without the right for a part** makes that part `STALE`. The rest goes on. The program sends a refused request again only after 10 minutes.
+- **An error for one settlement currency**, such as USDC, does not stop the other linear contracts. From the second failed load on, the positions in that currency are `STALE`. So are, until the error is over, positions that the loads no longer show, because nothing is closed while an answer is missing.
 - **The request limit.** Bybit counts all requests from one address: 600 in 5 seconds. The program uses at most 300, for all accounts together. One account needs about 35 in a minute, and a few more while its balances change. With more than about 70 accounts the loads become slower, and the times above longer. If Bybit blocks the address, the program asks nothing for 10 minutes, and everything becomes `STALE`.
 
 **Not shown:** money in earn products, trading bots, copy trading and loans, the greeks of options, and the funding wallet of the demo. Bybit does not say whether its balances contain stocks.

@@ -333,13 +333,43 @@ fn an_isolated_account_has_free_coins_and_no_total() {
         "coin": "USDT", "walletBalance": "0", "equity": "0", "borrowAmount": "0", "locked": "0",
         "bonus": "0", "totalOrderIM": "0", "totalPositionIM": "0", "totalPositionMM": "0",
     });
-    for coins in [json!([]), json!([empty])] {
-        let listed = balance(&coins, true);
-        assert_eq!(listed.rows.len(), 1, "{coins}");
-        assert_eq!(value(&listed.rows[0], KEY_CASH_CURRENT), Some(0));
-    }
+    let listed = balance(&json!([empty]), true);
+    assert_eq!(listed.rows, [read(|lookup| no_dollars(ASKED, lookup))]);
+    assert_eq!(value(&listed.rows[0], KEY_CASH_CURRENT), Some(0));
+    // An answer without it says nothing.
+    assert_eq!(balance(&json!([]), true).rows, []);
     let listed = balance(&json!([empty]), false);
     assert_eq!(listed.rows[1].state, State::Closed);
+}
+
+#[test]
+fn only_the_newest_word_about_dollars_counts() {
+    let mut dollars = Dollars::default();
+    let mut note = |balance: Option<Value>, mark| {
+        let coins = balance.map_or(json!([]), |coin| json!([coin]));
+        let listed = read(|lookup| unified(&account(&coins), true, mark, lookup));
+        for row in &listed.rows {
+            read(|lookup| dollars.note(row, lookup));
+        }
+        dollars.are_there()
+    };
+    let mut empty = usdt();
+    for name in ["walletBalance", "equity", "borrowAmount", "locked"] {
+        empty[name] = json!("0");
+    }
+    for name in ["totalOrderIM", "totalPositionIM", "totalPositionMM"] {
+        empty[name] = json!("0");
+    }
+    assert!(!note(None, 1));
+    assert!(note(Some(usdt()), 5));
+    assert!(note(None, 6));
+    // An older answer.
+    assert!(note(Some(empty.clone()), 4));
+    assert!(!note(Some(empty), 7));
+    // One that nobody understands is no zero.
+    let mut odd = usdt();
+    odd["equity"] = json!(1);
+    assert!(note(Some(odd), 8));
 }
 
 #[test]
