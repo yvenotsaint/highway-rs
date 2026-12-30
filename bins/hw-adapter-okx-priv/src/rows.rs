@@ -36,6 +36,17 @@ impl Listed {
     }
 }
 
+/// Where an answer about the account comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// An answer to a question. What it does not have, the account does not have.
+    Load,
+    /// The first page of a snapshot of the stream. It has the totals.
+    FirstPage,
+    /// A further page or a change. It may lack the totals.
+    Message,
+}
+
 /// How the numbers become whole ones.
 pub(crate) struct Lookup<'a> {
     pub(crate) instrument: &'a dyn Fn(&InstrumentId) -> Option<Instrument>,
@@ -166,7 +177,7 @@ fn position_state(
     let (size, places) = match holding {
         Holding::Contract { slot, .. } => (contract_size(row, *slot), PLACES),
         Holding::SpotMargin { .. } => {
-            if text(row, "posCcy") == Some(&instrument.quote) {
+            if text(row, "posCcy") == Some(&instrument.quote) && !is_zero(row, "pos") {
                 notes.push(format!(
                     "{id}: OKX does not say in what a short is counted; it is stale"
                 ));
@@ -195,11 +206,19 @@ fn contract_size(row: &Value, slot: Slot) -> Result<i64, BadNumber> {
     }
 }
 
-/// In coins. It has more places than any order, because fees are taken from it.
+/// Whether the text is a zero, not only one after rounding.
+fn is_zero(row: &Value, name: &str) -> bool {
+    let text = text(row, name).unwrap_or_default();
+    text.contains('0') && text.bytes().all(|byte| byte == b'0' || byte == b'.')
+}
+
+/// In coins. It has more places than any order, because fees are taken from it. Without a size
+/// it has no side.
 fn margin_size(row: &Value, base: &str, places: u8) -> Result<i64, BadNumber> {
     let is_long = !base.is_empty() && text(row, "posCcy") == Some(base);
     let sent = required(row, "pos", places)?;
-    (is_long && sent >= 0).then_some(sent).ok_or(BadNumber)
+    let is_known = is_zero(row, "pos") || (is_long && sent >= 0);
+    is_known.then_some(sent).ok_or(BadNumber)
 }
 
 /// The margins of a single position are left out: OKX contradicts itself about their unit.
@@ -228,18 +247,19 @@ fn position_values(
 }
 
 /// The answer of `account/balance`, or a message about the account. `None` if it is not about one
-/// account. If it `needs_total` and has none, the total is stale; otherwise it stays as it was.
-pub(crate) fn balance(data: &[Value], needs_total: bool, lookup: &Lookup<'_>) -> Option<Listed> {
+/// account. A load or first page without a total makes it stale; after another message it stays
+/// as it was.
+pub(crate) fn balance(data: &[Value], source: Source, lookup: &Lookup<'_>) -> Option<Listed> {
     let [account] = data else {
         return None;
     };
     let coins = account.get("details")?.as_array()?;
     let mut listed = Listed::new();
-    if needs_total || code(account, "totalEq").is_some() {
+    if source != Source::Message || code(account, "totalEq").is_some() {
         listed.rows.push(Row {
             holding: Holding::Total,
             mark: mark(account),
-            state: state_of(total(account)),
+            state: state_of(total(account, source)),
         });
     }
     for row in coins {
@@ -322,7 +342,8 @@ fn trading_coin(row: &Value, places: u8) -> Result<State, BadNumber> {
     Ok(State::Open(values))
 }
 
-fn total(account: &Value) -> Result<State, BadNumber> {
+/// In a message a field that is not there keeps its value. Only a load takes it away.
+fn total(account: &Value, source: Source) -> Result<State, BadNumber> {
     required(account, "totalEq", PLACES)?;
     let names = [
         (KEY_CASH_EQUITY, "totalEq"),
@@ -332,7 +353,11 @@ fn total(account: &Value) -> Result<State, BadNumber> {
         (KEY_POS_MM, "mmr"),
         (KEY_POS_VM, "upl"),
     ];
-    money_values(account, PLACES, &names).map(State::Open)
+    let mut values = money_values(account, PLACES, &names)?;
+    if source != Source::Load {
+        values.retain(|(_, value)| value.is_some());
+    }
+    Ok(State::Open(values))
 }
 
 fn currency_total(row: &Value, places: u8) -> Result<State, BadNumber> {

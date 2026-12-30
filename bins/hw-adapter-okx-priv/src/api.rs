@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::bail;
@@ -17,7 +17,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 use time::OffsetDateTime;
-use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::instruments::{InstrumentId, Instruments};
@@ -56,11 +55,14 @@ const WINDOW: Duration = Duration::from_secs(10);
 /// After the exchange has said that there were too many.
 const LEAST_PAUSE: Duration = Duration::from_secs(2);
 
-const MEASURE_INTERVAL: Duration = Duration::from_secs(600);
+const MEASURE_INTERVAL: Duration = Duration::from_secs(300);
 /// After a failure, and also if the exchange does not accept the time.
 const MEASURE_RETRY: Duration = Duration::from_secs(10);
 /// OKX refuses a request whose time is 30 s off.
 const NOTABLE_MS: u64 = 5_000;
+
+/// Nothing goes out for so long after the address was banned, or longer if the answer says so.
+const BAN_PAUSE: Duration = Duration::from_secs(60);
 
 /// OKX takes 3 new connections in a second from one address, also those for public data.
 const CONNECT_GAP: Duration = Duration::from_millis(500);
@@ -75,6 +77,12 @@ pub(crate) enum ApiError {
     /// Asking again soon is of no use.
     #[error("{path}: OKX does not accept this key here, code {code}")]
     Key { path: &'static str, code: String },
+    /// The key is known, but may not use this call.
+    #[error("{path}: the key has no right for this call, code {code}")]
+    Denied { path: &'static str, code: String },
+    /// Not an answer of OKX itself, and about our address, not about a key.
+    #[error("{path}: this address is refused with status 403")]
+    Banned { path: &'static str },
     #[error("{path}: OKX does not accept the time of the request, code {code}")]
     Time { path: &'static str, code: String },
     #[error("{path}: too many requests, code {code}")]
@@ -108,6 +116,8 @@ pub(crate) struct Shared {
     pub(crate) settings: Settings,
     pub(crate) directory: Directory,
     pub(crate) instruments: Instruments,
+    /// Known to all logins, unlike the limits of an account.
+    ban: Ban,
     /// Keeps the starts of all streams apart.
     pub(crate) connects: ConnectPace,
     clock: Clock,
@@ -126,6 +136,7 @@ impl Shared {
             directory,
             instruments: Instruments::default(),
             connects: ConnectPace::new(CONNECT_GAP),
+            ban: Ban::default(),
             clock: Clock::new(),
             host: None,
             stream_url: None,
@@ -210,18 +221,25 @@ impl Api {
 
     /// The time of the exchange in milliseconds since 1970.
     pub(crate) async fn time(&self) -> Result<u64, ApiError> {
-        self.shared.clock.measure(&self.public).await?;
+        self.measure().await?;
         Ok(self.shared.clock.time.now_ms()?)
     }
 
     /// The exchange has refused it.
-    pub(crate) async fn distrust_time(&self) {
-        self.shared.clock.distrust().await;
+    pub(crate) fn distrust_time(&self) {
+        self.shared.clock.distrust();
+    }
+
+    async fn measure(&self) -> Result<(), ApiError> {
+        let shared = &self.shared;
+        shared.clock.measure(&self.public, &shared.ban).await
     }
 
     /// Get what [`Api::lookup`] needs for these instruments.
     pub(crate) async fn learn(&self, needed: &BTreeSet<InstrumentId>) {
-        self.shared.instruments.learn(&self.public, needed).await;
+        let shared = &self.shared;
+        let instruments = &shared.instruments;
+        instruments.learn(&self.public, &shared.ban, needed).await;
     }
 
     pub(crate) fn lookup<T>(&self, work: impl FnOnce(&Lookup<'_>) -> T) -> T {
@@ -238,7 +256,8 @@ impl Api {
 
     /// Ask for something of the account.
     pub(crate) async fn ask(&self, call: &Call) -> Result<Reply, ApiError> {
-        self.shared.clock.measure(&self.public).await?;
+        self.shared.ban.wait().await;
+        self.measure().await?;
         let mut asked_ms = 0;
         let sign = || {
             asked_ms = self.shared.clock.time.now_ms().unwrap_or(0);
@@ -254,7 +273,8 @@ impl Api {
             Err(ApiError::TooMany { .. }) => {
                 self.private.budget().pause(answer.sent, LEAST_PAUSE);
             }
-            Err(ApiError::Time { .. }) => self.shared.clock.distrust().await,
+            Err(ApiError::Time { .. }) => self.shared.clock.distrust(),
+            Err(ApiError::Banned { .. }) => self.shared.ban.hit(&answer),
             Ok(_) | Err(_) => {}
         }
         result
@@ -279,11 +299,16 @@ impl Api {
 /// Ask for something that everybody can see.
 pub(crate) async fn ask_public(
     rest: &Rest,
+    ban: &Ban,
     call: &Call,
     query: &str,
 ) -> Result<Vec<Value>, ApiError> {
+    ban.wait().await;
     let answer = rest.get(call, || Ok(Request::new(query))).await?;
     let result = read(call.path, &answer);
+    if matches!(result, Err(ApiError::Banned { .. })) {
+        ban.hit(&answer);
+    }
     if matches!(result, Err(ApiError::TooMany { .. })) {
         rest.budget().pause(answer.sent, LEAST_PAUSE);
     }
@@ -312,7 +337,8 @@ fn read(path: &'static str, answer: &Answer) -> Result<Vec<Value>, ApiError> {
     let Ok(Envelope { code, data }) = serde_json::from_slice(&answer.body) else {
         return Err(match status {
             // Not from the program that answers requests, but from something before it.
-            401 | 403 => ApiError::Key {
+            403 => ApiError::Banned { path },
+            401 => ApiError::Key {
                 path,
                 code: status.to_string(),
             },
@@ -336,17 +362,56 @@ fn refusal(path: &'static str, status: u16, code: &str) -> ApiError {
     match code.as_str() {
         "50102" | "50112" => ApiError::Time { path, code },
         "50011" | "50040" => ApiError::TooMany { path, code },
-        "50007" | "50008" | "50012" | "50030" | "50035" | "50041" | "50100" | "50101" | "50105"
-        | "50110" | "50111" | "50113" | "50114" | "50119" | "50120" | "50121" | "51024" => {
-            ApiError::Key { path, code }
-        }
+        "50030" | "50035" | "50041" | "50114" | "50120" => ApiError::Denied { path, code },
+        "50007" | "50008" | "50012" | "50100" | "50101" | "50105" | "50110" | "50111" | "50113"
+        | "50119" | "50121" | "51024" => ApiError::Key { path, code },
         _ => ApiError::Failed { path, status, code },
+    }
+}
+
+/// An address that is refused is refused for every key.
+#[derive(Default)]
+pub(crate) struct Ban {
+    until: Mutex<Option<Instant>>,
+}
+
+impl Ban {
+    fn until(&self) -> Option<Instant> {
+        *self.until.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_active(&self) -> bool {
+        self.until().is_some_and(|until| until > Instant::now())
+    }
+
+    /// It can be given up at any time.
+    async fn wait(&self) {
+        while let Some(until) = self.until().filter(|until| *until > Instant::now()) {
+            // It can be extended in the meantime.
+            tokio::time::sleep_until(until).await;
+        }
+    }
+
+    fn hit(&self, answer: &Answer) {
+        let demanded = answer.header("retry-after");
+        let demanded = demanded.and_then(|seconds| seconds.trim().parse().ok());
+        let pause = demanded
+            .map_or(BAN_PAUSE, Duration::from_secs)
+            .max(BAN_PAUSE);
+        let until = later(Instant::now(), pause);
+        let mut last = self.until.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_none_or(|last| last <= Instant::now()) {
+            warn!("[okx-priv] this address is refused; all logins wait");
+        }
+        *last = (*last).max(Some(until));
     }
 }
 
 /// The time of the exchange, for all logins.
 struct Clock {
     time: ExchangeClock,
+    /// Held by the one login that asks for the time.
+    turn: tokio::sync::Mutex<()>,
     /// When it was asked last, and when to ask again.
     plan: Mutex<Plan>,
     /// Of all public requests.
@@ -364,23 +429,41 @@ impl Clock {
         let due = Instant::now();
         Self {
             time: ExchangeClock::default(),
+            turn: tokio::sync::Mutex::default(),
             plan: Mutex::new(Plan { asked: None, due }),
             budget: Arc::new(Budget::new(REQUESTS, WINDOW)),
         }
     }
 
-    /// Ask for the time if that is due. The time is known afterwards.
-    async fn measure(&self, public: &Rest) -> Result<(), ApiError> {
-        // The other logins wait for the same answer.
-        let mut plan = self.plan.lock().await;
+    fn plan(&self) -> MutexGuard<'_, Plan> {
+        self.plan.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ask for the time if that is due. The time is known afterwards. Only before the first
+    /// measurement do the logins wait for each other: later the last one is good enough, and a
+    /// pause of the call holds nobody.
+    async fn measure(&self, public: &Rest, ban: &Ban) -> Result<(), ApiError> {
+        let _turn = if self.time.now_ms().is_ok() {
+            if public.budget().paused_for().is_some() || ban.is_active() {
+                return Ok(());
+            }
+            let Ok(turn) = self.turn.try_lock() else {
+                return Ok(());
+            };
+            turn
+        } else {
+            self.turn.lock().await
+        };
         let now = Instant::now();
-        if plan.due > now && self.time.now_ms().is_ok() {
+        if self.plan().due > now && self.time.now_ms().is_ok() {
             return Ok(());
         }
-        plan.asked = Some(now);
-        plan.due = later(now, MEASURE_RETRY);
-        match self.ask(public).await {
-            Ok(()) => plan.due = later(now, MEASURE_INTERVAL),
+        *self.plan() = Plan {
+            asked: Some(now),
+            due: later(now, MEASURE_RETRY),
+        };
+        match self.ask(public, ban).await {
+            Ok(()) => self.plan().due = later(now, MEASURE_INTERVAL),
             // The last measurement is still good enough.
             Err(problem) if self.time.now_ms().is_ok() => {
                 warn!("[okx-priv] cannot ask for the time: {problem}");
@@ -390,10 +473,15 @@ impl Clock {
         Ok(())
     }
 
-    async fn ask(&self, public: &Rest) -> Result<(), ApiError> {
+    async fn ask(&self, public: &Rest, ban: &Ban) -> Result<(), ApiError> {
+        ban.wait().await;
         let answer = public.get(&TIME, || Ok(Request::default())).await?;
         let (path, status) = (TIME.path, answer.status);
-        let data = read(path, &answer)?;
+        let data = read(path, &answer).inspect_err(|problem| {
+            if matches!(problem, ApiError::Banned { .. }) {
+                ban.hit(&answer);
+            }
+        })?;
         let time = data.first().and_then(|row| row.get("ts")?.as_str());
         let time = time.and_then(|time| time.parse().ok());
         let time = time.ok_or(ApiError::Unreadable { path, status })?;
@@ -405,8 +493,8 @@ impl Clock {
     }
 
     /// The exchange has refused a time. Ask for it again, but not for every refusal.
-    async fn distrust(&self) {
-        let mut plan = self.plan.lock().await;
+    fn distrust(&self) {
+        let mut plan = self.plan();
         let now = Instant::now();
         let earliest = plan.asked.map_or(now, |asked| later(asked, MEASURE_RETRY));
         plan.due = plan.due.min(earliest);
@@ -418,8 +506,84 @@ fn later(from: Instant, wait: Duration) -> Instant {
 }
 
 #[cfg(test)]
+impl Clock {
+    /// The next request asks for the time again.
+    fn expire(&self) {
+        self.plan().due = Instant::now();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::World;
+
+    /// The two logins of one program.
+    fn logins(world: &World) -> Vec<Api> {
+        let shared = Arc::new(world.shared("mainnet", [true, true]));
+        let api = |login: &Login| {
+            let credentials = Credentials::load(&login.key, &EXCHANGE).unwrap();
+            Api::new(Arc::clone(&shared), login, credentials).unwrap()
+        };
+        shared.settings.logins.iter().map(api).collect()
+    }
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pause_of_the_time_call_does_not_hold_the_other_logins() {
+        let world = World::new().await;
+        let apis = logins(&world);
+        let [first, second] = [&apis[0], &apis[1]];
+        first.ask(&CONFIG).await.unwrap();
+        first.public.budget().pause(Instant::now(), 6 * SOON);
+        first.shared.clock.expire();
+        let both = async {
+            tokio::select! {
+                _ = first.ask(&CONFIG) => second.ask(&CONFIG).await,
+                reply = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    second.ask(&CONFIG).await
+                } => reply,
+            }
+        };
+        assert!(tokio::time::timeout(SOON, both).await.unwrap().is_ok());
+    }
+
+    /// ASSUMED: a 403 without the usual body comes from a protection before OKX, and holds for
+    /// the address.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ban_of_the_address_is_known_to_all_logins() {
+        let world = World::new().await;
+        let apis = logins(&world);
+        apis[1].ask(&CONFIG).await.unwrap();
+        let banned = banned_reply();
+        world.change(|okx| okx.instead = Some((CONFIG.path, 0, banned)));
+        assert!(apis[0].ask(&CONFIG).await.is_err());
+        let asked = world.asked(&CONFIG);
+        let other = tokio::time::timeout(Duration::from_millis(300), apis[1].ask(&CONFIG));
+        assert!(other.await.is_err());
+        assert_eq!(world.asked(&CONFIG), asked);
+    }
+
+    fn banned_reply() -> hw_crypto_priv::test_support::Reply {
+        hw_crypto_priv::test_support::Reply {
+            status: 403,
+            body: "<html>".to_string(),
+        }
+    }
+
+    /// An answer says nothing about what has happened after its question.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_time_of_an_answer_is_that_of_its_question() {
+        const DELAY: Duration = Duration::from_millis(300);
+        let world = World::new().await;
+        let apis = logins(&world);
+        apis[0].ask(&CONFIG).await.unwrap();
+        world.change(|okx| okx.delay = DELAY);
+        let reply = apis[0].ask(&CONFIG).await.unwrap();
+        assert!(reply.asked.elapsed() >= DELAY);
+    }
 
     #[test]
     fn the_program_only_reads() {
@@ -457,6 +621,18 @@ mod tests {
             }
         }
         assert_eq!(urls.len(), 6);
+    }
+
+    /// A right that is missing for a call, against a key that is not accepted at all.
+    #[test]
+    fn a_missing_right_is_told_from_a_wrong_key() {
+        let of = |code| refusal("/x", 200, code);
+        for code in ["50030", "50035", "50041", "50114", "50120"] {
+            assert!(matches!(of(code), ApiError::Denied { .. }), "{code}");
+        }
+        for code in ["50101", "50105", "50110", "50111", "50113", "50119"] {
+            assert!(matches!(of(code), ApiError::Key { .. }), "{code}");
+        }
     }
 
     #[test]

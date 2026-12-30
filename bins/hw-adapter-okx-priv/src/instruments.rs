@@ -9,7 +9,7 @@ use log::warn;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::api::{ask_public, INSTRUMENTS};
+use crate::api::{ask_public, Ban, INSTRUMENTS};
 
 /// The longest wait of a load for this. What is not known then is stale until the next one.
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -80,12 +80,12 @@ impl Instruments {
     }
 
     /// Ask for the lists that `needed` instruments are in, unless they are known.
-    pub(crate) async fn learn(&self, public: &Rest, needed: &BTreeSet<InstrumentId>) {
+    pub(crate) async fn learn(&self, public: &Rest, ban: &Ban, needed: &BTreeSet<InstrumentId>) {
         let queries = self.queries(needed);
         if queries.is_empty() {
             return;
         }
-        let done = tokio::time::timeout(PATIENCE, self.ask(public, queries)).await;
+        let done = tokio::time::timeout(PATIENCE, self.ask(public, ban, queries)).await;
         // CANCEL-SAFE: a list is taken over at once or not at all.
         if done.is_err() {
             warn!("[okx-priv] no list of instruments in time; asking again");
@@ -98,7 +98,7 @@ impl Instruments {
         missing.filter_map(|(kind, id)| query(*kind, id)).collect()
     }
 
-    async fn ask(&self, public: &Rest, queries: BTreeSet<String>) {
+    async fn ask(&self, public: &Rest, ban: &Ban, queries: BTreeSet<String>) {
         // Another login may be asking for the same.
         let mut asked = self.asked.lock().await;
         for query in queries {
@@ -108,7 +108,7 @@ impl Instruments {
                 continue;
             }
             asked.insert(query.clone(), later(now, RETRY));
-            match ask_public(public, &INSTRUMENTS, &query).await {
+            match ask_public(public, ban, &INSTRUMENTS, &query).await {
                 Ok(rows) => {
                     self.add(&rows);
                     asked.insert(query, later(now, INTERVAL));

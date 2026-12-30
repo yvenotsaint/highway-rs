@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use crate::api::Api;
 use crate::holding::{Holding, Part};
-use crate::rows::{balance, instruments_of, positions, Listed};
+use crate::rows::{balance, instruments_of, positions, Listed, Source};
 
 /// OKX sends the pages of a snapshot at once. An account has at most some thousand rows.
 const MAX_WAITING: usize = 1_000;
@@ -262,7 +262,7 @@ impl Reader {
                     return Ok(Some(News::Ready));
                 }
             }
-            "login" | "error" => return Err(self.refusal(code).await),
+            "login" | "error" => return Err(self.refusal(code)),
             // The exchange closes the connection within a minute.
             "notice" if code == "64008" => return Err(lost("OKX is about to close it")),
             "channel-conn-count-error" => {
@@ -273,12 +273,12 @@ impl Reader {
         Ok(None)
     }
 
-    async fn refusal(&self, code: &str) -> End {
+    fn refusal(&self, code: &str) -> End {
         let is_code = code.len() <= 8 && code.bytes().all(|byte| byte.is_ascii_digit());
         let code = if is_code { code } else { "unknown" };
         match code {
             "60004" | "60006" => {
-                self.api.distrust_time().await;
+                self.api.distrust_time();
                 End::Lost(format!(
                     "OKX does not accept the time of the login, code {code}"
                 ))
@@ -331,8 +331,12 @@ impl Reader {
             return Some(Listed::new());
         }
         // It is not documented whether all pages and changes have the totals.
-        let needs_total = page.is_some_and(|page| page.number == 1);
-        self.api.lookup(|lookup| balance(data, needs_total, lookup))
+        let source = if page.is_some_and(|page| page.number == 1) {
+            Source::FirstPage
+        } else {
+            Source::Message
+        };
+        self.api.lookup(|lookup| balance(data, source, lookup))
     }
 }
 
