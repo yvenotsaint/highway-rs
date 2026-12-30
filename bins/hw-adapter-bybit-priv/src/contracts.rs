@@ -26,8 +26,13 @@ const MAX_CONTRACTS: usize = 100_000;
 #[derive(Debug, Default, PartialEq, Eq)]
 struct List {
     currencies: BTreeSet<String>,
-    /// Only of prices with more places than usual.
-    price_places: BTreeMap<String, u8>,
+    contracts: BTreeMap<String, Contract>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Contract {
+    settle: String,
+    price_places: u8,
 }
 
 /// The lists of all sites that a login needs. What was in one stays here, because a position can
@@ -56,8 +61,15 @@ impl Contracts {
     /// The decimal places for the prices of a contract.
     pub(crate) fn price_places(&self, region: &str, symbol: &str) -> u8 {
         let known = self.known();
-        let places = known.get(region).and_then(|l| l.price_places.get(symbol));
-        places.copied().unwrap_or(PLACES)
+        let contract = known.get(region).and_then(|l| l.contracts.get(symbol));
+        contract.map_or(PLACES, |contract| contract.price_places)
+    }
+
+    /// The currency in which a linear contract is settled. Its symbol does not always have it.
+    pub(crate) fn settle(&self, region: &str, symbol: &str) -> Option<String> {
+        let known = self.known();
+        let contract = known.get(region)?.contracts.get(symbol)?;
+        Some(contract.settle.clone())
     }
 
     /// Ask for the list of `region` if that is due.
@@ -93,9 +105,11 @@ impl Contracts {
         let mut known = self.known();
         let list = known.entry(region).or_default();
         list.currencies.extend(new.currencies);
-        for (symbol, places) in new.price_places {
-            // Clients rely on places that stay the same.
-            list.price_places.entry(symbol).or_insert(places);
+        for (symbol, contract) in new.contracts {
+            if list.contracts.len() < MAX_CONTRACTS {
+                // Clients rely on places that stay the same.
+                list.contracts.entry(symbol).or_insert(contract);
+            }
         }
     }
 }
@@ -111,14 +125,13 @@ fn read(pages: &[Vec<Value>]) -> Option<List> {
             let step = filter.get("tickSize")?.as_str()?;
             (!step.is_empty()).then_some(step)
         });
-        let places = price_places(step?);
-        if places > PLACES {
-            list.price_places
-                .insert(text("symbol")?.to_string(), places);
-        }
+        let contract = Contract {
+            settle: currency.to_string(),
+            price_places: price_places(step?).max(PLACES),
+        };
+        list.contracts.insert(text("symbol")?.to_string(), contract);
     }
-    let has_room =
-        list.currencies.len() <= MAX_CURRENCIES && list.price_places.len() <= MAX_CONTRACTS;
+    let has_room = list.currencies.len() <= MAX_CURRENCIES && list.contracts.len() <= MAX_CONTRACTS;
     (has_room && !list.currencies.is_empty()).then_some(list)
 }
 
@@ -154,6 +167,9 @@ mod tests {
         assert_eq!(contracts.currencies("global"), (all, true));
         assert_eq!(contracts.price_places("global", "ACMEUSDX"), 10);
         assert_eq!(contracts.price_places("global", "ACMEUSDT"), PLACES);
+        let settle = |symbol| contracts.settle("global", symbol);
+        assert_eq!(settle("ACMEUSDX").as_deref(), Some("USDX"));
+        assert_eq!(settle("OTHERUSDT"), None);
         // Another site has contracts of its own.
         assert!(!contracts.currencies("kz").1);
     }
@@ -162,6 +178,7 @@ mod tests {
     fn a_list_with_an_odd_row_is_no_list() {
         for wrong in [
             json!({"symbol": "ACMEUSDT"}),
+            json!({"settleCoin": "USDT", "priceFilter": {"tickSize": "0.1"}}),
             row("ACMEUSDT", "", "0.1"),
             row("ACMEUSDT", "A&B", "0.1"),
             row("ACMEUSDT", "USDT", ""),

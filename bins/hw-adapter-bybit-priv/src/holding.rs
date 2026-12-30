@@ -57,6 +57,11 @@ impl Category {
             Self::Option => "option",
         }
     }
+
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        let all = [Self::Linear, Self::Inverse, Self::Option];
+        all.into_iter().find(|category| category.name() == name)
+    }
 }
 
 /// With the names of the exchange, exactly.
