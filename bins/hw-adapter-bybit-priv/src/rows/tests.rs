@@ -17,6 +17,7 @@ fn read<T>(work: impl FnOnce(&Lookup<'_>) -> T) -> T {
     work(&Lookup {
         price_places: &|symbol| if symbol == "TINYUSDT" { 10 } else { PLACES },
         places: &places,
+        settle: &|symbol| symbol.ends_with("USDT").then(|| "USDT".to_string()),
     })
 }
 
@@ -44,6 +45,45 @@ fn with(name: &str, value: Value) -> Listed {
     let mut row = short();
     row[name] = value;
     linear(row)
+}
+
+/// As a message has it.
+fn news(category: &str, size: &str, time: &str) -> Value {
+    let mut row = short();
+    let average = row["avgPrice"].take();
+    row.as_object_mut().unwrap().remove("avgPrice");
+    row["entryPrice"] = average;
+    row["category"] = json!(category);
+    row["size"] = json!(size);
+    row["updatedTime"] = json!(time);
+    row
+}
+
+#[test]
+fn a_message_about_a_position_is_like_an_answer() {
+    let changed = |rows: &[Value]| read(|lookup| changed_positions(rows, lookup));
+    assert_eq!(
+        changed(&[news("linear", "2.5", "1798550000200")]),
+        linear(short())
+    );
+    // Of two about the same position the newer one counts.
+    let (old, new) = (news("linear", "1", "7"), news("linear", "0", "8"));
+    for rows in [[old.clone(), new.clone()], [new, old]] {
+        let listed = changed(&rows);
+        assert_eq!(listed.rows.len(), 1);
+        assert_eq!(listed.rows[0].state, State::Closed);
+        assert_eq!(listed.rows[0].mark, Some(8));
+    }
+    let mut inverse = news("inverse", "300", "9");
+    inverse["symbol"] = json!("ACMEUSD");
+    let row = &changed(&[inverse]).rows[0];
+    assert_eq!(row.holding.names().currency, "ACME");
+    let mut unknown = news("linear", "1", "9");
+    unknown["symbol"] = json!("ACMEPERP");
+    for row in [unknown, news("spot", "1", "9"), short()] {
+        let listed = changed(&[row]);
+        assert!(!listed.is_whole && listed.rows.is_empty());
+    }
 }
 
 #[test]
@@ -247,6 +287,34 @@ fn a_borrowed_coin_is_seen_as_a_debt() {
     ] {
         assert_eq!(value(total, key), Some(expected * UNIT), "{key:?}");
     }
+}
+
+#[test]
+fn a_message_about_coins_proves_nothing_about_the_others() {
+    let changed = |rows: &Value, is_isolated| {
+        let rows = rows["list"].as_array().unwrap();
+        read(|lookup| changed_balances(rows, is_isolated, ASKED, lookup))
+    };
+    let mut message = account(&json!([usdt()]));
+    let same = balance(&json!([usdt()]), false);
+    assert_eq!(changed(&message, false), same);
+    // A total with a gap is not better than the last one.
+    message["list"][0]["totalMarginBalance"] = json!("");
+    let listed = changed(&message, false);
+    assert_eq!((listed.rows.len(), listed.is_whole), (1, true));
+    assert_eq!(listed.rows[0].holding, Holding::Unified("USDT".into()));
+    // Dollars that are missing here are not 0, but those that are 0 stay.
+    let nothing = account(&json!([]));
+    assert_eq!(changed(&nothing, true).rows, []);
+    let empty = json!({
+        "coin": "USDT", "walletBalance": "0", "equity": "0", "borrowAmount": "0",
+    });
+    let listed = changed(&account(&json!([empty])), true);
+    assert_eq!(value(&listed.rows[0], KEY_CASH_CURRENT), Some(0));
+    let mut other = account(&json!([usdt()]));
+    other["list"][0]["accountType"] = json!("CONTRACT");
+    let listed = changed(&other, false);
+    assert!(!listed.is_whole && listed.rows.is_empty());
 }
 
 #[test]

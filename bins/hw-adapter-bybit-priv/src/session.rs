@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use hw_accounts::Scope;
-use hw_crypto_priv::{ClaimError, Kind, Load, Part as _, Row, Schedule, State, Table};
+use hw_crypto_priv::{
+    ClaimError, Holding as _, Kind, Load, Part as _, Row, Schedule, State, Table,
+};
 use hw_publisher::Publisher;
 use log::{info, warn};
 use serde_json::Value;
@@ -16,8 +18,11 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::access::{check, Access, Refused};
 use crate::api::{later, Api, ApiError, ACCOUNT, FUNDING, KEY, UNIFIED};
+use crate::follow::Follow;
 use crate::holding::{Category, Holding, Part};
-use crate::rows::{funding, positions, unified, Listed};
+use crate::link::{Link, Retry};
+use crate::rows::{changed_balances, changed_positions, funding, positions, unified, Listed};
+use crate::stream::{Changes, End, News, Topic};
 
 /// How often everything happens.
 #[derive(Debug)]
@@ -29,7 +34,7 @@ pub(crate) struct Pace {
     /// Without a good answer for so long, nobody knows what the key may do. Longer than Bybit
     /// blocks an address.
     pub(crate) longest_trust: Duration,
-    /// Positions and the unified account.
+    /// Positions and the unified account, with and without a stream.
     pub(crate) trading: Duration,
     pub(crate) funding: Duration,
     /// Between two loads of one part. Two that both lack a holding close it, and Bybit does not say
@@ -37,6 +42,9 @@ pub(crate) struct Pace {
     pub(crate) gap: Duration,
     /// Between the starts of two logins.
     pub(crate) start: Duration,
+    /// So long after a load has shown a new size, the stream must have told it too.
+    pub(crate) patience: Duration,
+    pub(crate) stream_retry: Retry,
 }
 
 pub(crate) const PACE: Pace = Pace {
@@ -47,6 +55,12 @@ pub(crate) const PACE: Pace = Pace {
     funding: Duration::from_secs(60),
     gap: Duration::from_secs(5),
     start: Duration::from_millis(250),
+    patience: Duration::from_secs(10),
+    stream_retry: Retry {
+        first: Duration::from_secs(2),
+        longest: Duration::from_secs(60),
+        refused: Duration::from_secs(600),
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,6 +83,9 @@ const PARTS: [Part; 5] = [
     Part::Unified,
     Part::Funding,
 ];
+
+/// The parts that the stream tells about.
+const STREAMED: [Part; 4] = [Part::Linear, Part::Inverse, Part::Options, Part::Unified];
 
 struct Done {
     job: Job,
@@ -109,6 +126,10 @@ pub(crate) struct Session {
     starts: Instant,
     schedules: BTreeMap<Job, Schedule>,
     jobs: JoinSet<Done>,
+    link: Link,
+    follow: Follow,
+    /// The parts without a good load for too long.
+    silent: BTreeSet<Part>,
     /// What was last logged, so that it is not repeated.
     problems: BTreeMap<Job, String>,
 }
@@ -125,6 +146,9 @@ impl Session {
             starts: later(now, pace.start.saturating_mul(number)),
             schedules: BTreeMap::from([(Job::Check, Schedule::new(pace.check, pace.gap))]),
             jobs: JoinSet::new(),
+            link: Link::new(&pace.stream_retry),
+            follow: Follow::default(),
+            silent: BTreeSet::new(),
             problems: BTreeMap::new(),
             pace,
         }
@@ -136,9 +160,13 @@ impl Session {
         beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                // CANCEL-SAFE: `tick` and `join_next` lose nothing when the other one wins.
-                _ = beat.tick() => self.start_jobs(),
+                // CANCEL-SAFE: `tick`, `join_next` and `next` lose nothing when another one wins.
+                _ = beat.tick() => {
+                    self.watch_stream();
+                    self.start_jobs();
+                }
                 Some(done) = self.jobs.join_next() => self.finish(done)?,
+                news = self.link.next() => self.take(news)?,
             }
             // It may wait a moment for room in the ring.
             tokio::task::block_in_place(|| self.service())?;
@@ -176,7 +204,9 @@ impl Session {
         }
         for (job, schedule) in &mut self.schedules {
             if let (Job::Load(part), Output::Account(table)) = (*job, &mut self.output) {
-                table.check_silence(part, schedule.stretch());
+                if table.check_silence(part, schedule.stretch()) {
+                    self.silent.insert(part);
+                }
             }
             if schedule.due().is_none_or(|due| due > now) {
                 continue;
@@ -255,6 +285,7 @@ impl Session {
         }
         // Answers from before mean something else.
         self.stop_loads();
+        self.silent.clear();
         for part in parts {
             let interval = match part {
                 Part::Linear | Part::Inverse | Part::Options | Part::Unified => self.pace.trading,
@@ -285,7 +316,8 @@ impl Session {
                 state: State::Unclear,
             });
         }
-        // Without messages, a load is how every change arrives.
+        self.follow.load(asked, &mut rows, self.pace.patience);
+        self.silent.remove(&part);
         table.load(
             part,
             Load {
@@ -295,10 +327,92 @@ impl Session {
             },
         );
         if !table.is_loaded() || table.is_in_doubt(part) {
-            if let Some(schedule) = self.schedules.get_mut(&job) {
-                schedule.hurry();
+            self.hurry(job);
+        }
+    }
+
+    fn hurry(&mut self, job: Job) {
+        if let Some(schedule) = self.schedules.get_mut(&job) {
+            schedule.hurry();
+        }
+    }
+
+    /// Start the stream if that is due, and end it if it has not told of a change.
+    fn watch_stream(&mut self) {
+        if self.access.is_none() {
+            return;
+        }
+        if self.follow.is_deaf() {
+            let end = End::Lost("the stream has not told of a change");
+            self.end_stream(end);
+        }
+        let mut topics = BTreeSet::from([Topic::Wallet]);
+        if self.schedules.contains_key(&Job::Load(Part::Linear)) {
+            topics.insert(Topic::Positions);
+        }
+        self.link.start(&self.api, topics);
+    }
+
+    fn take(&mut self, news: Option<News>) -> Result<()> {
+        match news {
+            Some(News::Ready(topics)) => {
+                self.link.begin(&self.api.name);
+                let tells_positions = topics.contains(&Topic::Positions);
+                let now_ms = self.api.now_ms().filter(|_| tells_positions);
+                self.follow.begin(now_ms);
+                // It does not tell what is there already.
+                for part in STREAMED {
+                    self.hurry(Job::Load(part));
+                }
+            }
+            Some(News::Changes(changes)) => self.change(&changes),
+            Some(News::Ended(end)) => self.end_stream(end),
+            None => bail!("the task of the stream has ended"),
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, changes: &Changes) {
+        let (Output::Account(table), Some(access)) = (&mut self.output, &self.access) else {
+            return;
+        };
+        let is_isolated = access.modes.is_isolated();
+        let (rows, created_ms) = (&changes.rows, changes.created_ms);
+        let listed = self.api.lookup(|lookup| match changes.topic {
+            Topic::Positions => changed_positions(rows, lookup),
+            Topic::Wallet => changed_balances(rows, is_isolated, created_ms, lookup),
+        });
+        let is_clear = |row: &Row<Holding>| row.state != State::Unclear && row.mark.is_some();
+        let is_understood = listed.is_whole && listed.rows.iter().all(is_clear);
+        for note in listed.notes {
+            table.report(note);
+        }
+        for row in listed.rows {
+            let holding = row.holding.clone();
+            self.follow.message(&row);
+            table.update(row);
+            if self.silent.contains(&holding.part()) {
+                // Without loads nobody would notice that it is old.
+                table.doubt(&holding);
             }
         }
+        match changes.topic {
+            // Not all coins and totals need to be in it.
+            Topic::Wallet => self.hurry(Job::Load(Part::Unified)),
+            Topic::Positions if is_understood => {}
+            Topic::Positions => {
+                let parts = STREAMED.into_iter().filter(|part| *part != Part::Unified);
+                parts.for_each(|part| self.hurry(Job::Load(part)));
+            }
+        }
+    }
+
+    /// What is published stays: the loads go on as before.
+    fn end_stream(&mut self, end: End) {
+        self.link.finish(&self.api.name, end);
+        self.follow.end();
+        // The key may have changed.
+        self.hurry(Job::Check);
     }
 
     fn succeeded(&mut self, job: Job) {
@@ -341,6 +455,8 @@ impl Session {
 
     fn distrust(&mut self) {
         self.access = None;
+        self.link.stop();
+        self.follow.end();
         self.stop_loads();
         if let Output::Account(table) = &mut self.output {
             table.lose();
