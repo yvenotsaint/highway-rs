@@ -1,4 +1,9 @@
-//! Requests to the exchange. They can only read.
+//! Requests to the exchange: they read, and keep the key of a stream alive.
+//!
+//! The method of a request is fixed by the function that sends it, and each function takes its
+//! own type of call. No function takes a method or a body, and none sends `DELETE`.
+//! What an exchange does with a path this module cannot know. That every path only reads, or only
+//! serves a listen key, is for the constants of each adapter to keep.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -6,23 +11,68 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hw_crypto::build_private_rest_client;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
-use reqwest::{Client, Url};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, RETRY_AFTER};
+use reqwest::{Client, Method, Url};
 use thiserror::Error;
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 use crate::budget::{Budget, TooHeavy};
 use crate::clock::ClockError;
+use crate::secret::Secret;
 
 const TIMEOUT_SECONDS: u64 = 10;
 /// The longest lists, such as all options of an exchange, have some megabytes.
 const LONGEST_BODY: usize = 32 * 1024 * 1024;
 const TOO_MANY_REQUESTS: u16 = 429;
+/// The listen keys of exchanges have some 60 characters.
+const LONGEST_LISTEN_KEY: usize = 256;
 
 /// One interface of the exchange that the adapter uses. A constant in its source, so that a
 /// setting or an answer can never lead to another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Call {
+    /// From the first `/`, without a query.
+    pub path: &'static str,
+    /// What it counts for in the limit of the exchange.
+    pub weight: u32,
+}
+
+/// An interface that only reads although the exchange wants `POST` for it. A constant in the
+/// source of the adapter.
+///
+/// Only for a path that changes nothing: with a signed query, `POST` is also how exchanges take
+/// orders and withdrawals. List all of them in a test of the adapter.
+///
+/// A [`Call`] is not one of these:
+///
+/// ```compile_fail,E0308
+/// # use hw_crypto_priv::{Call, Request, Rest};
+/// # async fn f(rest: &Rest) {
+/// let call = Call { path: "/api/v3/order", weight: 1 };
+/// let _ = rest.post_read(&call, || Ok(Request::default())).await;
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadingPost {
+    /// From the first `/`, without a query.
+    pub path: &'static str,
+    /// What it counts for in the limit of the exchange.
+    pub weight: u32,
+}
+
+/// The interface that makes and renews the listen key of a stream. A constant in the source of
+/// the adapter, and never used for anything else.
+///
+/// ```compile_fail,E0308
+/// # use hw_crypto_priv::{ListenKeyCall, Request, Rest};
+/// # async fn f(rest: &Rest) {
+/// let call = ListenKeyCall { path: "/fapi/v1/listenKey", weight: 1 };
+/// let _ = rest.post_read(&call, || Ok(Request::default())).await;
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenKeyCall {
     /// From the first `/`, without a query.
     pub path: &'static str,
     /// What it counts for in the limit of the exchange.
@@ -75,6 +125,12 @@ pub enum RestError {
     /// The address would change on its way, and then the signature would be wrong.
     #[error("{path}: the path or the query has characters that must be percent-encoded")]
     BadAddress {
+        /// The path without the query.
+        path: &'static str,
+    },
+    /// The listen key is empty, too long, or has other characters than letters and digits.
+    #[error("{path}: the listen key cannot be sent")]
+    BadListenKey {
         /// The path without the query.
         path: &'static str,
     },
@@ -229,11 +285,78 @@ impl Rest {
         call: &Call,
         sign: impl FnOnce() -> Result<Request, RestError>,
     ) -> Result<Answer, RestError> {
-        self.budget.take(call.weight).await?;
-        let request = sign()?;
-        let url = self.address(call.path, &request.query)?;
+        self.send(Method::GET, call.path, call.weight, sign).await
+    }
+
+    /// Read `call` with `POST`, without a body. Otherwise like [`Rest::get`].
+    ///
+    /// # Errors
+    /// As [`Rest::get`].
+    pub async fn post_read(
+        &self,
+        call: &ReadingPost,
+        sign: impl FnOnce() -> Result<Request, RestError>,
+    ) -> Result<Answer, RestError> {
+        self.send(Method::POST, call.path, call.weight, sign).await
+    }
+
+    /// Ask for a listen key with `POST`, without a body. Otherwise like [`Rest::get`].
+    ///
+    /// The body of the answer has the key. Whoever has it can follow the account: put it into a
+    /// [`Secret`] at once, and never log the answer.
+    ///
+    /// # Errors
+    /// As [`Rest::get`].
+    pub async fn create_listen_key(
+        &self,
+        call: &ListenKeyCall,
+        sign: impl FnOnce() -> Result<Request, RestError>,
+    ) -> Result<Answer, RestError> {
+        self.send(Method::POST, call.path, call.weight, sign).await
+    }
+
+    /// Keep `key` alive with `PUT`, without a body. Otherwise like [`Rest::get`].
+    ///
+    /// `sign` gets the parameter `listenKey=...`, to put it into the query before it signs.
+    /// Some exchanges know the key from the API key alone; then `sign` leaves it out.
+    ///
+    /// # Errors
+    /// As [`Rest::get`], and if the key is not one of letters and digits. Then nothing is sent.
+    pub async fn renew_listen_key(
+        &self,
+        call: &ListenKeyCall,
+        key: &Secret,
+        sign: impl FnOnce(&str) -> Result<Request, RestError>,
+    ) -> Result<Answer, RestError> {
+        let key = key.expose();
+        let is_plain = key.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        if key.is_empty() || key.len() > LONGEST_LISTEN_KEY || !is_plain {
+            return Err(RestError::BadListenKey { path: call.path });
+        }
+        let parameter = Zeroizing::new(format!("listenKey={key}"));
+        let sign = || sign(&parameter);
+        self.send(Method::PUT, call.path, call.weight, sign).await
+    }
+
+    /// Only the functions above choose the method.
+    async fn send(
+        &self,
+        method: Method,
+        path: &'static str,
+        weight: u32,
+        sign: impl FnOnce() -> Result<Request, RestError>,
+    ) -> Result<Answer, RestError> {
+        self.budget.take(weight).await?;
+        let mut request = sign()?;
+        let url = self.address(path, &request.query)?;
+        if method != Method::GET {
+            // Some servers refuse a POST or PUT that does not tell its length.
+            let empty = HeaderValue::from_static("0");
+            request.headers.insert(CONTENT_LENGTH, empty);
+        }
         let sent = Instant::now();
-        let response = self.client.get(url).headers(request.headers).send().await;
+        let request = self.client.request(method, url).headers(request.headers);
+        let response = request.send().await;
         let mut response = response.map_err(failed)?;
         let mut answer = Answer {
             status: response.status().as_u16(),
@@ -246,7 +369,7 @@ impl Rest {
         self.heed(&answer);
         while let Some(chunk) = response.chunk().await.map_err(failed)? {
             if answer.body.len().saturating_add(chunk.len()) > LONGEST_BODY {
-                return Err(RestError::TooLong { path: call.path });
+                return Err(RestError::TooLong { path });
             }
             answer.body.extend_from_slice(&chunk);
         }
