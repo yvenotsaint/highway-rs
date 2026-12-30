@@ -93,6 +93,7 @@ async fn main() -> Result<()> {
     let shared = Shared::new(settings, directory)?;
     if !shared.checks_rights() {
         warn!("[binance-priv] demo: Binance cannot tell the rights of a demo key; not checked");
+        warn!("[binance-priv] demo has no /sapi: funding, P2P, Earn, margin and the wallet overview are not read");
     }
     let sessions = sessions(shared, &PACE)?;
     unless_stopped(run(sessions)).await.unwrap_or(Ok(()))

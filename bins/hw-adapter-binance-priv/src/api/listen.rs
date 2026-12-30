@@ -67,7 +67,8 @@ impl Product {
             (Self::Usdm | Self::Options | Self::Margin | Self::Portfolio, false) => {
                 "wss://fstream.binance.com"
             }
-            (Self::Options | Self::Margin | Self::Portfolio, true) => return None,
+            (Self::Options, true) => "wss://fstream.binancefuture.com",
+            (Self::Margin | Self::Portfolio, true) => return None,
         })
     }
 

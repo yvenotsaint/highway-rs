@@ -189,7 +189,7 @@ async fn portfolio_margin_has_its_one_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn demo_has_streams_for_the_futures_only() {
+async fn demo_has_streams_for_the_futures_and_options_only() {
     let setup = Setup {
         is_demo: true,
         ..everything()
@@ -197,8 +197,9 @@ async fn demo_has_streams_for_the_futures_only() {
     let mut bench = Bench::start(setup).await;
     bench.wait_streams("USDM", 1).await;
     bench.wait_streams("COINM", 1).await;
+    bench.wait_streams("OPTIONS", 1).await;
     bench.settle(Duration::from_millis(500)).await;
-    for path in [OPTIONS, MARGIN, PORTFOLIO_KEY] {
+    for path in [MARGIN, PORTFOLIO_KEY] {
         assert_eq!(bench.keyed("POST", path), 0, "{path}");
     }
     bench.assert_no_violations();

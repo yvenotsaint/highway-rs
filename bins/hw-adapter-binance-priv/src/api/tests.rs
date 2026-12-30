@@ -82,7 +82,10 @@ fn every_stream_address_has_a_slash_after_the_host() {
         coinm.as_deref(),
         Some("wss://demo-dstream.binance.com/ws/KEY1")
     );
-    assert!(rest.iter().all(Option::is_none));
+    let [options, others @ ..] = rest;
+    let expected = "wss://fstream.binancefuture.com/private/ws/KEY1";
+    assert_eq!(options.as_deref(), Some(expected));
+    assert!(others.iter().all(Option::is_none));
 }
 
 #[test]
@@ -104,8 +107,10 @@ fn the_rights_are_never_skipped_on_the_mainnet() {
 }
 
 #[test]
-fn options_have_no_demo_host() {
-    assert_eq!(Venue::Options.host(true), None);
+fn demo_options_are_at_the_testnet_and_portfolio_margin_has_no_demo() {
+    let testnet = Host::Exchange("testnet.binancefuture.com");
+    assert_eq!(Venue::Options.host(true), Some(testnet));
+    assert_eq!(Venue::Portfolio.host(true), None);
     assert!(stream_url(true).contains("demo-ws-api"));
     assert!(!stream_url(false).contains("demo"));
 }
@@ -220,6 +225,7 @@ fn demo_has_only_demo_hosts() {
         "demo-api.binance.com",
         "demo-fapi.binance.com",
         "demo-dapi.binance.com",
+        "testnet.binancefuture.com",
     ];
     assert_eq!(names, expected.map(Host::Exchange));
     assert_eq!(shared.stream_url, "wss://demo-ws-api.binance.com/ws-api/v3");

@@ -189,11 +189,11 @@ async fn check(api: &Api) -> Result<Checked, Problem> {
     let (products, kind) = if api.shared.checks_rights() {
         check_rights(api).await?
     } else {
-        // Binance has no other calls for demo accounts than those of these wallets.
+        // Demo has no `/sapi`, so nothing tells what the account has: these are what exists.
         let products = Products {
             margin: false,
             futures: true,
-            options: false,
+            options: true,
             portfolio: false,
         };
         (products, AccountKind::Classic)

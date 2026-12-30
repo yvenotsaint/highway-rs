@@ -119,18 +119,21 @@ impl Venue {
             (Self::Coinm, false) => "dapi.binance.com",
             (Self::Coinm, true) => "demo-dapi.binance.com",
             (Self::Options, false) => "eapi.binance.com",
+            // The options testnet; a demo key works there.
+            (Self::Options, true) => "testnet.binancefuture.com",
             (Self::Portfolio, false) => "papi.binance.com",
-            (Self::Options | Self::Portfolio, true) => return None,
+            (Self::Portfolio, true) => return None,
         }))
     }
 }
 
 /// Hosts that trade no real money. Only for keys of these can the check of the rights be left
 /// out.
-const DEMO_HOSTS: [&str; 3] = [
+const DEMO_HOSTS: [&str; 4] = [
     "demo-api.binance.com",
     "demo-fapi.binance.com",
     "demo-dapi.binance.com",
+    "testnet.binancefuture.com",
 ];
 
 /// Where the stream of the spot wallet is.
