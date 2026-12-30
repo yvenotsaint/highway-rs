@@ -36,6 +36,7 @@ members = [
     "bins/hw-adapter-okx",
     "bins/hw-adapter-okx-priv",
     "bins/hw-adapter-bitget",
+    "bins/hw-adapter-bitget-priv",
     "bins/hw-adapter-deribit",
     "bins/hw-adapter-moex-fast",
     "bins/hw-adapter-moex-asts",

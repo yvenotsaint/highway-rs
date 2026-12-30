@@ -1,0 +1,16 @@
+# Whose account each one is. The code is the user id that Bitget shows for the account. The paths
+# are PRIV.<owner>.<account>..., and every account must begin with BG_.
+# An account that is not in this file is not published. A sub-account has its own key and its own
+# entry.
+
+[[account]]
+code = "7000000001"
+owner = "C001"
+account = "BG_1"
+
+# Only balances, no positions.
+[[account]]
+code = "7000000002"
+owner = "C002"
+account = "BG_1"
+scope = "limits"
