@@ -160,3 +160,123 @@ async fn nothing_is_sent_without_the_time_of_the_exchange() {
     assert!(matches!(refused, RestError::Clock(ClockError::NotMeasured)));
     server.await.unwrap();
 }
+
+const FUNDING: ReadingPost = ReadingPost {
+    path: "/sapi/v1/asset/get-funding-asset",
+    weight: 3,
+};
+const STREAM_KEY: ListenKeyCall = ListenKeyCall {
+    path: "/fapi/v1/listenKey",
+    weight: 2,
+};
+const LISTEN_KEY: &str = "INVENTEDlistenKEY0123456789";
+
+fn listen_key(text: &str) -> Secret {
+    Secret::from(text.to_string())
+}
+
+fn signed() -> Result<Request, RestError> {
+    Request::new("timestamp=1&signature=HIDDEN").header("X-MBX-APIKEY", "INVENTED")
+}
+
+#[tokio::test]
+async fn each_kind_of_call_goes_out_with_its_method_and_without_a_body() {
+    let ok = answer("200 OK", "", "{}");
+    let (rest, server) = exchange(&[&ok, &ok, &ok]).await;
+    rest.post_read(&FUNDING, signed).await.unwrap();
+    rest.create_listen_key(&STREAM_KEY, signed).await.unwrap();
+    let with_key = |parameter: &str| Ok(Request::new(format!("{parameter}&timestamp=1")));
+    let key = listen_key(LISTEN_KEY);
+    let renewed = rest.renew_listen_key(&STREAM_KEY, &key, with_key).await;
+    assert_eq!(renewed.unwrap().status, 200);
+    let requests = server.await.unwrap();
+    let starts = [
+        "POST /sapi/v1/asset/get-funding-asset?timestamp=1&signature=HIDDEN HTTP/1.1\r\n",
+        "POST /fapi/v1/listenKey?timestamp=1&signature=HIDDEN HTTP/1.1\r\n",
+        "PUT /fapi/v1/listenKey?listenKey=INVENTEDlistenKEY0123456789&timestamp=1 HTTP/1.1\r\n",
+    ];
+    for (request, start) in requests.iter().zip(starts) {
+        assert!(request.starts_with(start), "{request}");
+        assert!(request.contains("content-length: 0\r\n"), "{request}");
+    }
+    assert!(requests[0].contains("x-mbx-apikey: INVENTED\r\n"));
+}
+
+#[tokio::test]
+async fn a_header_of_the_adapter_cannot_announce_a_body() {
+    let ok = answer("200 OK", "", "");
+    let (rest, server) = exchange(&[&ok]).await;
+    let sign = || Request::default().header("content-length", "5");
+    rest.post_read(&FUNDING, sign).await.unwrap();
+    let requests = server.await.unwrap();
+    assert!(
+        requests[0].contains("content-length: 0\r\n"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        !requests[0].contains("content-length: 5"),
+        "{}",
+        requests[0]
+    );
+}
+
+#[tokio::test]
+async fn a_listen_key_that_could_add_to_the_query_is_not_sent() {
+    let (rest, server) = exchange(&[]).await;
+    let long = "a".repeat(257);
+    for bad in ["", "a&b=c", "a=b", "a b", "a%26", "a#", "a/b", &long] {
+        let sign = |_: &str| -> Result<Request, RestError> { panic!("nothing to sign") };
+        let key = listen_key(bad);
+        let refused = rest.renew_listen_key(&STREAM_KEY, &key, sign).await;
+        let refused = refused.unwrap_err();
+        assert!(matches!(refused, RestError::BadListenKey { .. }), "{bad}");
+        assert!(all_texts(&refused).len() < 200);
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn no_error_of_post_and_put_shows_a_key_or_a_query() {
+    let redirect = answer("307 Temporary Redirect", "location: /elsewhere\r\n", "");
+    let cut = "HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{";
+    let (rest, server) = exchange(&[&redirect, cut]).await;
+    let key = listen_key(LISTEN_KEY);
+    let sign = |parameter: &str| {
+        Request::new(format!("{parameter}&signature=HIDDEN")).header("X-MBX-APIKEY", "HIDDEN")
+    };
+    // The redirect is an answer like any other and is not followed.
+    let moved = rest.renew_listen_key(&STREAM_KEY, &key, sign).await;
+    assert_eq!(moved.unwrap().status, 307);
+    let incomplete = rest.renew_listen_key(&STREAM_KEY, &key, sign).await;
+    assert_eq!(server.await.unwrap().len(), 2);
+    let no_connection = rest.renew_listen_key(&STREAM_KEY, &key, sign).await;
+    let created = rest.create_listen_key(&STREAM_KEY, signed).await;
+    let read = rest.post_read(&FUNDING, signed).await;
+    for result in [incomplete, no_connection, created, read] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, RestError::Failed(_)));
+        let shown = all_texts(&error);
+        assert!(!shown.contains("HIDDEN"), "{shown}");
+        assert!(!shown.contains(LISTEN_KEY), "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn post_and_put_share_the_budget_and_the_refusals() {
+    let ban = answer("418 I'm a teapot", "", "");
+    let (rest, server) = exchange(&[&ban]).await;
+    rest.post_read(&FUNDING, signed).await.unwrap();
+    assert!(rest.budget().paused_for().is_some());
+    assert_eq!(rest.budget().used_percent(), 3);
+    server.await.unwrap();
+
+    let (rest, server) = exchange(&[]).await;
+    let heavy = ReadingPost {
+        weight: 101,
+        ..FUNDING
+    };
+    let refused = rest.post_read(&heavy, signed).await.unwrap_err();
+    assert!(matches!(refused, RestError::TooHeavy(_)));
+    server.await.unwrap();
+}
