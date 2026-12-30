@@ -217,8 +217,11 @@ impl Session {
             self.distrust();
         }
         self.watch_age();
+        let may_post = self.api.may_post();
         for (job, schedule) in &mut self.schedules {
-            if schedule.due().is_some_and(|due| due <= now) {
+            // It waits for a check that succeeds.
+            let is_held = *job == Job::Load(Wallet::Fund) && !may_post;
+            if !is_held && schedule.due().is_some_and(|due| due <= now) {
                 schedule.begin();
                 self.jobs
                     .spawn(run_job(Arc::clone(&self.api), *job, self.pace.contracts));
@@ -360,6 +363,7 @@ impl Session {
             self.output = Output::Account(Table::new(name, account, out, &PARTS));
         }
         self.trusted = Instant::now();
+        self.api.allow_post(true);
         self.follows.values_mut().for_each(Follow::has_checked);
         let is_same = self.checked.as_ref().is_some_and(|last| {
             (&last.wallets, &last.unread) == (&checked.wallets, &checked.unread)
@@ -669,6 +673,7 @@ impl Session {
     /// What is published stays until it is too old.
     fn failed(&mut self, job: Job, problem: String) {
         if job == Job::Check {
+            self.api.allow_post(false);
             // No listen key is made or renewed after a check that has failed.
             let keyed = self.follows.iter_mut().filter(|(f, _)| **f != Feed::Spot);
             keyed.for_each(|(_, follow)| follow.halt());
@@ -697,6 +702,7 @@ impl Session {
     }
 
     fn distrust(&mut self) {
+        self.api.allow_post(false);
         self.checked = None;
         self.stop_loads();
         if let Output::Account(table) = &mut self.output {
@@ -734,7 +740,7 @@ fn feed_of(wallet: Wallet) -> Option<Feed> {
         Wallet::Options => Product::Options,
         Wallet::Cross | Wallet::Isolated => Product::Margin,
         Wallet::Pm | Wallet::PmUm | Wallet::PmCm => Product::Portfolio,
-        Wallet::EarnFlexible | Wallet::EarnLocked => return None,
+        Wallet::EarnFlexible | Wallet::EarnLocked | Wallet::Fund => return None,
     };
     Some(Feed::Key(product))
 }

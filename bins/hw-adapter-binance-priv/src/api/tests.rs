@@ -5,6 +5,7 @@ use hw_crypto_priv::{Secret, Signer};
 use hw_crypto_priv::{Directory, Settings};
 
 use super::listen::{Product, PRODUCTS};
+use super::READING_POSTS;
 use super::*;
 
 #[test]
@@ -42,6 +43,30 @@ fn the_program_only_reads() {
     );
     for endpoint in CALLS {
         assert!(endpoint.call.weight <= endpoint.venue.pool().share());
+    }
+}
+
+#[test]
+fn one_call_reads_with_post_and_no_path_changes_anything() {
+    assert_eq!(
+        READING_POSTS.map(|call| call.path),
+        ["/sapi/v1/asset/get-funding-asset"]
+    );
+    let changing = [
+        "set",
+        "subscribe",
+        "redeem",
+        "transfer",
+        "borrow",
+        "repay",
+        "order",
+    ];
+    let gets = CALLS.map(|endpoint| endpoint.call.path);
+    let posts = READING_POSTS.map(|call| call.path);
+    let keys = PRODUCTS.map(|product| product.call().path);
+    for path in gets.into_iter().chain(posts).chain(keys) {
+        let found = path.split('/').find(|part| changing.contains(part));
+        assert_eq!(found, None, "{path}");
     }
 }
 

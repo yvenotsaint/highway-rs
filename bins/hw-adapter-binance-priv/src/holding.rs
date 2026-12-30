@@ -25,9 +25,10 @@ pub(crate) enum Part {
     PmCoins,
     EarnFlexible,
     EarnLocked,
+    Fund,
 }
 
-pub(crate) const PARTS: [Part; 13] = [
+pub(crate) const PARTS: [Part; 14] = [
     Part::Spot,
     Part::UsdmCoins,
     Part::UsdmPositions,
@@ -41,11 +42,12 @@ pub(crate) const PARTS: [Part; 13] = [
     Part::PmCoins,
     Part::EarnFlexible,
     Part::EarnLocked,
+    Part::Fund,
 ];
 
 impl Part {
     /// The name in the paths of its coins and totals.
-    fn wallet(self) -> &'static str {
+    pub(crate) fn wallet(self) -> &'static str {
         match self {
             Self::Spot => "SPOT",
             Self::UsdmCoins | Self::UsdmPositions | Self::UsdmLimits => "USDM",
@@ -56,6 +58,7 @@ impl Part {
             Self::PmCoins => "PM",
             Self::EarnFlexible => "EARNF",
             Self::EarnLocked => "EARNL",
+            Self::Fund => "FUND",
         }
     }
 }
@@ -73,7 +76,8 @@ impl hw_crypto_priv::Part for Part {
             | Self::OptionCoins
             | Self::PmCoins
             | Self::EarnFlexible
-            | Self::EarnLocked => Kind::Cash,
+            | Self::EarnLocked
+            | Self::Fund => Kind::Cash,
         }
     }
 
@@ -85,7 +89,8 @@ impl hw_crypto_priv::Part for Part {
             | Self::CoinmPositions
             | Self::OptionPositions
             | Self::EarnFlexible
-            | Self::EarnLocked => 2,
+            | Self::EarnLocked
+            | Self::Fund => 2,
             Self::Spot
             | Self::UsdmCoins
             | Self::CoinmCoins
@@ -258,6 +263,7 @@ mod tests {
             (coin(Part::PmCoins), "CASH_PM_USDT"),
             (coin(Part::EarnFlexible), "CASH_EARNF_USDT"),
             (coin(Part::EarnLocked), "CASH_EARNL_USDT"),
+            (coin(Part::Fund), "CASH_FUND_USDT"),
             (coin(Part::OptionCoins), "CASH_OPT_USDT"),
             (
                 Holding::Isolated {

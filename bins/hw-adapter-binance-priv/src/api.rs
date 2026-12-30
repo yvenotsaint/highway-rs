@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use hw_crypto::ws::ConnectPace;
 use hw_crypto::Network;
 use hw_crypto_priv::{
     Answer, Budget, Call, ClockError, Credentials, Directory, Exchange, ExchangeClock, Host,
-    KeyKind, Login, Refusal, Request, Rest, RestError, Settings,
+    KeyKind, Login, ReadingPost, Refusal, Request, Rest, RestError, Settings,
 };
 use log::warn;
 use serde_json::Value;
@@ -203,6 +203,15 @@ pub(crate) const EARN_FLEXIBLE: Endpoint =
     at(Venue::Sapi, "/sapi/v1/simple-earn/flexible/position", 150);
 pub(crate) const EARN_LOCKED: Endpoint =
     at(Venue::Sapi, "/sapi/v1/simple-earn/locked/position", 150);
+/// The funding wallet. It only reads, although Binance wants `POST` for it.
+pub(crate) const FUNDING: ReadingPost = ReadingPost {
+    path: "/sapi/v1/asset/get-funding-asset",
+    weight: 1,
+};
+
+/// Every request that reads with `POST`.
+#[cfg(test)]
+pub(crate) const READING_POSTS: [ReadingPost; 1] = [FUNDING];
 /// Rows of one page. More than the documents show.
 const PAGE_SIZE: u32 = 100;
 
@@ -576,6 +585,9 @@ pub(crate) struct Api {
     pub(crate) shared: Arc<Shared>,
     credentials: Credentials,
     private: Cache,
+    /// Whether the last check of the key has succeeded. Without that, nothing is sent with
+    /// `POST`.
+    may_post: AtomicBool,
 }
 
 impl Api {
@@ -585,12 +597,48 @@ impl Api {
             shared,
             credentials,
             private: Cache::default(),
+            may_post: AtomicBool::new(false),
         }
     }
 
     /// Ask for something of the account, with a signature.
     pub(crate) async fn ask(&self, endpoint: &Endpoint) -> Result<Reply, ApiError> {
         self.ask_with(endpoint, "").await
+    }
+
+    pub(crate) fn may_post(&self) -> bool {
+        // ORDERING: a plain flag; no other data is published through it.
+        self.may_post.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn allow_post(&self, is_allowed: bool) {
+        // ORDERING: as in `may_post`.
+        self.may_post.store(is_allowed, Ordering::Relaxed);
+    }
+
+    /// Read what Binance lets read only with `POST`, with a signature.
+    pub(crate) async fn post_read(&self, call: &ReadingPost) -> Result<Reply, ApiError> {
+        self.shared.measure().await?;
+        let clock = &self.shared.clock.time;
+        let sign = || {
+            // The wait for the limit can have been long.
+            if !self.may_post() {
+                return Err(RestError::BadHeader {
+                    name: "X-MBX-APIKEY",
+                });
+            }
+            let query = self.signed_query("", clock.now_ms()?);
+            Request::new(query).header("X-MBX-APIKEY", self.credentials.key().expose())
+        };
+        let answer = self.shared.rest(Venue::Sapi)?.post_read(call, sign).await?;
+        let result = self.shared.read(PoolName::Sapi, call.path, &answer);
+        if matches!(result, Err(ApiError::Time { .. })) {
+            self.shared.distrust_time().await;
+        }
+        result.map(|body| Reply {
+            body,
+            asked: answer.sent,
+        })
     }
 
     /// One page of a list, counted from 1.

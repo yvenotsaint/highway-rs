@@ -13,13 +13,13 @@ use crate::access::{
 };
 use crate::api::{
     Api, ApiError, Endpoint, PoolName, CM_ACCOUNT, CM_CONTRACTS, CM_RISK, CROSS, EARN_FLEXIBLE,
-    EARN_LOCKED, INFO, ISOLATED, OPT_ACCOUNT, OPT_POSITIONS, PERMISSIONS, PM_ACCOUNT, PM_BALANCE,
-    PM_CM_ACCOUNT, PM_CM_RISK, PM_UM_ACCOUNT, PM_UM_CONFIG, PM_UM_RISK, PORTFOLIO, SPOT,
-    UM_ACCOUNT, UM_CONFIG, UM_INFO, UM_POSITIONS, UM_SYMBOLS,
+    EARN_LOCKED, FUNDING, INFO, ISOLATED, OPT_ACCOUNT, OPT_POSITIONS, PERMISSIONS, PM_ACCOUNT,
+    PM_BALANCE, PM_CM_ACCOUNT, PM_CM_RISK, PM_UM_ACCOUNT, PM_UM_CONFIG, PM_UM_RISK, PORTFOLIO,
+    SPOT, UM_ACCOUNT, UM_CONFIG, UM_INFO, UM_POSITIONS, UM_SYMBOLS,
 };
 use crate::holding::Part;
 use crate::rows::futures::{Coinm, Usdm};
-use crate::rows::{earn, margin, options, pm, spot, Listed, Places};
+use crate::rows::{earn, funding, margin, options, pm, spot, Listed, Places};
 
 /// COIN-M takes the modes that the load of USD-M has just asked for, if they are not older.
 const SHARED_MODES_AGE: Duration = Duration::from_secs(60);
@@ -41,10 +41,11 @@ pub(crate) enum Wallet {
     PmCm,
     EarnFlexible,
     EarnLocked,
+    Fund,
 }
 
 impl Wallet {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Spot,
         Self::Usdm,
         Self::Coinm,
@@ -56,6 +57,7 @@ impl Wallet {
         Self::PmCm,
         Self::EarnFlexible,
         Self::EarnLocked,
+        Self::Fund,
     ];
 
     pub(crate) fn parts(self) -> &'static [Part] {
@@ -71,6 +73,7 @@ impl Wallet {
             Self::PmCm => &[Part::CoinmPositions],
             Self::EarnFlexible => &[Part::EarnFlexible],
             Self::EarnLocked => &[Part::EarnLocked],
+            Self::Fund => &[Part::Fund],
         }
     }
 
@@ -78,7 +81,9 @@ impl Wallet {
         match self {
             Self::Spot => PoolName::Api,
             Self::Usdm | Self::Coinm => PoolName::Futures,
-            Self::Cross | Self::Isolated | Self::EarnFlexible | Self::EarnLocked => PoolName::Sapi,
+            Self::Cross | Self::Isolated | Self::EarnFlexible | Self::EarnLocked | Self::Fund => {
+                PoolName::Sapi
+            }
             Self::Options => PoolName::Options,
             Self::Pm | Self::PmUm | Self::PmCm => PoolName::Portfolio,
         }
@@ -87,6 +92,7 @@ impl Wallet {
     /// What the regular loads that share a limit cost together, for one login.
     pub(crate) fn weight(self) -> u32 {
         let calls: &[Endpoint] = match self {
+            Self::Fund => return FUNDING.weight,
             Self::Spot => &[SPOT],
             Self::Usdm | Self::Coinm => &[UM_ACCOUNT, UM_CONFIG, UM_POSITIONS, CM_ACCOUNT, CM_RISK],
             Self::Cross | Self::Isolated => &[CROSS, ISOLATED],
@@ -111,7 +117,7 @@ impl Wallet {
     pub(crate) fn slowness(self) -> u32 {
         match self {
             Self::Spot | Self::Usdm | Self::Coinm | Self::Pm | Self::PmUm | Self::PmCm => 1,
-            Self::Cross | Self::Isolated | Self::Options => 2,
+            Self::Cross | Self::Isolated | Self::Options | Self::Fund => 2,
             // A page of Earn is heavy.
             Self::EarnFlexible | Self::EarnLocked => 10,
         }
@@ -204,11 +210,11 @@ async fn check(api: &Api) -> Result<Checked, Problem> {
         ..Checked::default()
     };
     checked.wallets.insert(Wallet::Spot);
-    // Demo has no Earn.
+    // Demo has no `/sapi`.
     if api.shared.checks_rights() {
         checked
             .wallets
-            .extend([Wallet::EarnFlexible, Wallet::EarnLocked]);
+            .extend([Wallet::EarnFlexible, Wallet::EarnLocked, Wallet::Fund]);
     }
     match kind {
         AccountKind::Classic => classic_wallets(products, &mut checked),
@@ -277,6 +283,7 @@ async fn load(api: &Api, wallet: Wallet, contracts_age: Duration) -> Result<Foun
         Wallet::PmCm => pm_cm_load(api, contracts_age).await,
         Wallet::EarnFlexible => earn_load(api, &EARN_FLEXIBLE, Part::EarnFlexible).await,
         Wallet::EarnLocked => earn_load(api, &EARN_LOCKED, Part::EarnLocked).await,
+        Wallet::Fund => fund_load(api).await,
     };
     match found {
         Err(Problem::Api(problem)) if is_refused(&problem) => Ok(Found::Left {
@@ -443,6 +450,17 @@ async fn margins_of(api: &Api, endpoint: &Endpoint) -> Result<Option<Value>, Pro
         Err(ApiError::Unreadable { .. } | ApiError::Failed { .. }) => Ok(None),
         Err(problem) => Err(problem.into()),
     }
+}
+
+async fn fund_load(api: &Api) -> Result<Found, Problem> {
+    let reply = api.post_read(&FUNDING).await?;
+    let places = |coin: &str| api.shared.settings.places(coin);
+    Ok(Found::Loaded {
+        asked: reply.asked,
+        uid: None,
+        listed: vec![funding::read(Part::Fund, &reply.body, &places)],
+        modes: None,
+    })
 }
 
 /// All pages. The answer is whole only if they reach the total, which stayed the same.

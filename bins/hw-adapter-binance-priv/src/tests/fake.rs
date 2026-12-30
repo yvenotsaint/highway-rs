@@ -164,6 +164,8 @@ pub(super) struct Account {
     pub(super) earn_locked: Vec<Value>,
     /// Each page tells a larger total than the one before.
     pub(super) earn_total_grows: bool,
+    /// The rows of the funding wallet.
+    pub(super) funding: Value,
 }
 
 impl Account {
@@ -188,6 +190,7 @@ impl Account {
             earn_flexible: Vec::new(),
             earn_locked: Vec::new(),
             earn_total_grows: false,
+            funding: json!([]),
             cross: json!({
                 "userAssets": [{"asset": "BNB", "free": "3", "locked": "0", "borrowed": "1",
                                 "interest": "0", "netAsset": "2"}],
@@ -344,7 +347,8 @@ impl State {
 
     fn answer(&mut self, asked: &Asked) -> Reply {
         self.asked.push(asked.path.clone());
-        if asked.method != "GET" {
+        let is_funding = asked.path == api::FUNDING.path;
+        if asked.method != "GET" && !is_funding {
             return self.listen_key(asked);
         }
         if asked.path == "/api/v3/time" {
@@ -371,6 +375,9 @@ impl State {
         if let Some(reply) = found {
             return reply;
         }
+        if is_funding {
+            self.note_reading_post(number, asked);
+        }
         let page = asked
             .query
             .strip_prefix("current=")
@@ -396,6 +403,15 @@ impl State {
             self.proven[number] = is_good && *rights == read_only();
         } else if self.is_demo {
             self.proven[number] = is_good;
+        }
+    }
+
+    /// The one request that only reads and is sent with `POST`.
+    fn note_reading_post(&mut self, number: usize, asked: &Asked) {
+        let is_allowed = asked.method == "POST" && asked.header("content-length") == "0";
+        if !is_allowed || !self.proven[number] {
+            self.violations
+                .push(format!("{} {}", asked.method, asked.path));
         }
     }
 
@@ -508,6 +524,7 @@ impl State {
                 "assets": [futures_coin("BTC", "0.5")],
                 "positions": account.cm_positions,
             }),
+            _ if path == api::FUNDING.path => account.funding.clone(),
             _ if path == api::CROSS.call.path => account.cross.clone(),
             _ if path == api::ISOLATED.call.path => account.isolated.clone(),
             _ if path == api::OPT_ACCOUNT.call.path => account.options.clone(),

@@ -3,6 +3,7 @@
 mod earn;
 mod fake;
 mod faults;
+mod funding;
 mod keys;
 mod stream;
 
