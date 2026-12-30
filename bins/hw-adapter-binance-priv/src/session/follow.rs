@@ -35,6 +35,8 @@ pub(super) struct Follow {
     is_unchecked: bool,
     /// When to load what an event could not tell.
     trigger: Option<Instant>,
+    /// When events last caused a load.
+    last_event_load: Option<Instant>,
     /// What was last logged, so that it is not repeated.
     ended: Option<End>,
 }
@@ -52,6 +54,7 @@ impl Follow {
             wait: first,
             is_unchecked: false,
             trigger: None,
+            last_event_load: None,
             ended: None,
         }
     }
@@ -94,11 +97,16 @@ impl Follow {
         self.trigger.get_or_insert(at);
     }
 
-    /// Whether it is time to load for a change.
-    pub(super) fn take_trigger(&mut self) -> bool {
-        let is_due = self.trigger.is_some_and(|at| at <= Instant::now());
+    /// Whether it is time to load for a change: not before `bound` has passed since the last
+    /// one. An event during that wait stays, so that one load follows at its end.
+    pub(super) fn take_trigger(&mut self, bound: Duration) -> bool {
+        let now = Instant::now();
+        let is_free = |last: Instant| later(last, bound) <= now;
+        let is_due =
+            self.trigger.is_some_and(|at| at <= now) && self.last_event_load.is_none_or(is_free);
         if is_due {
             self.trigger = None;
+            self.last_event_load = Some(now);
         }
         is_due
     }
@@ -150,6 +158,26 @@ impl Follow {
     }
 }
 
+/// Above this use of a pool, events cause loads half as often.
+const BUSY_POOL_PERCENT: u32 = 50;
+
+/// The least time between two loads that events cause, so that a busy account does not use up a
+/// pool. `unit` is that of the futures. The spot stream brings the balances itself.
+pub(super) fn event_bound(feed: Feed, unit: Duration, used_percent: u32) -> Duration {
+    let units = match feed {
+        Feed::Spot => 0,
+        Feed::Key(Product::Usdm | Product::Coinm) => 1,
+        Feed::Key(Product::Margin | Product::Portfolio) => 2,
+        Feed::Key(Product::Options) => 3,
+    };
+    let crowded = if used_percent > BUSY_POOL_PERCENT {
+        2
+    } else {
+        1
+    };
+    unit.saturating_mul(units).saturating_mul(crowded)
+}
+
 /// Between half of `wait` and all of it. Many logins lose their streams at the same moment.
 fn spread(wait: Duration) -> Duration {
     // Every one of these has other keys.
@@ -157,4 +185,41 @@ fn spread(wait: Duration) -> Duration {
     let half = wait.checked_div(2).unwrap_or(wait);
     let part = half.saturating_mul(random).checked_div(1_000);
     half.saturating_add(part.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::PACE;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_event_loads_at_once_and_one_load_follows_the_wait() {
+        let mut follow = Follow::new(&PACE, Feed::Key(Product::Usdm));
+        let bound = event_bound(follow.feed, PACE.event_gap, 0);
+        follow.changed();
+        tokio::time::advance(PACE.settle).await;
+        assert!(follow.take_trigger(bound));
+        follow.changed();
+        follow.changed();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(!follow.take_trigger(bound));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(follow.take_trigger(bound));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(!follow.take_trigger(bound));
+    }
+
+    #[test]
+    fn each_product_has_its_bound_which_a_crowded_pool_doubles() {
+        let of = |product, used| event_bound(Feed::Key(product), PACE.event_gap, used).as_secs();
+        let all = [
+            Product::Usdm,
+            Product::Coinm,
+            Product::Margin,
+            Product::Portfolio,
+            Product::Options,
+        ];
+        assert_eq!(all.map(|product| of(product, 50)), [5, 5, 10, 10, 15]);
+        assert_eq!(all.map(|product| of(product, 51)), [10, 10, 20, 20, 30]);
+    }
 }

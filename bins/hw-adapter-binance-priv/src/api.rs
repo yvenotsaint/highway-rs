@@ -596,6 +596,8 @@ pub(crate) struct Api {
     /// Whether the last check of the key has succeeded. Without that, nothing is sent with
     /// `POST`.
     may_post: AtomicBool,
+    /// The products whose listen key calls Binance wants signed.
+    signed_keys: AtomicU32,
 }
 
 impl Api {
@@ -606,6 +608,7 @@ impl Api {
             credentials,
             private: Cache::default(),
             may_post: AtomicBool::new(false),
+            signed_keys: AtomicU32::new(0),
         }
     }
 

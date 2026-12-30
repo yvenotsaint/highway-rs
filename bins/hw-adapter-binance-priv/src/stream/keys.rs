@@ -212,3 +212,26 @@ fn take(text: &str) -> Result<Option<News>, End> {
         _ => Some(News::Unknown(plain_name(&name))),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The names of options, margin and portfolio margin among them: each has to cause a load.
+    #[test]
+    fn every_name_of_a_change_causes_a_load() {
+        for name in [
+            "ACCOUNT_UPDATE",
+            "ACCOUNT_CONFIG_UPDATE",
+            "BALANCE_POSITION_UPDATE",
+            "outboundAccountPosition",
+            "balanceUpdate",
+            "liabilityChange",
+        ] {
+            let text = format!(r#"{{"e":"{name}"}}"#);
+            assert!(matches!(take(&text), Ok(Some(News::Changed))), "{name}");
+            let wrapped = format!(r#"{{"stream":"x","data":{{"e":"{name}"}}}}"#);
+            assert!(matches!(take(&wrapped), Ok(Some(News::Changed))), "{name}");
+        }
+    }
+}

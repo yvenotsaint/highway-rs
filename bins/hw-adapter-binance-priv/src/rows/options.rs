@@ -206,4 +206,19 @@ mod tests {
         }
         assert_eq!(position(&row("LONG", "0"), 8), State::Closed);
     }
+
+    #[test]
+    fn an_option_has_not_expired_during_its_expiry_day() {
+        let holding = Holding::Position {
+            part: Part::OptionPositions,
+            symbol: "BTC-270326-100000-C".to_string(),
+            slot: hw_crypto_priv::Slot::Net,
+            currency: crate::holding::Label::default(),
+        };
+        // The first second of 27 March 2027, UTC.
+        let next_day = 1_806_105_600_000;
+        assert!(!has_expired(&holding, next_day - 86_400_000));
+        assert!(!has_expired(&holding, next_day - 1));
+        assert!(has_expired(&holding, next_day));
+    }
 }

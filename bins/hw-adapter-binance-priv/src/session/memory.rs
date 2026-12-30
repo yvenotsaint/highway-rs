@@ -161,3 +161,35 @@ fn keep_unproven(table: &Table<Holding>, listed: &mut Listed, mark: u64) {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::holding::Part;
+
+    /// A message with a later time than every list: only the third list that contradicts it
+    /// wins, not the first.
+    #[test]
+    fn a_message_is_overruled_after_three_contradictions() {
+        let row = |mark, state| Row {
+            holding: Holding::Coin {
+                part: Part::Spot,
+                coin: "BTC".to_string(),
+            },
+            mark: Some(mark),
+            state,
+        };
+        let mut memory = Memory::default();
+        memory.heard(&[row(9, State::Open(Vec::new()))]);
+        let asked = Instant::now() + Duration::from_secs(1);
+        let mut overruled = Vec::new();
+        for _ in 0..3 {
+            let mut listed = Listed::new(Part::Spot);
+            listed.rows.push(row(1, State::Closed));
+            overruled.push(memory.overrule(&mut listed, asked));
+        }
+        assert_eq!(overruled, [false, false, true]);
+    }
+}

@@ -20,7 +20,7 @@ use thiserror::Error;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use self::follow::{Feed, Follow};
+use self::follow::{event_bound, Feed, Follow};
 pub(crate) use self::jobs::Wallet;
 use self::jobs::{run_job, Checked, Done, Found, Job, Problem};
 use self::memory::Memory;
@@ -66,6 +66,9 @@ pub(crate) struct Pace {
     pub(crate) stream_retry: [Duration; 3],
     /// A stream without a message, a ping or a pong for so long is dead.
     pub(crate) silence: Duration,
+    /// Between two loads of the futures that events cause. Margin waits twice, options three
+    /// times as long.
+    pub(crate) event_gap: Duration,
     /// The key of a stream is renewed after so long.
     pub(crate) renew: Duration,
     /// The list of contracts is asked for again after so long.
@@ -88,9 +91,15 @@ pub(crate) const PACE: Pace = Pace {
     ],
     silence: Duration::from_secs(60),
     contracts: Duration::from_secs(3_600),
+    event_gap: Duration::from_secs(5),
     // A listen key lives 60 minutes.
     renew: Duration::from_secs(1_500),
 };
+
+/// Money that is not read is taken back after so many overviews in a row that find none.
+const EMPTY_LOOKS: u32 = 3;
+/// So often a load whose pages do not fit is repeated soon.
+const TORN_RETRIES: u32 = 3;
 
 const OUTSIDE_TOTALS: &str =
     "USD-M: positions settled in other coins than USDT are not in the totals";
@@ -146,12 +155,15 @@ pub(crate) struct Session {
     modes: Option<Modes>,
     /// Loads of each wallet since it was begun, to know whether another one is wanted soon.
     loads: BTreeMap<Wallet, u32>,
+    /// Loads of each wallet in a row whose pages did not fit together.
+    torn: BTreeMap<Wallet, u32>,
     /// Jobs that Binance has refused: they are not to be hurried.
     refused: BTreeSet<Job>,
     /// Whether the overview has had its say since the account was begun.
     is_looked: bool,
-    /// Whether the last overview has found money that is not read.
-    has_unread: bool,
+    /// Above 0 while there is money that is not read: how many overviews in a row have to find
+    /// nothing before it is taken back.
+    unread_left: u32,
     /// Numbers the loads, so that each is newer than the one before.
     marks: u64,
     /// What was last logged, so that it is not repeated.
@@ -177,9 +189,10 @@ impl Session {
             memory: Memory::default(),
             modes: None,
             loads: BTreeMap::new(),
+            torn: BTreeMap::new(),
             refused: BTreeSet::new(),
             is_looked: false,
-            has_unread: false,
+            unread_left: 0,
             marks: 0,
             problems: BTreeMap::new(),
             pace,
@@ -492,6 +505,7 @@ impl Session {
         let Output::Account(table) = &mut self.output else {
             return;
         };
+        let is_torn = listed.iter().any(|part| part.is_torn);
         let mut in_doubt = false;
         let mut is_different = false;
         let mut is_overruled = false;
@@ -514,12 +528,8 @@ impl Session {
             is_different |= corrections.sizes > 0;
             in_doubt |= table.is_in_doubt(part.part);
         }
-        let seen = Seen {
-            until,
-            is_stale: false,
-        };
-        self.seen.insert(wallet, seen);
-        if self.wants_another(wallet) || in_doubt {
+        let is_repeated = self.heard_of(wallet, until, is_torn);
+        if self.wants_another(wallet) || in_doubt || is_repeated {
             self.hurry(job);
         }
         if wallet == Wallet::Spot {
@@ -530,6 +540,22 @@ impl Session {
             };
             self.check_stream(asked, told);
         }
+    }
+
+    /// An answer whose pages do not fit is no news of the wallet. Whether to ask again soon.
+    fn heard_of(&mut self, wallet: Wallet, until: Instant, is_torn: bool) -> bool {
+        let torn = self.torn.entry(wallet).or_default();
+        if is_torn {
+            *torn = torn.saturating_add(1);
+            return *torn <= TORN_RETRIES;
+        }
+        *torn = 0;
+        let seen = Seen {
+            until,
+            is_stale: false,
+        };
+        self.seen.insert(wallet, seen);
+        false
     }
 
     /// Whether what has just been loaded needs one more load soon: some parts are complete only
@@ -608,16 +634,21 @@ impl Session {
             .iter()
             .filter(|name| !overview::is_read(name, is_loaded))
             .collect();
-        let had_unread = std::mem::replace(&mut self.has_unread, !unread.is_empty());
+        let had_unread = self.unread_left > 0;
+        self.unread_left = if unread.is_empty() {
+            self.unread_left.saturating_sub(1)
+        } else {
+            EMPTY_LOOKS
+        };
+        let is_unread = self.unread_left > 0;
         let Output::Account(table) = &mut self.output else {
             return;
         };
         for name in &unread {
-            let shown = overview::shown(name);
-            table.report(format!("{shown} has money that is not read"));
+            table.report(overview::line(name));
         }
         // What was complete cannot be taken back: the account has to be loaded anew.
-        if self.has_unread && !had_unread && table.is_loaded() {
+        if is_unread && !had_unread && table.is_loaded() {
             self.begin_anew();
             return;
         }
@@ -625,15 +656,21 @@ impl Session {
         let load = Load {
             asked,
             rows: Vec::new(),
-            is_whole: unread.is_empty(),
+            is_whole: !is_unread,
         };
         table.load(Part::Unread, load);
     }
 
-    /// There is no overview: nothing is known to be elsewhere.
+    /// No overview has come, so what the last one has found stays. Without any, nothing is
+    /// known to be elsewhere.
     fn look_no_further(&mut self) {
-        if !self.is_looked {
-            self.is_looked = true;
+        if self.is_looked {
+            return;
+        }
+        self.is_looked = true;
+        if self.unread_left > 0 {
+            self.gap(Wallet::Overview);
+        } else {
             self.without(Wallet::Overview, &BTreeSet::new());
         }
     }
@@ -684,9 +721,14 @@ impl Session {
                 }
                 continue;
             }
+            let used = match feed {
+                Feed::Spot => 0,
+                Feed::Key(product) => self.api.shared.used_percent(product.venue().pool()),
+            };
+            let bound = event_bound(feed, self.pace.event_gap, used);
             let follow = self.follows.entry(feed);
             let follow = follow.or_insert_with(|| Follow::new(self.pace, feed));
-            let is_triggered = follow.take_trigger();
+            let is_triggered = follow.take_trigger(bound);
             // Without a check that succeeded, no listen key is asked for.
             if self.checked.is_some() {
                 follow.start(&self.api);

@@ -16,9 +16,12 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::fake::{reply, um_position, Bench, Setup, RENEWING, SELDOM_LOADED, SHORT_SILENCE};
+use super::fake::{
+    reply, um_position, Bench, Setup, FAST, RENEWING, SELDOM_LOADED, SHORT_SILENCE, UIDS,
+};
 use super::{live, LONG};
-use crate::api::{CM_ACCOUNT, PERMISSIONS, UM_ACCOUNT};
+use crate::api::{CM_ACCOUNT, OPT_POSITIONS, PERMISSIONS, UM_ACCOUNT};
+use crate::session::Pace;
 
 const UM: &str = "/fapi/v1/listenKey";
 const CM: &str = "/dapi/v1/listenKey";
@@ -390,4 +393,91 @@ async fn a_silent_stream_with_nothing_open_is_kept() {
     bench.settle(LONG).await;
     assert_eq!(bench.key_streams.addresses("INVENTEDLISTENKEY").len(), 4);
     bench.assert_no_violations();
+}
+
+/// Slow regular loads, so that only events make them often.
+static EVENTFUL: Pace = Pace {
+    load: Duration::from_millis(2_000),
+    check: Duration::from_secs(600),
+    event_gap: Duration::from_millis(400),
+    ..FAST
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steady_events_of_two_logins_leave_the_third_its_loads() {
+    let mut setup = Setup {
+        pace: &EVENTFUL,
+        ..Setup::default()
+    };
+    let mut account = setup.accounts[0].clone();
+    account.info["isFutureEnabled"] = json!(false);
+    account.info["isOptionsEnabled"] = json!(true);
+    setup.accounts = vec![account.clone(), account.clone(), account];
+    setup.accounts[1].uid = UIDS[1];
+    setup.accounts[2].uid = UIDS[3];
+    let mut bench = Bench::start(setup).await;
+    let item = "POS_BTC-270326-100000-C";
+    for login in 0..3 {
+        bench
+            .wait(login, item, KEY_POS_CURRENT, live(30_000_000))
+            .await;
+    }
+    bench.wait_streams("OPTIONS", 3).await;
+    bench.settle(Duration::from_millis(500)).await;
+    let path = OPT_POSITIONS.call.path;
+    let before: Vec<usize> = (0..3).map(|login| bench.count_of(login, path)).collect();
+    let end = Instant::now() + Duration::from_secs(9);
+    while Instant::now() < end {
+        for busy in ["OPTIONS0N", "OPTIONS1N"] {
+            bench
+                .key_streams
+                .send(busy, &json!({"e": "ACCOUNT_UPDATE"}));
+        }
+        bench.settle(Duration::from_millis(30)).await;
+        assert_eq!(bench.see(2, item, KEY_POS_CURRENT), live(30_000_000));
+    }
+    let loads: Vec<usize> = (0..3)
+        .map(|login| bench.count_of(login, path) - before[login])
+        .collect();
+    // Options wait 3 times 400 ms between two loads for events.
+    assert!(loads[..2].iter().all(|n| (4..=9).contains(n)), "{loads:?}");
+    // Its regular load, which the weight of three logins puts 8 s apart.
+    assert!((1..=3).contains(&loads[2]), "{loads:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_signature_is_learnt_and_portfolio_margin_signs_at_once() {
+    let mut setup = Setup {
+        pace: &RENEWING,
+        ..Setup::default()
+    };
+    setup.accounts[0].wants_signature = vec![UM];
+    let mut bench = Bench::start(setup).await;
+    bench.wait_streams("USDM", 1).await;
+    bench.wait_keyed("PUT", UM, 1).await;
+    let keyed = bench.state(|state| state.keyed.clone());
+    let of_um: Vec<&(String, String, String)> =
+        keyed.iter().filter(|(_, path, _)| path == UM).collect();
+    assert_eq!(of_um[0].2, "");
+    assert!(of_um[1..].iter().all(|(.., q)| q.contains("signature=")));
+    let of_cm = keyed.iter().filter(|(_, path, _)| path == CM);
+    assert!(of_cm.clone().count() > 0 && of_cm.clone().all(|(.., q)| q.is_empty()));
+    bench.assert_no_violations();
+    bench.assert_no_secrets();
+
+    let mut setup = Setup {
+        pace: &RENEWING,
+        ..Setup::default()
+    };
+    setup.accounts[0].info["isPortfolioMarginRetailEnabled"] = json!(true);
+    setup.accounts[0].portfolio = json!({"accountType": "PM_2"});
+    let mut portfolio = Bench::start(setup).await;
+    portfolio.wait_keyed("PUT", PORTFOLIO_KEY, 1).await;
+    let keyed = portfolio.state(|state| state.keyed.clone());
+    for (method, path, query) in keyed {
+        assert!(query.starts_with("recvWindow="), "{method} {path} {query}");
+        assert!(query.contains("&signature="), "{method} {path}");
+    }
+    portfolio.assert_no_violations();
+    portfolio.assert_no_secrets();
 }

@@ -8,6 +8,7 @@ use serde_json::json;
 use super::fake::{reply, Bench, Setup};
 use super::{live, stale, LONG, UNIT};
 use crate::api::{EARN_FLEXIBLE, EARN_LOCKED};
+use std::time::Duration;
 
 fn earning() -> Setup {
     let mut setup = Setup::default();
@@ -98,4 +99,28 @@ async fn demo_has_no_earn_to_ask_for() {
     bench.settle(LONG).await;
     assert_eq!(bench.count(EARN_FLEXIBLE.call.path), 0);
     assert_eq!(bench.count(EARN_LOCKED.call.path), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_position_that_two_pages_list_is_not_counted_twice() {
+    let mut setup = Setup::default();
+    let btc = json!({"asset": "BTC", "totalAmount": "1", "productId": "BTC001"});
+    let eth = json!({"asset": "ETH", "totalAmount": "3", "productId": "ETH001"});
+    setup.accounts[0].earn_flexible = vec![btc.clone(), eth];
+    let mut bench = Bench::start(setup).await;
+    bench
+        .wait(0, "CASH_EARNF_BTC", KEY_CASH_CURRENT, live(UNIT))
+        .await;
+    bench.change(|state| state.accounts[0].earn_flexible = vec![btc.clone(), btc]);
+    bench
+        .wait(0, "CASH_EARNF_ETH", KEY_CASH_CURRENT, stale(3 * UNIT))
+        .await;
+    // Nothing of such an answer is shown, and it is asked for again at once.
+    assert_eq!(
+        bench.see(0, "CASH_EARNF_BTC", KEY_CASH_CURRENT),
+        stale(UNIT)
+    );
+    let asked = bench.count(EARN_FLEXIBLE.call.path);
+    bench.settle(Duration::from_millis(1_500)).await;
+    assert!(bench.count(EARN_FLEXIBLE.call.path) >= asked + 2);
 }

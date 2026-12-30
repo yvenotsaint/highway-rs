@@ -1,6 +1,6 @@
 //! Simple Earn. It lists positions, several of which can be of one coin, in pages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hw_crypto_priv::{BadNumber, State};
 use hw_types::keys::{KEY_CASH_BLOCKED, KEY_CASH_CURRENT};
@@ -20,6 +20,8 @@ pub(crate) struct Pages {
     total: Option<u64>,
     /// Whether every page was understood and told this total.
     is_steady: bool,
+    /// The positions that have been listed, where they have a number.
+    ids: BTreeSet<String>,
 }
 
 impl Pages {
@@ -29,6 +31,7 @@ impl Pages {
             rows: Vec::new(),
             total: None,
             is_steady: true,
+            ids: BTreeSet::new(),
         }
     }
 
@@ -40,8 +43,21 @@ impl Pages {
             return false;
         };
         self.is_steady &= *self.total.get_or_insert(total) == total;
+        for row in rows {
+            // A position that moves between two pages is listed twice.
+            let id = row.get(self.id_name()).map(Value::to_string);
+            self.is_steady &= id.is_none_or(|id| self.ids.insert(id));
+        }
         self.rows.extend_from_slice(rows);
         !rows.is_empty() && self.count() < total
+    }
+
+    fn id_name(&self) -> &'static str {
+        if self.part == Part::EarnLocked {
+            "positionId"
+        } else {
+            "productId"
+        }
     }
 
     fn count(&self) -> u64 {
@@ -57,7 +73,9 @@ impl Pages {
         };
         let mut listed = Listed::new(self.part);
         if !self.is_steady || self.total != Some(self.count()) {
-            listed.gap("earn: the pages do not reach their total; nothing is closed");
+            listed.gap("earn: the pages do not fit together; nothing of them is used");
+            listed.is_torn = true;
+            return listed;
         }
         let mut sums: BTreeMap<&str, Result<i64, BadNumber>> = BTreeMap::new();
         for row in &self.rows {

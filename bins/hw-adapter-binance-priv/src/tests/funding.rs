@@ -2,13 +2,14 @@
 
 use hw_crypto_priv::test_support::Seen;
 use hw_types::complete_load::{CASH, LIMITS, POSITIONS};
-use hw_types::keys::{KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_CURRENT};
+use hw_types::keys::{KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_CURRENT, KEY_POS_CURRENT};
 use serde_json::{json, Value};
 
 use super::fake::{reply, Bench, Setup, OFTEN_LOOKED, RENEWING};
 use super::{live, LONG, UNIT};
-use crate::api::{FUNDING, OVERVIEW, P2P, PERMISSIONS};
+use crate::api::{FUNDING, OVERVIEW, P2P, PERMISSIONS, UM_POSITIONS};
 use hw_crypto_priv::test_support::Reply;
+use std::time::Duration;
 
 pub(super) fn row(asset: &str, amounts: [&str; 4]) -> Value {
     let [free, locked, freeze, withdrawing] = amounts;
@@ -207,4 +208,151 @@ async fn money_that_comes_later_into_an_unread_wallet_takes_complete_back() {
         bench.see(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT),
         live(2 * UNIT)
     );
+}
+
+fn copying() -> Value {
+    json!([wallet("Copy Trading", "1")])
+}
+
+/// Money that is not read, then loaded anew, and the overview is down.
+#[tokio::test(flavor = "multi_thread")]
+async fn unread_money_stays_incomplete_while_the_overview_fails() {
+    let mut setup = funded();
+    setup.pace = &OFTEN_LOOKED;
+    setup.accounts[0].overview_once = true;
+    let mut bench = Bench::start(setup).await;
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    bench.change(|state| state.accounts[0].overview = copying());
+    bench.wait_complete(0, POSITIONS | LIMITS).await;
+    bench.settle(LONG).await;
+    assert_eq!(bench.hubs[0].complete(), Some(POSITIONS | LIMITS));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unread_is_taken_back_only_after_three_empty_overviews() {
+    let mut setup = funded();
+    setup.pace = &OFTEN_LOOKED;
+    setup.accounts[0].overview = copying();
+    let mut bench = Bench::start(setup).await;
+    bench.wait_complete(0, POSITIONS | LIMITS).await;
+    let asked = |bench: &Bench| bench.count(OVERVIEW.call.path);
+    for empty in [1, 2] {
+        let before = asked(&bench);
+        bench.change(|state| state.accounts[0].overview = json!([]));
+        bench.wait_asked(OVERVIEW.call.path, before + empty).await;
+        bench.settle(Duration::from_millis(200)).await;
+        assert_eq!(
+            bench.hubs[0].complete(),
+            Some(POSITIONS | LIMITS),
+            "{empty}"
+        );
+        bench.change(|state| state.accounts[0].overview = copying());
+        bench
+            .wait_asked(OVERVIEW.call.path, before + empty + 1)
+            .await;
+    }
+    let before = asked(&bench);
+    bench.change(|state| state.accounts[0].overview = json!([]));
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    assert!(asked(&bench) >= before + 3, "{}", asked(&bench) - before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wallets_are_known_by_their_names_of_after_the_changes() {
+    let mut setup = funded();
+    setup.accounts[0].p2p = json!([row("USDT", ["1", "0", "0", "0"])]);
+    setup.accounts[0].overview = json!([
+        wallet("stocks  account", "1"),
+        wallet("P2P", "1"),
+        wallet(" SPOT", "1"),
+    ]);
+    let mut bench = Bench::start(setup).await;
+    bench.wait_asked(OVERVIEW.call.path, 1).await;
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    bench.settle(LONG).await;
+    assert_eq!(bench.hubs[0].complete(), Some(POSITIONS | CASH | LIMITS));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_nobody_knows_is_called_unknown() {
+    let mut setup = funded();
+    setup.accounts[0].overview = json!([wallet("Moon Vault", "1")]);
+    let mut bench = Bench::start(setup).await;
+    bench.wait_asked(OVERVIEW.call.path, 1).await;
+    bench.wait_complete(0, POSITIONS | LIMITS).await;
+    assert!(bench.logged("the wallet name Moon Vault is unknown"));
+    assert!(!bench.logged("Moon Vault has money that is not read"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn money_that_is_only_locked_frozen_or_leaving_stays_open() {
+    let mut setup = funded();
+    setup.accounts[0].funding = json!([
+        row("BNB", ["0", "1", "0", "0"]),
+        row("ETH", ["0", "0", "2", "0"]),
+        row("BTC", ["0", "0", "0", "4"]),
+    ]);
+    let mut bench = Bench::start(setup).await;
+    for (item, sum) in [
+        ("CASH_FUND_BNB", 1),
+        ("CASH_FUND_ETH", 2),
+        ("CASH_FUND_BTC", 4),
+    ] {
+        let held = live(sum * UNIT);
+        bench.wait(0, item, KEY_CASH_CURRENT, held).await;
+        bench.wait(0, item, KEY_CASH_BLOCKED, held).await;
+    }
+}
+
+/// One answer without a row closes nothing: the second one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_answer_without_a_row_does_not_close_it() {
+    let mut bench = Bench::start(funded()).await;
+    let item = "CASH_FUND_USDT";
+    let size = -250_000_000;
+    bench.wait(0, item, KEY_CASH_CURRENT, live(16 * UNIT)).await;
+    bench
+        .wait(0, "POS_ETHUSDT", KEY_POS_CURRENT, live(size))
+        .await;
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    bench.change(|state| {
+        state.accounts[0].funding = json!([]);
+        state.accounts[0]
+            .um_positions
+            .retain(|p| p["symbol"] != "ETHUSDT");
+        state.then_down.push((FUNDING.path, 0));
+        state.then_down.push((UM_POSITIONS.call.path, 0));
+    });
+    bench.settle(LONG).await;
+    assert_ne!(
+        bench.see(0, item, KEY_CASH_CURRENT),
+        Some(Seen::Closed),
+        "funding"
+    );
+    assert_ne!(
+        bench.see(0, "POS_ETHUSDT", KEY_POS_CURRENT),
+        Some(Seen::Closed),
+        "positions"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_p2p_wallet_that_goes_away_empty_does_not_go_stale_later() {
+    let mut setup = funded();
+    setup.pace = &OFTEN_LOOKED;
+    let mut bench = Bench::start(setup).await;
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    bench.wait_asked(P2P.call.path, 2).await;
+    let absent = Reply {
+        status: 404,
+        body: "<html></html>".to_string(),
+    };
+    bench.change(|state| state.instead.push((P2P.call.path, 0, absent)));
+    let asked = bench.count(P2P.call.path);
+    bench.wait_asked(P2P.call.path, asked + 1).await;
+    // Longer than its age limit of three loads.
+    bench.settle(LONG).await;
+    bench.settle(LONG).await;
+    // No other test lets the loads of this wallet end.
+    assert!(!bench.logged("no news of P2p"));
 }

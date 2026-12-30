@@ -64,6 +64,9 @@ pub(crate) struct Listed {
     pub(crate) rows: Vec<Row<Holding>>,
     /// Not if there is a row and nobody knows which holding it is.
     pub(crate) is_whole: bool,
+    /// The pages of the answer do not fit together: nothing of it is used, and it is asked
+    /// for again soon.
+    pub(crate) is_torn: bool,
     pub(crate) unproven: Unproven,
     /// The order mark of the answer if its rows carry times of the exchange. Else the session
     /// numbers them.
@@ -83,6 +86,7 @@ impl Listed {
             part,
             rows: Vec::new(),
             is_whole: true,
+            is_torn: false,
             unproven: Unproven::Nothing,
             mark: None,
             notes: Vec::new(),

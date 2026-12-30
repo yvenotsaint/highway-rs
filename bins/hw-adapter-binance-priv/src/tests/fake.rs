@@ -44,6 +44,7 @@ pub(super) static FAST: Pace = Pace {
     ],
     silence: Duration::from_secs(20),
     contracts: Duration::from_millis(300),
+    event_gap: Duration::from_millis(100),
     renew: Duration::from_secs(600),
 };
 
@@ -90,9 +91,13 @@ pub(super) static SHORT_TRUST: Pace = Pace {
     ..FAST
 };
 
-pub(super) const UIDS: [u64; 3] = [100_200_301, 100_200_302, 100_200_399];
-const KEYS: [&str; 2] = ["INVENTEDKEY0001", "INVENTEDKEY0002"];
-const SECRETS: [&str; 2] = ["INVENTEDSECRET0001", "INVENTEDSECRET0002"];
+pub(super) const UIDS: [u64; 4] = [100_200_301, 100_200_302, 100_200_399, 100_200_303];
+const KEYS: [&str; 3] = ["INVENTEDKEY0001", "INVENTEDKEY0002", "INVENTEDKEY0003"];
+const SECRETS: [&str; 3] = [
+    "INVENTEDSECRET0001",
+    "INVENTEDSECRET0002",
+    "INVENTEDSECRET0003",
+];
 /// The private key of test 1 in RFC 8032, 7.1, as `openssl` writes it.
 const PRIVATE_KEY: &str = "302e020100300506032b657004220420\
      9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
@@ -175,6 +180,10 @@ pub(super) struct Account {
     pub(super) funding: Value,
     pub(super) p2p: Value,
     pub(super) overview: Value,
+    /// After an overview with anything in it, the call is down.
+    pub(super) overview_once: bool,
+    /// These calls of a listen key want a signature, as if their page asked for one.
+    pub(super) wants_signature: Vec<&'static str>,
 }
 
 impl Account {
@@ -202,6 +211,8 @@ impl Account {
             funding: json!([]),
             p2p: json!([]),
             overview: json!([]),
+            overview_once: false,
+            wants_signature: Vec::new(),
             cross: json!({
                 "userAssets": [{"asset": "BNB", "free": "3", "locked": "0", "borrowed": "1",
                                 "interest": "0", "netAsset": "2"}],
@@ -284,7 +295,11 @@ impl Setup {
 
 pub(super) struct State {
     /// Whether the last answers to each key show that it can only read.
-    proven: [bool; 2],
+    proven: [bool; 3],
+    /// These calls answer once more, and are down from then on.
+    pub(super) then_down: Vec<(&'static str, usize)>,
+    /// Whose signed `GET` asked which path.
+    pub(super) by_key: Vec<(usize, String)>,
     /// Every `POST` and `PUT`: method, path, query.
     pub(super) keyed: Vec<(String, String, String)>,
     /// What this program must never do.
@@ -344,10 +359,15 @@ impl State {
         } else {
             expected.to_hex()
         };
-        let paged = signed
+        let signed_rest = signed
+            .split_once("&recvWindow=")
+            .filter(|_| signed.starts_with("listenKey="))
+            .map(|(_, rest)| format!("recvWindow={rest}"));
+        let time_part = signed_rest.as_deref().unwrap_or(signed);
+        let paged = time_part
             .strip_prefix("current=")
             .and_then(|rest| rest.split_once("&size=100&"));
-        let rest = paged.map_or(signed, |(_, rest)| rest);
+        let rest = paged.map_or(time_part, |(_, rest)| rest);
         let time = rest.strip_prefix("recvWindow=5000&timestamp=")?;
         let time: u64 = time.parse().ok()?;
         let now = exchange_ms();
@@ -389,6 +409,23 @@ impl State {
         if is_funding {
             self.note_reading_post(number, asked);
         }
+        self.by_key.push((number, asked.path.clone()));
+        let is_it = |(path, login): &(&str, usize)| *path == asked.path && *login == number;
+        if let Some(at) = self.then_down.iter().position(is_it) {
+            let (path, login) = self.then_down.remove(at);
+            let down = reply(500, &json!({"code": -1000}));
+            self.instead.push((path, login, down));
+        }
+        let account = &self.accounts[number];
+        let is_filled = account
+            .overview
+            .as_array()
+            .is_some_and(|all| !all.is_empty());
+        if account.overview_once && is_filled && asked.path == api::OVERVIEW.call.path {
+            let down = reply(500, &json!({"code": -1000}));
+            self.instead.push((api::OVERVIEW.call.path, number, down));
+            return self.account_answer(number, &asked.path);
+        }
         let page = asked
             .query
             .strip_prefix("current=")
@@ -427,7 +464,7 @@ impl State {
     }
 
     /// The only requests that are not `GET`: a listen key, made or renewed, without a body.
-    // ASSUMED: they want the API key and no signature.
+    // ASSUMED: they want the API key, and a signature only where one is asked for.
     fn listen_key(&mut self, asked: &Asked) -> Reply {
         let (method, path) = (asked.method.clone(), asked.path.clone());
         let product = PRODUCTS
@@ -449,6 +486,20 @@ impl State {
             self.violations
                 .push(format!("too early or too late: {path}"));
         }
+        if asked.query.contains("signature=") {
+            if self.signer_of(asked) != Some(number) {
+                self.violations
+                    .push(format!("a wrong signature for {path}"));
+            }
+        } else if self.accounts[number]
+            .wants_signature
+            .iter()
+            .any(|p| *p == path)
+        {
+            self.keyed.push((method, path.clone(), asked.query.clone()));
+            let msg = "Mandatory parameter 'signature' was not sent, was empty/null.";
+            return reply(400, &json!({"code": -1102, "msg": msg}));
+        }
         let made = self.keyed.len();
         self.keyed
             .push((method.clone(), path.clone(), asked.query.clone()));
@@ -461,7 +512,6 @@ impl State {
         if method == "PUT" {
             return reply(200, &json!({}));
         }
-        assert_eq!(asked.query, "");
         let tag = format!("{product:?}").to_uppercase();
         let listen_key = format!("INVENTEDLISTENKEY{tag}{number}N{made}");
         reply(200, &json!({ "listenKey": listen_key }))
@@ -652,13 +702,11 @@ fn write_files(setup: &Setup, hubs: &[Hub]) -> PathBuf {
             201 + number,
         ));
     }
-    let accounts: String = (0..2)
-        .map(|number| {
-            format!(
-                "[[account]]\ncode = \"{}\"\nowner = \"C00{}\"\naccount = \"BN_1\"\n",
-                UIDS[number],
-                number + 1
-            )
+    let accounts: String = [UIDS[0], UIDS[1], UIDS[3]]
+        .iter()
+        .zip(1..)
+        .map(|(uid, owner)| {
+            format!("[[account]]\ncode = \"{uid}\"\nowner = \"C00{owner}\"\naccount = \"BN_1\"\n")
         })
         .collect();
     fs::write(folder.join("accounts.toml"), accounts).unwrap();
@@ -699,7 +747,9 @@ impl Bench {
             setup,
             folder: folder.clone(),
             asked: Vec::new(),
-            proven: [false; 2],
+            proven: [false; 3],
+            by_key: Vec::new(),
+            then_down: Vec::new(),
             keyed: Vec::new(),
             violations: Vec::new(),
             signatures: Vec::new(),
@@ -778,6 +828,13 @@ impl Bench {
         let state = lock(&self.state);
         let same = |(how, at, _): &&(String, String, String)| how == method && at == path;
         state.keyed.iter().filter(same).count()
+    }
+
+    /// How often the key of this login asked this path.
+    pub(super) fn count_of(&self, login: usize, path: &str) -> usize {
+        let state = lock(&self.state);
+        let same = |(number, at): &&(usize, String)| *number == login && at == path;
+        state.by_key.iter().filter(same).count()
     }
 
     pub(super) fn state<T>(&self, read: impl FnOnce(&State) -> T) -> T {
