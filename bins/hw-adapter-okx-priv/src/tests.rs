@@ -1062,6 +1062,18 @@ async fn a_refusal_of_the_configuration_stops_the_account() {
     assert_eq!(world.see(0, "POS_BTC-USDT-SWAP"), stale(5));
 }
 
+/// A refused key is refused for everything, whichever call says it first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_key_on_a_load_stops_the_account() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|okx| okx.instead = Some((POSITIONS.path, 0, reply("50113", &json!([])))));
+    world.wait(0, "CASH_FUND_ETH", stale(2)).await;
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), stale(100));
+    assert_eq!(world.see(0, "POS_BTC-USDT-SWAP"), stale(5));
+}
+
 /// A change that is newer than what is known can still be on its way.
 #[tokio::test(flavor = "multi_thread")]
 async fn newer_changes_in_the_loads_do_not_restart_the_stream() {
