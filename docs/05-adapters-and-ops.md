@@ -159,7 +159,7 @@ shm_path = "/dev/shm/hw-in-asts-priv-2.ring"
 capacity = 4096
 ```
 
-- **`hw-adapter-okx-priv` and `hw-adapter-bybit-priv` are different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
+- **The adapters for the accounts of OKX, Bybit and Bitget are different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
 - **Give each pair of `owner` and `account` to one adapter only**, also if one login has the money of a client and another one the securities. Otherwise both write the same `ACCOUNT` record, and it can say that the account is complete when it is not. Use two names, such as `MXS_1` and `MXS_2`. Nothing checks this.
 - **If two logins see the same account of the exchange**, put it into the accounts file of one of them.
 - **A ring takes one program.** A second one ends with an error that names the process of the first. This does not work on Windows, and not with adapters or programs of version 0.7.0 and older.
@@ -168,7 +168,7 @@ capacity = 4096
 
 ### Borrowed Money
 
-`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. Only `hw-adapter-okx-priv` and `hw-adapter-bybit-priv` send it.
+`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. Only `hw-adapter-okx-priv`, `hw-adapter-bybit-priv` and `hw-adapter-bitget-priv` send it. Bitget tells it without interest, see its section.
 
 **Do not subtract `CASH_DEBT` from `CASH_CURRENT`.** Many exchanges count borrowed money in the balance, but not every debt: one that comes from losses or fees was never added to it. `CASH_EQUITY` is what belongs to the client, where the exchange sends it.
 
@@ -482,6 +482,55 @@ hw-adapter-bybit-priv --config /etc/highway/hw-adapter-bybit-priv.toml
 - **The request limit.** Bybit counts all requests from one address: 600 in 5 seconds. The program uses at most 300, for all accounts together. One account needs about 35 in a minute. With more than about 70 accounts the loads become slower, and the times above longer. If Bybit blocks the address, the program asks nothing for 10 minutes, and everything becomes `STALE`.
 
 **Not shown:** money in earn products, trading bots, copy trading and loans, the greeks of options, and the funding wallet of the demo. Bybit does not say whether its balances contain stocks.
+
+## Account Data of Bitget
+
+`hw-adapter-bitget-priv` publishes the balances and positions of any number of Bitget accounts. It works like the program for OKX: every account needs a key of its own that **can only read**, and the program can send nothing but requests that read. Orders and fills are not published.
+
+> **It has never run with a real key.** Its tests use an invented exchange on the same computer. Try it with a demo account first, and compare what it shows with the page of Bitget.
+
+```bash
+hw-adapter-bitget-priv --config /etc/highway/hw-adapter-bitget-priv.toml
+```
+
+`hw-core` needs an entry in `[[adapters]]` for each account, as for OKX. Examples of the three files are in `deploy/`: `hw-adapter-bitget-priv.example.toml`, `hw-adapter-bitget-priv.accounts.example.toml` and `hw-adapter-bitget-priv.key.example.toml`.
+
+**The account** must be a unified account, with the level basic, advanced or isolated. Classic and hybrid accounts and other levels are refused. While Bitget moves an account, its holdings are `STALE`.
+
+**The key**
+
+- Make a **read-only** key with a passphrase, of the HMAC kind. The program refuses every key that can write.
+- Give it exactly the areas "Unified account management" and "Unified account trade". "Copy trading positions" may be there too. Any other area is refused, and so is a missing one of the first two.
+- **Bind it to the address of the server.** Without that the login does not start, unless `allow_unbound_key = true` is set. Demo keys do not need an address.
+- `region` is `global`, the only one.
+- A sub-account needs a key of its own.
+- The program asks every 30 seconds what the key can do and which kind of account it has. If the key got more rights, or Bitget refuses it, all holdings of the account become `STALE`, and it checks again after 10 minutes. If it cannot check for 10 minutes, they become `STALE` too.
+- **For the demo**, make the key in the demo trading of Bitget and set `network = "demo"`. There is no testnet.
+
+**The accounts file** says whose account each user id is, as for OKX. All account names begin with `BG_`.
+
+| Path | Values |
+|---|---|
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<SYMBOL>`, such as `POS_BTCUSDT` | `POS_CURRENT` (negative if short), `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` (unrealised profit), `POS_LIQ_PRICE`, `POS_LEVERAGE`, `POS_IM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_UTA_<COIN>`, the unified account | `CASH_CURRENT`, `CASH_EQUITY`, `CASH_AVAIL`, `CASH_BLOCKED` (only spot orders), `CASH_DEBT` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_FUND_<COIN>`, the funding account | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_UTA_USD`, the whole unified account in dollars | `CASH_EQUITY`, `CASH_COLLATERAL`, `POS_VM`, `POS_IM`, `POS_MM` |
+
+- **Sizes of USDT and USDC futures count in the coin.** Their profit and margin are in USDT or USDC.
+- **Coin-margined futures are shown without values, as `STALE`.** Bitget does not say in which unit their sizes count. The path tells that there is a position, and it becomes 0 when it is closed.
+- **In hedge mode** a position ends with `_L` or `_S`, for the long and the short side. **With isolated margin** it also ends with `_I`, such as `POS_BTCUSDT_L_I`.
+- **With the account level isolated**, the total has only `CASH_EQUITY`.
+- A position has no `POS_MM`: Bitget gives a rate and no amount. `POS_LIQ_PRICE` 0 or missing does not mean that a position cannot be liquidated.
+- **`CASH_CURRENT` contains coins that were borrowed.** `CASH_EQUITY` has the loans taken off.
+- **`CASH_DEBT` is the borrowed amount without interest.** It is left out when more may be owed than that: when the balance is negative, when the equity is more negative than the loan, or when Bitget gives no equity or loan. A client may then see 0 where a number was before. **So 0 or missing does not prove that nothing is owed.** Look at `CASH_EQUITY`.
+- **Totals and coins are two views of the same money.** Never add them up.
+- **How fresh the values are.** Positions and the unified account are loaded every 10 seconds, the funding account every 60 seconds. A stream brings changes of positions, coins and totals sooner; `CASH_DEBT` and `POS_IM` of a position come only with the loads. Positions and the unified account become `STALE` after 30 seconds without a good load, the funding account after 180 seconds. A quiet stream makes nothing `STALE`. Do not use these values for the risk check of an order.
+- **The loads decide.** If three loads in a row show an older state than a message of the stream, the third one is taken.
+- **A closed holding becomes 0** at once when the stream says that a position has ended. Otherwise a position needs about 10 seconds, a coin of the unified account about 20, and in the funding account about 60. A coin with a loan stays until Bitget's list of loans lacks it too. An error never closes anything.
+- **A part that Bitget refuses for the key**, or does not offer in the demo, becomes `STALE` and is asked again after 10 minutes. The rest goes on.
+- **The request limit.** The program uses at most 5,600 requests in a minute from one address, for all accounts together. One account needs about 30, more when its stream is busy. With more than about 100 accounts the loads can become slower, and the times above longer. If Bitget says that there are too many requests, all accounts pause for 30 seconds to 5 minutes. Only the first 80 accounts of a program have a stream; the others have loads only.
+
+**Not shown:** earn products and Cash+, trading bots, copy trading, loans outside the unified account, CFD, Stock+ and the OTC account. An account that leads copy trading may lack those positions, and the log says so.
 
 ## Databento
 

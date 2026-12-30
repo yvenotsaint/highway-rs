@@ -71,6 +71,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-adapter-okx-priv` | Balances and positions of OKX accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-okx` | OKX Spot / Swap / Derivatives public adapter |
 | `hw-adapter-bitget` | Bitget Spot / Futures public adapter |
+| `hw-adapter-bitget-priv` | Balances and positions of Bitget unified accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-deribit` | Deribit Derivatives / Options public adapter |
 | `hw-adapter-databento` | Databento: definitions, order books, trades, statistics and the trading status of any dataset, live or from DBN files. Tested only with a made-up gateway, never on a live feed |
 | `hw-adapter-moex-fast` | MOEX FAST multicast adapter: equities, currency, derivatives (never run on a live feed) |
