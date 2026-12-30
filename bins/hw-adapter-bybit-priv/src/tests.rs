@@ -1,5 +1,6 @@
 //! The whole program against an invented Bybit on this computer.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
@@ -7,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
-use hw_crypto_priv::test_support::{Asked, FakeExchange, Hub, Reply, Seen};
+use hw_crypto_priv::test_support::{Asked, FakeExchange, FakeStream, Hub, Reply, Seen};
 use hw_crypto_priv::{Credentials, KeySource};
 use hw_types::complete_load::{CASH, POSITIONS as ALL_POSITIONS};
 use hw_types::keys::{KEY_CASH_CURRENT, KEY_CASH_EQUITY, KEY_POS_CURRENT};
@@ -16,6 +17,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::api::{ACCOUNT, CONTRACTS, FUNDING, KEY, POSITIONS, UNIFIED};
+use crate::link::Retry;
 
 /// Everything happens at once, but in the same order as usual.
 const FAST: Pace = Pace {
@@ -26,21 +28,42 @@ const FAST: Pace = Pace {
     funding: Duration::from_millis(700),
     gap: Duration::from_millis(50),
     start: Duration::from_millis(1),
+    patience: Duration::from_secs(600),
+    stream_retry: Retry {
+        first: Duration::from_millis(50),
+        longest: Duration::from_millis(500),
+        refused: Duration::from_secs(600),
+    },
+};
+/// Only what the stream asks for is loaded while it runs.
+const FOLLOW: Pace = Pace {
+    trading: Duration::from_secs(600),
+    funding: Duration::from_secs(600),
+    ..FAST
+};
+/// The stream has little time to tell what a load has shown.
+const STRICT: Pace = Pace {
+    patience: Duration::from_millis(500),
+    ..FAST
 };
 const UIDS: [u64; 3] = [70_000_001, 70_000_002, 79_999_999];
 const UNIT: i64 = 100_000_000;
 
-/// Everything that any test logs.
+/// Everything that any test logs. Of the websocket library only what the program can print: below
+/// that it writes whole messages.
 struct Log(Mutex<String>);
 
 static LOG: Log = Log(Mutex::new(String::new()));
 
 impl log::Log for Log {
-    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-        true
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        !metadata.target().contains("tungstenite") || metadata.level() <= log::Level::Info
     }
 
     fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         all.push_str(&format!("{} {}\n", record.target(), record.args()));
     }
@@ -73,6 +96,11 @@ struct Bybit {
     page: usize,
     /// The currencies in the list of contracts. Without any, there is no list.
     currencies: Vec<&'static str>,
+    /// The connections of the stream that are logged in, with the number of the key and the
+    /// topics.
+    streams: BTreeMap<usize, (usize, Vec<String>)>,
+    /// The request on the stream that is refused.
+    refused: &'static str,
     asked: Vec<String>,
     signatures: Vec<String>,
 }
@@ -195,15 +223,67 @@ impl Bybit {
         if self.currencies.is_empty() {
             return reply(10_016, &json!({}));
         }
-        let row = |currency: &&str| {
-            json!({"symbol": format!("BTC{currency}"), "settleCoin": currency,
-                   "priceFilter": {"tickSize": "0.1"}})
+        let row = |symbol: String, currency: &str| json!({"symbol": symbol, "settleCoin": currency, "priceFilter": {"tickSize": "0.1"}});
+        let of = |currency: &&str| {
+            ["BTC", "ETH", "SOL"].map(|coin| row(format!("{coin}{currency}"), currency))
         };
-        let rows: Vec<Value> = self.currencies.iter().map(row).collect();
+        let mut rows: Vec<Value> = self.currencies.iter().flat_map(of).collect();
+        rows.push(row("BTCPERP".to_string(), "USDC"));
         reply(
             0,
             &json!({"category": "linear", "nextPageCursor": "", "list": rows}),
         )
+    }
+
+    /// A text that has come on the stream. Bybit never says there what an account has already.
+    fn hear(&mut self, connection: usize, text: &str) -> Vec<String> {
+        let command: Value = serde_json::from_str(text).unwrap();
+        let (id, op) = (&command["req_id"], command["op"].as_str().unwrap());
+        let answer = |is_good: bool| {
+            let answer = json!({"success": is_good, "ret_msg": "HIDDEN", "op": op, "req_id": id,
+                                "conn_id": "c"});
+            vec![answer.to_string()]
+        };
+        match op {
+            "ping" => vec![json!({"req_id": id, "op": "pong", "args": ["1"]}).to_string()],
+            "auth" => {
+                let number = self.stream_key(&command["args"]);
+                let is_good = number.is_some() && self.refused != "auth";
+                if is_good {
+                    self.streams
+                        .insert(connection, (number.unwrap(), Vec::new()));
+                }
+                answer(is_good)
+            }
+            op => {
+                assert_eq!(op, "subscribe");
+                let topic = command["args"][0].as_str().unwrap();
+                let is_good = topic != self.refused;
+                let (_, topics) = self.streams.get_mut(&connection).unwrap();
+                if is_good {
+                    topics.push(topic.to_string());
+                }
+                answer(is_good)
+            }
+        }
+    }
+
+    /// The number of the key that has signed a login, computed from Bybit's documentation.
+    fn stream_key(&mut self, args: &Value) -> Option<usize> {
+        let expires = args[1].as_u64().unwrap();
+        let now = exchange_ms();
+        assert!(expires > now && expires <= now + 11_000);
+        let signature = args[2].as_str().unwrap();
+        self.signatures.push(signature.to_string());
+        let is_right = |number: &usize| {
+            let folder = Folder::new();
+            let source = KeySource::File(folder.key(*number, true));
+            let credentials = Credentials::load(&source, &EXCHANGE).unwrap();
+            let text = format!("GET/realtime{expires}");
+            args[0] == credentials.key().expose()
+                && signature == credentials.signer().sign(&text).to_hex()
+        };
+        (0..self.clients.len()).find(is_right)
     }
 
     fn positions(&self, asked: &Asked, client: &Client) -> Value {
@@ -276,6 +356,10 @@ impl Drop for Folder {
 
 /// The program with two logins.
 struct World {
+    pace: &'static Pace,
+    /// The first account shows only balances.
+    is_limited: bool,
+    stream: FakeStream,
     bybit: Arc<Mutex<Bybit>>,
     hubs: [Hub; 2],
     folder: Folder,
@@ -295,12 +379,19 @@ impl World {
             instead: None,
             page: 200,
             currencies: vec!["USDT", "USDC"],
+            streams: BTreeMap::new(),
+            refused: "",
             asked: Vec::new(),
             signatures: Vec::new(),
         }));
         let state = Arc::clone(&bybit);
         let answer = move |asked: &Asked| state.lock().unwrap().answer(asked);
+        let state = Arc::clone(&bybit);
+        let hear = move |connection, text: &str| state.lock().unwrap().hear(connection, text);
         Self {
+            pace: &FAST,
+            is_limited: false,
+            stream: FakeStream::start(hear).await.unwrap(),
             bybit,
             hubs: [201, 202].map(|source| Hub::new(source).unwrap()),
             folder: Folder::new(),
@@ -316,7 +407,12 @@ impl World {
             let (uid, owner) = (UIDS[number], number + 1);
             format!("[[account]]\ncode = \"{uid}\"\nowner = \"C{owner}\"\naccount = \"BY_1\"\n")
         };
-        let accounts = [account(0), account(1)].concat();
+        let scope = if self.is_limited {
+            "scope = \"limits\"\n"
+        } else {
+            ""
+        };
+        let accounts = [&account(0), scope, &account(1)].concat();
         let accounts = self.folder.write("accounts.toml", &accounts);
         let accounts = accounts.display();
         let mut text = format!("network = \"{network}\"\naccounts = \"{accounts}\"\n");
@@ -334,8 +430,8 @@ impl World {
         let settings = Settings::load(&config, &EXCHANGE).unwrap();
         let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
         let shared = Shared::new(settings, directory).unwrap();
-        let shared = shared.at(self.server.host());
-        self.program = Some(tokio::spawn(run(sessions(shared, &FAST).unwrap())));
+        let shared = shared.at(self.server.host(), self.stream.address());
+        self.program = Some(tokio::spawn(run(sessions(shared, self.pace).unwrap())));
     }
 
     /// It has given back its rings afterwards.
@@ -371,6 +467,75 @@ impl World {
         }
         let seen = self.see(number, item);
         panic!("{item} is {seen:?} and not {expected:?}");
+    }
+
+    /// Everything is loaded, and only the stream brings news from now on.
+    async fn following() -> (Self, usize) {
+        let mut world = Self::new().await;
+        world.pace = &FOLLOW;
+        world.start("mainnet", [true, true]).await;
+        world.wait_loaded(0).await;
+        world.wait_loaded(1).await;
+        let connection = world.wait_connected(0, None).await;
+        world.wait_connected(1, None).await;
+        for _ in 0..50 {
+            let before = world.loads();
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+            if before == world.loads() {
+                return (world, connection);
+            }
+        }
+        panic!("the loads do not become less");
+    }
+
+    /// How often positions and coins were asked for.
+    fn loads(&self) -> [usize; 2] {
+        let asked = self.asked();
+        [POSITIONS, UNIFIED].map(|call| {
+            let of_call = asked.iter().filter(|text| text.starts_with(call.path));
+            of_call.count()
+        })
+    }
+
+    /// The newest connection of a login that has subscribed.
+    fn connection(&self, number: usize) -> Option<usize> {
+        let bybit = self.bybit.lock().unwrap();
+        let mut newest = bybit.streams.iter().rev();
+        let is_ready = |(of, topics): &(usize, Vec<String>)| *of == number && !topics.is_empty();
+        newest
+            .find(|(_, stream)| is_ready(stream))
+            .map(|(connection, _)| *connection)
+    }
+
+    /// Wait for a connection after `last`.
+    async fn wait_connected(&self, number: usize, last: Option<usize>) -> usize {
+        for _ in 0..1_000 {
+            if let Some(connection) = self.connection(number).filter(|new| Some(*new) > last) {
+                return connection;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no new connection after {last:?}");
+    }
+
+    fn tell(&self, connection: usize, topic: &str, data: &Value) {
+        let message = json!({
+            "id": "x", "topic": topic, "creationTime": exchange_ms(), "data": data,
+        });
+        self.stream.send(connection, &message.to_string());
+    }
+
+    /// Tell that a linear position has changed. It has another name for the average price there.
+    fn tell_position(&self, connection: usize, symbol: &str, size: &str, time: u64) {
+        let mut row = position(symbol, size, time);
+        let fields = row.as_object_mut().unwrap();
+        let average = fields.remove("avgPrice").unwrap();
+        fields.insert("entryPrice".to_string(), average);
+        fields.insert("category".to_string(), json!("linear"));
+        if size == "0" {
+            fields.insert("side".to_string(), json!(""));
+        }
+        self.tell(connection, "position", &json!([row]));
     }
 
     fn asked(&self) -> Vec<String> {
@@ -715,6 +880,228 @@ async fn a_second_program_on_the_same_ring_ends() {
     assert!(problem.contains("already writes to its ring"), "{problem}");
     assert_eq!(world.see(0, "POS_BTCUSDT"), live(5));
     world.program = Some(first);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stream_brings_positions_without_loads() {
+    let (mut world, connection) = World::following().await;
+    let loads = world.loads();
+    world.tell_position(connection, "BTCUSDT", "6", 3);
+    world.wait(0, "POS_BTCUSDT", live(6)).await;
+    // An older message changes nothing, and a size of 0 closes at once.
+    world.tell_position(connection, "BTCUSDT", "9", 2);
+    world.tell_position(connection, "BTCPERP", "-1", 3);
+    world.wait(0, "POS_BTCPERP", live(-1)).await;
+    assert_eq!(world.see(0, "POS_BTCUSDT"), live(6));
+    world.tell_position(connection, "BTCPERP", "0", 4);
+    world.wait(0, "POS_BTCPERP", CLOSED).await;
+    world.tell_position(connection, "BTCPERP", "-1", 3);
+    world.tell_position(connection, "ETHUSDT", "0", 4);
+    world.wait(0, "POS_ETHUSDT", CLOSED).await;
+    assert_eq!(world.see(0, "POS_BTCPERP"), CLOSED);
+    assert_eq!(world.see(1, "POS_ETHUSDT"), live(-7));
+    assert_eq!(world.loads(), loads);
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stream_brings_coins_and_a_load_checks_them() {
+    let (mut world, connection) = World::following().await;
+    let busy = reply(10_016, &json!({}));
+    world.change(|bybit| bybit.instead = Some((UNIFIED.path, 0, busy)));
+    let coins = json!([{
+        "accountType": "UNIFIED", "totalEquity": "", "coin": [coin("BTC", "3")],
+    }]);
+    world.tell(connection, "wallet", &coins);
+    world.wait(0, "CASH_UTA_BTC", live(3)).await;
+    // What the message lacks is as before.
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), live(100));
+    assert_eq!(world.see(0, "CASH_TOTAL_UTA_USD"), live(100));
+    // The load after it knows better.
+    world.change(|bybit| {
+        bybit.instead = None;
+        bybit.clients[0].coins.push(coin("BTC", "4"));
+    });
+    world.wait(0, "CASH_UTA_BTC", live(4)).await;
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_about_an_unknown_contract_leads_to_a_load() {
+    let (mut world, connection) = World::following().await;
+    world.change(|bybit| bybit.clients[0].linear.push(position("NEWUSDT", "4", 3)));
+    world.tell_position(connection, "NEWUSDT", "4", 3);
+    world.wait(0, "POS_NEWUSDT", live(4)).await;
+    assert_eq!(world.connection(0), Some(connection));
+    world.check_log();
+}
+
+/// Bybit says nothing while nothing happens, with and without positions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_stream_is_kept() {
+    let mut world = World::new().await;
+    world.pace = &STRICT;
+    world.change(|bybit| {
+        let client = &mut bybit.clients[0];
+        client.linear.clear();
+        client.inverse.clear();
+        client.options.clear();
+        client.coins.clear();
+    });
+    world.start("mainnet", [true, true]).await;
+    let connections = [0, 1].map(|number| (number, None::<usize>));
+    let mut first = Vec::new();
+    for (number, last) in connections {
+        first.push(world.wait_connected(number, last).await);
+        world.wait_loaded(number).await;
+    }
+    tokio::time::sleep(STRICT.patience * 8).await;
+    // Closed without a message, as when an option expires.
+    world.change(|bybit| bybit.clients[1].options.clear());
+    world.wait(1, "POS_BTC-26MAR27-90000-C-USDT", CLOSED).await;
+    tokio::time::sleep(STRICT.patience * 3).await;
+    for number in [0, 1] {
+        assert_eq!(world.connection(number), Some(first[number]));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_keeps_quiet_about_a_change_is_given_up() {
+    let mut world = World::new().await;
+    world.pace = &STRICT;
+    world.change(|bybit| bybit.clients[0].linear.clear());
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let first = world.wait_connected(0, None).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    // Its first position, and only the loads show it.
+    world.change(|bybit| {
+        bybit.clients[0].linear = vec![position("BTCUSDT", "5", exchange_ms())];
+    });
+    world.wait(0, "POS_BTCUSDT", live(5)).await;
+    world.wait_connected(0, Some(first)).await;
+    assert_eq!(world.see(0, "POS_BTCUSDT"), live(5));
+    world
+        .wait_logged("the stream has not told of a change")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn values_stay_live_over_a_lost_connection() {
+    let (mut world, first) = World::following().await;
+    // Nobody tells of this one, but every new connection begins with a load.
+    world.change(|bybit| bybit.clients[0].linear[0] = position("BTCUSDT", "6", 2));
+    world.stream.cut(first);
+    world.wait(0, "POS_BTCUSDT", live(6)).await;
+    let second = world.wait_connected(0, Some(first)).await;
+    assert_eq!(world.see(0, "POS_ETHUSDT"), live(-7));
+    // A message that makes no sense is not used.
+    world.stream.send(second, "{\"data\": 5}");
+    let third = world.wait_connected(0, Some(second)).await;
+    world.tell(third, "order", &json!([]));
+    let fourth = world.wait_connected(0, Some(third)).await;
+    world.tell_position(fourth, "BTCUSDT", "7", 3);
+    world.wait(0, "POS_BTCUSDT", live(7)).await;
+    // The other login has kept its connection all the time.
+    assert!(world.connection(1) < Some(second));
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_stream_the_loads_are_enough() {
+    let mut world = World::new().await;
+    world.change(|bybit| bybit.refused = "auth");
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.wait_loaded(1).await;
+    world.wait_logged("Bybit refuses the login").await;
+    world.change(|bybit| bybit.clients[0].linear[0] = position("BTCUSDT", "6", 2));
+    world.wait(0, "POS_BTCUSDT", live(6)).await;
+    // It is not repeated soon.
+    assert_eq!(world.stream.count(), 2);
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_topic_leaves_the_other_one() {
+    let mut world = World::new().await;
+    world.pace = &STRICT;
+    world.change(|bybit| bybit.refused = "position");
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let connection = world.wait_connected(0, None).await;
+    let coins = json!([{"accountType": "UNIFIED", "coin": [coin("BTC", "3")]}]);
+    world.change(|bybit| bybit.clients[0].coins.push(coin("BTC", "3")));
+    world.tell(connection, "wallet", &coins);
+    world.wait(0, "CASH_UTA_BTC", live(3)).await;
+    // Nobody can expect a message about this one.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    world.change(|bybit| {
+        bybit.clients[0].linear[0] = position("BTCUSDT", "6", exchange_ms());
+    });
+    world.wait(0, "POS_BTCUSDT", live(6)).await;
+    tokio::time::sleep(STRICT.patience * 3).await;
+    assert_eq!(world.connection(0), Some(connection));
+    world
+        .wait_logged("Bybit refuses the stream of Positions")
+        .await;
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_for_limits_does_not_subscribe_to_positions() {
+    let mut world = World::new().await;
+    world.is_limited = true;
+    world.start("mainnet", [true, true]).await;
+    world.wait_complete(0, CASH).await;
+    world.wait_loaded(1).await;
+    let limited = world.wait_connected(0, None).await;
+    let full = world.wait_connected(1, None).await;
+    world.wait_logged("follows the stream").await;
+    assert_eq!(world.see(0, "POS_BTCUSDT"), None);
+    let bybit = world.bybit.lock().unwrap();
+    assert_eq!(bybit.streams[&limited].1, ["wallet"]);
+    assert_eq!(bybit.streams[&full].1[0], "position");
+}
+
+/// The numbers of the changes have begun anew, or the message was wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn loads_win_against_a_message_that_they_never_confirm() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let connection = world.wait_connected(0, None).await;
+    world.tell_position(connection, "BTCUSDT", "9", 1_000);
+    world.tell_position(connection, "ETHUSDT", "0", 1_000);
+    world.wait(0, "POS_BTCUSDT", live(9)).await;
+    world.wait(0, "POS_BTCUSDT", live(5)).await;
+    world.wait(0, "POS_ETHUSDT", live(-7)).await;
+    world.check_log();
+}
+
+/// It takes as long as a part may be without a load.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_does_not_hide_that_the_loads_fail() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let connection = world.wait_connected(0, None).await;
+    let busy = reply(10_016, &json!({}));
+    world.change(|bybit| bybit.instead = Some((POSITIONS.path, 0, busy)));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    world.wait(0, "POS_BTCUSDT", stale(5)).await;
+    world.tell_position(connection, "BTCUSDT", "6", 3);
+    // Its part is still loaded, so it shows that both messages have come.
+    let coins = json!([{"accountType": "UNIFIED", "coin": [coin("BTC", "3")]}]);
+    world.change(|bybit| bybit.clients[0].coins.push(coin("BTC", "3")));
+    world.tell(connection, "wallet", &coins);
+    world.wait(0, "CASH_UTA_BTC", live(3)).await;
+    assert_eq!(world.see(0, "POS_BTCUSDT"), stale(5));
+    world.change(|bybit| {
+        bybit.instead = None;
+        bybit.clients[0].linear[0] = position("BTCUSDT", "6", 3);
+    });
+    world.wait(0, "POS_BTCUSDT", live(6)).await;
 }
 
 #[test]
