@@ -3,6 +3,7 @@
 mod earn;
 mod fake;
 mod faults;
+mod keys;
 mod stream;
 
 use std::time::Duration;

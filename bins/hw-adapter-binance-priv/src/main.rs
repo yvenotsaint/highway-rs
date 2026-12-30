@@ -82,6 +82,8 @@ struct Cli {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     init_stderr_logger();
+    // The websocket library writes the whole request, with the listen key, at `Debug`.
+    log::set_max_level(log::max_level().min(log::LevelFilter::Info));
     let cli = Cli::parse();
     let settings = Settings::load(&cli.config, &EXCHANGE)?;
     let directory = Directory::load(&settings.accounts, &EXCHANGE)?;

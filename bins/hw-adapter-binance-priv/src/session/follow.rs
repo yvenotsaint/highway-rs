@@ -3,16 +3,26 @@
 
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::{later, Pace};
+use crate::api::listen::Product;
 use crate::api::Api;
 use crate::stream::{End, News, Stream};
 
+/// What one stream is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Feed {
+    Spot,
+    Key(Product),
+}
+
 pub(super) struct Follow {
     pace: &'static Pace,
+    feed: Feed,
     stream: Option<Stream>,
     /// Since when it has been ready.
     ready: Option<Instant>,
@@ -30,10 +40,11 @@ pub(super) struct Follow {
 }
 
 impl Follow {
-    pub(super) fn new(pace: &'static Pace) -> Self {
+    pub(super) fn new(pace: &'static Pace, feed: Feed) -> Self {
         let [first, ..] = pace.stream_retry;
         Self {
             pace,
+            feed,
             stream: None,
             ready: None,
             loaded: None,
@@ -52,15 +63,19 @@ impl Follow {
     /// Start it if that is due.
     pub(super) fn start(&mut self, api: &Arc<Api>) {
         if self.stream.is_none() && !self.is_unchecked && self.due <= Instant::now() {
-            self.stream = Some(Stream::start(Arc::clone(api), self.pace.silence));
+            let (api, silence) = (Arc::clone(api), self.pace.silence);
+            self.stream = Some(match self.feed {
+                Feed::Spot => Stream::start(api, silence),
+                Feed::Key(product) => Stream::with_key(api, product, silence, self.pace.renew),
+            });
         }
     }
 
-    /// Never ends without a stream. It can be cancelled without a loss.
-    pub(super) async fn next(&mut self) -> Option<News> {
+    /// Never ready without a stream.
+    pub(super) fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<News>> {
         match &mut self.stream {
-            Some(stream) => stream.next().await,
-            None => std::future::pending().await,
+            Some(stream) => stream.poll_next(context),
+            None => Poll::Pending,
         }
     }
 
@@ -114,10 +129,17 @@ impl Follow {
         };
         self.due = later(Instant::now(), wait);
         self.wait = self.wait.saturating_mul(2).min(longest);
-        self.is_unchecked = true;
+        // Binance takes the streams of the spot wallet and the key of the account together.
+        self.is_unchecked = self.feed == Feed::Spot;
         let is_news = self.ended.as_ref() != Some(&end);
         self.ended = Some(end.clone());
         is_news.then_some(end)
+    }
+
+    /// A check has failed: nothing more is asked of Binance until one succeeds.
+    pub(super) fn halt(&mut self) {
+        self.stop();
+        self.is_unchecked = true;
     }
 
     /// The key is not trusted, or the account is loaded anew.

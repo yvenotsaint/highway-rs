@@ -4,6 +4,7 @@ use hw_crypto_priv::{Secret, Signer};
 
 use hw_crypto_priv::{Directory, Settings};
 
+use super::listen::{Product, PRODUCTS};
 use super::*;
 
 #[test]
@@ -42,6 +43,46 @@ fn the_program_only_reads() {
     for endpoint in CALLS {
         assert!(endpoint.call.weight <= endpoint.venue.pool().share());
     }
+}
+
+/// The only `POST` and `PUT` besides a request that reads: the listen keys.
+#[test]
+fn the_listen_keys_are_the_only_other_requests() {
+    assert_eq!(
+        PRODUCTS.map(|product| (product.venue(), product.call().path)),
+        [
+            (Venue::Usdm, "/fapi/v1/listenKey"),
+            (Venue::Coinm, "/dapi/v1/listenKey"),
+            (Venue::Options, "/eapi/v1/listenKey"),
+            (Venue::Sapi, "/sapi/v2/margin/listen-key"),
+            (Venue::Portfolio, "/papi/v1/listenKey"),
+        ]
+    );
+}
+
+#[test]
+fn every_stream_address_has_a_slash_after_the_host() {
+    let address = |is_demo, product: Product| {
+        let host = product.stream_host(is_demo)?;
+        Some(product.address(host, "KEY1"))
+    };
+    let of = |is_demo| PRODUCTS.map(|product| address(is_demo, product));
+    let um = "/private/ws?listenKey=KEY1&events=ACCOUNT_UPDATE/ACCOUNT_CONFIG_UPDATE";
+    let mainnet = [
+        format!("wss://fstream.binance.com{um}"),
+        "wss://dstream.binance.com/ws/KEY1".to_string(),
+        "wss://fstream.binance.com/private/ws/KEY1".to_string(),
+        "wss://fstream.binance.com/private/ws/KEY1".to_string(),
+        "wss://fstream.binance.com/pm/ws/KEY1".to_string(),
+    ];
+    assert_eq!(of(false), mainnet.map(Some));
+    let [usdm, coinm, rest @ ..] = of(true);
+    assert_eq!(usdm, Some(format!("wss://demo-fstream.binance.com{um}")));
+    assert_eq!(
+        coinm.as_deref(),
+        Some("wss://demo-dstream.binance.com/ws/KEY1")
+    );
+    assert!(rest.iter().all(Option::is_none));
 }
 
 #[test]

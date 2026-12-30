@@ -5,6 +5,7 @@
 //! Whether the connection works is told by its pings and pongs.
 
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use hw_crypto::ws::{run_managed_ws, ManagedWsConfig, PingStrategy, WsEvent};
@@ -14,6 +15,8 @@ use serde_json::Value;
 use tokio::sync::mpsc::{channel, unbounded_channel, Receiver, Sender, UnboundedSender};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+
+mod keys;
 
 use crate::api::Api;
 use crate::rows::{spot, Listed};
@@ -57,6 +60,18 @@ fn lost(reason: &str) -> End {
     End::Lost(reason.to_string())
 }
 
+/// What all connections of this program have in common.
+fn config(api: &Api, name: String, url: String, silence: Duration) -> ManagedWsConfig {
+    let mut config = ManagedWsConfig::new(name, url, PingStrategy::ControlPing);
+    config.ping_interval = silence.checked_div(3).unwrap_or(silence);
+    config.read_idle_timeout = silence;
+    // Only for attempts that do not connect. After a connection, the session decides.
+    config.initial_backoff = FIRST_RETRY;
+    config.max_backoff = LAST_RETRY;
+    config.pace = Some(api.shared.connects.clone());
+    config
+}
+
 /// A connection. It ends when this is dropped.
 pub(crate) struct Stream {
     news: Receiver<News>,
@@ -68,13 +83,7 @@ impl Stream {
     pub(crate) fn start(api: Arc<Api>, silence: Duration) -> Self {
         let name = format!("binance-priv {}", api.name);
         let url = api.shared.stream_url.clone();
-        let mut config = ManagedWsConfig::new(name, url, PingStrategy::ControlPing);
-        config.ping_interval = silence.checked_div(3).unwrap_or(silence);
-        config.read_idle_timeout = silence;
-        // Only for attempts that do not connect. After a connection, the session decides.
-        config.initial_backoff = FIRST_RETRY;
-        config.max_backoff = LAST_RETRY;
-        config.pace = Some(api.shared.connects.clone());
+        let config = config(&api, name, url, silence);
         let (events_in, events) = channel(MAX_WAITING);
         let (commands, commands_out) = unbounded_channel();
         let (out, news) = channel(MAX_NEWS);
@@ -98,9 +107,9 @@ impl Stream {
         }
     }
 
-    /// `None` only after the last news. It can be cancelled without a loss.
-    pub(crate) async fn next(&mut self) -> Option<News> {
-        self.news.recv().await
+    /// `None` only after the last news.
+    pub(crate) fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<News>> {
+        self.news.poll_recv(context)
     }
 }
 

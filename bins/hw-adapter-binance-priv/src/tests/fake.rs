@@ -19,8 +19,10 @@ use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::keys::KeyServer;
 use super::{deadline, values};
 use crate::access::tests::read_only;
+use crate::api::listen::PRODUCTS;
 use crate::api::{self, Shared, EXCHANGE};
 use crate::session::Pace;
 use crate::{run, sessions};
@@ -42,6 +44,7 @@ pub(super) static FAST: Pace = Pace {
     ],
     silence: Duration::from_secs(20),
     contracts: Duration::from_millis(300),
+    renew: Duration::from_secs(600),
 };
 
 /// The key is checked once, so that only the loads can tell what changes.
@@ -62,6 +65,11 @@ pub(super) static SELDOM_LOADED: Pace = Pace {
 pub(super) static SELDOM_LOADED_WITH_AGE: Pace = Pace {
     followed: Duration::from_secs(600),
     check: Duration::from_secs(600),
+    ..FAST
+};
+
+pub(super) static RENEWING: Pace = Pace {
+    renew: Duration::from_millis(200),
     ..FAST
 };
 
@@ -261,6 +269,12 @@ impl Setup {
 }
 
 pub(super) struct State {
+    /// Whether the last answers to each key show that it can only read.
+    proven: [bool; 2],
+    /// Every `POST` and `PUT`: method, path, query.
+    pub(super) keyed: Vec<(String, String, String)>,
+    /// What this program must never do.
+    pub(super) violations: Vec<String>,
     setup: Setup,
     folder: PathBuf,
     asked: Vec<String>,
@@ -329,8 +343,10 @@ impl State {
     }
 
     fn answer(&mut self, asked: &Asked) -> Reply {
-        assert_eq!(asked.method, "GET");
         self.asked.push(asked.path.clone());
+        if asked.method != "GET" {
+            return self.listen_key(asked);
+        }
         if asked.path == "/api/v3/time" {
             return reply(200, &json!({"serverTime": exchange_ms()}));
         }
@@ -350,10 +366,10 @@ impl State {
         let Some(number) = self.signer_of(asked) else {
             return reply(400, &json!({"code": -1022, "msg": "HIDDEN text"}));
         };
-        let mut instead = self.instead.iter();
-        let found = instead.find(|(path, key, _)| *path == asked.path && *key == number);
-        if let Some((.., reply)) = found {
-            return reply.clone();
+        let found = self.replaced(&asked.path, number);
+        self.note_proof(number, &asked.path, found.as_ref());
+        if let Some(reply) = found {
+            return reply;
         }
         let page = asked
             .query
@@ -364,6 +380,64 @@ impl State {
             Some(page) => self.earn_page(number, &asked.path, page),
             None => self.account_answer(number, &asked.path),
         }
+    }
+
+    fn replaced(&self, path: &str, number: usize) -> Option<Reply> {
+        let mut instead = self.instead.iter();
+        let found = instead.find(|(known, key, _)| *known == path && *key == number);
+        found.map(|(.., reply)| reply.clone())
+    }
+
+    /// Demo keys have no rights to show: their type of account is what there is to check.
+    fn note_proof(&mut self, number: usize, path: &str, replaced: Option<&Reply>) {
+        let is_good = replaced.is_none_or(|reply| reply.status == 200);
+        if path == api::PERMISSIONS.call.path {
+            let rights = &self.accounts[number].rights;
+            self.proven[number] = is_good && *rights == read_only();
+        } else if self.is_demo {
+            self.proven[number] = is_good;
+        }
+    }
+
+    /// The only requests that are not `GET`: a listen key, made or renewed, without a body.
+    // ASSUMED: they want the API key and no signature.
+    fn listen_key(&mut self, asked: &Asked) -> Reply {
+        let (method, path) = (asked.method.clone(), asked.path.clone());
+        let product = PRODUCTS
+            .into_iter()
+            .find(|product| product.call().path == path);
+        let key = asked.header("x-mbx-apikey");
+        let number = KEYS.iter().position(|known| *known == key);
+        let (Some(product), Some(number)) = (product, number) else {
+            self.violations.push(format!("{method} {path}"));
+            return reply(404, &json!({"code": -1000}));
+        };
+        if method != "POST" && method != "PUT" {
+            self.violations.push(format!("{method} {path}"));
+        }
+        if asked.header("content-length") != "0" {
+            self.violations.push(format!("a body for {path}"));
+        }
+        if !self.proven[number] {
+            self.violations
+                .push(format!("too early or too late: {path}"));
+        }
+        let made = self.keyed.len();
+        self.keyed
+            .push((method.clone(), path.clone(), asked.query.clone()));
+        if let Some(reply) = self.replaced(&path, number) {
+            // Status 500 replaces renewals only.
+            if method == "PUT" || reply.status != 500 {
+                return reply;
+            }
+        }
+        if method == "PUT" {
+            return reply(200, &json!({}));
+        }
+        assert_eq!(asked.query, "");
+        let tag = format!("{product:?}").to_uppercase();
+        let listen_key = format!("INVENTEDLISTENKEY{tag}{number}N{made}");
+        reply(200, &json!({ "listenKey": listen_key }))
     }
 
     // ASSUMED: a page has `rows` and `total`, and `current` counts the pages from 1.
@@ -568,6 +642,7 @@ pub(super) struct Bench {
     program: JoinHandle<anyhow::Result<()>>,
     folder: PathBuf,
     stream: FakeStream,
+    pub(super) key_streams: KeyServer,
     _exchange: FakeExchange,
 }
 
@@ -594,6 +669,9 @@ impl Bench {
             setup,
             folder: folder.clone(),
             asked: Vec::new(),
+            proven: [false; 2],
+            keyed: Vec::new(),
+            violations: Vec::new(),
             signatures: Vec::new(),
             subscriptions: Vec::new(),
             connections: BTreeMap::new(),
@@ -607,7 +685,9 @@ impl Bench {
         let stream = stream.await.unwrap();
         let settings = Settings::load(&folder.join("settings.toml"), &EXCHANGE).unwrap();
         let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
+        let key_streams = KeyServer::start().await;
         let shared = Shared::at(settings, directory, exchange.host(), stream.address()).unwrap();
+        let shared = shared.with_key_streams(key_streams.address);
         let program = tokio::spawn(run(sessions(shared, pace).unwrap()));
         Self {
             hubs,
@@ -615,6 +695,7 @@ impl Bench {
             program,
             folder,
             stream,
+            key_streams,
             _exchange: exchange,
         }
     }
@@ -662,6 +743,22 @@ impl Bench {
     }
 
     /// How often a path was asked.
+    /// How often a listen key was asked for (`POST`) or renewed (`PUT`) at this path.
+    pub(super) fn keyed(&self, method: &str, path: &str) -> usize {
+        let state = lock(&self.state);
+        let same = |(how, at, _): &&(String, String, String)| how == method && at == path;
+        state.keyed.iter().filter(same).count()
+    }
+
+    pub(super) fn state<T>(&self, read: impl FnOnce(&State) -> T) -> T {
+        read(&lock(&self.state))
+    }
+
+    pub(super) fn assert_no_violations(&self) {
+        let violations = lock(&self.state).violations.clone();
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
     pub(super) fn count(&self, path: &str) -> usize {
         let state = lock(&self.state);
         state.asked.iter().filter(|asked| *asked == path).count()
@@ -729,6 +826,7 @@ impl Bench {
             "HIDDEN".to_string(),
             "9d61b19d".to_string(),
             "signature=".to_string(),
+            "INVENTEDLISTENKEY".to_string(),
         ]);
         for secret in secrets {
             assert!(!log.contains(&secret), "{secret} is in the log");

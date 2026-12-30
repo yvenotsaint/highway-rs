@@ -19,6 +19,8 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+pub(crate) mod listen;
+
 pub(crate) const EXCHANGE: Exchange = Exchange {
     name: "binance",
     account_mark: "BN_",
@@ -334,6 +336,8 @@ pub(crate) struct Shared {
     clock: Clock,
     public: Cache,
     pub(crate) stream_url: String,
+    /// The host of the streams of each product that has one.
+    pub(crate) key_streams: BTreeMap<listen::Product, String>,
     /// Keeps the starts of all streams apart.
     pub(crate) connects: ConnectPace,
 }
@@ -348,6 +352,9 @@ impl Shared {
         let hosts = VENUES.into_iter().filter_map(host).collect();
         let mut shared = Self::with_hosts(settings, directory, hosts)?;
         shared.stream_url = stream_url(is_demo).to_string();
+        let stream =
+            |product: listen::Product| Some((product, product.stream_host(is_demo)?.to_string()));
+        shared.key_streams = listen::PRODUCTS.into_iter().filter_map(stream).collect();
         Ok(shared)
     }
 
@@ -382,6 +389,7 @@ impl Shared {
             clock: Clock::default(),
             public: Cache::default(),
             stream_url: String::new(),
+            key_streams: BTreeMap::new(),
             connects: ConnectPace::new(CONNECT_GAP),
         })
     }
@@ -397,8 +405,21 @@ impl Shared {
         let hosts = VENUES.map(|venue| (venue, host));
         let mut shared = Self::with_hosts(settings, directory, hosts.into())?;
         shared.stream_url = format!("ws://{stream}/ws-api/v3");
+        // Without a stand-in of its own for these, there are none.
+        shared.key_streams = BTreeMap::new();
         shared.connects = ConnectPace::new(Duration::ZERO);
         Ok(shared)
+    }
+
+    /// Point the streams with a listen key to a stand-in.
+    #[cfg(test)]
+    pub(crate) fn with_key_streams(mut self, address: std::net::SocketAddr) -> Self {
+        let is_demo = self.is_demo();
+        let has_one = |product: &listen::Product| product.stream_host(is_demo).is_some();
+        let host = |product| (product, format!("ws://{address}"));
+        let products = listen::PRODUCTS.into_iter().filter(has_one);
+        self.key_streams = products.map(host).collect();
+        self
     }
 
     pub(crate) fn is_demo(&self) -> bool {

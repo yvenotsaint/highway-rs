@@ -9,6 +9,7 @@ mod memory;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -19,10 +20,11 @@ use thiserror::Error;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use self::follow::Follow;
+use self::follow::{Feed, Follow};
 use self::jobs::{run_job, Checked, Done, Found, Job, Problem, Wallet};
 use self::memory::Memory;
 use crate::access::{Modes, Refused};
+use crate::api::listen::Product;
 use crate::api::{Api, ApiError};
 use crate::holding::{Holding, Part, PARTS};
 use crate::rows::futures::outside_totals;
@@ -52,6 +54,8 @@ pub(crate) struct Pace {
     pub(crate) stream_retry: [Duration; 3],
     /// A stream without a message, a ping or a pong for so long is dead.
     pub(crate) silence: Duration,
+    /// The key of a stream is renewed after so long.
+    pub(crate) renew: Duration,
     /// The list of contracts is asked for again after so long.
     pub(crate) contracts: Duration,
 }
@@ -72,6 +76,8 @@ pub(crate) const PACE: Pace = Pace {
     ],
     silence: Duration::from_secs(60),
     contracts: Duration::from_secs(3_600),
+    // A listen key lives 60 minutes.
+    renew: Duration::from_secs(1_500),
 };
 
 const OUTSIDE_TOTALS: &str =
@@ -121,7 +127,8 @@ pub(crate) struct Session {
     schedules: BTreeMap<Job, Schedule>,
     jobs: JoinSet<Done>,
     seen: BTreeMap<Wallet, Seen>,
-    follow: Follow,
+    /// The streams. The spot wallet has one of its own kind.
+    follows: BTreeMap<Feed, Follow>,
     memory: Memory,
     /// The modes of the futures that the published rows were read with.
     modes: Option<Modes>,
@@ -150,7 +157,7 @@ impl Session {
             schedules: BTreeMap::from([(Job::Check, Schedule::new(pace.check, pace.gap))]),
             jobs: JoinSet::new(),
             seen: BTreeMap::new(),
-            follow: Follow::new(pace),
+            follows: BTreeMap::new(),
             memory: Memory::default(),
             modes: None,
             loads: BTreeMap::new(),
@@ -169,11 +176,11 @@ impl Session {
             tokio::select! {
                 // CANCEL-SAFE: `tick`, `join_next` and `next` lose nothing when another one wins.
                 _ = beat.tick() => {
-                    self.watch_stream();
+                    self.watch_streams();
                     self.start_jobs();
                 }
                 Some(done) = self.jobs.join_next() => self.finish(done)?,
-                news = self.follow.next() => self.take(news)?,
+                (feed, news) = next_news(&mut self.follows) => self.take(feed, news)?,
             }
             // It may wait a moment for room in the ring.
             tokio::task::block_in_place(|| self.service())?;
@@ -263,7 +270,7 @@ impl Session {
     /// still within the age limit.
     fn interval(&self, wallet: Wallet) -> Duration {
         let regular = regular_interval(self.pace.load, wallet, self.logins);
-        if wallet == Wallet::Spot && self.follow.is_ready() {
+        if wallet == Wallet::Spot && self.is_ready(Feed::Spot) {
             let longest = regular.saturating_mul(2);
             regular.max(self.pace.followed.min(longest))
         } else {
@@ -353,7 +360,7 @@ impl Session {
             self.output = Output::Account(Table::new(name, account, out, &PARTS));
         }
         self.trusted = Instant::now();
-        self.follow.has_checked();
+        self.follows.values_mut().for_each(Follow::has_checked);
         let is_same = self.checked.as_ref().is_some_and(|last| {
             (&last.wallets, &last.unread) == (&checked.wallets, &checked.unread)
         });
@@ -382,6 +389,19 @@ impl Session {
 
     /// Schedule the loads of the wallets that the account has, and account for the others.
     fn begin_wallets(&mut self, wallets: &BTreeSet<Wallet>, unread: &BTreeSet<Wallet>) {
+        let shared = &self.api.shared;
+        let without_stream: BTreeSet<Product> = wallets
+            .iter()
+            .filter_map(|wallet| match feed_of(*wallet) {
+                Some(Feed::Key(product)) => Some(product),
+                Some(Feed::Spot) | None => None,
+            })
+            .filter(|product| !shared.key_streams.contains_key(product))
+            .collect();
+        if shared.is_demo() && !without_stream.is_empty() {
+            let name = &self.api.name;
+            info!("[{name}] no demo stream for {without_stream:?}; loads only");
+        }
         // Portfolio margin has its positions in the parts of the futures.
         let loaded: BTreeSet<Part> = wallets.iter().flat_map(|w| w.parts()).copied().collect();
         for wallet in Wallet::ALL {
@@ -477,13 +497,17 @@ impl Session {
     fn check_stream(&mut self, asked: Instant, is_different: bool, is_overruled: bool) {
         let reason = if is_overruled {
             "the loads contradict the stream"
-        } else if self.follow.has_lost(asked, is_different) {
+        } else if self
+            .follows
+            .get_mut(&Feed::Spot)
+            .is_some_and(|follow| follow.has_lost(asked, is_different))
+        {
             "a load shows another balance than the stream"
         } else {
             return;
         };
-        if self.follow.is_ready() {
-            self.end_stream(End::Lost(reason.to_string()));
+        if self.is_ready(Feed::Spot) {
+            self.end_stream(Feed::Spot, End::Lost(reason.to_string()));
         }
     }
 
@@ -506,41 +530,77 @@ impl Session {
         }
     }
 
-    /// Start the stream of the spot wallet if that is due, and load the wallet as often as the
-    /// stream makes right.
-    fn watch_stream(&mut self) {
-        let spot = Job::Load(Wallet::Spot);
-        if !self.schedules.contains_key(&spot) {
-            return;
-        }
+    fn is_ready(&self, feed: Feed) -> bool {
+        self.follows.get(&feed).is_some_and(Follow::is_ready)
+    }
+
+    /// Whether a wallet of this stream is loaded, and Binance has not refused it.
+    fn is_wanted(&self, feed: Feed) -> bool {
+        let is_loaded = |wallet: &Wallet| {
+            let job = Job::Load(*wallet);
+            self.schedules.contains_key(&job) && !self.refused.contains(&job)
+        };
+        let has_address = match feed {
+            Feed::Spot => true,
+            Feed::Key(product) => self.api.shared.key_streams.contains_key(&product),
+        };
+        has_address && wallets_of(feed).any(|wallet| is_loaded(&wallet))
+    }
+
+    /// Start the streams that are due, load for what they have told, and load the spot wallet as
+    /// often as its stream makes right.
+    fn watch_streams(&mut self) {
         let interval = self.interval(Wallet::Spot);
-        if let Some(schedule) = self.schedules.get_mut(&spot) {
+        if let Some(schedule) = self.schedules.get_mut(&Job::Load(Wallet::Spot)) {
             schedule.set_interval(interval);
         }
-        if self.follow.take_trigger() {
-            self.hurry(spot);
-        }
-        if self.checked.is_some() {
-            self.follow.start(&self.api);
+        let feeds: BTreeSet<Feed> = Wallet::ALL.into_iter().filter_map(feed_of).collect();
+        for feed in feeds {
+            let is_wanted = self.is_wanted(feed);
+            if !is_wanted {
+                if let Some(follow) = self.follows.get_mut(&feed) {
+                    follow.stop();
+                }
+                continue;
+            }
+            let follow = self.follows.entry(feed);
+            let follow = follow.or_insert_with(|| Follow::new(self.pace, feed));
+            let is_triggered = follow.take_trigger();
+            // Without a check that succeeded, no listen key is asked for.
+            if self.checked.is_some() {
+                follow.start(&self.api);
+            }
+            if is_triggered {
+                self.hurry_feed(feed);
+            }
         }
     }
 
-    fn take(&mut self, news: Option<News>) -> Result<()> {
+    fn hurry_feed(&mut self, feed: Feed) {
+        for wallet in wallets_of(feed) {
+            self.hurry(Job::Load(wallet));
+        }
+    }
+
+    fn take(&mut self, feed: Feed, news: Option<News>) -> Result<()> {
+        let Some(follow) = self.follows.get_mut(&feed) else {
+            return Ok(());
+        };
         match news {
             Some(News::Ready) => {
-                info!("[{}] follows the stream", self.api.name);
-                self.follow.ready();
+                info!("[{}] follows the {feed:?} stream", self.api.name);
+                follow.ready();
                 // What changed before the stream was there.
-                self.hurry(Job::Load(Wallet::Spot));
+                self.hurry_feed(feed);
             }
             Some(News::Rows(listed)) => self.update(listed),
-            Some(News::Changed) => self.follow.changed(),
+            Some(News::Changed) => follow.changed(),
             Some(News::Unknown(name)) => {
                 if let Output::Account(table) = &mut self.output {
                     table.report(format!("the stream sends an unknown event: {name}"));
                 }
             }
-            Some(News::Ended(end)) => self.end_stream(end),
+            Some(News::Ended(end)) => self.end_stream(feed, end),
             None => bail!("the task of the stream has ended"),
         }
         Ok(())
@@ -556,18 +616,27 @@ impl Session {
     }
 
     /// What is published stays. The loads begin at once, and come as often as without a stream.
-    fn end_stream(&mut self, end: End) {
-        if let Some(problem) = self.follow.end(end) {
+    fn end_stream(&mut self, feed: Feed, end: End) {
+        let Some(follow) = self.follows.get_mut(&feed) else {
+            return;
+        };
+        let was_ready = follow.is_ready();
+        if let Some(problem) = follow.end(end) {
             let name = &self.api.name;
-            warn!("[{name}] no stream: {problem}; loading more often until it is back");
+            warn!("[{name}] no {feed:?} stream: {problem}; loading until it is back");
         }
-        let until = self.good_until(Wallet::Spot);
-        if let Some(seen) = self.seen.get_mut(&Wallet::Spot) {
-            seen.until = seen.until.min(until);
+        if feed == Feed::Spot {
+            let until = self.good_until(Wallet::Spot);
+            if let Some(seen) = self.seen.get_mut(&Wallet::Spot) {
+                seen.until = seen.until.min(until);
+            }
+            // The key may have changed.
+            self.hurry(Job::Check);
         }
-        // The key may have changed.
-        self.hurry(Job::Check);
-        self.hurry(Job::Load(Wallet::Spot));
+        // A key that could not be made leaves the loads as they are.
+        if was_ready || feed == Feed::Spot {
+            self.hurry_feed(feed);
+        }
     }
 
     fn hurry(&mut self, job: Job) {
@@ -599,6 +668,11 @@ impl Session {
 
     /// What is published stays until it is too old.
     fn failed(&mut self, job: Job, problem: String) {
+        if job == Job::Check {
+            // No listen key is made or renewed after a check that has failed.
+            let keyed = self.follows.iter_mut().filter(|(f, _)| **f != Feed::Spot);
+            keyed.for_each(|(_, follow)| follow.halt());
+        }
         if let Some(schedule) = self.schedules.get_mut(&job) {
             schedule.failed();
         }
@@ -633,7 +707,7 @@ impl Session {
     /// Their answers are thrown away. A running check is as well, and comes again.
     fn stop_loads(&mut self) {
         self.jobs = JoinSet::new();
-        self.follow.stop();
+        self.follows.values_mut().for_each(Follow::stop);
         self.seen.clear();
         self.loads.clear();
         self.refused.retain(|job| *job == Job::Check);
@@ -649,6 +723,39 @@ impl Session {
             self.problems.insert(job, problem);
         }
     }
+}
+
+/// The stream that tells of changes in this wallet.
+fn feed_of(wallet: Wallet) -> Option<Feed> {
+    let product = match wallet {
+        Wallet::Spot => return Some(Feed::Spot),
+        Wallet::Usdm => Product::Usdm,
+        Wallet::Coinm => Product::Coinm,
+        Wallet::Options => Product::Options,
+        Wallet::Cross | Wallet::Isolated => Product::Margin,
+        Wallet::Pm | Wallet::PmUm | Wallet::PmCm => Product::Portfolio,
+        Wallet::EarnFlexible | Wallet::EarnLocked => return None,
+    };
+    Some(Feed::Key(product))
+}
+
+fn wallets_of(feed: Feed) -> impl Iterator<Item = Wallet> {
+    Wallet::ALL
+        .into_iter()
+        .filter(move |wallet| feed_of(*wallet) == Some(feed))
+}
+
+/// The next news of any stream. It can be cancelled without a loss.
+async fn next_news(follows: &mut BTreeMap<Feed, Follow>) -> (Feed, Option<News>) {
+    std::future::poll_fn(|context| {
+        for (feed, follow) in follows.iter_mut() {
+            if let Poll::Ready(news) = follow.poll_next(context) {
+                return Poll::Ready((*feed, news));
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// The smallest of 1, 2, 4 and 10 times `shortest` at which `logins` stay below 45 percent of
