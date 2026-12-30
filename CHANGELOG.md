@@ -15,7 +15,7 @@
 - **New crate `hw-crypto-priv`** for adapters that read the accounts of a crypto exchange: settings, key files, signing, the time of the exchange, one limit for the requests of all logins, and whose account it is.
 - `AccountMap` of `hw-accounts` has the new function `accounts`.
 - `hw-crypto-priv` also has the table of what an account holds. It decides which of two states is newer, closes a holding only when a message or repeated whole loads say so, and marks everything else in doubt as `STALE`. With it come item names that are never cut silently, exact sizes, the times of regular loads, and stand-ins for `hw-core` and an exchange behind the feature `test-support`.
-- **New program `hw-adapter-okx-priv`**: balances and positions of any number of OKX accounts, each with a key that can only read. It refuses keys with more rights, and publishes only accounts that are in its accounts file. It follows the stream of each account and loads everything again every 60 seconds. Without the stream it loads every 10 seconds. **It has never run with a real key.** See [chapter 5](docs/05-adapters-and-ops.md).
+- **New program `hw-adapter-okx-priv`**: balances and positions of any number of OKX accounts, each with a key that can only read. It refuses keys with more rights, and publishes only accounts that are in its accounts file. It follows the stream of each account and loads everything again every 60 seconds. Without the stream it loads every 10 seconds, also while an account has nothing that OKX would repeat. **It has never run with a real key.** See [chapter 5](docs/05-adapters-and-ops.md).
 
 ## 0.7.0
 

@@ -3,7 +3,7 @@
 //!
 //! The loads alone are enough. The stream makes it faster, and while it runs they come less often.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +20,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::access::{check, Access, Refused};
 use crate::api::{Api, ApiError, Reply, BALANCE, CONFIG, FUNDING, POSITIONS};
-use crate::follow::Follow;
+use crate::follow::{is_repeated, Follow};
 use crate::holding::{Holding, Part};
 use crate::rows::{balance, funding, instruments_of, positions, Listed};
 use crate::stream::{End, News, Rows, Stream};
@@ -39,7 +39,8 @@ pub(crate) struct Pace {
     /// The same while the stream sends its snapshots.
     pub(crate) followed: Duration,
     pub(crate) funding: Duration,
-    /// Between two snapshots of the stream. Usually there are 5 s.
+    /// Between two snapshots of the stream, while it has something to repeat. Usually there are
+    /// 5 s.
     pub(crate) longest_gap: Duration,
     /// So long after the last load, what the stream does not list is stale.
     pub(crate) longest_unseen: Duration,
@@ -299,6 +300,7 @@ impl Session {
             table.report(note);
         }
         let (rows, is_whole) = (listed.rows, listed.is_whole);
+        let has_repeated = rows.iter().any(is_repeated);
         self.loaded.insert(part, asked);
         let corrections = table.load(
             part,
@@ -313,11 +315,18 @@ impl Session {
         }
         // Without a stream, this is how every change arrives.
         let is_different = corrections.sizes > 0;
-        let follow = self.follow.as_mut();
-        if follow.is_some_and(|follow| follow.compare(part, asked, is_different)) {
-            let reason = format!("two loads of {part:?} differ from the stream");
-            self.end_stream(End::Lost(reason));
-        }
+        let Some(follow) = self.follow.as_mut().filter(|_| STREAMED.contains(&part)) else {
+            return;
+        };
+        let longest = self.pace.longest_gap;
+        let reason = if follow.compare(part, asked, is_different) {
+            format!("two loads of {part:?} differ from the stream")
+        } else if follow.is_overdue(part, asked, has_repeated, longest) {
+            format!("the stream has no news of {part:?}")
+        } else {
+            return;
+        };
+        self.end_stream(End::Lost(reason));
     }
 
     fn hurry(&mut self, job: Job) {
@@ -326,35 +335,21 @@ impl Session {
         }
     }
 
-    /// Start the stream if that is due, end it if its snapshots stay away, and load less often
-    /// while they come.
+    /// Start the stream if that is due, and load less often while its snapshots come.
     fn watch_stream(&mut self) {
-        let Output::Account(table) = &self.output else {
-            return;
-        };
-        let longest = self.pace.longest_gap;
-        let mut silent = None;
         for part in STREAMED {
             let Some(schedule) = self.schedules.get_mut(&Job::Load(part)) else {
                 continue;
             };
+            let longest = self.pace.longest_gap;
             let follow = self.follow.as_ref();
-            let is_regular = follow.is_some_and(|follow| follow.is_regular(part, longest));
-            schedule.set_interval(if is_regular {
-                self.pace.followed
-            } else {
-                self.pace.trading
-            });
-            // The total is there in an empty account too.
-            let has_holdings = !table
-                .missing(part, &BTreeSet::from([Holding::Total]))
-                .is_empty();
-            if follow.is_some_and(|follow| follow.is_overdue(part, longest, has_holdings)) {
-                silent = Some(part);
-            }
-        }
-        if let Some(part) = silent {
-            self.end_stream(End::Lost(format!("the stream has no news of {part:?}")));
+            schedule.set_interval(
+                if follow.is_some_and(|follow| follow.is_regular(part, longest)) {
+                    self.pace.followed
+                } else {
+                    self.pace.trading
+                },
+            );
         }
         let Some(access) = &self.access else {
             return;

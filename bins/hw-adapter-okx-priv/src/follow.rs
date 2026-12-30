@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use hw_crypto_priv::{Row, State};
+use hw_types::keys::{KEY_CASH_AVAIL, KEY_CASH_EQUITY, KEY_POS_CURRENT};
 use tokio::time::Instant;
 
 use crate::holding::{Holding, Part};
@@ -25,6 +27,8 @@ struct Followed {
     /// How many snapshots in a row lack each.
     missing: BTreeMap<Holding, u32>,
     wrong_loads: u32,
+    /// Since when every load has shown something that the stream repeats.
+    due_since: Option<Instant>,
 }
 
 impl Follow {
@@ -66,13 +70,26 @@ impl Follow {
         snapshot.is_some_and(|at| at.elapsed() <= longest_gap)
     }
 
-    /// Whether snapshots of `part` should have come. It is not documented that an empty part has
-    /// any, so the first one is expected only if it `has_holdings`.
-    pub(crate) fn is_overdue(&self, part: Part, longest_gap: Duration, has_holdings: bool) -> bool {
-        let had_one = self.parts.get(&part).is_some_and(|f| f.snapshot.is_some());
-        (had_one || has_holdings)
-            && self.since.elapsed() > longest_gap
-            && !self.is_regular(part, longest_gap)
+    /// A load of `part` that was asked for at that time has shown whether the stream has
+    /// something to repeat. Returns whether the stream should have done that long ago.
+    ///
+    /// OKX repeats only what an account has. Without anything, silence is normal, and nobody
+    /// knows whether something has just closed until a load tells.
+    pub(crate) fn is_overdue(
+        &mut self,
+        part: Part,
+        asked: Instant,
+        has_repeated: bool,
+        longest_gap: Duration,
+    ) -> bool {
+        let followed = self.parts.entry(part).or_default();
+        if !has_repeated {
+            followed.due_since = None;
+            return false;
+        }
+        let due_since = *followed.due_since.get_or_insert(asked);
+        let last = followed.snapshot.map_or(due_since, |at| at.max(due_since));
+        asked.saturating_duration_since(last.max(self.since)) > longest_gap
     }
 
     /// A load of `part` that was asked for at that time had other sizes, or not. Returns whether
@@ -91,6 +108,22 @@ impl Follow {
         };
         followed.wrong_loads >= WRONG_LOADS
     }
+}
+
+/// Whether the stream repeats this row every few seconds: a position with a size, and a coin
+/// with equity or something available. Of a row that is not understood, nobody knows.
+pub(crate) fn is_repeated(row: &Row<Holding>) -> bool {
+    let State::Open(values) = &row.state else {
+        return false;
+    };
+    let keys: &[_] = match row.holding {
+        Holding::Contract { .. } | Holding::SpotMargin { .. } => &[KEY_POS_CURRENT],
+        Holding::Trading(_) | Holding::CurrencyTotal(_) => &[KEY_CASH_EQUITY, KEY_CASH_AVAIL],
+        // It comes with the coins. The funding account has no stream.
+        Holding::Total | Holding::Funding(_) => &[],
+    };
+    let mut values = values.iter();
+    values.any(|(key, value)| keys.contains(key) && value.is_some_and(|value| value != 0))
 }
 
 #[cfg(test)]
@@ -119,16 +152,80 @@ mod tests {
         assert!(follow.snapshot(PART, coins(&["A", "B"])));
     }
 
+    /// The answer to a load that is asked for now, for each wait before it.
+    async fn overdue(follow: &mut Follow, has_repeated: bool, waits: &[u64]) -> Vec<bool> {
+        let mut results = Vec::new();
+        for wait in waits {
+            tokio::time::advance(Duration::from_secs(*wait)).await;
+            results.push(follow.is_overdue(PART, Instant::now(), has_repeated, GAP));
+        }
+        results
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn an_empty_part_needs_no_snapshots() {
+    async fn an_empty_part_may_be_silent_for_ever() {
         let mut follow = Follow::new();
-        tokio::time::advance(GAP * 2).await;
-        assert!(follow.is_overdue(PART, GAP, true));
-        assert!(!follow.is_overdue(PART, GAP, false));
+        assert_eq!(overdue(&mut follow, false, &[10, 60]).await, [false; 2]);
         follow.snapshot(PART, None);
-        assert!(follow.is_regular(PART, GAP) && !follow.is_overdue(PART, GAP, true));
-        tokio::time::advance(GAP * 2).await;
-        assert!(!follow.is_regular(PART, GAP) && follow.is_overdue(PART, GAP, false));
+        assert!(follow.is_regular(PART, GAP));
+        assert_eq!(overdue(&mut follow, false, &[10, 60]).await, [false; 2]);
+        assert!(!follow.is_regular(PART, GAP));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_holding_makes_the_stream_due_from_then_on() {
+        let mut follow = Follow::new();
+        follow.snapshot(PART, None);
+        overdue(&mut follow, false, &[600]).await;
+        let expected = [false, false, false, true];
+        let results = overdue(&mut follow, true, &[10, 10, 10, 1]).await;
+        assert_eq!(results, expected);
+        // News of it, and then nothing again.
+        follow.snapshot(PART, None);
+        let results = overdue(&mut follow, true, &[10, 10, 1]).await;
+        assert_eq!(results, [false, false, true]);
+        // The last one has closed.
+        assert_eq!(overdue(&mut follow, false, &[1]).await, [false]);
+        assert_eq!(overdue(&mut follow, true, &[1, 20]).await, [false; 2]);
+    }
+
+    #[test]
+    fn only_what_has_an_amount_is_repeated() {
+        let row = |holding, values| Row {
+            holding,
+            mark: Some(1),
+            state: State::Open(values),
+        };
+        let coin = || Holding::Trading("A".into());
+        let position = || Holding::SpotMargin {
+            pair: "A-B".into(),
+            currency: "A".into(),
+            margin: hw_crypto_priv::Margin::Isolated,
+        };
+        for (row, expected) in [
+            (row(coin(), vec![(KEY_CASH_EQUITY, Some(-1))]), true),
+            (row(coin(), vec![(KEY_CASH_AVAIL, Some(1))]), true),
+            (
+                row(
+                    coin(),
+                    vec![(KEY_CASH_EQUITY, Some(0)), (KEY_CASH_AVAIL, None)],
+                ),
+                false,
+            ),
+            (row(Holding::Total, vec![(KEY_CASH_EQUITY, Some(1))]), false),
+            (row(position(), vec![(KEY_POS_CURRENT, Some(-1))]), true),
+            // Only its margin is left.
+            (row(position(), vec![(KEY_POS_CURRENT, Some(0))]), false),
+            (
+                Row {
+                    state: State::Unclear,
+                    ..row(coin(), Vec::new())
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(is_repeated(&row), expected, "{row:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
