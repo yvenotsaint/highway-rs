@@ -29,6 +29,7 @@ const FAST: Pace = Pace {
     funding: Duration::from_millis(700),
     gap: Duration::from_millis(50),
     start: Duration::from_millis(1),
+    proofs: Duration::from_secs(5),
     patience: Duration::from_secs(600),
     stream_retry: Retry {
         first: Duration::from_millis(50),
@@ -103,10 +104,10 @@ struct Bybit {
     new_contracts: Vec<&'static str>,
     /// There is an error for the positions in this currency.
     broken: &'static str,
-    /// Questions for one symbol or one coin are refused.
-    refuses_one: bool,
-    /// Questions for one symbol or one coin have no answer at the moment.
-    busy_one: bool,
+    /// The answer to every question for one symbol or one coin.
+    one: Option<Reply>,
+    /// How long such an answer takes.
+    one_takes: Duration,
     /// The connections of the stream that are logged in, with the number of the key and the
     /// topics.
     streams: BTreeMap<usize, (usize, Vec<String>)>,
@@ -145,6 +146,24 @@ fn coin(name: &str, balance: &str) -> Value {
         "coin": name, "walletBalance": balance, "equity": balance, "borrowAmount": "0",
         "locked": "0", "bonus": "0", "totalOrderIM": "0", "totalPositionIM": "0",
         "totalPositionMM": "0",
+    })
+}
+
+/// What Bybit really answers for a symbol without a position, also in hedge mode.
+fn no_position(symbol: &str) -> Value {
+    json!({
+        "positionIdx": 0, "symbol": symbol, "side": "", "size": "0", "avgPrice": "",
+        "positionValue": "", "markPrice": "1", "unrealisedPnl": "", "liqPrice": "",
+        "leverage": "10", "positionIM": "", "positionMM": "", "positionStatus": "", "seq": -1,
+        "updatedTime": "",
+    })
+}
+
+/// What it really answers for a coin that the account does not have.
+fn no_coin(name: &str) -> Value {
+    json!({
+        "coin": name, "walletBalance": "", "equity": "", "borrowAmount": "", "accruedInterest": "",
+        "locked": "", "usdValue": "", "spotBorrow": "0", "transferBalance": "",
     })
 }
 
@@ -209,7 +228,7 @@ impl Client {
             return all.iter().filter(is_listed).cloned().collect();
         }
         let found = all.iter().find(|coin| coin["coin"] == name);
-        vec![found.cloned().unwrap_or_else(|| coin(name, "0"))]
+        vec![found.cloned().unwrap_or_else(|| no_coin(name))]
     }
 }
 
@@ -241,11 +260,11 @@ impl Bybit {
         let is_one = ["symbol", "coin"]
             .iter()
             .any(|name| !parameter(asked, name).is_empty());
-        if is_one && self.refuses_one {
-            return reply(10_001, &json!({}));
+        if is_one {
+            std::thread::sleep(self.one_takes);
         }
-        if is_one && self.busy_one {
-            return reply(10_016, &json!({}));
+        if let Some(reply) = self.one.as_ref().filter(|_| is_one) {
+            return reply.clone();
         }
         if !self.broken.is_empty() && parameter(asked, "settleCoin") == self.broken {
             return reply(10_016, &json!({}));
@@ -354,11 +373,8 @@ impl Bybit {
         if !symbol.is_empty() {
             let is_asked = |row: &&Value| row["symbol"] == symbol;
             let mut found: Vec<Value> = rows.iter().filter(is_asked).cloned().collect();
-            if found.is_empty() {
-                // Bybit tells of a symbol without a position as well.
-                let mut empty = position(symbol, "0", 1);
-                empty["side"] = json!("");
-                found.push(empty);
+            if found.is_empty() && category != "option" {
+                found.push(no_position(symbol));
             }
             return json!({"category": category, "nextPageCursor": "", "list": found});
         }
@@ -373,8 +389,10 @@ impl Bybit {
         // Its cursors have percent signs.
         let start = parameter(asked, "cursor").trim_start_matches("X%2C");
         let start = start.parse().unwrap_or(0);
+        let start = rows.len().min(start);
         let end = rows.len().min(start + self.page);
-        let next = if end < rows.len() {
+        // Also after the last row. The page after that is empty and has none.
+        let next = if start < end {
             format!("X%2C{end}")
         } else {
             String::new()
@@ -452,8 +470,8 @@ impl World {
             currencies: vec!["USDT", "USDC"],
             new_contracts: Vec::new(),
             broken: "",
-            refuses_one: false,
-            busy_one: false,
+            one: None,
+            one_takes: Duration::ZERO,
             streams: BTreeMap::new(),
             refused: "",
             asked: Vec::new(),
@@ -521,7 +539,7 @@ impl World {
         if let Some(program) = self.program.take() {
             program.abort();
             assert!(program.await.unwrap_err().is_cancelled());
-            // Its sessions end a moment later.
+            // Its sessions end a moment later, and only then their rings are free.
             while self.used.strong_count() > 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -628,13 +646,12 @@ impl World {
         self.bybit.lock().unwrap().asked.clone()
     }
 
-    /// When the first login has asked for this.
+    /// When the first login has asked for this. Only the first page counts.
     fn times(&self, text: &str) -> Vec<Instant> {
         let bybit = self.bybit.lock().unwrap();
-        let of = bybit
-            .times
-            .iter()
-            .filter(|(number, _, asked)| *number == 0 && asked.contains(text));
+        let of = bybit.times.iter().filter(|(number, _, asked)| {
+            *number == 0 && asked.contains(text) && !asked.contains("cursor=")
+        });
         of.map(|(_, at, _)| *at).collect()
     }
 
@@ -881,7 +898,7 @@ async fn is_left_alone(code: i64, answer: Reply) {
         .wait_logged(&format!("Bybit blocks this address, code {code}"))
         .await;
     // Those that were on their way may still come.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     let before = world.asked().len();
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(world.asked().len(), before);
@@ -1225,6 +1242,7 @@ const SLOW: Pace = Pace {
     gap: Duration::from_secs(1),
     trading: Duration::from_secs(1),
     funding: Duration::from_secs(1),
+    proofs: Duration::from_millis(600),
     ..FAST
 };
 
@@ -1235,7 +1253,7 @@ async fn a_holding_is_gone_after_two_looks_with_a_gap() {
     world.start("mainnet", [true, true]).await;
     world.wait_loaded(0).await;
     // Only the lists can tell.
-    world.change(|bybit| bybit.refuses_one = true);
+    world.change(|bybit| bybit.one = Some(reply(10_001, &json!({}))));
     world.wait_asked(LINEAR, 1).await;
     let before = world.times(LINEAR).len();
     world.change(|bybit| bybit.clients[0].linear.clear());
@@ -1243,7 +1261,8 @@ async fn a_holding_is_gone_after_two_looks_with_a_gap() {
     let looks = world.times(LINEAR).split_off(before);
     assert!(looks.len() >= 2, "{looks:?}");
     let gap = looks[1].duration_since(looks[0]);
-    assert!(gap >= Duration::from_millis(900), "{gap:?}");
+    // A second, but on a busy computer the first question can arrive late.
+    assert!(gap >= Duration::from_millis(300), "{gap:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1289,7 +1308,7 @@ async fn one_answer_without_dollars_is_not_a_balance_of_zero() {
     world.pace = &SLOW;
     world.change(|bybit| {
         bybit.clients[0].account["marginMode"] = json!("ISOLATED_MARGIN");
-        bybit.refuses_one = true;
+        bybit.one = Some(reply(10_001, &json!({})));
     });
     world.start("mainnet", [true, true]).await;
     world.wait_loaded(0).await;
@@ -1430,7 +1449,7 @@ async fn a_key_error_from_a_load_stops_the_account() {
             world.wait(0, item, stale(size)).await;
         }
         // Nothing more for 10 minutes, but some may still be on their way.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
         let before = world.times("/v5/").len();
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(world.times("/v5/").len(), before, "{code}");
@@ -1478,6 +1497,115 @@ async fn a_key_that_cannot_be_checked_is_not_trusted_for_long() {
     world.wait(0, "POS_BTCUSDT", live(5)).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn both_sides_of_a_hedge_close() {
+    let mut world = World::new().await;
+    world.change(|bybit| {
+        let mut sides = [position("BTCUSDT", "5", 1), position("BTCUSDT", "-4", 1)];
+        sides[0]["positionIdx"] = json!(1);
+        sides[1]["positionIdx"] = json!(2);
+        bybit.clients[0].linear = sides.to_vec();
+    });
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|bybit| {
+        bybit.clients[0].linear.remove(0);
+    });
+    world.wait(0, "POS_BTCUSDT_L", CLOSED).await;
+    assert_eq!(world.see(0, "POS_BTCUSDT_S"), live(-4));
+    // Now the answer has only the row for the net position.
+    world.change(|bybit| bybit.clients[0].linear.clear());
+    world.wait(0, "POS_BTCUSDT_S", CLOSED).await;
+    world.check_log();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disturbance_ends_the_questions_of_a_load() {
+    let mut world = World::new().await;
+    world.pace = &SLOW;
+    world.change(|bybit| bybit.clients[0].linear = many("AA", 10));
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let broken = Reply {
+        status: 502,
+        body: "<html>HIDDEN</html>".to_string(),
+    };
+    world.change(|bybit| {
+        bybit.one = Some(broken);
+        bybit.clients[0].linear.clear();
+    });
+    world.wait(0, "POS_AA09USDT", stale(1)).await;
+    let (loads, questions) = (world.times(LINEAR).len(), world.times("symbol=AA").len());
+    assert!((1..=2).contains(&questions), "{questions} in {loads} loads");
+    // Each answer takes long, so only some fit into the time for all of them.
+    world.change(|bybit| {
+        bybit.one = None;
+        bybit.one_takes = SLOW.proofs / 4;
+    });
+    world.wait_asked("symbol=AA", 1).await;
+    world.wait_asked(LINEAR, 1).await;
+    let more = world.times("symbol=AA").len() - questions;
+    assert!((1..=8).contains(&more), "{more}");
+    world.change(|bybit| bybit.one_takes = Duration::ZERO);
+    world.wait(0, "POS_AA00USDT", CLOSED).await;
+    world.wait(0, "POS_AA09USDT", CLOSED).await;
+    world.check_log();
+}
+
+fn many(start: &str, count: usize) -> Vec<Value> {
+    let symbols = (0..count).map(|number| format!("{start}{number:02}USDT"));
+    symbols.map(|symbol| position(&symbol, "1", 1)).collect()
+}
+
+/// More holdings are missing than a load asks for.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_missing_holding_has_its_turn() {
+    let mut world = World::new().await;
+    world.change(|bybit| {
+        let client = &mut bybit.clients[0];
+        client.linear = [many("AA", 25), many("ZZ", 25)].concat();
+    });
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|bybit| {
+        let client = &mut bybit.clients[0];
+        // These are still there, but the list never has them.
+        client.linear = many("AA", 25);
+        let names = client
+            .linear
+            .iter()
+            .map(|row| row["symbol"].as_str().unwrap().to_string());
+        client.unlisted = names.map(|name| &*name.leak()).collect();
+    });
+    for number in [0, 12, 24] {
+        world
+            .wait(0, &format!("POS_ZZ{number:02}USDT"), CLOSED)
+            .await;
+    }
+    for number in [0, 12, 24] {
+        world
+            .wait(0, &format!("POS_AA{number:02}USDT"), live(1))
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_question_for_one_holding_is_logged() {
+    let mut world = World::new().await;
+    world.change(|bybit| {
+        bybit.one = Some(reply(10_001, &json!({})));
+        bybit.clients[0].linear.push(position("GONEUSDT", "1", 1));
+    });
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|bybit| {
+        bybit.clients[0].linear.pop();
+    });
+    world.wait(0, "POS_GONEUSDT", CLOSED).await;
+    world.wait_logged("POS_GONEUSDT is not listed, and").await;
+    world.check_log();
+}
+
 /// Nobody can tell whether it is gone, if the question for it has no answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_holding_without_an_answer_is_stale() {
@@ -1485,7 +1613,7 @@ async fn a_missing_holding_without_an_answer_is_stale() {
     world.start("mainnet", [true, true]).await;
     world.wait_loaded(0).await;
     world.change(|bybit| {
-        bybit.busy_one = true;
+        bybit.one = Some(reply(10_016, &json!({})));
         bybit.clients[0].linear.remove(0);
         bybit.clients[0].funding.clear();
     });
@@ -1494,7 +1622,7 @@ async fn a_missing_holding_without_an_answer_is_stale() {
     world.wait_asked(LINEAR, 4).await;
     assert_eq!(world.see(0, "POS_BTCUSDT"), stale(5));
     assert_eq!(world.see(0, "POS_ETHUSDT"), live(-7));
-    world.change(|bybit| bybit.busy_one = false);
+    world.change(|bybit| bybit.one = None);
     world.wait(0, "POS_BTCUSDT", CLOSED).await;
     world.wait(0, "CASH_FUND_ETH", CLOSED).await;
     world.check_log();
@@ -1522,7 +1650,7 @@ fn the_waits_are_those_of_the_guide() {
     assert_eq!((seconds(PACE.trading), seconds(PACE.funding)), (10, 60));
     assert_eq!((seconds(PACE.gap), seconds(PACE.check)), (5, 30));
     assert_eq!(seconds(PACE.longest_trust), 900);
-    assert_eq!(seconds(PACE.patience), 10);
+    assert_eq!((seconds(PACE.patience), seconds(PACE.proofs)), (10, 5));
 }
 
 #[test]

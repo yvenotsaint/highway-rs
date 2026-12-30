@@ -1,18 +1,19 @@
 //! The questions for one part of an account.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use hw_crypto_priv::{Holding as _, Row, State};
 use serde_json::Value;
-use tokio::time::Instant;
+use tokio::time::{timeout_at, Instant};
 
 use crate::access::Access;
-use crate::api::{Api, ApiError, Call, FUNDING, UNIFIED};
+use crate::api::{later, Api, ApiError, Call, FUNDING, UNIFIED};
 use crate::holding::{Category, Holding, Part};
-use crate::rows::{funding, positions, unified, Listed};
+use crate::rows::{drop_empty_coins, funding, positions, unified, Listed};
 
-/// So many holdings that a list lacks are asked for one by one. More of them wait for the next
-/// load, and are stale until then.
+/// So many holdings that a list lacks are asked for one by one. The others wait for a later load,
+/// and are stale until then.
 const MAX_PROOFS: usize = 20;
 
 /// What to ask.
@@ -24,6 +25,31 @@ pub(crate) struct Question {
     pub(crate) known: BTreeSet<Holding>,
     /// Whether an answer without some currencies is better than none.
     pub(crate) may_lack: bool,
+    /// For all questions for single holdings together.
+    pub(crate) proofs: Duration,
+    pub(crate) turn: Turn,
+}
+
+/// Whose turn it is to be asked for alone. There can be more of them than one load asks for.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Turn {
+    /// The exchange knew nothing of these the last time. The next look decides about them, so they
+    /// come first.
+    absent: BTreeSet<Holding>,
+    /// The others go round, and this was the last one.
+    last: Option<Holding>,
+}
+
+impl Turn {
+    fn sort(&self, missing: Vec<Holding>) -> Vec<Holding> {
+        let is_absent = |holding: &Holding| self.absent.contains(holding);
+        let (mut sorted, others): (Vec<_>, Vec<_>) = missing.into_iter().partition(is_absent);
+        let is_next = |holding: &Holding| Some(holding) > self.last.as_ref();
+        let (next, rest): (Vec<_>, Vec<_>) = others.into_iter().partition(is_next);
+        sorted.extend(next);
+        sorted.extend(rest);
+        sorted
+    }
 }
 
 /// What a part has.
@@ -38,6 +64,8 @@ pub(crate) struct Loaded {
     pub(crate) doubtful: BTreeSet<Holding>,
     /// Why some currencies are missing.
     pub(crate) problem: Option<ApiError>,
+    /// `None` if it is as before.
+    pub(crate) turn: Option<Turn>,
 }
 
 impl Loaded {
@@ -48,6 +76,7 @@ impl Loaded {
             listed,
             doubtful: BTreeSet::new(),
             problem: None,
+            turn: None,
         }
     }
 }
@@ -83,7 +112,7 @@ async fn load_coins(
     query: &str,
 ) -> Result<Loaded, ApiError> {
     let started = Instant::now();
-    match coins(api, access, call, query).await {
+    match coins(api, access, call, query, false).await {
         Err(problem @ ApiError::Refused { .. }) => {
             let mut listed = Listed::empty();
             listed.lack(format!("{problem}; what it would tell is stale"));
@@ -93,9 +122,18 @@ async fn load_coins(
     }
 }
 
-async fn coins(api: &Api, access: &Access, call: &Call, query: &str) -> Result<Loaded, ApiError> {
+async fn coins(
+    api: &Api,
+    access: &Access,
+    call: &Call,
+    query: &str,
+    is_one: bool,
+) -> Result<Loaded, ApiError> {
     let reply = api.ask(call, query).await?;
-    let (result, asked_ms) = (reply.result, reply.asked_ms);
+    let (mut result, asked_ms) = (reply.result, reply.asked_ms);
+    if is_one {
+        drop_empty_coins(&mut result);
+    }
     let is_funding = call.path == FUNDING.path;
     let listed = api.lookup(|lookup| {
         if is_funding {
@@ -153,7 +191,10 @@ pub(crate) async fn load_positions(
         }
         answers = answers.saturating_add(1);
         for page in &list.pages {
-            let page = api.lookup(|lookup| positions(category, currency, page, lookup));
+            let mut page = api.lookup(|lookup| positions(category, currency, page, lookup));
+            // Without a time nobody knows whether it is newer. It is as good as missing.
+            page.rows
+                .retain(|row| row.state != State::Closed || row.mark.is_some());
             loaded.listed.add(page);
         }
     }
@@ -184,26 +225,76 @@ async fn ask_for_missing(
 ) -> Result<(), ApiError> {
     let listed: BTreeSet<&Holding> = loaded.listed.rows.iter().map(|row| &row.holding).collect();
     let missing = question.known.iter().filter(|h| !listed.contains(*h));
-    let missing: Vec<&Holding> = missing.collect();
-    for (number, holding) in missing.into_iter().enumerate() {
-        if number >= MAX_PROOFS {
-            loaded.doubtful.insert(holding.clone());
-            continue;
+    let missing = question.turn.sort(missing.cloned().collect());
+    let deadline = later(Instant::now(), question.proofs);
+    let mut turn = Turn {
+        absent: BTreeSet::new(),
+        last: question.turn.last.clone(),
+    };
+    let mut left = missing.into_iter();
+    for holding in left.by_ref().take(MAX_PROOFS) {
+        if !question.turn.absent.contains(&holding) {
+            turn.last = Some(holding.clone());
         }
-        match ask_for(api, &question.access, holding).await {
-            Ok(row) => loaded.listed.rows.extend(row),
-            // Such as for a contract that has expired.
-            Err(ApiError::Refused { .. }) => {}
-            Err(problem) if is_of_one(&problem, true) => {
-                let item = holding.item();
-                let note = format!("{item} is not listed: {problem}; it is stale");
-                loaded.listed.notes.push(note);
-                loaded.doubtful.insert(holding.clone());
+        match prove(api, &question.access, &holding, deadline).await? {
+            Proof::Present(row) => loaded.listed.rows.push(row),
+            Proof::Absent(note) => {
+                loaded.listed.notes.extend(note);
+                turn.absent.insert(holding);
             }
-            Err(problem) => return Err(problem),
+            Proof::Unknown { note, is_general } => {
+                loaded.listed.notes.push(note);
+                loaded.doubtful.insert(holding);
+                if is_general {
+                    break;
+                }
+            }
         }
     }
+    loaded.doubtful.extend(left);
+    loaded.turn = Some(turn);
     Ok(())
+}
+
+/// What a question for one holding has shown.
+enum Proof {
+    Present(Row<Holding>),
+    /// The exchange knows nothing of it, or refuses to say so. Then there is something to log.
+    Absent(Option<String>),
+    /// If the trouble is general, the others would have it too.
+    Unknown {
+        note: String,
+        is_general: bool,
+    },
+}
+
+async fn prove(
+    api: &Api,
+    access: &Access,
+    holding: &Holding,
+    deadline: Instant,
+) -> Result<Proof, ApiError> {
+    let item = holding.item();
+    // CANCEL-SAFE: a question changes nothing, and a later load asks again.
+    let Ok(answer) = timeout_at(deadline, ask_for(api, access, holding)).await else {
+        return Ok(Proof::Unknown {
+            note: format!("{item} is not listed, and there was no time to ask for it; it is stale"),
+            is_general: true,
+        });
+    };
+    match answer {
+        Ok(Some(row)) => Ok(Proof::Present(row)),
+        Ok(None) => Ok(Proof::Absent(None)),
+        // Such as for a contract that has expired.
+        Err(problem @ ApiError::Refused { .. }) => Ok(Proof::Absent(Some(format!(
+            "{item} is not listed, and {problem}; the lists alone decide"
+        )))),
+        Err(problem) if is_of_one(&problem, true) => Ok(Proof::Unknown {
+            note: format!("{item} is not listed: {problem}; it is stale"),
+            is_general: !matches!(problem, ApiError::Failed { status: 200, .. }),
+        }),
+        Err(problem) => Err(problem),
+    }
 }
 
 /// `None` if the exchange says that nothing is left.
@@ -226,11 +317,11 @@ async fn ask_for(
         }
         Holding::Unified(coin) if is_plain(coin) => {
             let query = format!("{UNIFIED_QUERY}&coin={coin}");
-            coins(api, access, &UNIFIED, &query).await?.listed
+            coins(api, access, &UNIFIED, &query, true).await?.listed
         }
         Holding::Funding(coin) if is_plain(coin) => {
             let query = format!("{FUNDING_QUERY}&coin={coin}");
-            coins(api, access, &FUNDING, &query).await?.listed
+            coins(api, access, &FUNDING, &query, true).await?.listed
         }
         // It has no question of its own.
         Holding::Contract { .. } | Holding::Unified(_) | Holding::Funding(_) | Holding::Total => {

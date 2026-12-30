@@ -400,6 +400,62 @@ fn an_empty_text_in_a_balance_is_not_zero() {
     assert!(!balance(&json!([{"walletBalance": "1"}]), false).is_whole);
 }
 
+/// The real answer for a symbol without a position.
+#[test]
+fn a_size_of_zero_is_closed_whatever_the_status() {
+    let row = json!({
+        "positionIdx": 0, "symbol": "ACMEUSDT", "side": "", "size": "0", "avgPrice": "",
+        "positionStatus": "", "seq": -1, "updatedTime": "", "unrealisedPnl": "", "liqPrice": "",
+    });
+    let listed = linear(row);
+    assert_eq!(
+        (&listed.rows[0].state, listed.rows[0].mark),
+        (&State::Closed, None)
+    );
+    assert_eq!(linear(with_status("")).rows[0].state, State::Unclear);
+}
+
+fn with_status(status: &str) -> Value {
+    let mut row = short();
+    row["positionStatus"] = json!(status);
+    row
+}
+
+/// The real answer to a question for a coin that the account does not have.
+#[test]
+fn only_a_question_for_one_coin_tells_that_there_is_none() {
+    let nothing = json!({
+        "coin": "ACME", "walletBalance": "", "equity": "", "borrowAmount": "",
+        "accruedInterest": "", "locked": "", "usdValue": "", "spotBorrow": "0",
+    });
+    let unified_of = |coin: &Value| account(&json!([coin]));
+    // In the whole wallet it is not understood.
+    let listed = balance(&json!([nothing]), false);
+    assert_eq!(listed.rows[1].state, State::Unclear);
+    let mut answer = unified_of(&nothing);
+    drop_empty_coins(&mut answer);
+    assert_eq!(answer["list"][0]["coin"], json!([]));
+    for (name, value) in [
+        ("equity", "1"),
+        ("locked", "0"),
+        ("spotBorrow", "1"),
+        ("accruedInterest", "x"),
+    ] {
+        let mut odd = nothing.clone();
+        odd[name] = json!(value);
+        let mut answer = unified_of(&odd);
+        drop_empty_coins(&mut answer);
+        let listed = read(|lookup| unified(&answer, false, ASKED, lookup));
+        assert_eq!(listed.rows[1].state, State::Unclear, "{name}");
+    }
+    let mut wallet = json!({"accountType": "FUND", "balance": [
+        {"coin": "ACME", "walletBalance": "", "transferBalance": ""},
+        {"coin": "BTC", "walletBalance": "1", "transferBalance": ""},
+    ]});
+    drop_empty_coins(&mut wallet);
+    assert_eq!(wallet["balance"].as_array().unwrap().len(), 1);
+}
+
 #[test]
 fn a_foreign_answer_says_nothing() {
     for wrong in [

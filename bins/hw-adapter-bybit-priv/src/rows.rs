@@ -205,12 +205,13 @@ fn position_state(
     else {
         return Err(BadNumber);
     };
-    if !matches!(text(row, "positionStatus"), Some("Normal" | "Liq" | "Adl")) {
-        return Err(BadNumber);
-    }
     let size = signed_size(row, slot)?;
     if size == 0 {
+        // It has no status then.
         return Ok(State::Closed);
+    }
+    if !matches!(text(row, "positionStatus"), Some("Normal" | "Liq" | "Adl")) {
+        return Err(BadNumber);
     }
     let price = match category {
         Category::Linear => (lookup.price_places)(symbol),
@@ -394,6 +395,43 @@ fn is_empty(values: &Values) -> bool {
         && may_lack
             .into_iter()
             .all(|key| matches!(has(key), None | Some(0)))
+}
+
+/// The answer to a question for one coin has a row also if the account does not have the coin. All
+/// its amounts are empty then. In any other answer an empty amount says nothing.
+pub(crate) fn drop_empty_coins(result: &mut Value) {
+    let is_of_wallet = result.get("balance").is_some();
+    let place = if is_of_wallet {
+        "/balance"
+    } else {
+        "/list/0/coin"
+    };
+    if let Some(coins) = result.pointer_mut(place).and_then(Value::as_array_mut) {
+        coins.retain(|row| !has_only_empty_amounts(row, is_of_wallet));
+    }
+}
+
+fn has_only_empty_amounts(row: &Value, is_of_wallet: bool) -> bool {
+    let empty: &[&str] = if is_of_wallet {
+        &["walletBalance", "transferBalance"]
+    } else {
+        &["walletBalance", "equity", "borrowAmount", "locked"]
+    };
+    // Some of them can be 0 all the same.
+    let nothing = [
+        "accruedInterest",
+        "bonus",
+        "spotBorrow",
+        "totalOrderIM",
+        "totalPositionIM",
+        "totalPositionMM",
+        "unrealisedPnl",
+        "usdValue",
+    ];
+    empty.iter().all(|name| text(row, name) == Some(""))
+        && nothing
+            .iter()
+            .all(|name| matches!(optional(row, name, PLACES), Ok(None | Some(0))))
 }
 
 /// `names` of the exchange for the keys, all with the same places.

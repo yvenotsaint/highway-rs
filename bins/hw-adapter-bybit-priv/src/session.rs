@@ -21,7 +21,7 @@ use crate::api::{later, Api, ApiError, ACCOUNT, KEY};
 use crate::follow::{Follow, Worth};
 use crate::holding::{Holding, Part};
 use crate::link::{Link, Retry};
-use crate::load::{load, Loaded, Question};
+use crate::load::{load, Loaded, Question, Turn};
 use crate::rows::{changed_balances, changed_positions, no_dollars, Dollars};
 use crate::stream::{Changes, End, News, Topic};
 
@@ -41,6 +41,8 @@ pub(crate) struct Pace {
     /// Between two loads of one part. Two that both lack a holding close it, and Bybit does not say
     /// how old an answer can be.
     pub(crate) gap: Duration,
+    /// All questions for single holdings in one load.
+    pub(crate) proofs: Duration,
     /// Between the starts of two logins.
     pub(crate) start: Duration,
     /// So long after a load has shown a new size, the stream must have told it too.
@@ -55,6 +57,7 @@ pub(crate) const PACE: Pace = Pace {
     trading: Duration::from_secs(10),
     funding: Duration::from_secs(60),
     gap: Duration::from_secs(5),
+    proofs: Duration::from_secs(5),
     start: Duration::from_millis(250),
     patience: Duration::from_secs(10),
     stream_retry: Retry {
@@ -117,7 +120,6 @@ enum Output {
 }
 
 pub(crate) struct Session {
-    api: Arc<Api>,
     pace: &'static Pace,
     output: Output,
     /// The last check. `None` while the key is not trusted.
@@ -129,10 +131,14 @@ pub(crate) struct Session {
     link: Link,
     follow: Follow,
     dollars: Dollars,
+    /// Who is asked for next, of the holdings that the lists lack.
+    turns: BTreeMap<Part, Turn>,
     /// The parts without a good load for too long.
     silent: BTreeSet<Part>,
     /// What was last logged, so that it is not repeated.
     problems: BTreeMap<Job, String>,
+    /// The last field, so that the ring is free when nobody has this any more.
+    api: Arc<Api>,
 }
 
 impl Session {
@@ -150,6 +156,7 @@ impl Session {
             link: Link::new(&pace.stream_retry),
             follow: Follow::default(),
             dollars: Dollars::default(),
+            turns: BTreeMap::new(),
             silent: BTreeSet::new(),
             problems: BTreeMap::new(),
             pace,
@@ -221,6 +228,8 @@ impl Session {
                     known: open_of(&self.output, part),
                     // A short disturbance is no reason to give a currency up.
                     may_lack: self.problems.contains_key(job),
+                    proofs: self.pace.proofs,
+                    turn: self.turns.get(&part).cloned().unwrap_or_default(),
                 }),
                 (Job::Load(_), None) => continue,
             };
@@ -297,6 +306,7 @@ impl Session {
         // Answers from before mean something else.
         self.stop_loads();
         self.silent.clear();
+        self.turns.clear();
         for part in parts {
             let interval = match part {
                 Part::Linear | Part::Inverse | Part::Options | Part::Unified => self.pace.trading,
@@ -317,6 +327,7 @@ impl Session {
         let (Job::Load(part), Output::Account(table)) = (job, &mut self.output) else {
             return;
         };
+        self.turns.extend(loaded.turn.map(|turn| (part, turn)));
         for note in loaded.listed.notes {
             table.report(note);
         }
