@@ -1,0 +1,15 @@
+# Whose account each one is. The code is the uid that Binance shows for the account. The paths
+# are PRIV.<owner>.<account>..., and every account must begin with BN_.
+# An account that is not in this file is not published.
+
+[[account]]
+code = "100200301"
+owner = "C001"
+account = "BN_1"
+
+# Only balances and limits, no positions.
+[[account]]
+code = "100200302"
+owner = "C002"
+account = "BN_1"
+scope = "limits"
