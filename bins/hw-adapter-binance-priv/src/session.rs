@@ -453,16 +453,9 @@ impl Session {
         // Portfolio margin has its positions in the parts of the futures.
         let loaded: BTreeSet<Part> = wallets.iter().flat_map(|w| w.parts()).copied().collect();
         for wallet in Wallet::ALL {
-            if wallet == Wallet::Overview {
-                // The first load waits for what the overview says. It has no age: a failing
-                // one changes nothing.
-                if wallets.contains(&wallet) {
-                    let schedule = Schedule::new(self.interval(wallet), self.pace.gap);
-                    self.schedules.insert(Job::Load(wallet), schedule);
-                } else {
-                    self.look_no_further();
-                }
-            } else if wallets.contains(&wallet) {
+            if wallets.contains(&wallet) {
+                // The overview has an age too: without it nobody would notice money that moves
+                // into a wallet that is not read.
                 let schedule = Schedule::new(self.interval(wallet), self.pace.gap);
                 self.schedules.insert(Job::Load(wallet), schedule);
                 let until = self.good_until(wallet);
@@ -471,6 +464,9 @@ impl Session {
                     is_stale: false,
                 };
                 self.seen.insert(wallet, seen);
+            } else if wallet == Wallet::Overview {
+                // The first load waits for what the overview says.
+                self.look_no_further();
             } else if unread.contains(&wallet) {
                 self.gap(wallet);
             } else {
@@ -638,6 +634,11 @@ impl Session {
             .filter(|name| !overview::is_read(name, is_loaded))
             .collect();
         self.has_overview = true;
+        let seen = Seen {
+            until: self.good_until(Wallet::Overview),
+            is_stale: false,
+        };
+        self.seen.insert(Wallet::Overview, seen);
         let had_unread = self.unread_left > 0;
         self.unread_left = if unread.is_empty() {
             self.unread_left.saturating_sub(1)

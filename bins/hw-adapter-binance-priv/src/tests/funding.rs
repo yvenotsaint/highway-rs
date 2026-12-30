@@ -1,8 +1,11 @@
 //! The funding wallet, the P2P wallet and the overview of all wallets.
 
 use hw_crypto_priv::test_support::Seen;
+use hw_types::account::account_status;
 use hw_types::complete_load::{CASH, LIMITS, POSITIONS};
-use hw_types::keys::{KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_CURRENT, KEY_POS_CURRENT};
+use hw_types::keys::{
+    KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_CURRENT, KEY_POS_CURRENT, KEY_STATUS,
+};
 use serde_json::{json, Value};
 
 use super::fake::{reply, Bench, Setup, OFTEN_LOOKED, RENEWING};
@@ -10,6 +13,7 @@ use super::{live, LONG, UNIT};
 use crate::api::{FUNDING, OVERVIEW, P2P, PERMISSIONS, UM_POSITIONS};
 use hw_crypto_priv::test_support::Reply;
 use std::time::Duration;
+use tokio::time::Instant;
 
 pub(super) fn row(asset: &str, amounts: [&str; 4]) -> Value {
     let [free, locked, freeze, withdrawing] = amounts;
@@ -372,4 +376,44 @@ async fn a_p2p_wallet_that_goes_away_empty_does_not_go_stale_later() {
     bench.settle(LONG).await;
     // No other test lets the loads of this wallet end.
     assert!(!bench.logged("no news of P2p"));
+}
+
+fn down_overview(bench: &Bench) {
+    let down = reply(500, &json!({"code": -1000, "msg": "HIDDEN text"}));
+    bench.change(|state| state.instead.push((OVERVIEW.call.path, 0, down)));
+}
+
+async fn wait_status(bench: &mut Bench, want: i64) {
+    let seen = Some(Seen::Live(want));
+    bench.wait(0, "ACCOUNT", KEY_STATUS, seen).await;
+}
+
+/// Money moved into a wallet that is not read would be noticed by no load.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overview_that_stops_working_makes_the_account_incomplete_after_three_intervals() {
+    let mut setup = funded();
+    setup.pace = &OFTEN_LOOKED;
+    let mut bench = Bench::start(setup).await;
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    wait_status(&mut bench, account_status::COMPLETE).await;
+    let failed = Instant::now();
+    down_overview(&bench);
+    wait_status(&mut bench, account_status::INCOMPLETE).await;
+    // An interval is 2 seconds here, and the last good one can be one interval old.
+    assert!(failed.elapsed() >= Duration::from_secs(3), "{failed:?}");
+    bench.change(|state| state.instead.clear());
+    wait_status(&mut bench, account_status::COMPLETE).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_overview_grows_old_also_after_the_account_is_loaded_anew() {
+    let mut setup = funded();
+    setup.pace = &OFTEN_LOOKED;
+    setup.accounts[0].info["isFutureEnabled"] = json!(false);
+    let mut bench = Bench::start(setup).await;
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    down_overview(&bench);
+    bench.change(|state| state.accounts[0].info["isFutureEnabled"] = json!(true));
+    bench.wait_asked(UM_POSITIONS.call.path, 1).await;
+    wait_status(&mut bench, account_status::INCOMPLETE).await;
 }
