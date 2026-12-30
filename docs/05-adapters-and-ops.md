@@ -159,7 +159,7 @@ shm_path = "/dev/shm/hw-in-asts-priv-2.ring"
 capacity = 4096
 ```
 
-- **The adapters for the accounts of OKX, Bybit and Bitget are different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
+- **The adapters for the accounts of OKX, Bybit, Bitget and Deribit are different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
 - **Give each pair of `owner` and `account` to one adapter only**, also if one login has the money of a client and another one the securities. Otherwise both write the same `ACCOUNT` record, and it can say that the account is complete when it is not. Use two names, such as `MXS_1` and `MXS_2`. Nothing checks this.
 - **If two logins see the same account of the exchange**, put it into the accounts file of one of them.
 - **A ring takes one program.** A second one ends with an error that names the process of the first. This does not work on Windows, and not with adapters or programs of version 0.7.0 and older.
@@ -534,6 +534,55 @@ hw-adapter-bitget-priv --config /etc/highway/hw-adapter-bitget-priv.toml
 - **The request limit.** The program uses at most 5,600 requests in a minute from one address, for all accounts together. One account needs about 30, more when its stream is busy. With more than about 100 accounts the loads can become slower, and the times above longer. If Bitget says that there are too many requests, all accounts pause for 30 seconds to 5 minutes. Only the first 80 accounts of a program have a stream; the others have loads only.
 
 **Not shown:** earn products and Cash+, trading bots, copy trading, loans outside the unified account, CFD, Stock+ and the OTC account. An account that leads copy trading may lack those positions, and the log says so.
+
+## Account Data of Deribit
+
+`hw-adapter-deribit-priv` publishes the balances and positions of any number of Deribit accounts. It works like the program for OKX: every account needs a key of its own that **can only read**, and the program can send nothing that changes an account. Orders and fills are not published.
+
+> **It has never run with a real key.** Its tests use an invented exchange on the same computer. Try it with an account of the testnet first, and compare what it shows with the page of Deribit.
+
+```bash
+hw-adapter-deribit-priv --config /etc/highway/hw-adapter-deribit-priv.toml
+```
+
+`hw-core` needs an entry in `[[adapters]]` for each account, as for OKX. Examples of the three files are in `deploy/`: `hw-adapter-deribit-priv.example.toml`, `hw-adapter-deribit-priv.accounts.example.toml` and `hw-adapter-deribit-priv.key.example.toml`.
+
+**The account** can be a main account or a subaccount. Each one needs a key of its own, and one `[[login]]`.
+
+**The key**
+
+- Give it `account:read` and `trade:read`. The program refuses every key that can write, and every right that it does not know. Read rights for the wallet, block trades, block RFQ and custody are accepted, but not needed.
+- **Bind it to the address of the server.** Without that the login does not start, unless `allow_unbound_key = true` is set. Keys of the testnet (`network = "testnet"`) do not need an address. There is no demo network.
+- The key file has the client id and either the client secret, or for an Ed25519 key the file with the private key. The secret is never sent to Deribit.
+- The program checks the key at every login and then every minute. If the key got more rights, or Deribit refuses it, all holdings of the account become `STALE`, and the program tries again after 10 minutes. It warns 30 days before a key expires.
+- **At most 31 accounts on one server address.** Deribit takes 32 connections from an address, and a renewal of a login needs one more for a moment. Other programs on the same address count too, such as the one for the public prices of Deribit, so the real number is lower then. Above 31 the program warns, but starts.
+
+**The accounts file** says whose account each id is, as for OKX. The code is the id that Deribit shows for the account. All account names begin with `DB_`. With `scope = "limits"` only balances are published. An account that is not in the file is not published.
+
+| Path | Values |
+|---|---|
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<INSTRUMENT>`, such as `POS_BTC-PERPETUAL` | `POS_CURRENT` (negative if short), `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` (profit), `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_MAIN_<COIN>`, one coin | `CASH_CURRENT` (balance), `CASH_EQUITY`, `CASH_AVAIL` (what can be withdrawn), `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_CROSS_USD`, the whole account with cross collateral | `CASH_EQUITY`, `CASH_COLLATERAL` (margin balance), `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_SEG_<COIN>`, the margin account of one coin | `CASH_EQUITY`, `CASH_COLLATERAL` (margin balance), `CASH_AVAIL` (available funds), `POS_IM`, `POS_MM` |
+
+All of them also have `DECIMALS`, `QTY_DECIMALS` and `AMT_DECIMALS`. A value that Deribit does not give is missing, or 0 if it had one before. **There is no `CASH_DEBT`**, no leverage and no liquidation price.
+
+- **The unit of a size depends on the contract.** Inverse futures and perpetuals, such as `BTC-PERPETUAL`, count in dollars. Linear futures and all options count in the coin. `NameInfo` has it.
+- **Prices are as Deribit quotes them**, so an option that settles in its coin has its price in that coin. Profit and margins are in the currency of the settlement, which `NameInfo` has too.
+- **`POS_VM` of a future** is the floating profit since the last settlement; older profit is already in the balance. **Of an option** it is the whole profit of the position.
+- **Cross or segregated is a setting of the account.** With cross collateral there is one total in dollars, otherwise one total for each coin. Totals and coins are two views of the same money. Never add them up. If the setting changes, the totals of the old one stay `STALE` until the program starts again.
+- **Which coins appear.** Coins with money, and coins that had some since the program started. An account with nothing at all shows `CASH_MAIN_USDC` with 0.
+- **How fresh the values are.** A stream brings changes of balances at once, and positions after a trade. Positions are also loaded every 5 seconds and balances every 10 seconds. They become `STALE` after 20 and 35 seconds without a good load, also if the stream goes on, and later if the loads are slowed down by the request limit. A lost connection makes everything `STALE` at once. Do not use these values for the risk check of an order.
+- **`CASH_BLOCKED` comes only with a load**, so it can be a few seconds older than the other values of the coin.
+- **A total can be `STALE` for a short time** after a message that changes a coin but does not tell the total. The next load brings it back; if messages never stop, this takes up to about a minute.
+- **A closed holding becomes 0** at once if a load shows it with size 0. If a message shows size 0, the size is 0 at once, and the next load closes the position. A position that is only missing needs two loads that lack it, a few seconds. A coin that is missing from a load is `STALE` and asked for by its name: it becomes 0 if balance and equity are 0, else its values are published again. `CASH_MAIN_USDC` is not closed this way. An error never closes anything.
+- **The request limit** is counted by Deribit for each account, and one account needs only a small part of it. If Deribit still says that there are too many requests, that account is `STALE` and waits 5 to 60 seconds; the others go on.
+- **Sizes must be exact to 8 places.** Deribit can send a size with a tiny error from adding binary numbers, such as `0.30000000000000004`; that is accepted. A larger difference makes the position `STALE`. A very large size that was added up in hundreds of steps can for this reason be `STALE`, or differ by one in the 8th place.
+- **Other amounts have 8 places** and are rounded. For a coin of which an account can have more than 92 billion, set fewer in `places`.
+- **A position is `STALE`** if the program cannot read it: a combination, an instrument that is not in the list of Deribit yet, or a linear future whose two sizes do not agree.
+
+**Not shown:** orders and fills, greeks, spot trades as positions (they are balances), locks of a currency (only in the log), and isolated positions of subaccounts that the key of the main account cannot see (the log says that there are some).
 
 ## Databento
 
