@@ -621,3 +621,99 @@ async fn a_row_without_values_never_overrules_a_message() {
     }
     assert_eq!(bench.see("POS_BTC"), live(6));
 }
+
+/// A server that lags says three times that a holding is empty. The next good load takes that
+/// back: nothing else would, until the exchange changes the holding.
+#[tokio::test(start_paused = true)]
+async fn a_good_load_takes_back_an_overruling_that_closed() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    bench.update(open(position("BTC"), 9, 6));
+    for _ in 0..3 {
+        advance(SECOND).await;
+        let empty = row(position("BTC"), 2, State::Closed);
+        bench.load(Wallet::Contracts, vec![empty, open(position("ETH"), 1, 7)]);
+    }
+    assert_eq!(bench.see("POS_BTC"), CLOSED);
+    // Repeats of the overruled message change nothing.
+    bench.update(open(position("BTC"), 9, 6));
+    assert_eq!(bench.see("POS_BTC"), CLOSED);
+    bench.contracts(&[("BTC", 9, 6), ("ETH", 1, 7)]).await;
+    assert_eq!(bench.see("POS_BTC"), live(6));
+    // The server and the messages agree again, so messages count again.
+    bench.update(open(position("BTC"), 9, 8));
+    assert_eq!(bench.see("POS_BTC"), live(8));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_good_load_takes_back_an_overruling_to_a_wrong_size() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    bench.update(open(position("BTC"), 9, 6));
+    for _ in 0..3 {
+        bench.contracts(&[("BTC", 2, 5), ("ETH", 1, 7)]).await;
+    }
+    assert_eq!(bench.see("POS_BTC"), live(5));
+    bench.contracts(&[("BTC", 9, 6), ("ETH", 1, 7)]).await;
+    assert_eq!(bench.see("POS_BTC"), live(6));
+    bench.update(open(position("BTC"), 9, 8));
+    assert_eq!(bench.see("POS_BTC"), live(8));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_position_that_is_really_closed_does_not_come_back_and_forth() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    bench.update(open(position("BTC"), 9, 6));
+    for round in 0..8 {
+        advance(SECOND).await;
+        let empty = row(position("BTC"), 2, State::Closed);
+        bench.load(Wallet::Contracts, vec![empty, open(position("ETH"), 1, 7)]);
+        bench.update(open(position("BTC"), 9, 6));
+        if round >= 2 {
+            assert_eq!(bench.see("POS_BTC"), CLOSED, "{round}");
+        }
+        // One that lacks it says the same.
+        bench.contracts(&[("ETH", 1, 7)]).await;
+    }
+    assert_eq!(bench.see("POS_BTC"), CLOSED);
+}
+
+/// Every load takes longer than the time between two repeats of the last message.
+#[tokio::test(start_paused = true)]
+async fn repeats_during_every_load_do_not_keep_an_ended_holding() {
+    let mut bench = Bench::loaded().await;
+    for _ in 0..2 {
+        advance(SECOND).await;
+        let asked = Instant::now();
+        advance(SECOND).await;
+        bench.update(open(position("ETH"), 1, 7));
+        let load = Load {
+            asked,
+            rows: vec![open(position("BTC"), 1, 5)],
+            is_whole: true,
+        };
+        bench.table.load(Wallet::Contracts, load);
+        bench.serve();
+    }
+    assert_eq!(bench.see("POS_ETH"), CLOSED);
+}
+
+/// One load closes what it lacks here, so any message since it was asked for keeps a holding,
+/// also one that says nothing new.
+#[tokio::test(start_paused = true)]
+async fn a_repeat_during_a_load_keeps_what_one_load_alone_would_close() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    let asked = Instant::now();
+    advance(SECOND).await;
+    bench.update(open(coin("USDT"), 1, 100));
+    let load = Load {
+        asked,
+        rows: Vec::new(),
+        is_whole: true,
+    };
+    bench.table.load(Wallet::Trading, load);
+    bench.serve();
+    assert_eq!(bench.see("CASH_UTA_USDT"), live(100));
+}

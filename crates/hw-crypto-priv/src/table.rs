@@ -480,7 +480,15 @@ impl<H: Holding> Table<H> {
         let mut closed: usize = 0;
         for (holding, entry) in &mut self.entries {
             let is_missing = holding.part() == part && !listed.contains(holding);
-            if !is_missing || !entry.is_open() || entry.told > asked {
+            // Where one load closes, any message since it was asked for keeps the holding.
+            // Where several are needed, a repeat must not: if every load took longer than the
+            // time between two repeats, an ended holding would stay for ever.
+            let since = if part.looks() > 1 {
+                entry.changed
+            } else {
+                entry.told
+            };
+            if !is_missing || !entry.is_open() || since > asked {
                 continue;
             }
             if !is_whole {

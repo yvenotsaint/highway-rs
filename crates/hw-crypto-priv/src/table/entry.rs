@@ -26,13 +26,17 @@ pub(super) enum Body {
 /// What is known of a holding. A closed one stays, so that a late row cannot bring it back.
 pub(super) struct Entry {
     mark: u64,
-    /// When the exchange last told a change.
+    /// When the exchange last told of it, also if nothing had changed.
     pub(super) told: Instant,
+    /// When its mark or its size last changed. A load asked since then says something about
+    /// it, however often it is repeated meanwhile.
+    pub(super) changed: Instant,
     /// Whole loads in a row that lack it.
     pub(super) missed: u32,
     /// Loads in a row that are older than a message, and say otherwise.
     older: u32,
-    /// Such loads count now, and no message with this mark, until there is a newer one.
+    /// Such loads count now, and no message with this mark, until a load or a message shows
+    /// this mark or a newer one.
     is_overruled: bool,
     /// Nobody knows whether the values are still true.
     pub(super) is_doubtful: bool,
@@ -51,6 +55,7 @@ impl Entry {
         Self {
             mark,
             told,
+            changed: told,
             missed: 0,
             older: 0,
             is_overruled: false,
@@ -97,6 +102,7 @@ impl Entry {
             }
             // A repeat says nothing about whether loads that lack it are wrong.
             Origin::Message if mark > self.mark || self.is_other(&body) => {
+                self.changed = self.changed.max(told);
                 self.missed = 0;
                 self.older = 0;
             }
@@ -111,7 +117,8 @@ impl Entry {
         if let Origin::Load { .. } = origin {
             self.older = 0;
         }
-        self.is_overruled &= mark == self.mark;
+        // Of the messages with the mark of the overruled one, only loads get this far.
+        self.is_overruled = false;
         self.is_doubtful = false;
         let is_unclear = body == Body::Open(None);
         if !is_unclear && !self.can_take(mark, origin) {
@@ -119,6 +126,9 @@ impl Entry {
             return Some(Corrections::default());
         }
         let corrections = self.corrections(mark, &body, origin);
+        if mark > self.mark || self.is_other(&body) {
+            self.changed = self.changed.max(told);
+        }
         self.mark = mark;
         self.told = self.told.max(told);
         self.body = body;
@@ -134,7 +144,7 @@ impl Entry {
             Body::Open(values) => values.as_ref().is_none_or(Vec::is_empty),
             Body::Closed(_) => false,
         };
-        if is_empty || asked <= self.told {
+        if is_empty || asked <= self.changed {
             return None;
         }
         let was_overruled = self.is_overruled;
@@ -156,7 +166,12 @@ impl Entry {
         self.is_overruled = true;
         self.is_doubtful = false;
         self.told = asked;
-        self.body = body;
+        self.changed = asked;
+        // A later load that shows the holding after all takes this back.
+        self.body = match body {
+            Body::Closed(_) => Body::Closed(ClosedBy::Absence),
+            open @ Body::Open(_) => open,
+        };
         Some(corrections)
     }
 
