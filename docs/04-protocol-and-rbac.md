@@ -64,17 +64,20 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 - **Trades** are all sent, within the next 5 ms. After a loss, a `Status` with `Gap` comes before the next trade; its instrument is 0 if any may be concerned.
 - **Private paths** match nothing, whatever an access file says, unless the operator allows them. See "Private data" below.
 - **Pings:** answer those of the gateway, as browsers do by themselves. After 60 seconds without any message it closes the connection.
-- **Limits:** 2,000 instruments and 1,000 subscriptions for each client; 500 frames at once and 50 a second over time, where a pattern with `*` counts as 51 and an `Unsubscribe` as 11; messages up to 64 KB.
+- **Limits:** 2,000 instruments and 1,000 subscriptions for each client; 500 frames at once and 50 a second over time, where a pattern with `*` counts as 51 and an `Unsubscribe` as 11; messages up to 64 KB; patterns up to 256 bytes, and 64 KB for all of a client together; tokens up to 4 KB. After 20 failed logins of one address in a minute (an IPv6 address counts by its first 64 bits), its further logins are refused with 4015, also good ones, for up to a minute. The operator can change that number.
+- **Without an access file** the gateway asks `hw-core` about each token again about once a minute. A client whose token `hw-core` no longer knows is closed with 4001. If `hw-core` does not answer, the client stays.
 
 **Private data.** With `--private-data` the gateway connects each client that subscribes to a pattern beginning with `PRIV.` or `PRIVATE.` to `hw-core`, with the client's own token. `hw-core` decides what that token may see, as for a TCP client. If the gateway has an access file, a path must be allowed there too.
 
 - `*` never includes private data. Ask for `PRIV.*`. Clients let in by `[anonymous]` get none.
-- The frames are those of `hw-core`, unchanged and in the same order, with `NameInfo` for `CLASS_NAMES`, the `ACCOUNT` records and `PRIV.OPS.*`. `throttle_ms` goes to `hw-core` as you give it, and there the last one holds for all private subscriptions of the client. 0 sends every change.
+- With an access file, the count in a `SubAck` leaves out what that file hides, as for public data.
+- One user, or one token without an access file, can have 20 connections with private data at the same time. One more is closed with 4011. The operator can change that number.
+- The other frames are those of `hw-core`, unchanged and in the same order, with `NameInfo` for `CLASS_NAMES`, the `ACCOUNT` records and `PRIV.OPS.*`. `throttle_ms` goes to `hw-core` as you give it, and there the last one holds for all private subscriptions of the client. 0 sends every change.
 - Private frames have the sequence numbers of `hw-core`, the others those of the gateway. Compare them only with others of their kind.
 - **All holdings of an account from one moment:** the rules above hold here too, with the same conditions: one subscription that covers the whole account, all keys, `CLASS_KV`, `throttle_ms` 0, and the `SubAck` of that subscription. If they do not hold for a moment, wait; after a `Gap` or a new connection, start again. Nothing is promised across two accounts, or between private and public data. `HighwaySocket` does not show sequence numbers, so it cannot check this.
 - When a right ends, the client gets the last word `STALE` and nothing more of the path. If output still waits for it then, the connection is closed with 4014 instead.
 - When a right begins, the data follows by itself, or the connection is closed with 4014 and the client has it after connecting again.
-- If the connection to `hw-core` fails, or `hw-core` is full or refuses the token, the client is closed with 4013. More than 2,000 private instruments give 4009.
+- If the connection to `hw-core` fails, or `hw-core` is full or refuses the token, the client is closed with 4013, and also if the gateway has no connection left for private data. More than 2,000 private instruments give 4009.
 
 For browsers and Node there is `HighwaySocket` in `clients/web-ts/highwayClient.ts`, one file without dependencies. It logs in, keeps to the limits, and after a lost connection connects and subscribes again:
 
@@ -97,15 +100,17 @@ When the gateway closes a connection it says why:
 | Code | Reason |
 |---|---|
 | 1001 | The gateway is shutting down |
-| 1002, 1003, 1009 | Malformed, not binary, too big |
+| 1002, 1003, 1009 | Malformed, not binary, too big (a message, a pattern or a token) |
 | 4001 | The token was refused |
 | 4002 | No login in time, a request before it, or a second one |
 | 4007 | No message for 60 seconds |
 | 4008 | The client took none of its waiting output for 10 seconds |
 | 4009, 4010 | Too many instruments, too many requests |
+| 4011 | This user has too many connections with private data. Close one of them |
 | 4012 | `hw-core` was restarted. Instrument numbers may differ, so connect and subscribe again, after a random wait of a few seconds |
-| 4013 | `hw-core` cannot be asked about the token. Try again later |
-| 4014 | The access file changed and output was still waiting. Connect and subscribe again, at once |
+| 4013 | `hw-core` cannot be asked, or has no room. Try again later |
+| 4014 | The access file changed and output was still waiting, or private data has to start again. Connect and subscribe again, at once |
+| 4015 | Too many failed logins from this address. Try again after a minute |
 
 **Access file.** With `--access-file FILE` (not together with `--allow-anonymous`), the gateway reads the file of "Access file" below itself. It decides each login from it at once, without asking `hw-core`, and each client sees only what its user sees. A hidden path is answered like one that does not exist, and counts and limits leave it out. The gateway does not start with a faulty file. Later it reads the file every 250 ms; a faulty or missing file is logged once and the rules before it stay in force. Give the gateway's own token for `hw-core` a user who sees all market data.
 
@@ -114,6 +119,7 @@ What a client notices when the file changes:
 - A right that is taken away ends the values, books and trades of the instrument. The client gets one last `KvBatch` with the flag `STALE` and `SRC_STATUS = 1`, if it asked for that key, and one `Status` with `STALE`.
 - If output still waits for the client then, the connection is closed with 4014 instead. If the gateway is in the middle of a message, the connection just ends, without a code.
 - A user who is removed or disabled is closed with 4001.
+- If the token of a client with private data now belongs to another user, or to nobody but `[anonymous]`, the connection is closed with 4014.
 - A right that is given applies to earlier subscriptions: a `PathInfo` and the stored state follow, without a new `Subscribe`. These instruments count against the limit of 2,000.
 - A `Status` with instrument 0 reaches such a client only from source 9, the hub itself, so it does not hear of a gap that another source reports as a whole. Its instruments still turn stale by their values.
 
@@ -123,7 +129,7 @@ What a client notices when the file changes:
 
 - Market-data paths (`EXCHANGE.BOARD.SYMBOL`) remain open with zero per-tick authorization overhead.
 - Private paths (`PRIV.<ENTITY>.<ACCOUNT>.<ITEM>`) are checked once at `SUBSCRIBE` against SHA-256-hashed bearer tokens and role `allow` / `deny` glob rules (explicit denies win), and for an instrument that comes later once when it is registered.
-- `hw-core` does not start if a token is empty or missing, if a `token_sha256` is not 64 hexadecimal digits, or if a token has a role that does not exist.
+- `hw-core` does not start if a token is empty or missing, if a `token_sha256` is not 64 hexadecimal digits, if two tokens are the same, or if a token has a role that does not exist. It reads `[rbac]` only at its start.
 - Only account feeds write private paths. `hw-adapter-contrib` refuses a contributed value under `PRIV.*` with `400`, also through `hw-http-gateway`, and at its start leaves out stored ones. Contributed values may use `PRIVATE.*`, which `scope_contrib_reads` protects.
 - Unauthorized paths are silently excluded from `SubAck`, `PathInfo`, and the reverse subscription index — ensuring zero existence leakage and zero hot-path overhead.
 - All of the above is `[rbac]`, in which market data is open to every session. An access file replaces it.
@@ -142,7 +148,7 @@ access_file = "/etc/highway/access.toml"
 
 **Which rule wins.** First the user's own rules, the most specific that fits. If none fits, the rules of all their groups together, the most specific. If two disagree on the same topic, it is hidden. If nothing fits, `default` holds. `PRIV.*` and `PRIVATE.*` are hidden unless a rule names them: `show = ["*"]` does not include them, `hide = ["*"]` does.
 
-**Changes.** `hw-core` reads the file every 250 ms and takes a change that two reads in a row find, so it applies within about half a second, also to connected clients. A faulty or missing file is logged once, and the rules before it stay in force.
+**Changes.** `hw-core` reads the file every 250 ms and takes a change that two reads in a row find, so it applies within about half a second, also to connected clients. A faulty or missing file is logged once, and the rules before it stay in force. **So deleting the file or breaking it takes no right away: a user who was removed keeps everything until the file is right again.** Look at the log or the metric after every change. The programs warn, at their start and at each change, if others than its owner can write the file, because whoever writes it can give themselves every right.
 
 What a client notices:
 

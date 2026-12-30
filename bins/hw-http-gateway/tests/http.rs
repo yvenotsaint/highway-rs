@@ -142,7 +142,7 @@ impl Gateway {
         }
     }
 
-    /// The gateway and what it writes to its log after the first line.
+    /// The gateway and what it writes to its log after the line with its address.
     fn spawn(core: SocketAddr, args: &[&str], answer: String) -> (Self, Receiver<String>) {
         let (contrib, forwarded) = fake_contrib(answer);
         let mut process = Command::new(env!("CARGO_BIN_EXE_hw-http-gateway"))
@@ -156,6 +156,11 @@ impl Gateway {
         let mut log = BufReader::new(process.stderr.take().expect("stderr"));
         let mut line = String::new();
         log.read_line(&mut line).expect("log");
+        // An access file that the group may write, as some systems make every new file.
+        while line.contains("WARNING") {
+            line.clear();
+            log.read_line(&mut line).expect("log");
+        }
         let addr = line
             .split_once("http://")
             .and_then(|(_, rest)| rest.split(' ').next())
@@ -441,6 +446,11 @@ fn reads_the_token_from_a_file() {
     let file = std::env::temp_dir().join(format!("hw-gateway-token-{}", std::process::id()));
     let path = file.to_str().expect("text");
     std::fs::write(&file, "Secret\n").expect("token file");
+    let allow = |mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(&file, mode).expect("token file");
+    };
+    allow(0o600);
     let args = ["--api-token-file", path];
     let last = last_of_fake_core("Secret");
     let gateway = Gateway::with_core(fake_core(), &args, String::new(), &last);
@@ -462,6 +472,13 @@ fn reads_the_token_from_a_file() {
     std::fs::write(&file, " \n").expect("token file");
     let empty = refusal(&["--api-token-file", path]);
     assert!(empty.contains("is empty"), "{empty}");
+    assert!(!empty.contains("WARNING"), "{empty}");
+    allow(0o644);
+    let exposed = refusal(&["--api-token-file", path]);
+    assert!(
+        exposed.contains("others than its owner can read it"),
+        "{exposed}"
+    );
     std::fs::remove_file(&file).expect("token file");
     let missing = refusal(&["--api-token-file", path]);
     assert!(missing.contains("API token file"), "{missing}");

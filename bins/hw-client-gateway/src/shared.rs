@@ -8,6 +8,7 @@ use log::warn;
 
 use crate::accept::Places;
 use crate::private::HubRun;
+use crate::quota::{FailedLogins, PrivatePlaces};
 use crate::store::{Applied, Limits, Store};
 
 /// A number that only grows and that nothing but `/metrics` reads.
@@ -101,6 +102,8 @@ pub(crate) struct Shared {
     connected: AtomicBool,
     ready: AtomicBool,
     pub(crate) places: Places,
+    pub(crate) private_places: PrivatePlaces,
+    pub(crate) failed_logins: FailedLogins,
     pub(crate) counters: Counters,
 }
 
@@ -113,6 +116,8 @@ impl Shared {
             connected: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             places: Places::default(),
+            private_places: PrivatePlaces::default(),
+            failed_logins: FailedLogins::default(),
             counters: Counters::default(),
         }
     }

@@ -86,6 +86,10 @@ access_file = \"$dir/access.toml\""
     fi
     if [ "$PRIVATE" -gt 0 ]; then
         gateway_args+=(--private-data)
+        # An older gateway, to compare with, has no such limits.
+        if "$GATEWAY" --help | grep -c -- --max-private-clients >/dev/null; then
+            gateway_args+=(--max-private-clients 100000 --max-private-clients-per-user 100000)
+        fi
     fi
     cat >"$dir/core.toml" <<T
 [node]

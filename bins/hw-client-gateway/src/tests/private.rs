@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use hw_access::AccessPolicy;
+use hw_access::{AccessPolicy, TokenHash, View};
 use hw_proto::{
     encode_heartbeat, encode_kv_batch, encode_login_ack_with_hub, encode_path_info, encode_status,
-    encode_subscribe_classes, encode_unsubscribe, HubInfo,
+    encode_sub_ack, encode_subscribe_classes, encode_unsubscribe, HubInfo,
 };
 use hw_types::keys::{KEY_COUNT, KEY_POS_CURRENT, KEY_SRC_STATUS, KEY_UPDATE_NO};
 use hw_types::stream_class::{CLASS_ALL, CLASS_KV, CLASS_NAMES};
@@ -490,19 +490,28 @@ fn the_last_word_about_a_stale_account_passes() {
 
 /// What a client gets when the hub sends `frames` to it, or how its connection ends.
 fn passed_on(frames: &[u8]) -> Result<Vec<u8>, String> {
+    passed_on_with(None, frames)
+}
+
+fn passed_on_with(view: Option<&View>, frames: &[u8]) -> Result<Vec<u8>, String> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let poll = mio::Poll::new().unwrap();
     let mut private = Private::new("alice", Instant::now());
     let run = HubRun { address, id: 7 };
-    private.connect(Some(run), poll.registry(), 1).unwrap();
+    let places = crate::quota::PrivatePlaces::default();
+    let owner = crate::quota::Owner::User("alice".into());
+    let place = places.take(owner, &settings()).ok().unwrap();
+    private
+        .connect(Some(run), place, poll.registry(), 1)
+        .unwrap();
     let (mut hub, _) = listener.accept().unwrap();
     hub.write_all(frames).unwrap();
     hub.shutdown(std::net::Shutdown::Write).unwrap();
     let mut output = Output::default();
     loop {
         private.wake();
-        match private.serve(&mut output, None, Instant::now()) {
+        match private.serve(&mut output, view, Instant::now()) {
             Ok(()) => std::thread::sleep(Duration::from_millis(1)),
             // The hub has sent everything, or the login was not right.
             Err(PrivateError::Closed) => return Ok(output.batch),
@@ -543,4 +552,106 @@ fn only_private_data_of_the_same_run_of_a_checked_hub_passes() {
         assert_eq!(passed_on(&all), Err(expected.into()), "{hub:?}");
     }
     assert_eq!(passed_on(&[1, 0, 0, 0, 0, 0]), Err("HubUnavailable".into()));
+}
+
+/// A hub that shows more than the gateway: everything.
+fn started_with_an_open_hub(paths: &[&str], file: &File) -> (Hub, Program) {
+    let hub = Hub::with_rules("127.0.0.1:0", paths, RbacPolicy::open());
+    let private = Settings {
+        private: true,
+        ..settings()
+    };
+    let watcher = Watcher::open(file.0.clone()).unwrap();
+    let program = Program::launch(hub.addr, "public", private, Some(watcher));
+    wait_for("ready", || program.shared.is_ready());
+    (hub, program)
+}
+
+#[test]
+fn counts_leave_out_what_the_gateway_hides() {
+    let file = File::with(&[PUBLIC, ("alice", ALICE_SEES)]);
+    let (hub, program) = started_with_an_open_hub(&PATHS, &file);
+    for path in [ALICE, BOB, OPS] {
+        hub.value(path, KEY_POS_CURRENT, 1);
+    }
+    let mut alice = user(&program, "alice");
+    let missing = "PRIV.BOB.B1.POS_NONE";
+    for (pattern, count) in [(BOB, 0), (missing, 0), ("PRIV.BOB.*", 0), (ALICE, 1)] {
+        assert_eq!(
+            count_of(&mut alice, 1, CLASS_KV, pattern),
+            count,
+            "{pattern}"
+        );
+    }
+    until_answer(&mut alice, 1);
+    // The answer comes before what it counts.
+    ask(&mut alice, 2, CLASS_KV, "PRIV.*");
+    assert!(matches!(
+        alice.next(),
+        ServerMsg::SubAck {
+            req_id: 2,
+            resolved_count: 1,
+            ..
+        }
+    ));
+    assert!(matches!(alice.next(), ServerMsg::PathInfo { inst: 2, .. }));
+    alice.wait_for_value(2, KEY_POS_CURRENT, 1);
+    // One that comes later follows without being counted, and counts from then on.
+    hub.value("PRIV.BOB.B2.POS_X", KEY_POS_CURRENT, 6);
+    hub.value("PRIV.ALICE.A2.POS_X", KEY_POS_CURRENT, 5);
+    let seen: Vec<_> = std::iter::from_fn(|| Some(alice.next()))
+        .take_while(|msg| !matches!(msg, ServerMsg::KvBatch { inst: 6, .. }))
+        .collect();
+    assert!(
+        seen.iter().all(|msg| instrument(msg) != Some(5)),
+        "{seen:?}"
+    );
+    assert_eq!(count_of(&mut alice, 3, CLASS_KV, "PRIV.*"), 2);
+}
+
+#[test]
+fn hidden_instruments_do_not_count_against_the_limit() {
+    let file = File::with(&[PUBLIC, ("alice", ALICE_SEES)]);
+    let text = std::fs::read_to_string(&file.0).unwrap();
+    let policy = AccessPolicy::from_text(&text).unwrap();
+    let view = policy.login(&TokenHash::of("alice")).unwrap().view;
+    let hub = HubInfo {
+        run_id: 7,
+        known_token: true,
+    };
+    let mut frames = Vec::new();
+    encode_login_ack_with_hub(&mut frames, 1, 1, true, hub);
+    encode_sub_ack(&mut frames, 1, 2_501, 9);
+    for inst in 1..=2_500 {
+        encode_path_info(&mut frames, inst, &format!("PRIV.BOB.B1.POS_{inst}"));
+        encode_kv_batch(&mut frames, inst, 5, 0, &[(KEY_BID, 1)]);
+    }
+    encode_path_info(&mut frames, 3_000, ALICE);
+    let mut expected = Vec::new();
+    encode_sub_ack(&mut expected, 1, 1, 9);
+    encode_path_info(&mut expected, 3_000, ALICE);
+    assert_eq!(passed_on_with(Some(&view), &frames), Ok(expected));
+}
+
+#[test]
+fn private_data_ends_when_the_token_is_no_longer_that_of_the_user() {
+    let hash = hw_gateway::rbac::sha256_hex(b"alice");
+    let gateway = hw_gateway::rbac::sha256_hex(b"public");
+    // Both see exactly what the user saw.
+    let nobody = format!("[anonymous]\n{ALICE_SEES}\n");
+    let other = format!("[[user]]\nname = 'carol'\ntoken_sha256 = ['{hash}']\n{ALICE_SEES}\n");
+    for rest in [nobody, other] {
+        let file = File::with(&[PUBLIC, ("alice", ALICE_SEES)]);
+        let (hub, program) = started_with_an_open_hub(&PATHS, &file);
+        let mut alice = user(&program, "alice");
+        assert!(count_of(&mut alice, 1, CLASS_KV, ALICE) == 1);
+        hub.value(ALICE, KEY_POS_CURRENT, 1);
+        alice.wait_for_value(2, KEY_POS_CURRENT, 1);
+        file.replace(&format!(
+            "version = 1\ndefault = 'hide'\n[[user]]\nname = 'public'\n\
+             token_sha256 = ['{gateway}']\nshow = ['*']\n{rest}"
+        ));
+        wait_for_change(&program, 1);
+        assert_eq!(alice.close_code(), 4014, "{rest}");
+    }
 }

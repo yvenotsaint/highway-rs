@@ -19,7 +19,14 @@ pub(crate) fn load_rules(cfg: &RbacConfig) -> Result<(RbacPolicy, Option<Watcher
     };
     let watcher = Watcher::open(path.to_path_buf())
         .with_context(|| format!("the access file {}", path.display()))?;
+    warn_if_exposed(&watcher);
     Ok((RbacPolicy::from_access(watcher.policy()), Some(watcher)))
+}
+
+fn warn_if_exposed(watcher: &Watcher) {
+    if let Some(exposure) = watcher.exposure() {
+        warn!("the access file: {exposure}");
+    }
 }
 
 /// The thread that follows the access file, and the rules it sends.
@@ -61,13 +68,14 @@ fn follow(mut watcher: Watcher, sender: &Sender<RbacPolicy>, shutdown: &AtomicBo
             Change::None => {}
             Change::New(policy) => {
                 info!("the access file changed; applying the new rules");
+                warn_if_exposed(&watcher);
                 // The gateway is gone, and the hub with it.
                 if sender.send(RbacPolicy::from_access(policy)).is_err() {
                     break;
                 }
             }
             Change::Broken(error) => {
-                warn!("the access file is broken, the old rules stay in force: {error}");
+                warn!("the access file is broken, the old rules stay in force, also for users it no longer has: {error}");
             }
         }
     }

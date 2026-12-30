@@ -14,14 +14,15 @@ use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_access::View;
 use hw_proto::{
-    decode_hub_info, decode_server_msg, encode_heartbeat, encode_login, encode_unsubscribe,
-    peek_frame, ProtoError, ServerMsg,
+    decode_hub_info, decode_server_msg, encode_heartbeat, encode_login, encode_sub_ack,
+    encode_unsubscribe, peek_frame, ProtoError, ServerMsg,
 };
 use hw_types::{InstrumentId, SourceStatus};
 use mio::net::TcpStream;
 use mio::{Interest, Registry, Token};
 use thiserror::Error;
 
+use crate::quota::PrivatePlace;
 use crate::store::is_protected;
 use crate::subs::{SubsError, MAX_INSTRUMENTS, MAX_REQUESTS};
 use crate::wire::{CloseReason, Output};
@@ -92,10 +93,19 @@ impl PrivateError {
     }
 }
 
-struct Named {
-    path: String,
-    /// By the rules of the access file here. The hub has allowed it.
-    is_shown: bool,
+type Paths = HashMap<InstrumentId, String, RandomState>;
+
+/// An answer of the hub to a `Subscribe`. It counts what the token may see at the hub, which can
+/// be more than what the client may see here. So it waits until the hub has named as many
+/// instruments, which it does right behind the answer, and then has the number of those shown.
+struct Answer {
+    id: u32,
+    seq: u64,
+    /// Those that the hub has still to name.
+    left: u32,
+    shown: u32,
+    /// The frames for the client that came meanwhile.
+    frames: Vec<u8>,
 }
 
 /// What new rules mean for the private instruments of a client.
@@ -111,6 +121,8 @@ pub(crate) struct NewRules {
 pub(crate) struct Private {
     /// `None` until the server has connected it.
     stream: Option<TcpStream>,
+    /// Counts the connection, as long as it lasts.
+    place: Option<PrivatePlace>,
     run: Option<u64>,
     /// Requests that wait to be sent. The limits for clients keep it small.
     to_hub: Vec<u8>,
@@ -119,10 +131,18 @@ pub(crate) struct Private {
     /// The hub has accepted the token.
     is_open: bool,
     readable: bool,
-    // INVARIANT: only what the hub named and what is private. At most `MAX_INSTRUMENTS`.
-    names: HashMap<InstrumentId, Named, RandomState>,
-    /// The ids of the subscriptions. At most `MAX_REQUESTS`.
-    requests: Vec<u32>,
+    // INVARIANT: `shown` and `hidden` have only what the hub named and what is private, and
+    // nothing is in both.
+    /// What the client may see. At most `MAX_INSTRUMENTS`.
+    shown: Paths,
+    /// What the hub allows and the access file here does not. Beyond `MAX_INSTRUMENTS` only
+    /// `has_more_hidden` tells of it.
+    hidden: Paths,
+    has_more_hidden: bool,
+    /// The answer that waits, if one does.
+    answer: Option<Answer>,
+    /// The ids of the subscriptions and the length of their patterns. At most `MAX_REQUESTS`.
+    requests: Vec<(u32, usize)>,
     /// The last sequence number of the hub.
     pub(crate) seq: u64,
     last_message: Instant,
@@ -135,12 +155,16 @@ impl Private {
         encode_login(&mut to_hub, token, "hw-client-gateway client");
         Self {
             stream: None,
+            place: None,
             run: None,
             to_hub,
             input: Vec::new(),
             is_open: false,
             readable: false,
-            names: HashMap::with_hasher(RandomState::new()),
+            shown: HashMap::with_hasher(RandomState::new()),
+            hidden: HashMap::with_hasher(RandomState::new()),
+            has_more_hidden: false,
+            answer: None,
             requests: Vec::new(),
             seq: 0,
             last_message: now,
@@ -152,6 +176,7 @@ impl Private {
     pub(crate) fn connect(
         &mut self,
         hub: Option<HubRun>,
+        place: PrivatePlace,
         registry: &Registry,
         client: usize,
     ) -> Result<(), PrivateError> {
@@ -160,6 +185,7 @@ impl Private {
         let interest = Interest::READABLE | Interest::WRITABLE;
         registry.register(&mut stream, Token(client | MARK), interest)?;
         self.stream = Some(stream);
+        self.place = Some(place);
         self.run = Some(hub.id);
         Ok(())
     }
@@ -173,19 +199,26 @@ impl Private {
     pub(crate) fn subscribe(
         &mut self,
         id: u32,
+        pattern_bytes: usize,
         encode: impl FnOnce(&mut Vec<u8>),
     ) -> Result<(), SubsError> {
         if self.requests.len() >= MAX_REQUESTS {
             return Err(SubsError::TooManyRequests);
         }
-        self.requests.push(id);
+        self.requests.push((id, pattern_bytes));
         encode(&mut self.to_hub);
         Ok(())
     }
 
+    /// The length of all patterns.
+    pub(crate) fn pattern_bytes(&self) -> usize {
+        let lengths = self.requests.iter().map(|(_, length)| *length);
+        lengths.fold(0, usize::saturating_add)
+    }
+
     pub(crate) fn unsubscribe(&mut self, id: u32) {
         let before = self.requests.len();
-        self.requests.retain(|request| *request != id);
+        self.requests.retain(|(request, _)| *request != id);
         if self.requests.len() < before {
             encode_unsubscribe(&mut self.to_hub, id);
         }
@@ -193,17 +226,16 @@ impl Private {
 
     /// Compare what the hub has named with `view`, the new rules of the client.
     pub(crate) fn apply(&mut self, view: &View) -> NewRules {
-        let mut result = NewRules::default();
-        for (&inst, named) in &mut self.names {
-            let is_shown = view.shows(&named.path);
-            if named.is_shown && !is_shown {
-                result.hidden.push(inst);
-            }
-            result.has_missed |= is_shown && !named.is_shown;
-            named.is_shown = is_shown;
-        }
-        result.hidden.sort_unstable();
-        result
+        let has_missed = self.has_more_hidden
+            // It was counted by the old rules.
+            || self.answer.is_some()
+            || self.hidden.values().any(|path| view.shows(path));
+        let lost = self.shown.extract_if(|_, path| !view.shows(path));
+        let lost: Vec<_> = lost.collect();
+        let mut hidden: Vec<_> = lost.iter().map(|(inst, _)| *inst).collect();
+        hidden.sort_unstable();
+        self.hidden.extend(lost);
+        NewRules { hidden, has_missed }
     }
 
     /// Send the requests and pass on what the hub sent, as far as `output` has room. `view` has
@@ -283,9 +315,15 @@ impl Private {
             };
             let (_, msg) = decode_server_msg(rest)?;
             let (frame, more) = rest.split_at_checked(used).unwrap_or((rest, &[]));
-            if self.is_for_client(&msg, payload, view)? {
-                output.batch.extend_from_slice(frame);
+            let is_for_client = self.is_for_client(&msg, payload, view)?;
+            let waiting = self.answer.as_mut().map(|answer| &mut answer.frames);
+            if is_for_client {
+                waiting
+                    .unwrap_or(&mut output.batch)
+                    .extend_from_slice(frame);
             }
+            self.count(&msg, is_for_client);
+            self.give_answer(output);
             rest = more;
         }
         let done = input.len().saturating_sub(rest.len());
@@ -334,13 +372,47 @@ impl Private {
             ServerMsg::Status { inst, .. } | ServerMsg::NameInfo { inst, .. } => {
                 Ok(self.is_shown(*inst))
             }
-            ServerMsg::SubAck { .. } => Ok(true),
-            ServerMsg::Heartbeat { .. } => Ok(false),
+            // The client gets one of its own.
+            ServerMsg::SubAck { .. } | ServerMsg::Heartbeat { .. } => Ok(false),
+        }
+    }
+
+    /// Follow what the hub names behind its answer.
+    fn count(&mut self, msg: &ServerMsg, is_for_client: bool) {
+        if let (
+            true,
+            &ServerMsg::SubAck {
+                req_id,
+                resolved_count,
+                snapshot_seq,
+            },
+        ) = (self.is_open, msg)
+        {
+            self.answer = Some(Answer {
+                id: req_id,
+                seq: snapshot_seq,
+                left: resolved_count,
+                shown: 0,
+                frames: Vec::new(),
+            });
+        } else if let (ServerMsg::PathInfo { .. }, Some(answer)) = (msg, &mut self.answer) {
+            answer.left = answer.left.saturating_sub(1);
+            answer.shown = answer.shown.saturating_add(u32::from(is_for_client));
+        } else {
+            // It does not change the count.
+        }
+    }
+
+    /// Give the client the answer, once it is complete, and what waits behind it.
+    fn give_answer(&mut self, output: &mut Output) {
+        if let Some(answer) = self.answer.take_if(|answer| answer.left == 0) {
+            encode_sub_ack(&mut output.batch, answer.id, answer.shown, answer.seq);
+            output.batch.extend_from_slice(&answer.frames);
         }
     }
 
     fn is_shown(&self, inst: InstrumentId) -> bool {
-        self.names.get(&inst).is_some_and(|named| named.is_shown)
+        self.shown.contains_key(&inst)
     }
 
     fn name(
@@ -352,12 +424,19 @@ impl Private {
         if !is_protected(path) {
             return Ok(false);
         }
-        if self.names.len() >= MAX_INSTRUMENTS && !self.names.contains_key(&inst) {
-            return Err(PrivateError::TooManyInstruments);
-        }
         let is_shown = view.is_none_or(|view| view.shows(path));
-        let path = path.to_string();
-        self.names.insert(inst, Named { path, is_shown });
+        let paths = if is_shown {
+            &mut self.shown
+        } else {
+            &mut self.hidden
+        };
+        if paths.len() < MAX_INSTRUMENTS || paths.contains_key(&inst) {
+            paths.insert(inst, path.to_string());
+        } else if is_shown {
+            return Err(PrivateError::TooManyInstruments);
+        } else {
+            self.has_more_hidden = true;
+        }
         Ok(is_shown)
     }
 }

@@ -165,6 +165,9 @@ fn gate(access_file: Option<&Path>, token_file: Option<&Path>, token: String) ->
 fn read_token(path: &Path) -> Result<String> {
     let text =
         fs::read_to_string(path).with_context(|| format!("API token file {}", path.display()))?;
+    if let Some(exposure) = hw_access::exposure_of_token_file(path) {
+        eprintln!("[hw-http-gateway] WARNING: the API token file: {exposure}");
+    }
     let token = text.trim();
     ensure!(
         !token.is_empty(),

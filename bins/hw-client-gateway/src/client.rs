@@ -21,9 +21,12 @@ use mio::Registry;
 use crate::books::Books;
 use crate::frames::Frames;
 use crate::private::{HubRun, NewRules, Private, PrivateError};
+use crate::quota::{Owner, PrivatePlace};
 use crate::server::Settings;
 use crate::store::{is_protected, Store};
-use crate::subs::{Changes, Request, SubsError, Subscriptions, Wanted};
+use crate::subs::{
+    Changes, Request, SubsError, Subscriptions, Wanted, MAX_PATTERNS_BYTES, MAX_PATTERN_BYTES,
+};
 use crate::wire::{
     handshake, CloseReason, Decoder, Input, Output, Refusal, RequestLimit, MAX_HEAD_BYTES,
 };
@@ -49,6 +52,9 @@ const HARD_LIMIT: usize = 1024 * 1024;
 
 /// Reads in one pass, so that a fast sender cannot hold up the others.
 const MAX_READS: usize = 8;
+
+/// Bytes of a token, which is kept while the client is connected.
+const MAX_TOKEN_BYTES: usize = 4 * 1024;
 
 /// A wildcard is compared with every instrument there is.
 const WILDCARD_COST: u32 = 50;
@@ -114,10 +120,13 @@ pub(crate) struct Client {
     phase: Phase,
     /// Set with an access file, once the login is accepted. Without it everything is shown.
     pub(crate) login: Option<Login>,
-    /// The token, only if the gateway passes on private data. Never logged.
+    /// The token, only if it is still needed at the hub: for private data, or to check it
+    /// again. Never logged.
     token: Option<String>,
     /// The connection to the hub for private data, once the client has asked for some.
     private: Option<Private>,
+    /// When the hub is asked about the token again, if it decides about logins.
+    pub(crate) next_check: Option<Instant>,
     /// The connection is to be dropped: nothing can follow what is written.
     is_cut: bool,
     /// When the current phase started.
@@ -153,6 +162,7 @@ impl Client {
             login: None,
             token: None,
             private: None,
+            next_check: None,
             is_cut: false,
             since: now,
             readable: true,
@@ -190,6 +200,32 @@ impl Client {
         self.login.as_ref()?.identity.user.as_deref()
     }
 
+    /// Keep the token for later questions to the hub.
+    pub(crate) fn keep_token(&mut self, token: String) {
+        self.token = Some(token);
+    }
+
+    /// The token, if it is due to be checked again.
+    pub(crate) fn token_to_check(&self, now: Instant) -> Option<&str> {
+        let is_due = self.is_open() && self.next_check.is_some_and(|at| at <= now);
+        self.token.as_deref().filter(|_| is_due)
+    }
+
+    pub(crate) fn has_private(&self) -> bool {
+        self.private.is_some()
+    }
+
+    /// Whom a connection for private data counts for.
+    pub(crate) fn owner(&self) -> Owner {
+        match (&self.login, &self.token) {
+            (Some(login), _) => match &login.identity.user {
+                Some(user) => Owner::User(Arc::clone(user)),
+                None => Owner::Token(login.token.clone()),
+            },
+            (None, token) => Owner::Token(TokenHash::of(token.as_deref().unwrap_or_default())),
+        }
+    }
+
     /// Whether the client may learn of `path`.
     fn shows(&self, path: &str) -> bool {
         let login = self.login.as_ref();
@@ -212,6 +248,16 @@ impl Client {
         }
         self.closed_for = Some(reason);
         self.enter(Phase::Closing, now);
+    }
+
+    /// End the connection of a client that may not have its data any more. It hears why, if
+    /// nothing else waits for it.
+    pub(crate) fn expel(&mut self, reason: CloseReason, now: Instant) {
+        if self.flush_all() {
+            self.close(reason, now);
+        } else {
+            self.cut(reason, now);
+        }
     }
 
     /// Stop serving the instruments that the client may no longer see. Returns them.
@@ -260,6 +306,7 @@ impl Client {
         if phase == Phase::Closing {
             self.private = None;
             self.token = None;
+            self.next_check = None;
         }
     }
 
@@ -332,7 +379,9 @@ impl Client {
                 self.output.text(&done.response);
                 self.enter(Phase::Login, cx.now);
                 if let Some(token) = done.token {
-                    self.check(token, cx, actions);
+                    if let Err(reason) = self.check(token, cx.now, actions) {
+                        self.close(reason, cx.now);
+                    }
                 }
             }
             Err(refusal) => {
@@ -347,10 +396,18 @@ impl Client {
         }
     }
 
-    fn check(&mut self, token: String, cx: &Context<'_>, actions: &mut Vec<Action>) {
-        self.enter(Phase::Checking, cx.now);
-        self.token = cx.settings.private.then(|| token.clone());
+    fn check(
+        &mut self,
+        token: String,
+        now: Instant,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), CloseReason> {
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(CloseReason::TooLong);
+        }
+        self.enter(Phase::Checking, now);
         actions.push(Action::Check(token));
+        Ok(())
     }
 
     fn charge(&mut self, cost: u32, now: Instant) -> Result<(), CloseReason> {
@@ -371,7 +428,7 @@ impl Client {
             self.charge(1, cx.now)?;
             match (frame, self.phase) {
                 (ClientMsg::Login { token, .. }, Phase::Login) => {
-                    self.check(token, cx, actions);
+                    self.check(token, cx.now, actions)?;
                 }
                 (ClientMsg::Heartbeat { ts_ns }, Phase::Open) => {
                     encode_heartbeat(&mut self.output.batch, ts_ns);
@@ -421,12 +478,13 @@ impl Client {
         cx: &Context<'_>,
         actions: &mut Vec<Action>,
     ) -> Result<(), CloseReason> {
+        self.check_length(ask.pattern)?;
         let every = cx.settings.interval(ask.throttle_ms, self.user());
         let request = Request::new(ask.id, every, ask.keys, ask.classes, ask.pattern);
         if request.is_wildcard() {
             self.charge(WILDCARD_COST, cx.now)?;
         }
-        if self.may_ask_hub(&request) {
+        if cx.settings.private && self.may_ask_hub(&request) {
             self.ask_hub(ask, cx.now, actions)?;
             return Ok(());
         }
@@ -442,6 +500,19 @@ impl Client {
             encode_path_info(&mut self.output.batch, *inst, path);
         }
         actions.push(Action::Index(new));
+        Ok(())
+    }
+
+    /// Limit what is kept of the patterns, here and for private data also at the hub.
+    fn check_length(&self, pattern: &str) -> Result<(), CloseReason> {
+        if pattern.len() > MAX_PATTERN_BYTES {
+            return Err(CloseReason::TooLong);
+        }
+        let private = self.private.as_ref().map_or(0, Private::pattern_bytes);
+        let known = self.subs.pattern_bytes().saturating_add(private);
+        if known.saturating_add(pattern.len()) > MAX_PATTERNS_BYTES {
+            return Err(CloseReason::TooManyRequests);
+        }
         Ok(())
     }
 
@@ -480,7 +551,7 @@ impl Client {
             classes,
             pattern,
         } = ask;
-        private.subscribe(id, |out| {
+        private.subscribe(id, pattern.len(), |out| {
             encode_subscribe_classes(out, id, throttle_ms, keys, classes, pattern);
         })
     }
@@ -489,11 +560,14 @@ impl Client {
     pub(crate) fn connect_private(
         &mut self,
         hub: Option<HubRun>,
+        place: PrivatePlace,
         registry: &Registry,
         token: usize,
     ) -> Result<(), PrivateError> {
-        let private = self.private.as_mut();
-        private.map_or(Ok(()), |private| private.connect(hub, registry, token))
+        let Some(private) = &mut self.private else {
+            return Ok(());
+        };
+        private.connect(hub, place, registry, token)
     }
 
     /// Something happened at the connection to the hub.
@@ -515,6 +589,10 @@ impl Client {
 
     /// The hub has answered about the token.
     pub(crate) fn login(&mut self, outcome: Result<(), CloseReason>, now: Instant) {
+        if self.is_open() && outcome == Err(CloseReason::LoginRefused) {
+            // It was checked again.
+            return self.expel(CloseReason::LoginRefused, now);
+        }
         if self.phase != Phase::Checking {
             return;
         }

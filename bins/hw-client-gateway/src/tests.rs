@@ -2,9 +2,11 @@
 
 mod access;
 mod clients;
+mod limits;
 mod parts;
 mod private;
 mod protocol;
+mod ticks;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -51,6 +53,10 @@ fn settings() -> Settings {
         origins: vec!["https://desk.example".into()],
         allow_anonymous: false,
         private: false,
+        max_private: 100,
+        max_private_per_user: 100,
+        max_failed_logins: 100,
+        recheck: Duration::from_secs(60),
         threads: 2,
         intervals: INTERVALS,
         fast_for: vec!["fast".into()],

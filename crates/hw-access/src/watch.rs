@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{AccessError, MAX_FILE_BYTES};
+use crate::permissions::{exposure_of_access_file, Exposure};
 use crate::policy::AccessPolicy;
 use crate::sha256::sha256_hex;
 use crate::store::Revision;
@@ -75,6 +76,12 @@ impl Watcher {
     #[must_use]
     pub fn is_healthy(&self) -> bool {
         self.problem.is_none()
+    }
+
+    /// What others than the owner can do with the file now and should not.
+    #[must_use]
+    pub fn exposure(&self) -> Option<Exposure> {
+        exposure_of_access_file(&self.path)
     }
 
     /// Read the file once. Does not wait.

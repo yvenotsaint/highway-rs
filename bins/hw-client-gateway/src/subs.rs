@@ -41,6 +41,12 @@ impl Intervals {
 pub(crate) const MAX_INSTRUMENTS: usize = 2_000;
 pub(crate) const MAX_REQUESTS: usize = 1_000;
 
+/// Bytes of one pattern. A path has at most 64.
+pub(crate) const MAX_PATTERN_BYTES: usize = 256;
+
+/// Bytes of all patterns of a client.
+pub(crate) const MAX_PATTERNS_BYTES: usize = 64 * 1024;
+
 /// What a request asks for on each instrument it matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Wanted {
@@ -168,6 +174,12 @@ impl Subscriptions {
 
     pub(crate) fn instruments(&self) -> impl Iterator<Item = InstrumentId> + '_ {
         self.by_inst.keys().copied()
+    }
+
+    /// The length of all patterns.
+    pub(crate) fn pattern_bytes(&self) -> usize {
+        let lengths = self.requests.iter().map(|r| r.pattern.len());
+        lengths.fold(0, usize::saturating_add)
     }
 
     pub(crate) fn wants_trades(&self) -> bool {

@@ -26,12 +26,19 @@ fn try_connect(
     program: &Program,
     headers: &[(&'static str, &str)],
 ) -> Result<(WebSocket<TcpStream>, Response), Box<Error>> {
-    let stream = TcpStream::connect(program.clients).unwrap();
+    connect_to(program.clients, headers)
+}
+
+fn connect_to(
+    address: SocketAddr,
+    headers: &[(&'static str, &str)],
+) -> Result<(WebSocket<TcpStream>, Response), Box<Error>> {
+    let stream = TcpStream::connect(address).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     // CANCEL-SAFE: a test that waits this long has failed.
-    let mut request = format!("ws://{}/v2/stream", program.clients)
+    let mut request = format!("ws://{address}/v2/stream")
         .into_client_request()
         .unwrap();
     let mut add = |name, value: &str| {
@@ -50,7 +57,11 @@ fn try_connect(
 
 impl Ws {
     pub(super) fn connect(program: &Program) -> Self {
-        let (socket, _) = try_connect(program, &[]).unwrap();
+        Self::at(program.clients)
+    }
+
+    pub(super) fn at(address: SocketAddr) -> Self {
+        let (socket, _) = connect_to(address, &[]).unwrap();
         let waiting = std::collections::VecDeque::new();
         Self { socket, waiting }
     }

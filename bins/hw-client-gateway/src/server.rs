@@ -4,6 +4,7 @@
 //! came. It reads the store and the ring of the feed and never makes the feed wait.
 
 use std::io;
+use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use mio::{Events, Interest, Poll, Registry, Token};
 
 use crate::accept::Newcomer;
 use crate::access::{self, Access};
-use crate::auth::{Check, Verdict};
+use crate::auth::{count_failure, Ask, Check, Verdict};
 use crate::books::Books;
 use crate::client::{trade_frame, Action, Client, Context, Login, Source};
 use crate::feed::is_set;
@@ -71,6 +72,13 @@ pub(crate) struct Settings {
     pub(crate) allow_anonymous: bool,
     /// Pass on private data, for each client through the hub and with its own token.
     pub(crate) private: bool,
+    /// Connections to the hub for private data, for all clients together and for one user.
+    pub(crate) max_private: usize,
+    pub(crate) max_private_per_user: usize,
+    /// Failed logins of an address in a minute. 0 means no limit.
+    pub(crate) max_failed_logins: u32,
+    /// How often the hub is asked again about the token of a client.
+    pub(crate) recheck: Duration,
     /// Client threads.
     pub(crate) threads: usize,
     pub(crate) intervals: Intervals,
@@ -90,8 +98,8 @@ impl Settings {
 /// How a client thread is connected with the others.
 pub(crate) struct Lines {
     pub(crate) newcomers: Receiver<Newcomer>,
-    /// The questions to `auth`, where its answers go, and where they arrive.
-    pub(crate) ask: SyncSender<Check>,
+    /// The way to `auth`, where its answers go, and where they arrive.
+    pub(crate) ask: Ask,
     pub(crate) answer: SyncSender<(usize, Verdict)>,
     pub(crate) verdicts: Receiver<(usize, Verdict)>,
 }
@@ -170,7 +178,7 @@ impl<'a> Server<'a> {
     }
 
     /// Do what there is to do, then sleep until the next tick.
-    fn tick(&mut self, poll: &mut Poll, events: &mut Events) -> io::Result<()> {
+    pub(crate) fn tick(&mut self, poll: &mut Poll, events: &mut Events) -> io::Result<()> {
         let now = Instant::now();
         self.gather_events(poll, events)?;
         // Before anything else is handled, and while the store is that of the subscriptions.
@@ -182,6 +190,7 @@ impl<'a> Server<'a> {
         self.serve_clients(poll.registry(), now);
         self.serve_private(now);
         self.take_verdicts(now);
+        self.check_again(now);
         self.drain_ring(now);
         self.mark_changes();
         self.flush_clients(now);
@@ -307,8 +316,20 @@ impl<'a> Server<'a> {
         };
         self.shared.counters.private_sessions.add(1);
         let user = client.user().unwrap_or("known to hw-core");
+        let place = match self
+            .shared
+            .private_places
+            .take(client.owner(), self.settings)
+        {
+            Ok(place) => place,
+            Err(reason) => {
+                self.shared.counters.private_failures.add(1);
+                warn!("client {token} of user={user}: {}", reason.text());
+                return client.close(reason, now);
+            }
+        };
         info!("audit private data client={token} user={user}");
-        if let Err(e) = client.connect_private(self.shared.hub(), registry, token) {
+        if let Err(e) = client.connect_private(self.shared.hub(), place, registry, token) {
             self.shared.counters.private_failures.add(1);
             warn!("private data of client {token}: {e}");
             client.close(e.reason(), now);
@@ -316,34 +337,64 @@ impl<'a> Server<'a> {
     }
 
     /// Decide a login by the access file, at once.
-    fn admit(&mut self, token: usize, secret: &str, now: Instant) {
+    fn admit(&mut self, token: usize, secret: String, now: Instant) {
         let (Some(access), Some(client)) = (&self.access, self.clients.get_mut(&token)) else {
             return;
         };
-        let hash = TokenHash::of(secret);
+        let hash = TokenHash::of(&secret);
         let identity = access.policy.login(&hash);
         client.login = identity.map(|identity| Login {
             identity,
             token: hash,
         });
-        let refused = CloseReason::LoginRefused;
-        client.login(client.login.as_ref().map(|_| ()).ok_or(refused), now);
+        if client.login.is_none() {
+            let failed = &self.shared.failed_logins;
+            count_failure(failed, client.peer, self.settings.max_failed_logins, now);
+            return client.login(Err(CloseReason::LoginRefused), now);
+        }
+        if self.settings.private {
+            client.keep_token(secret);
+        }
+        client.login(Ok(()), now);
+    }
+
+    /// Decide a login, or have the hub asked about it.
+    fn check(&mut self, token: usize, secret: String, now: Instant) {
+        let Some(client) = self.clients.get_mut(&token) else {
+            return;
+        };
+        let (failed, limit) = (&self.shared.failed_logins, self.settings.max_failed_logins);
+        if failed.is_blocked(client.peer, limit, now) {
+            return client.login(Err(CloseReason::TooManyFailures), now);
+        }
+        if self.access.is_some() {
+            return self.admit(token, secret, now);
+        }
+        client.keep_token(secret.clone());
+        let check = question(&self.lines, token, client.peer, secret, now);
+        if self.lines.ask.logins.try_send(check).is_err() {
+            client.login(Err(CloseReason::HubUnavailable), now);
+        }
+    }
+
+    /// Without an access file only the hub knows when a token is no longer good.
+    fn check_again(&mut self, now: Instant) {
+        for (&token, client) in &mut self.clients {
+            let Some(secret) = client.token_to_check(now).map(str::to_owned) else {
+                continue;
+            };
+            let check = question(&self.lines, token, client.peer, secret, now);
+            // If there is no room, the next tick tries it again.
+            if self.lines.ask.again.try_send(check).is_ok() {
+                client.next_check = now.checked_add(self.settings.recheck);
+            }
+        }
     }
 
     fn act(&mut self, token: usize, action: Action, registry: &Registry, now: Instant) {
         match action {
-            Action::Check(secret) if self.access.is_some() => self.admit(token, &secret, now),
             Action::Check(_) if self.settings.allow_anonymous => self.login(token, Ok(()), now),
-            Action::Check(secret) => {
-                let check = Check {
-                    client: token,
-                    token: secret,
-                    answer: self.lines.answer.clone(),
-                };
-                if self.lines.ask.try_send(check).is_err() {
-                    self.login(token, Err(CloseReason::HubUnavailable), now);
-                }
-            }
+            Action::Check(secret) => self.check(token, secret, now),
             Action::Index(instruments) => {
                 for inst in instruments {
                     self.index.entry(inst).or_default().push(token);
@@ -362,12 +413,20 @@ impl<'a> Server<'a> {
 
     fn take_verdicts(&mut self, now: Instant) {
         while let Ok((token, verdict)) = self.lines.verdicts.try_recv() {
+            let Some(client) = self.clients.get_mut(&token) else {
+                continue;
+            };
             let outcome = match verdict {
                 Verdict::Known => Ok(()),
                 Verdict::Unknown => Err(CloseReason::LoginRefused),
                 Verdict::Unavailable => Err(CloseReason::HubUnavailable),
+                Verdict::Blocked => Err(CloseReason::TooManyFailures),
             };
-            self.login(token, outcome, now);
+            if !client.is_open() {
+                let first = first_recheck(self.settings.recheck, token);
+                client.next_check = now.checked_add(first);
+            }
+            client.login(outcome, now);
         }
     }
 
@@ -535,6 +594,31 @@ impl<'a> Server<'a> {
         unindex(&mut self.index, token, &instruments);
         self.shared.places.release(client.peer, self.thread);
     }
+}
+
+fn question(lines: &Lines, client: usize, address: IpAddr, token: String, now: Instant) -> Check {
+    Check {
+        client,
+        address,
+        token,
+        since: now,
+        answer: lines.answer.clone(),
+    }
+}
+
+/// Between a half and one and a half of `usual`, so that clients that came together, as after a
+/// restart, are not all checked at once.
+fn first_recheck(usual: Duration, client: usize) -> Duration {
+    const PARTS: usize = 64;
+    let part = u32::try_from(client.checked_rem(PARTS).unwrap_or(0)).unwrap_or(0);
+    let extra = usual
+        .checked_div(64)
+        .unwrap_or_default()
+        .saturating_mul(part);
+    usual
+        .checked_div(2)
+        .unwrap_or_default()
+        .saturating_add(extra)
 }
 
 pub(crate) fn unindex(index: &mut Index, token: usize, instruments: &[InstrumentId]) {
