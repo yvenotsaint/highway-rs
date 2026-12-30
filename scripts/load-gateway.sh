@@ -18,6 +18,7 @@
 #   PRIVATE      private instruments of each user, needs USERS   (0: no private data)
 #   TARGET       gateway, or hub for clients on hw-core itself   (gateway)
 #   GATEWAY_ARGS more arguments for the gateway, such as --fast-for *, without quotes inside
+#   MAX_DELAY    milliseconds that 99 of 100 values and trades may wait  (500)
 #   PORT         the first of three free ports                   (17600)
 
 set -euo pipefail
@@ -33,6 +34,7 @@ USERS=${USERS:-0}
 PRIVATE=${PRIVATE:-0}
 TARGET=${TARGET:-gateway}
 PORT=${PORT:-17600}
+MAX_DELAY=${MAX_DELAY:-500}
 HUB=127.0.0.1:$PORT
 WS=127.0.0.1:$((PORT + 1))
 ADMIN=127.0.0.1:$((PORT + 2))
@@ -115,6 +117,7 @@ T
     "$BIN/hw-adapter-sim" --shm "$dir/sim.ring" --rate-hz "$RATE" \
         --symbols "$("$BIN/hw-gateway-load" symbols "${size[@]}")" >"$dir/sim.log" 2>&1 &
     pids="$pids $!"
+    source=$!
     target=(--addr "$HUB" --tcp)
     if [ "$TARGET" = gateway ]; then
         # Words, but no file names for a `*`.
@@ -133,6 +136,7 @@ T
     fi
     echo "TEST target=$TARGET clients=$clients mix=$MIX instruments=$INSTRUMENTS rate=$RATE users=$USERS private=$PRIVATE seconds=$SECONDS_RUN load=$(uptime | sed 's/.*averages*: //')"
     "$BIN/hw-gateway-load" run "${size[@]}" "${target[@]}" --clients "$clients" --mix "$MIX" \
+        --hub "$HUB" --source "$source" --rate "$RATE" --max-delay "$MAX_DELAY" \
         --seconds "$SECONDS_RUN" ${change[@]+"${change[@]}"} "${watch[@]}" || failed=1
     if [ "$TARGET" = gateway ]; then
         curl -sf "http://$ADMIN/metrics" | grep -E '^hw_client_gateway_(ring_overruns|lost_trades|connections_closed|hub_losses|private)' |

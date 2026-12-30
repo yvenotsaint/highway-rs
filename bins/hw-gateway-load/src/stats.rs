@@ -3,17 +3,34 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, Result};
 use hw_proto::MsgType;
 
+use crate::expect::{Counts, World};
+use crate::mix::Kind;
 use crate::session::{Phase, Session};
 
 /// Delays are counted in steps of 50 microseconds, up to 10 seconds.
 const STEP_NS: u64 = 50_000;
 const STEPS: usize = 200_000;
 
-/// The code with which the gateway ends a connection after a change of the rules.
-const ACCESS_CHANGED: u16 = 4014;
+/// A client that gets less than this part of what it is owed is one that is not served, if it
+/// is owed enough to tell.
+const STARVED_PERCENT: u64 = 50;
+const ENOUGH: u64 = 20;
+
+/// When a test fails although nobody got anything wrong.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// Percent of the values and books that healthy clients are owed together.
+    pub(crate) served: u64,
+    /// The same for trades, of which none may be left out.
+    pub(crate) trades: u64,
+    /// For 99 of 100 values and trades of healthy clients, in milliseconds.
+    pub(crate) delay_ms: u64,
+    /// Whether a book in the middle of an update is an error.
+    pub(crate) whole_books: bool,
+}
 
 struct Delays {
     counts: Vec<u64>,
@@ -45,34 +62,75 @@ impl Delays {
     }
 
     /// The delay in milliseconds that `per_mille` of all stay below.
-    fn quantile(&self, per_mille: u64) -> String {
+    fn quantile(&self, per_mille: u64) -> Option<f64> {
         if self.total == 0 {
-            return "none".into();
+            return None;
         }
         let goal = self.total.saturating_mul(per_mille) / 1000;
         let mut seen = 0_u64;
         for (step, count) in (1_u32..).zip(&self.counts) {
             seen = seen.saturating_add(*count);
             if seen > goal || seen == self.total {
-                return format!("{:.2}", f64::from(step) * 0.05);
+                return Some(f64::from(step) * 0.05);
             }
         }
-        "more".into()
+        Some(f64::INFINITY)
+    }
+
+    fn is_within(&self, limit_ms: u64) -> bool {
+        let limit = u32::try_from(limit_ms).map_or(f64::INFINITY, f64::from);
+        self.quantile(990).is_none_or(|most| most <= limit)
     }
 
     fn summary(&self) -> String {
-        let [half, most, nearly_all] = [500, 990, 999].map(|q| self.quantile(q));
+        let [half, most, nearly_all] = [500, 990, 999].map(|q| {
+            let quantile = self.quantile(q);
+            quantile.map_or_else(|| "none".into(), |ms| format!("{ms:.2}"))
+        });
         format!("{half}/{most}/{nearly_all}")
+    }
+}
+
+/// Those of healthy clients, and those of slow ones, which are their own fault.
+struct Late {
+    healthy: Delays,
+    slow: Delays,
+}
+
+impl Late {
+    fn new() -> Self {
+        Self {
+            healthy: Delays::new(),
+            slow: Delays::new(),
+        }
+    }
+
+    fn add(&mut self, nanos: u64, is_healthy: bool) {
+        let delays = if is_healthy {
+            &mut self.healthy
+        } else {
+            &mut self.slow
+        };
+        delays.add(nanos);
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.healthy.merge(&other.healthy);
+        self.slow.merge(&other.slow);
     }
 }
 
 pub(crate) struct Stats {
     /// What arrives before the measurement does not count, except errors.
     pub(crate) is_measuring: bool,
+    /// The source has been stopped, maybe in the middle of a book.
+    pub(crate) is_over: bool,
+    /// Between two changes of an instrument.
+    period_ns: u64,
     bytes: u64,
     frames: BTreeMap<&'static str, u64>,
-    trade_delays: Delays,
-    value_delays: Delays,
+    trade_delays: Late,
+    value_delays: Late,
     gaps: u64,
     wrong_books: u64,
     leaks: usize,
@@ -82,16 +140,32 @@ pub(crate) struct Stats {
     failed: usize,
     ready: usize,
     last_ready: Option<Instant>,
+    /// Clients that connected again after a change of the rules.
+    came_back: usize,
+    /// The age of the oldest values of a slow client while it was slow.
+    slow_age_ns: u64,
+    /// What healthy clients got and what they are owed.
+    got: Counts,
+    owed: Counts,
+    /// Healthy clients that got far too little.
+    starved: usize,
+    /// Instruments of which a client does not have the last state at the end, and one of them.
+    outdated: usize,
+    example: Option<String>,
 }
 
 impl Stats {
-    pub(crate) fn new() -> Self {
+    /// For a source that changes each instrument this often in a second, or 0 for a source
+    /// without pauses.
+    pub(crate) fn new(rate: u64) -> Self {
         Self {
             is_measuring: false,
+            is_over: false,
+            period_ns: 1_000_000_000_u64.checked_div(rate).unwrap_or(0),
             bytes: 0,
             frames: BTreeMap::new(),
-            trade_delays: Delays::new(),
-            value_delays: Delays::new(),
+            trade_delays: Late::new(),
+            value_delays: Late::new(),
             gaps: 0,
             wrong_books: 0,
             leaks: 0,
@@ -99,6 +173,13 @@ impl Stats {
             failed: 0,
             ready: 0,
             last_ready: None,
+            came_back: 0,
+            slow_age_ns: 0,
+            got: Counts::default(),
+            owed: Counts::default(),
+            starved: 0,
+            outdated: 0,
+            example: None,
         }
     }
 
@@ -130,16 +211,27 @@ impl Stats {
         }
     }
 
-    pub(crate) fn trade_delay(&mut self, nanos: u64) {
+    pub(crate) fn trade_delay(&mut self, nanos: u64, is_healthy: bool) {
         if self.is_measuring {
-            self.trade_delays.add(nanos);
+            self.trade_delays.add(nanos, is_healthy);
         }
     }
 
-    pub(crate) fn value_delay(&mut self, nanos: u64) {
-        if self.is_measuring {
-            self.value_delays.add(nanos);
+    /// Values of the time `updated` came at `now`, and those before them were of the time
+    /// `before`. What counts is how long the first change in between has waited, not the last.
+    pub(crate) fn value_delay(&mut self, now: u64, before: u64, updated: u64, is_healthy: bool) {
+        if !self.is_measuring {
+            return;
         }
+        let first = before.saturating_add(self.period_ns);
+        // A source is not exact to the period. Only a whole one more means that some were left out.
+        let is_next = updated < first.saturating_add(self.period_ns / 2);
+        let since = if is_next { updated } else { first };
+        self.value_delays.add(now.saturating_sub(since), is_healthy);
+    }
+
+    pub(crate) fn slow_age(&mut self, nanos: u64) {
+        self.slow_age_ns = self.slow_age_ns.max(nanos);
     }
 
     pub(crate) fn gap(&mut self, is_gap: bool) {
@@ -147,23 +239,25 @@ impl Stats {
     }
 
     pub(crate) fn wrong_book(&mut self, is_wrong: bool) {
-        self.wrong_books = self.wrong_books.saturating_add(u64::from(is_wrong));
+        self.wrong_books = self
+            .wrong_books
+            .saturating_add(u64::from(is_wrong && !self.is_over));
     }
 
     pub(crate) fn leaks(&mut self, count: usize) {
         self.leaks = self.leaks.saturating_add(count);
     }
 
-    pub(crate) fn count_session(&mut self, session: &Session) {
+    pub(crate) fn count_session(&mut self, session: &Session, world: &World) {
         self.ready = self
             .ready
             .saturating_add(usize::from(session.ready_at.is_some()));
-        self.last_ready = self.last_ready.max(session.ready_at);
-        // A real client connects again: the gateway asks for it when private data has begun
-        // before the gateway knew of the right.
-        let is_asked_back =
-            session.plan.is_private && session.phase == Phase::Closed(Some(ACCESS_CHANGED));
-        let is_served = session.phase == Phase::Open || is_asked_back;
+        if session.came_back {
+            self.came_back = self.came_back.saturating_add(1);
+        } else {
+            self.last_ready = self.last_ready.max(session.ready_at);
+        }
+        let is_served = session.phase == Phase::Open;
         let has_failed = !is_served || session.ready_at.is_none() || session.lacks_private();
         if session.is_healthy() && has_failed {
             self.failed = self.failed.saturating_add(1);
@@ -173,6 +267,38 @@ impl Stats {
             let name = format!("{:?}:{code}", session.plan.kind);
             let count = self.closed.entry(name).or_default();
             *count = count.saturating_add(1);
+        }
+        if session.phase == Phase::Open {
+            if session.is_healthy() {
+                self.settle(session.got, world.owed(&session.plan));
+            }
+            self.compare_end(session, world);
+        }
+    }
+
+    fn settle(&mut self, got: Counts, owed: Counts) {
+        self.got = self.got.plus(got);
+        self.owed = self.owed.plus(owed);
+        let parts = got.percent_of(owed);
+        let sizes = [owed.values, owed.books, owed.trades];
+        let mut parts = parts.iter().zip(sizes);
+        let is_starved = parts.any(|(&part, size)| size >= ENOUGH && part < STARVED_PERCENT);
+        self.starved = self.starved.saturating_add(usize::from(is_starved));
+    }
+
+    /// Look for instruments of which the client missed the last change.
+    fn compare_end(&mut self, session: &Session, world: &World) {
+        if session.plan.kind == Kind::Stuck {
+            return;
+        }
+        for (path, needs_book) in world.finals(&session.plan) {
+            let end = world.end.0.get(path);
+            if end.is_none_or(|end| session.has_last(path, end, needs_book)) {
+                continue;
+            }
+            self.outdated = self.outdated.saturating_add(1);
+            let example = || format!("{path} of a client of the kind {:?}", session.plan.kind);
+            self.example.get_or_insert_with(example);
         }
     }
 
@@ -194,6 +320,13 @@ impl Stats {
         self.failed = self.failed.saturating_add(other.failed);
         self.ready = self.ready.saturating_add(other.ready);
         self.last_ready = self.last_ready.max(other.last_ready);
+        self.came_back = self.came_back.saturating_add(other.came_back);
+        self.slow_age_ns = self.slow_age_ns.max(other.slow_age_ns);
+        self.got = self.got.plus(other.got);
+        self.owed = self.owed.plus(other.owed);
+        self.starved = self.starved.saturating_add(other.starved);
+        self.outdated = self.outdated.saturating_add(other.outdated);
+        self.example = self.example.or(other.example);
         self
     }
 
@@ -208,8 +341,9 @@ impl Stats {
             .iter()
             .map(|(k, n)| format!("{k}x{n}"))
             .collect();
+        let [values, books, trades] = self.got.percent_of(self.owed);
         format!(
-            "ready={} all_ready_ms={} values/s={} books/s={} trades/s={} others/s={} KB/s={} trade_delay_ms={} value_delay_ms={} gaps={} wrong_books={} leaks={} failed={} closed=[{}]",
+            "ready={} all_ready_ms={} values/s={} books/s={} trades/s={} others/s={} KB/s={} trade_delay_ms={} value_delay_ms={} slow_trade_delay_ms={} slow_value_delay_ms={} slow_oldest_ms={} served={values}%/{books}%/{trades}% starved={} outdated={} came_back={} gaps={} wrong_books={} leaks={} failed={} closed=[{}]",
             self.ready,
             ready.unwrap_or(0),
             frames("values"),
@@ -217,8 +351,14 @@ impl Stats {
             frames("trades"),
             frames("others"),
             each_second(self.bytes) / 1000,
-            self.trade_delays.summary(),
-            self.value_delays.summary(),
+            self.trade_delays.healthy.summary(),
+            self.value_delays.healthy.summary(),
+            self.trade_delays.slow.summary(),
+            self.value_delays.slow.summary(),
+            self.slow_age_ns / 1_000_000,
+            self.starved,
+            self.outdated,
+            self.came_back,
             self.gaps,
             self.wrong_books,
             self.leaks,
@@ -227,18 +367,37 @@ impl Stats {
         )
     }
 
-    /// An error if the gateway did something that load never excuses.
-    pub(crate) fn verdict(&self, needs_whole_books: bool) -> Result<()> {
-        ensure!(self.leaks == 0, "a client got what its user may not see");
-        ensure!(
-            self.wrong_books == 0 || !needs_whole_books,
-            "a client got an incomplete book"
-        );
-        ensure!(
-            self.failed == 0,
-            "healthy clients were closed or not served"
-        );
-        Ok(())
+    /// An error if the gateway did something wrong or did too little.
+    pub(crate) fn verdict(&self, limits: Limits) -> Result<()> {
+        let [values, books, trades] = self.got.percent_of(self.owed);
+        let is_late = |late: &Late| !late.healthy.is_within(limits.delay_ms);
+        let checks = [
+            (self.leaks > 0, "a client got what its user may not see"),
+            (
+                self.wrong_books > 0 && limits.whole_books,
+                "a client got an incomplete book",
+            ),
+            (self.failed > 0, "healthy clients were closed or not served"),
+            (self.gaps > 0, "healthy clients lost trades"),
+            (values < limits.served, "too few values"),
+            (books < limits.served, "too few books"),
+            (trades < limits.trades, "too few trades"),
+            (self.starved > 0, "some healthy clients got far too little"),
+            (
+                self.outdated > 0,
+                "the last change of an instrument did not arrive",
+            ),
+            (is_late(&self.trade_delays), "trades were too late"),
+            (is_late(&self.value_delays), "values were too late"),
+        ];
+        let failed = checks.iter().filter(|(is_wrong, _)| *is_wrong);
+        let failed: Vec<_> = failed.map(|&(_, what)| what).collect();
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let example = self.example.as_deref();
+        let example = example.map_or_else(String::new, |path| format!(" (such as {path})"));
+        bail!("{}{example}", failed.join("; "))
     }
 }
 
@@ -246,28 +405,105 @@ impl Stats {
 mod tests {
     use super::*;
 
+    const LIMITS: Limits = Limits {
+        served: 80,
+        trades: 95,
+        delay_ms: 500,
+        whole_books: true,
+    };
+    const MS: u64 = 1_000_000;
+    const WHOLE: Counts = count(1_000, 1_000, 1_000);
+
+    const fn count(values: u64, books: u64, trades: u64) -> Counts {
+        Counts {
+            values,
+            books,
+            trades,
+        }
+    }
+
     #[test]
     fn quantiles_are_the_upper_ends_of_the_steps() {
         let mut delays = Delays::new();
         assert_eq!(delays.summary(), "none/none/none");
         for millis in 0..100 {
-            delays.add(millis * 1_000_000);
+            delays.add(millis * MS);
         }
         assert_eq!(delays.summary(), "50.05/99.05/99.05");
+        assert!(delays.is_within(100) && !delays.is_within(99));
         delays.add(u64::MAX);
-        assert_eq!(delays.quantile(990), "99.05");
-        assert_eq!(delays.quantile(1000), "10000.00");
+        assert_eq!(delays.quantile(1000), Some(10_000.0));
     }
 
     #[test]
-    fn leaks_wrong_books_and_lost_clients_are_errors() {
-        assert!(Stats::new().verdict(true).is_ok());
-        let errors: [fn(&mut Stats); 3] =
-            [|s| s.leaks(1), |s| s.wrong_book(true), |s| s.failed = 1];
-        for add in errors {
-            let mut stats = Stats::new();
+    fn a_delay_counts_from_the_first_change_that_was_left_out() {
+        // Changes every 50 ms.
+        let delay = |before, updated, now| {
+            let mut stats = Stats::new(20);
+            stats.is_measuring = true;
+            stats.value_delay(now * MS, before * MS, updated * MS, true);
+            let quantile = stats.value_delays.healthy.quantile(500);
+            format!("{:.2}", quantile.unwrap())
+        };
+        assert_eq!(delay(100, 150, 152), "2.05");
+        assert_eq!(delay(100, 160, 162), "2.05", "the source was late");
+        assert_eq!(delay(100, 1_150, 1_152), "1002.05");
+        let mut stats = Stats::new(20);
+        stats.is_measuring = true;
+        stats.value_delay(9_000 * MS, 1, 8_000 * MS, false);
+        assert!(stats.verdict(LIMITS).is_ok(), "a slow client is no fault");
+        assert_eq!(stats.value_delays.slow.total, 1);
+    }
+
+    #[test]
+    fn everything_that_is_wrong_or_missing_is_an_error() {
+        type Add = fn(&mut Stats);
+        let all_is_well = || {
+            let mut stats = Stats::new(20);
+            stats.is_measuring = true;
+            stats.settle(WHOLE, WHOLE);
+            stats.trade_delay(499 * MS, true);
+            stats
+        };
+        assert!(all_is_well().verdict(LIMITS).is_ok());
+        let errors: [(&str, Add); 10] = [
+            ("may not see", |s| s.leaks(1)),
+            ("incomplete", |s| s.wrong_book(true)),
+            ("closed", |s| s.failed = 1),
+            ("lost trades", |s| s.gap(true)),
+            ("few values", |s| s.settle(count(590, 1_000, 1_000), WHOLE)),
+            ("few books", |s| s.settle(count(1_000, 590, 1_000), WHOLE)),
+            ("few trades", |s| s.settle(count(1_000, 1_000, 890), WHOLE)),
+            ("last change", |s| s.outdated = 1),
+            ("trades were too late", |s| s.trade_delay(502 * MS, true)),
+            ("values were too late", |s| {
+                s.value_delay(502 * MS + 50 * MS, 1, 50 * MS, true);
+            }),
+        ];
+        for (expected, add) in errors {
+            let mut stats = Stats::new(20);
+            stats.is_measuring = true;
             add(&mut stats);
-            assert!(Stats::new().merged(stats).verdict(true).is_err());
+            let error = all_is_well().merged(stats).verdict(LIMITS).unwrap_err();
+            assert!(error.to_string().contains(expected), "{expected}: {error}");
         }
+    }
+
+    #[test]
+    fn one_client_without_data_is_not_hidden_by_the_others() {
+        let owed = |values| Counts {
+            values,
+            books: 0,
+            trades: 0,
+        };
+        let mut stats = Stats::new(20);
+        for _ in 0..100 {
+            stats.settle(owed(100), owed(100));
+        }
+        stats.settle(owed(0), owed(ENOUGH - 1));
+        assert!(stats.verdict(LIMITS).is_ok(), "too little to tell");
+        stats.settle(owed(0), owed(100));
+        let error = stats.verdict(LIMITS).unwrap_err().to_string();
+        assert!(error.contains("far too little"), "{error}");
     }
 }

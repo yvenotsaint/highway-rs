@@ -68,14 +68,32 @@ pub(crate) fn symbols(size: Size) -> Vec<String> {
     public.chain((0..size.users).flat_map(of_user)).collect()
 }
 
+/// One subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ask {
+    pub(crate) pattern: String,
+    pub(crate) every_ms: u32,
+    pub(crate) classes: u8,
+}
+
+impl Ask {
+    /// Patterns here are full paths or have a `*` at the end.
+    pub(crate) fn covers(&self, path: &str) -> bool {
+        match self.pattern.strip_suffix('*') {
+            Some(start) => path.starts_with(start),
+            None => self.pattern == path,
+        }
+    }
+}
+
 pub(crate) struct Plan {
     pub(crate) kind: Kind,
     /// The number of the user, if there are users.
     pub(crate) user: Option<usize>,
     /// The frames that subscribe.
     pub(crate) requests: Vec<u8>,
-    /// How many `SubAck` frames answer them.
-    pub(crate) request_count: usize,
+    /// What they ask for. As many `SubAck` frames answer them.
+    pub(crate) asks: Vec<Ask>,
     /// Whether it asks for private data.
     pub(crate) is_private: bool,
 }
@@ -119,7 +137,7 @@ impl Plan {
             kind,
             user,
             requests: requests.bytes,
-            request_count: requests.count,
+            asks: requests.asks,
             is_private,
         }
     }
@@ -140,7 +158,7 @@ fn kind_of(number: usize, mix: Mix) -> Kind {
 #[derive(Default)]
 struct Requests {
     bytes: Vec<u8>,
-    count: usize,
+    asks: Vec<Ask>,
 }
 
 impl Requests {
@@ -157,9 +175,13 @@ impl Requests {
             KEY_SRC_STATUS,
         ];
         let mask = keys.iter().fold(0_u128, |all, &key| all | (1 << key));
-        self.count = self.count.saturating_add(1);
+        self.asks.push(Ask {
+            pattern: pattern.into(),
+            every_ms,
+            classes,
+        });
         // Never that many requests.
-        let id = u32::try_from(self.count).unwrap_or(u32::MAX);
+        let id = u32::try_from(self.asks.len()).unwrap_or(u32::MAX);
         encode_subscribe_classes(&mut self.bytes, id, every_ms, mask, classes, pattern);
     }
 }
@@ -235,7 +257,7 @@ mod tests {
         for (client, instruments, expected) in [(20, 200, 30), (20, 7, 7), (1, 200, 50)] {
             let size = size(instruments, 0, 0);
             let plan = Plan::new(client, Mix::Normal, size, None);
-            assert_eq!(plan.request_count, expected);
+            assert_eq!(plan.asks.len(), expected);
             let again = Plan::new(client, Mix::Normal, size, None);
             assert_eq!(plan.requests, again.requests);
         }
@@ -251,6 +273,6 @@ mod tests {
         let all = symbols(size(1, 2, 2));
         assert_eq!((all.len(), all[4].as_str()), (5, "PRIV.L1.ACC.POS_1"));
         let plan = Plan::new(7, Mix::Idle, size(1, 2, 2), Some(1));
-        assert_eq!((plan.request_count, plan.is_private), (1, true));
+        assert_eq!((plan.asks.len(), plan.is_private), (1, true));
     }
 }

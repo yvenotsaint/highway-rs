@@ -3,7 +3,8 @@
 use std::fs;
 use std::process::Command;
 use std::str::FromStr;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -53,16 +54,36 @@ pub(crate) fn look(programs: &[Watched]) -> Result<Vec<Usage>> {
     usage.collect()
 }
 
-/// One line for each program: its share of one core and its memory.
-pub(crate) fn compare(before: &[Usage], after: &[Usage]) -> Vec<String> {
-    before.iter().zip(after).map(line).collect()
+/// Watch the programs until `end`. Returns the most memory that each one had.
+pub(crate) fn peaks(programs: &[Watched], end: Instant) -> Result<Vec<u64>> {
+    const PAUSE: Duration = Duration::from_secs(1);
+    let mut peaks = vec![0; programs.len()];
+    loop {
+        for (peak, usage) in peaks.iter_mut().zip(look(programs)?) {
+            *peak = usage.memory_kb.max(*peak);
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(peaks);
+        }
+        thread::sleep(left.min(PAUSE));
+    }
 }
 
-fn line((before, after): (&Usage, &Usage)) -> String {
+/// One line for each program: its share of one core, and its memory at the end and at most.
+pub(crate) fn compare(before: &[Usage], after: &[Usage], peaks: &[u64]) -> Vec<String> {
+    let usage = before.iter().zip(after).zip(peaks);
+    usage
+        .map(|((first, last), &peak)| line(first, last, peak))
+        .collect()
+}
+
+fn line(before: &Usage, after: &Usage, peak: u64) -> String {
     let seconds = after.at.saturating_duration_since(before.at).as_secs_f64();
     let share = (after.cpu_seconds - before.cpu_seconds) / seconds * 100.0;
     let (name, memory_mb) = (&after.name, after.memory_kb / 1024);
-    format!("name={name} cpu={share:.1}% memory_mb={memory_mb}")
+    let peak_mb = peak.max(after.memory_kb) / 1024;
+    format!("name={name} cpu={share:.1}% memory_mb={memory_mb} memory_peak_mb={peak_mb}")
 }
 
 /// Linux counts processor time in hundredths of a second. Behind the name, which can hold
@@ -115,8 +136,14 @@ mod tests {
         let watched = |pid: u32| format!("test={pid}").parse::<Watched>().unwrap();
         let own = [watched(std::process::id())];
         let before = look(&own).unwrap();
-        let lines = compare(&before, &look(&own).unwrap());
+        let peaks = peaks(&own, Instant::now()).unwrap();
+        assert!(peaks[0] > 0);
+        let lines = compare(&before, &look(&own).unwrap(), &[1 << 40]);
         assert!(lines[0].starts_with("name=test cpu="), "{lines:?}");
+        assert!(
+            lines[0].ends_with(" memory_peak_mb=1073741824"),
+            "{lines:?}"
+        );
         assert!(look(&[watched(u32::MAX)]).is_err());
         assert!("x".parse::<Watched>().is_err() && "x=y".parse::<Watched>().is_err());
     }

@@ -40,12 +40,15 @@
 )]
 
 mod cpu;
+mod expect;
 mod mix;
 mod session;
 mod stats;
+mod truth;
 mod users;
 
 use std::path::PathBuf;
+use std::process::Command as Process;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,14 +57,19 @@ use anyhow::{anyhow, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use mio::{Events, Poll, Token};
 
-use crate::cpu::Watched;
+use crate::cpu::{Usage, Watched};
+use crate::expect::{Part, World};
 use crate::mix::{Mix, Plan};
 use crate::session::{Protocol, Session};
-use crate::stats::Stats;
-use crate::users::Users;
+use crate::stats::{Limits, Stats};
+use crate::truth::State;
+use crate::users::{Rules, Users};
 
 /// The clients of this program share this many threads.
 const THREADS: usize = 4;
+
+/// After the source has stopped, the last changes have this long to arrive.
+const SETTLE: Duration = Duration::from_secs(4);
 
 /// After new access rules are written, what the old ones allowed may arrive this much longer.
 const GRACE: Duration = Duration::from_secs(2);
@@ -130,6 +138,29 @@ struct Run {
     /// one board and gets another one.
     #[arg(long, requires = "users")]
     change_access: Option<PathBuf>,
+    /// `hw-core`, which is asked what the source did, and a token for its market data.
+    #[arg(long)]
+    hub: String,
+    #[arg(long, default_value = "gateway")]
+    hub_token: String,
+    /// The process that makes the data. It is stopped at the end, to see whether the last
+    /// changes arrive.
+    #[arg(long)]
+    source: u32,
+    /// Changes of each instrument in a second that the source makes. 0 for no limit.
+    #[arg(long)]
+    rate: u64,
+    /// The test fails if healthy clients get less than this part of the values and books they
+    /// are owed, in percent.
+    #[arg(long, default_value_t = 80)]
+    min_served: u64,
+    /// The same for trades. A change of the rights costs some.
+    #[arg(long, default_value_t = 95)]
+    min_trades: u64,
+    /// The test fails if more than one of 100 values or trades of healthy clients waits longer,
+    /// in milliseconds.
+    #[arg(long, default_value_t = 500)]
+    max_delay: u64,
     /// A program to watch, as `name=pid`. Can be given several times.
     #[arg(long)]
     watch: Vec<Watched>,
@@ -150,7 +181,10 @@ fn main() -> Result<()> {
 #[derive(Clone, Copy)]
 struct Schedule {
     measure_from: Instant,
+    /// The source stops, and nothing is counted any more.
     end: Instant,
+    /// The clients stop.
+    finish: Instant,
 }
 
 /// Which access rules hold: `First` until they change, then neither for a while, then `Second`.
@@ -198,24 +232,13 @@ impl Run {
             }
         }
         let measure_from = after(Instant::now(), Duration::from_secs(self.warmup))?;
+        let end = after(measure_from, Duration::from_secs(self.seconds))?;
         let schedule = Schedule {
             measure_from,
-            end: after(measure_from, Duration::from_secs(self.seconds))?,
+            end,
+            finish: after(end, SETTLE)?,
         };
-        let rules = RulesInForce(AtomicU8::new(0));
-        let (stats, used) = thread::scope(|scope| {
-            let rules = &rules;
-            let threads: Vec<_> = groups
-                .into_iter()
-                .map(|group| scope.spawn(move || serve(group, schedule, rules)))
-                .collect();
-            let used = self.watch_and_change(schedule, rules);
-            let ended = threads.into_iter().map(thread::ScopedJoinHandle::join);
-            let parts = ended.map(|end| end.map_err(|_| anyhow!("a thread panicked"))?);
-            let stats = parts.collect::<Result<Vec<Stats>>>()?;
-            used.map(|used| (stats, used))
-        })?;
-        let stats = stats.into_iter().fold(Stats::new(), Stats::merged);
+        let (stats, used) = self.measure(groups, schedule)?;
         println!(
             "RESULT clients={} mix={:?} {}",
             self.clients,
@@ -225,8 +248,45 @@ impl Run {
         for line in used {
             println!("PROGRAM {line}");
         }
-        // The hub itself can send a throttled client a book in the middle of an update.
-        stats.verdict(!self.tcp)
+        stats.verdict(Limits {
+            served: self.min_served,
+            trades: self.min_trades,
+            delay_ms: self.max_delay,
+            // The hub itself can send a throttled client a book in the middle of an update.
+            whole_books: !self.tcp,
+        })
+    }
+
+    /// Serve the clients until the end. Returns also a line for each watched program.
+    fn measure(
+        &self,
+        groups: Vec<Vec<Session>>,
+        schedule: Schedule,
+    ) -> Result<(Stats, Vec<String>)> {
+        let rules = RulesInForce(AtomicU8::new(0));
+        let (served, world, used) = thread::scope(|scope| {
+            let rules = &rules;
+            let threads: Vec<_> = groups
+                .into_iter()
+                .map(|group| scope.spawn(move || serve(group, schedule, rules, self.rate)))
+                .collect();
+            let peaks = scope.spawn(|| cpu::peaks(&self.watch, schedule.end));
+            let observed = self.observe(schedule, rules);
+            let peaks = peaks.join().map_err(|_| anyhow!("a thread panicked"))??;
+            let ended = threads.into_iter().map(thread::ScopedJoinHandle::join);
+            let ended = ended.map(|thread| thread.map_err(|_| anyhow!("a thread panicked"))?);
+            let served = ended.collect::<Result<Vec<_>>>()?;
+            let (world, before, after) = observed?;
+            anyhow::Ok((served, world, cpu::compare(&before, &after, &peaks)))
+        })?;
+        let mut stats = Stats::new(self.rate);
+        for (part, sessions) in served {
+            stats = stats.merged(part);
+            for session in &sessions {
+                stats.count_session(session, &world);
+            }
+        }
+        Ok((stats, used))
     }
 
     fn connect(&self, number: usize) -> Result<Session> {
@@ -242,22 +302,55 @@ impl Run {
             .with_context(|| format!("client {number} at {}", self.addr))
     }
 
-    /// Look at the watched programs at both ends of the measurement, and change the rules in
-    /// its middle.
-    fn watch_and_change(&self, schedule: Schedule, rules: &RulesInForce) -> Result<Vec<String>> {
+    /// Look at the hub and the watched programs at both ends of the measurement, change the
+    /// rules in its middle and stop the source at its end.
+    fn observe(
+        &self,
+        schedule: Schedule,
+        rules: &RulesInForce,
+    ) -> Result<(World, Vec<Usage>, Vec<Usage>)> {
         sleep_until(schedule.measure_from);
         let before = cpu::look(&self.watch)?;
+        let (mut parts, mut now) = (Vec::new(), Rules::First);
+        let (mut from, mut since) = (self.ask_hub()?, Instant::now());
         if let Some(dir) = &self.change_access {
-            let half = schedule.end.saturating_duration_since(Instant::now());
+            let half = schedule.end.saturating_duration_since(since);
             thread::sleep(half.checked_div(2).unwrap_or(half));
             rules.set(None);
-            Users(self.size.users).write(dir, users::Rules::Second)?;
+            Users(self.size.users).write(dir, Rules::Second)?;
+            let to = self.ask_hub()?;
+            parts.push(part(now, since, from, &to)?);
+            (from, since, now) = (to, Instant::now(), Rules::Second);
             thread::sleep(GRACE);
-            rules.set(Some(users::Rules::Second));
+            rules.set(Some(now));
         }
         sleep_until(schedule.end);
-        Ok(cpu::compare(&before, &cpu::look(&self.watch)?))
+        let used = cpu::look(&self.watch)?;
+        parts.push(part(now, since, from, &self.ask_hub()?)?);
+        let stopped = Process::new("kill").arg(self.source.to_string()).status()?;
+        ensure!(stopped.success(), "the source is not running");
+        // While the clients still read. Nothing changes any more.
+        thread::sleep(SETTLE.checked_div(2).unwrap_or(SETTLE));
+        let world = World {
+            parts,
+            rate: self.rate,
+            end: self.ask_hub()?,
+        };
+        Ok((world, before, used))
     }
+
+    fn ask_hub(&self) -> Result<State> {
+        State::fetch(&self.hub, &self.hub_token)
+    }
+}
+
+fn part(rules: Rules, since: Instant, from: State, to: &State) -> Result<Part> {
+    Ok(Part {
+        rules,
+        millis: u64::try_from(since.elapsed().as_millis())?,
+        from,
+        to: to.clone(),
+    })
 }
 
 fn after(start: Instant, time: Duration) -> Result<Instant> {
@@ -268,11 +361,16 @@ fn sleep_until(end: Instant) {
     thread::sleep(end.saturating_duration_since(Instant::now()));
 }
 
-/// Serve the clients of one thread until the end.
-fn serve(mut sessions: Vec<Session>, schedule: Schedule, rules: &RulesInForce) -> Result<Stats> {
+/// Serve the clients of one thread until the end. Returns them.
+fn serve(
+    mut sessions: Vec<Session>,
+    schedule: Schedule,
+    rules: &RulesInForce,
+    rate: u64,
+) -> Result<(Stats, Vec<Session>)> {
     let mut poll = Poll::new()?;
     let mut events = Events::with_capacity(1024);
-    let mut stats = Stats::new();
+    let mut stats = Stats::new(rate);
     for (number, session) in sessions.iter_mut().enumerate() {
         session.register(poll.registry(), Token(number))?;
     }
@@ -284,25 +382,34 @@ fn serve(mut sessions: Vec<Session>, schedule: Schedule, rules: &RulesInForce) -
             polled => polled?,
         }
         let now = Instant::now();
-        if now >= schedule.end {
-            break;
+        if now >= schedule.finish {
+            return Ok((stats, sessions));
         }
-        stats.is_measuring = now >= schedule.measure_from;
+        stats.is_over = now >= schedule.end;
+        stats.is_measuring = now >= schedule.measure_from && !stats.is_over;
         let allowed = rules.get();
         for event in &events {
             if let Some(session) = sessions.get_mut(event.token().0) {
                 session.read(usize::MAX, &mut chunk, allowed, &mut stats)?;
+                session.come_back(poll.registry(), event.token())?;
             }
         }
         if now.saturating_duration_since(last_slow) >= mix::SLOW_INTERVAL {
             last_slow = now;
+            // At the end they take all that is left, or they would never get the last changes.
+            let limit = if stats.is_over {
+                usize::MAX
+            } else {
+                mix::SLOW_BYTES
+            };
             for session in sessions.iter_mut().filter(|s| s.is_slow()) {
-                session.read(mix::SLOW_BYTES, &mut chunk, allowed, &mut stats)?;
+                if stats.is_over && !session.hurries {
+                    session.hurries = true;
+                    let oldest = session.oldest().unwrap_or(0);
+                    stats.slow_age(session::now_ns().saturating_sub(oldest));
+                }
+                session.read(limit, &mut chunk, allowed, &mut stats)?;
             }
         }
     }
-    for session in &sessions {
-        stats.count_session(session);
-    }
-    Ok(stats)
 }

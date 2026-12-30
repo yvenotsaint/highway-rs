@@ -1,5 +1,6 @@
 //! One simulated client: connects, logs in, subscribes and looks at what arrives.
 
+use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream as StdStream;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -11,9 +12,16 @@ use hw_types::{flags, InstrumentId, SourceStatus};
 use mio::net::TcpStream;
 use mio::{Interest, Registry, Token};
 
+use crate::expect::Counts;
 use crate::mix::{Kind, Plan};
 use crate::stats::Stats;
+use crate::truth::Last;
 use crate::users::{self, Rules};
+
+const HELLO: &[u8] = b"GET /v2/stream HTTP/1.1\r\nHost: load\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: highway.v1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
+/// The code with which the gateway ends a connection after a change of the rules.
+const ACCESS_CHANGED: u16 = 4014;
 
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
@@ -34,7 +42,22 @@ pub(crate) enum Phase {
     Closed(Option<u16>),
 }
 
+/// An instrument that the client was told of.
+struct Known {
+    path: String,
+    last: Last,
+    /// The time of its last values.
+    updated: u64,
+}
+
+impl Known {
+    fn is_private(&self) -> bool {
+        self.path.starts_with("PRIV")
+    }
+}
+
 pub(crate) struct Session {
+    addr: String,
     stream: TcpStream,
     protocol: Protocol,
     pub(crate) plan: Plan,
@@ -46,9 +69,13 @@ pub(crate) struct Session {
     acks: usize,
     /// When all requests were answered.
     pub(crate) ready_at: Option<Instant>,
-    /// Instruments that this client was told of and that its user may see, by the rules of the
-    /// moment, or by those after the change.
-    paths: Vec<(InstrumentId, String)>,
+    known: HashMap<InstrumentId, Known>,
+    /// What came while it was measured, apart from private data.
+    pub(crate) got: Counts,
+    /// Whether it had to connect again.
+    pub(crate) came_back: bool,
+    /// Whether even a slow client reads all it can.
+    pub(crate) hurries: bool,
     /// Whether a value of private data has come.
     has_private: bool,
 }
@@ -60,23 +87,10 @@ impl Session {
         token: String,
         plan: Plan,
     ) -> Result<Self> {
-        let mut stream = StdStream::connect(addr)?;
-        stream.set_nodelay(true)?;
-        let mut hello = Vec::new();
-        let phase = match protocol {
-            Protocol::Tcp => {
-                encode_login(&mut hello, &token, "hw-gateway-load");
-                Phase::Login
-            }
-            Protocol::Websocket => {
-                hello.extend_from_slice(b"GET /v2/stream HTTP/1.1\r\nHost: load\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: highway.v1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
-                Phase::Upgrade
-            }
-        };
-        stream.write_all(&hello)?;
-        stream.set_nonblocking(true)?;
+        let (stream, phase) = dial(addr, protocol, &token)?;
         Ok(Self {
-            stream: TcpStream::from_std(stream),
+            addr: addr.into(),
+            stream,
             protocol,
             plan,
             token,
@@ -85,13 +99,37 @@ impl Session {
             frames: Vec::new(),
             acks: 0,
             ready_at: None,
-            paths: Vec::new(),
+            known: HashMap::new(),
+            got: Counts::default(),
+            came_back: false,
+            hurries: false,
             has_private: false,
         })
     }
 
     pub(crate) fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
         registry.register(&mut self.stream, token, Interest::READABLE)
+    }
+
+    /// Connect again if the gateway asked for it, as real clients do. Once: a second time is
+    /// an error.
+    pub(crate) fn come_back(&mut self, registry: &Registry, token: Token) -> Result<()> {
+        if self.came_back || self.phase != Phase::Closed(Some(ACCESS_CHANGED)) {
+            return Ok(());
+        }
+        self.came_back = true;
+        (self.stream, self.phase) = dial(&self.addr, self.protocol, &self.token)?;
+        self.raw.clear();
+        self.frames.clear();
+        self.known.clear();
+        (self.acks, self.ready_at, self.has_private) = (0, None, false);
+        Ok(self.register(registry, token)?)
+    }
+
+    /// The time of the oldest values, apart from private data.
+    pub(crate) fn oldest(&self) -> Option<u64> {
+        let public = self.known.values().filter(|known| !known.is_private());
+        public.map(|known| known.updated).min()
     }
 
     /// Whether it reads only now and then once it has subscribed.
@@ -112,7 +150,7 @@ impl Session {
             let is_open = self.phase == Phase::Open;
             let waits = match self.plan.kind {
                 Kind::Stuck => is_open,
-                Kind::Slow => is_open && limit == usize::MAX,
+                Kind::Slow => is_open && limit == usize::MAX && !self.hurries,
                 Kind::Screen | Kind::Trader | Kind::Program | Kind::Idle => false,
             };
             if waits || matches!(self.phase, Phase::Closed(_)) {
@@ -155,6 +193,7 @@ impl Session {
             };
             let (_, msg) = decode_server_msg(rest)?;
             stats.frame(kind);
+            self.count(&msg, stats.is_measuring);
             self.message(&msg, frame_flags, rules, stats)?;
             rest = rest.get(used..).unwrap_or_default();
         }
@@ -228,7 +267,7 @@ impl Session {
             ServerMsg::LoginAck { ok, .. } => {
                 if *ok && self.phase == Phase::Login {
                     self.phase = Phase::Open;
-                    let requests = std::mem::take(&mut self.plan.requests);
+                    let requests = self.plan.requests.clone();
                     self.send(BINARY, &requests)?;
                     self.answered(0);
                 }
@@ -236,14 +275,14 @@ impl Session {
             ServerMsg::SubAck { .. } => self.answered(1),
             ServerMsg::PathInfo { inst, path } => {
                 stats.leaks(usize::from(!self.may_see(path, rules)));
-                self.paths.push((*inst, path.clone()));
+                self.named(*inst, path);
             }
             ServerMsg::KvBatch { inst, pairs, .. } => {
-                if frame_flags & flags::STALE == 0 {
+                let is_live = frame_flags & flags::STALE == 0;
+                if is_live {
                     self.look_for_leak(*inst, rules, stats);
-                    self.value_delay(pairs, stats);
-                    self.has_private = self.has_private || self.is_private(*inst);
                 }
+                self.values(*inst, pairs, is_live, stats);
             }
             ServerMsg::BookSnap {
                 inst, bids, asks, ..
@@ -255,12 +294,14 @@ impl Session {
                 };
                 // Every simulated book has as many bids as offers.
                 stats.wrong_book(is_crossed || bids.len() != asks.len());
+                if let Some(known) = self.known.get_mut(inst) {
+                    known.last.book(bids, asks);
+                }
             }
             ServerMsg::Trade { inst, ts_venue, .. } => {
                 self.look_for_leak(*inst, rules, stats);
-                if self.is_healthy() {
-                    stats.trade_delay(now_ns().saturating_sub(*ts_venue));
-                }
+                let delay = now_ns().saturating_sub(*ts_venue);
+                stats.trade_delay(delay, self.is_healthy());
             }
             ServerMsg::Status { status, .. } => {
                 stats.gap(*status == SourceStatus::Gap && self.is_healthy());
@@ -276,9 +317,70 @@ impl Session {
         !matches!(self.plan.kind, Kind::Slow | Kind::Stuck)
     }
 
-    fn is_private(&self, inst: InstrumentId) -> bool {
-        let mut of_inst = self.paths.iter().filter(|(known, _)| *known == inst);
-        of_inst.any(|(_, path)| path.starts_with("PRIV"))
+    fn named(&mut self, inst: InstrumentId, path: &str) {
+        let known = self.known.entry(inst).or_insert_with(|| Known {
+            path: path.into(),
+            last: Last::default(),
+            updated: 0,
+        });
+        if known.path != path {
+            known.path = path.into();
+        }
+    }
+
+    fn count(&mut self, msg: &ServerMsg, is_measuring: bool) {
+        let (inst, one) = match msg {
+            ServerMsg::KvBatch { inst, .. } => (inst, Counts::VALUES),
+            ServerMsg::BookSnap { inst, .. } | ServerMsg::BookDelta { inst, .. } => {
+                (inst, Counts::BOOK)
+            }
+            ServerMsg::Trade { inst, .. } => (inst, Counts::TRADE),
+            ServerMsg::LoginAck { .. }
+            | ServerMsg::SubAck { .. }
+            | ServerMsg::PathInfo { .. }
+            | ServerMsg::NameInfo { .. }
+            | ServerMsg::Status { .. }
+            | ServerMsg::Heartbeat { .. } => return,
+        };
+        if is_measuring && self.known.get(inst).is_some_and(|k| !k.is_private()) {
+            self.got = self.got.plus(one);
+        }
+    }
+
+    /// Note new values, and how late they are.
+    fn values(
+        &mut self,
+        inst: InstrumentId,
+        pairs: &[(u16, i64)],
+        is_live: bool,
+        stats: &mut Stats,
+    ) {
+        let is_healthy = self.is_healthy();
+        let Some(known) = self.known.get_mut(&inst) else {
+            return;
+        };
+        known.last.values(pairs);
+        if !is_live {
+            return;
+        }
+        self.has_private = self.has_private || known.is_private();
+        let updated = pairs.iter().find(|(key, _)| *key == KEY_UPDATETIME);
+        let Some(updated) = updated.and_then(|(_, time)| u64::try_from(*time).ok()) else {
+            return;
+        };
+        let before = std::mem::replace(&mut known.updated, updated);
+        // The first values can be old, and a change of the status alone has no time.
+        if before != 0 && updated > before {
+            stats.value_delay(now_ns(), before, updated, is_healthy);
+        }
+    }
+
+    /// Whether the last that came of `path` is `end`.
+    pub(crate) fn has_last(&self, path: &str, end: &Last, needs_book: bool) -> bool {
+        // The hub itself sends books in parts, which nobody puts together here.
+        let needs_book = needs_book && self.protocol == Protocol::Websocket;
+        let mut known = self.known.values().filter(|known| known.path == path);
+        known.any(|k| k.last.same_values(end) && (!needs_book || k.last.same_book(end)))
     }
 
     /// Whether it asked for private data and never got any.
@@ -288,7 +390,7 @@ impl Session {
 
     fn answered(&mut self, more: usize) {
         self.acks = self.acks.saturating_add(more);
-        if self.acks >= self.plan.request_count && self.ready_at.is_none() {
+        if self.acks >= self.plan.asks.len() && self.ready_at.is_none() {
             self.ready_at = Some(Instant::now());
         }
     }
@@ -302,28 +404,37 @@ impl Session {
     }
 
     fn look_for_leak(&self, inst: InstrumentId, rules: Option<Rules>, stats: &mut Stats) {
-        // Only the clients with few instruments, or the search would take most of the time.
+        // What a slow client reads can be from before a change of the rules.
         if self.plan.user.is_none() || !self.is_healthy() {
             return;
         }
-        let known = self.paths.iter().find(|(known, _)| *known == inst);
-        let is_wrong = known.is_none_or(|(_, path)| !self.may_see(path, rules));
+        let known = self.known.get(&inst);
+        let is_wrong = known.is_none_or(|known| !self.may_see(&known.path, rules));
         stats.leaks(usize::from(is_wrong));
-    }
-
-    /// Only those who ask for values at once can tell how late they are.
-    fn value_delay(&self, pairs: &[(u16, i64)], stats: &mut Stats) {
-        if !matches!(self.plan.kind, Kind::Trader | Kind::Program) {
-            return;
-        }
-        let updated = pairs.iter().find(|(key, _)| *key == KEY_UPDATETIME);
-        if let Some(updated) = updated.and_then(|(_, time)| u64::try_from(*time).ok()) {
-            stats.value_delay(now_ns().saturating_sub(updated));
-        }
     }
 }
 
-fn now_ns() -> u64 {
+/// Connect and send the first words.
+fn dial(addr: &str, protocol: Protocol, token: &str) -> Result<(TcpStream, Phase)> {
+    let mut stream = StdStream::connect(addr)?;
+    stream.set_nodelay(true)?;
+    let mut hello = Vec::new();
+    let phase = match protocol {
+        Protocol::Tcp => {
+            encode_login(&mut hello, token, "hw-gateway-load");
+            Phase::Login
+        }
+        Protocol::Websocket => {
+            hello.extend_from_slice(HELLO);
+            Phase::Upgrade
+        }
+    };
+    stream.write_all(&hello)?;
+    stream.set_nonblocking(true)?;
+    Ok((TcpStream::from_std(stream), phase))
+}
+
+pub(crate) fn now_ns() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     now.map_or(0, |now| u64::try_from(now.as_nanos()).unwrap_or(u64::MAX))
 }
