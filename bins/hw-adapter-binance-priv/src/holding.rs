@@ -26,9 +26,10 @@ pub(crate) enum Part {
     EarnFlexible,
     EarnLocked,
     Fund,
+    P2p,
 }
 
-pub(crate) const PARTS: [Part; 14] = [
+pub(crate) const PARTS: [Part; 15] = [
     Part::Spot,
     Part::UsdmCoins,
     Part::UsdmPositions,
@@ -43,6 +44,7 @@ pub(crate) const PARTS: [Part; 14] = [
     Part::EarnFlexible,
     Part::EarnLocked,
     Part::Fund,
+    Part::P2p,
 ];
 
 impl Part {
@@ -59,6 +61,7 @@ impl Part {
             Self::EarnFlexible => "EARNF",
             Self::EarnLocked => "EARNL",
             Self::Fund => "FUND",
+            Self::P2p => "P2P",
         }
     }
 }
@@ -77,7 +80,8 @@ impl hw_crypto_priv::Part for Part {
             | Self::PmCoins
             | Self::EarnFlexible
             | Self::EarnLocked
-            | Self::Fund => Kind::Cash,
+            | Self::Fund
+            | Self::P2p => Kind::Cash,
         }
     }
 
@@ -90,7 +94,8 @@ impl hw_crypto_priv::Part for Part {
             | Self::OptionPositions
             | Self::EarnFlexible
             | Self::EarnLocked
-            | Self::Fund => 2,
+            | Self::Fund
+            | Self::P2p => 2,
             Self::Spot
             | Self::UsdmCoins
             | Self::CoinmCoins

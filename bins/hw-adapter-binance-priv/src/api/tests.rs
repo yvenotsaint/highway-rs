@@ -39,6 +39,7 @@ fn the_program_only_reads() {
             "/fapi/v1/exchangeInfo",
             "/sapi/v1/simple-earn/flexible/position",
             "/sapi/v1/simple-earn/locked/position",
+            "/sapi/v1/asset/get-p2p-asset",
         ]
     );
     for endpoint in CALLS {

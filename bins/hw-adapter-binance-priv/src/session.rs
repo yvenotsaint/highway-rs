@@ -308,6 +308,7 @@ impl Session {
                 Err(stop) => self.stop(job, &stop),
             },
             Ok(Found::Left { reason }) => self.left_out(job, reason),
+            Ok(Found::Absent) => self.absent(job),
             Err(Problem::Refused(refused)) => self.stop(job, &Stop::Refused(refused)),
             Err(Problem::Api(problem @ (ApiError::Key { .. } | ApiError::Signature { .. }))) => {
                 self.stop(job, &Stop::Key(problem));
@@ -477,10 +478,11 @@ impl Session {
             is_different |= corrections.sizes > 0;
             in_doubt |= table.is_in_doubt(part.part);
         }
-        if let Some(seen) = self.seen.get_mut(&wallet) {
-            seen.until = until;
-            seen.is_stale = false;
-        }
+        let seen = Seen {
+            until,
+            is_stale: false,
+        };
+        self.seen.insert(wallet, seen);
         if self.wants_another(wallet) || in_doubt {
             self.hurry(job);
         }
@@ -531,6 +533,23 @@ impl Session {
         self.gap(wallet);
         if let Some(seen) = self.seen.get_mut(&wallet) {
             seen.is_stale = true;
+        }
+    }
+
+    /// Binance does not have the call of this wallet. It is asked again rarely, and until it
+    /// answers, nothing is in it, unless something was before.
+    fn absent(&mut self, job: Job) {
+        let Job::Load(wallet) = job else {
+            return;
+        };
+        if let Some(schedule) = self.schedules.get_mut(&job) {
+            schedule.refused();
+            self.refused.insert(job);
+        }
+        self.without(wallet, &BTreeSet::new());
+        self.seen.remove(&wallet);
+        if let Output::Account(table) = &mut self.output {
+            table.report(format!("Binance does not have the call of {wallet:?} yet"));
         }
     }
 
@@ -740,7 +759,7 @@ fn feed_of(wallet: Wallet) -> Option<Feed> {
         Wallet::Options => Product::Options,
         Wallet::Cross | Wallet::Isolated => Product::Margin,
         Wallet::Pm | Wallet::PmUm | Wallet::PmCm => Product::Portfolio,
-        Wallet::EarnFlexible | Wallet::EarnLocked | Wallet::Fund => return None,
+        Wallet::EarnFlexible | Wallet::EarnLocked | Wallet::Fund | Wallet::P2p => return None,
     };
     Some(Feed::Key(product))
 }

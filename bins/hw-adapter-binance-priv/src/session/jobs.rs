@@ -13,7 +13,7 @@ use crate::access::{
 };
 use crate::api::{
     Api, ApiError, Endpoint, PoolName, CM_ACCOUNT, CM_CONTRACTS, CM_RISK, CROSS, EARN_FLEXIBLE,
-    EARN_LOCKED, FUNDING, INFO, ISOLATED, OPT_ACCOUNT, OPT_POSITIONS, PERMISSIONS, PM_ACCOUNT,
+    EARN_LOCKED, FUNDING, INFO, ISOLATED, OPT_ACCOUNT, OPT_POSITIONS, P2P, PERMISSIONS, PM_ACCOUNT,
     PM_BALANCE, PM_CM_ACCOUNT, PM_CM_RISK, PM_UM_ACCOUNT, PM_UM_CONFIG, PM_UM_RISK, PORTFOLIO,
     SPOT, UM_ACCOUNT, UM_CONFIG, UM_INFO, UM_POSITIONS, UM_SYMBOLS,
 };
@@ -42,10 +42,11 @@ pub(crate) enum Wallet {
     EarnFlexible,
     EarnLocked,
     Fund,
+    P2p,
 }
 
 impl Wallet {
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Spot,
         Self::Usdm,
         Self::Coinm,
@@ -58,6 +59,7 @@ impl Wallet {
         Self::EarnFlexible,
         Self::EarnLocked,
         Self::Fund,
+        Self::P2p,
     ];
 
     pub(crate) fn parts(self) -> &'static [Part] {
@@ -74,6 +76,7 @@ impl Wallet {
             Self::EarnFlexible => &[Part::EarnFlexible],
             Self::EarnLocked => &[Part::EarnLocked],
             Self::Fund => &[Part::Fund],
+            Self::P2p => &[Part::P2p],
         }
     }
 
@@ -81,9 +84,12 @@ impl Wallet {
         match self {
             Self::Spot => PoolName::Api,
             Self::Usdm | Self::Coinm => PoolName::Futures,
-            Self::Cross | Self::Isolated | Self::EarnFlexible | Self::EarnLocked | Self::Fund => {
-                PoolName::Sapi
-            }
+            Self::Cross
+            | Self::Isolated
+            | Self::EarnFlexible
+            | Self::EarnLocked
+            | Self::Fund
+            | Self::P2p => PoolName::Sapi,
             Self::Options => PoolName::Options,
             Self::Pm | Self::PmUm | Self::PmCm => PoolName::Portfolio,
         }
@@ -93,6 +99,7 @@ impl Wallet {
     pub(crate) fn weight(self) -> u32 {
         let calls: &[Endpoint] = match self {
             Self::Fund => return FUNDING.weight,
+            Self::P2p => &[P2P],
             Self::Spot => &[SPOT],
             Self::Usdm | Self::Coinm => &[UM_ACCOUNT, UM_CONFIG, UM_POSITIONS, CM_ACCOUNT, CM_RISK],
             Self::Cross | Self::Isolated => &[CROSS, ISOLATED],
@@ -119,7 +126,7 @@ impl Wallet {
             Self::Spot | Self::Usdm | Self::Coinm | Self::Pm | Self::PmUm | Self::PmCm => 1,
             Self::Cross | Self::Isolated | Self::Options | Self::Fund => 2,
             // A page of Earn is heavy.
-            Self::EarnFlexible | Self::EarnLocked => 10,
+            Self::EarnFlexible | Self::EarnLocked | Self::P2p => 10,
         }
     }
 }
@@ -166,6 +173,8 @@ pub(crate) enum Found {
         /// The modes of the futures with which the rows were read, asked after them.
         modes: Option<Modes>,
     },
+    /// Binance does not have the call. No fault, and no money is known to be there.
+    Absent,
     /// The wallet cannot be read.
     Left {
         reason: String,
@@ -212,9 +221,12 @@ async fn check(api: &Api) -> Result<Checked, Problem> {
     checked.wallets.insert(Wallet::Spot);
     // Demo has no `/sapi`.
     if api.shared.checks_rights() {
-        checked
-            .wallets
-            .extend([Wallet::EarnFlexible, Wallet::EarnLocked, Wallet::Fund]);
+        checked.wallets.extend([
+            Wallet::EarnFlexible,
+            Wallet::EarnLocked,
+            Wallet::Fund,
+            Wallet::P2p,
+        ]);
     }
     match kind {
         AccountKind::Classic => classic_wallets(products, &mut checked),
@@ -284,6 +296,7 @@ async fn load(api: &Api, wallet: Wallet, contracts_age: Duration) -> Result<Foun
         Wallet::EarnFlexible => earn_load(api, &EARN_FLEXIBLE, Part::EarnFlexible).await,
         Wallet::EarnLocked => earn_load(api, &EARN_LOCKED, Part::EarnLocked).await,
         Wallet::Fund => fund_load(api).await,
+        Wallet::P2p => p2p_load(api).await,
     };
     match found {
         Err(Problem::Api(problem)) if is_refused(&problem) => Ok(Found::Left {
@@ -459,6 +472,21 @@ async fn fund_load(api: &Api) -> Result<Found, Problem> {
         asked: reply.asked,
         uid: None,
         listed: vec![funding::read(Part::Fund, &reply.body, &places)],
+        modes: None,
+    })
+}
+
+/// Binance adds this call on a date; until then there is no such path.
+async fn p2p_load(api: &Api) -> Result<Found, Problem> {
+    let reply = match api.ask(&P2P).await {
+        Err(ApiError::Failed { status: 404, .. }) => return Ok(Found::Absent),
+        reply => reply?,
+    };
+    let places = |coin: &str| api.shared.settings.places(coin);
+    Ok(Found::Loaded {
+        asked: reply.asked,
+        uid: None,
+        listed: vec![funding::read(Part::P2p, &reply.body, &places)],
         modes: None,
     })
 }

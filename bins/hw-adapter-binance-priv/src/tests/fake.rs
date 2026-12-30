@@ -166,6 +166,7 @@ pub(super) struct Account {
     pub(super) earn_total_grows: bool,
     /// The rows of the funding wallet.
     pub(super) funding: Value,
+    pub(super) p2p: Value,
 }
 
 impl Account {
@@ -191,6 +192,7 @@ impl Account {
             earn_locked: Vec::new(),
             earn_total_grows: false,
             funding: json!([]),
+            p2p: json!([]),
             cross: json!({
                 "userAssets": [{"asset": "BNB", "free": "3", "locked": "0", "borrowed": "1",
                                 "interest": "0", "netAsset": "2"}],
@@ -525,6 +527,7 @@ impl State {
                 "positions": account.cm_positions,
             }),
             _ if path == api::FUNDING.path => account.funding.clone(),
+            _ if path == api::P2P.call.path => account.p2p.clone(),
             _ if path == api::CROSS.call.path => account.cross.clone(),
             _ if path == api::ISOLATED.call.path => account.isolated.clone(),
             _ if path == api::OPT_ACCOUNT.call.path => account.options.clone(),

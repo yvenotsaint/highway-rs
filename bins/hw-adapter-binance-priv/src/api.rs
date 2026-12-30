@@ -215,9 +215,12 @@ pub(crate) const READING_POSTS: [ReadingPost; 1] = [FUNDING];
 /// Rows of one page. More than the documents show.
 const PAGE_SIZE: u32 = 100;
 
+/// New on 2026-12-31; before that, Binance may not have it.
+pub(crate) const P2P: Endpoint = at(Venue::Sapi, "/sapi/v1/asset/get-p2p-asset", 1);
+
 /// Everything that the program can ask. All of it only reads.
 #[cfg(test)]
-pub(crate) const CALLS: [Endpoint; 26] = [
+pub(crate) const CALLS: [Endpoint; 27] = [
     TIME,
     PERMISSIONS,
     INFO,
@@ -244,6 +247,7 @@ pub(crate) const CALLS: [Endpoint; 26] = [
     UM_INFO,
     EARN_FLEXIBLE,
     EARN_LOCKED,
+    P2P,
 ];
 
 const WINDOW: Duration = Duration::from_secs(60);

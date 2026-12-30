@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 
 use super::fake::{reply, Bench, Setup, RENEWING};
 use super::{live, LONG, UNIT};
-use crate::api::{FUNDING, PERMISSIONS};
+use crate::api::{FUNDING, P2P, PERMISSIONS};
+use hw_crypto_priv::test_support::Reply;
 
 pub(super) fn row(asset: &str, amounts: [&str; 4]) -> Value {
     let [free, locked, freeze, withdrawing] = amounts;
@@ -93,4 +94,46 @@ async fn no_post_after_a_check_that_fails_and_none_on_demo() {
         .await;
     demo.settle(LONG).await;
     assert_eq!(demo.count(FUNDING.path), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_p2p_wallet_that_binance_does_not_have_yet_is_no_fault() {
+    let mut setup = funded();
+    let absent = Reply {
+        status: 404,
+        body: "<html>HIDDEN</html>".to_string(),
+    };
+    setup.instead.push((P2P.call.path, 0, absent));
+    let mut bench = Bench::start(setup).await;
+    bench.wait_asked(P2P.call.path, 1).await;
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    bench.settle(LONG).await;
+    // Asked again rarely, and everything else stays complete and live.
+    assert_eq!(bench.count(P2P.call.path), 1);
+    assert_eq!(bench.hubs[0].complete(), Some(POSITIONS | CASH | LIMITS));
+    assert_eq!(
+        bench.see(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT),
+        live(2 * UNIT)
+    );
+    let holdings: Vec<&str> = bench.hubs[0].holdings().collect();
+    assert!(
+        !holdings.iter().any(|path| path.contains("P2P")),
+        "{holdings:?}"
+    );
+    bench.assert_no_secrets();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_p2p_wallet_is_published_like_the_funding_wallet() {
+    let mut setup = funded();
+    setup.accounts[0].p2p = json!([row("USDT", ["150", "25", "0", "0"])]);
+    let mut bench = Bench::start(setup).await;
+    bench
+        .wait(0, "CASH_P2P_USDT", KEY_CASH_CURRENT, live(175 * UNIT))
+        .await;
+    bench
+        .wait(0, "CASH_P2P_USDT", KEY_CASH_BLOCKED, live(25 * UNIT))
+        .await;
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    bench.assert_no_violations();
 }
