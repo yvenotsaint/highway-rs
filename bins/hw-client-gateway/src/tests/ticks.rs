@@ -16,10 +16,10 @@ use crate::private::HubRun;
 use crate::server::Server;
 use crate::wire::CloseReason;
 
-struct Bench {
-    server: Server<'static>,
+pub(super) struct Bench {
+    pub(super) server: Server<'static>,
     settings: &'static Settings,
-    shared: &'static Shared,
+    pub(super) shared: &'static Shared,
     door: mpsc::SyncSender<Newcomer>,
     listener: TcpListener,
     poll: Poll,
@@ -28,7 +28,7 @@ struct Bench {
 
 impl Bench {
     /// There is no hub: the test fills the store.
-    fn new(settings: Settings, access: Option<Access>) -> Self {
+    pub(super) fn new(settings: Settings, access: Option<Access>) -> Self {
         let settings: &Settings = Box::leak(Box::new(settings));
         let shared: &Shared = Box::leak(Box::new(Shared::new(LIMITS)));
         let (ask, _) = crate::auth::channel();
@@ -46,7 +46,11 @@ impl Bench {
         }
     }
 
-    fn tick(&mut self) {
+    pub(super) fn store(&self) -> Arc<Store> {
+        self.shared.store()
+    }
+
+    pub(super) fn tick(&mut self) {
         if let Ok((stream, peer)) = self.listener.accept() {
             stream.set_nonblocking(true).unwrap();
             let address = peer.ip();
@@ -58,7 +62,7 @@ impl Bench {
     }
 
     /// Tick until the other side has done `work`.
-    fn during<T: Send>(&mut self, work: impl FnOnce(SocketAddr) -> T + Send) -> T {
+    pub(super) fn during<T: Send>(&mut self, work: impl FnOnce(SocketAddr) -> T + Send) -> T {
         let address = self.listener.local_addr().unwrap();
         std::thread::scope(|scope| {
             let other = scope.spawn(move || work(address));
@@ -70,7 +74,7 @@ impl Bench {
     }
 }
 
-fn logged_in(address: SocketAddr, token: &str) -> Ws {
+pub(super) fn logged_in(address: SocketAddr, token: &str) -> Ws {
     let mut ws = Ws::at(address);
     ws.login(token);
     assert!(matches!(ws.next(), ServerMsg::LoginAck { ok: true, .. }));

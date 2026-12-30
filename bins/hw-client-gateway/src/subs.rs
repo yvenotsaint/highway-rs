@@ -1,5 +1,6 @@
 //! What one client has subscribed to, and what of it has changed since it was last sent.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,14 @@ impl Wanted {
         }
     }
 
+    /// Those of `changes` that are asked for.
+    fn of(self, changes: Changes) -> Changes {
+        Changes {
+            keys: changes.keys & self.values(),
+            book: changes.book && self.wants(CLASS_BOOK),
+        }
+    }
+
     pub(crate) fn wants_trades(self) -> bool {
         self.wants(CLASS_TRADE)
     }
@@ -101,7 +110,7 @@ impl Wanted {
 pub(crate) struct Request {
     id: u32,
     /// In upper case, without the prefix for order books.
-    pub(crate) pattern: String,
+    pub(crate) pattern: Arc<str>,
     wanted: Wanted,
 }
 
@@ -123,7 +132,7 @@ impl Request {
         }
         Self {
             id,
-            pattern: path.trim().to_ascii_uppercase(),
+            pattern: path.trim().to_ascii_uppercase().into(),
             wanted,
         }
     }
@@ -133,7 +142,7 @@ impl Request {
     }
 
     fn matches(&self, path: &str) -> bool {
-        self.pattern == path || (self.is_wildcard() && glob_match(&self.pattern, path))
+        *self.pattern == *path || (self.is_wildcard() && glob_match(&self.pattern, path))
     }
 }
 
@@ -144,11 +153,42 @@ pub(crate) struct Changes {
     pub(crate) book: bool,
 }
 
-/// Changes that are sent in the same interval.
+impl Changes {
+    fn is_none(self) -> bool {
+        self.keys == 0 && !self.book
+    }
+}
+
+/// What became of changes that were offered to the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sent {
+    All,
+    /// All but the book, which is in the middle of an update.
+    NotBook,
+    /// Nothing, and nothing else fits either.
+    NoRoom,
+}
+
+/// Changes of an instrument that were not sent yet.
+struct Pending {
+    changes: Changes,
+    /// Whether the interval is over.
+    is_due: bool,
+}
+
+/// The instruments of an interval.
 struct Group {
     every: Duration,
     next: Instant,
-    changed: HashMap<InstrumentId, Changes, RandomState>,
+    /// Those that changed and wait for `next`.
+    waiting: Vec<InstrumentId>,
+}
+
+struct Known {
+    path: Arc<str>,
+    wanted: Wanted,
+    /// Whether it is in `Subscriptions::held`.
+    is_held: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -161,15 +201,26 @@ pub(crate) enum SubsError {
 pub(crate) struct Subscriptions {
     /// At most `MAX_REQUESTS`.
     requests: Vec<Request>,
+    /// What the requests ask for together, by full paths and by patterns with a wildcard.
+    exact: HashMap<Arc<str>, Wanted, RandomState>,
+    wide: HashMap<Arc<str>, Wanted, RandomState>,
     /// At most `MAX_INSTRUMENTS`.
-    by_inst: HashMap<InstrumentId, (Arc<str>, Wanted), RandomState>,
+    by_inst: HashMap<InstrumentId, Known, RandomState>,
     /// At most one for each request.
     groups: Vec<Group>,
+    // INVARIANT: every instrument in here is once in `due` or in one `waiting`, by `is_due`.
+    changed: HashMap<InstrumentId, Pending, RandomState>,
+    /// Those whose turn has come, of all intervals. What finds no room keeps its place, so
+    /// that every instrument is sent at some time, however much changes.
+    due: VecDeque<InstrumentId>,
+    /// Books that wait for the end of an update. They are tried every time, apart from the
+    /// others, which keep their intervals.
+    held: Vec<InstrumentId>,
 }
 
 impl Subscriptions {
     pub(crate) fn get(&self, inst: InstrumentId) -> Option<Wanted> {
-        self.by_inst.get(&inst).map(|(_, wanted)| *wanted)
+        self.by_inst.get(&inst).map(|known| known.wanted)
     }
 
     pub(crate) fn instruments(&self) -> impl Iterator<Item = InstrumentId> + '_ {
@@ -207,6 +258,14 @@ impl Subscriptions {
         for (inst, path) in found {
             self.want(*inst, path, request.wanted, now);
         }
+        // Those that need not wait any more.
+        let (groups, changed) = (&mut self.groups, &self.changed);
+        for group in groups {
+            let waits =
+                |inst: &InstrumentId| changed.get(inst).is_some_and(|pending| !pending.is_due);
+            group.waiting.retain(waits);
+        }
+        self.ask(&request);
         self.requests.push(request);
         Ok(new)
     }
@@ -231,25 +290,57 @@ impl Subscriptions {
         Ok(true)
     }
 
+    /// Enter a request in the tables by pattern.
+    fn ask(&mut self, request: &Request) {
+        let table = if request.is_wildcard() {
+            &mut self.wide
+        } else {
+            &mut self.exact
+        };
+        let pattern = Arc::clone(&request.pattern);
+        let wanted = table.entry(pattern).or_insert(request.wanted);
+        *wanted = wanted.merged(request.wanted);
+    }
+
     /// What all requests ask for on `path` together.
-    fn wanted_for(&self, path: &str) -> Option<Wanted> {
-        let hits = self.requests.iter();
-        let hits = hits.filter(|r| r.matches(path));
-        hits.map(|r| r.wanted).reduce(Wanted::merged)
+    pub(crate) fn wanted_for(&self, path: &str) -> Option<Wanted> {
+        let hits = self.wide.iter().filter(|(p, _)| glob_match(p, path));
+        let hits = hits.map(|(_, wanted)| *wanted);
+        hits.chain(self.exact.get(path).copied())
+            .reduce(Wanted::merged)
     }
 
     fn want(&mut self, inst: InstrumentId, path: &Arc<str>, wanted: Wanted, now: Instant) {
-        let total = match self.by_inst.entry(inst) {
-            Entry::Occupied(mut entry) => {
-                let known = &mut entry.get_mut().1;
-                *known = known.merged(wanted);
-                *known
+        let known = match self.by_inst.entry(inst) {
+            Entry::Occupied(entry) => {
+                let known = entry.into_mut();
+                known.wanted = known.wanted.merged(wanted);
+                known
             }
-            Entry::Vacant(entry) => entry.insert((Arc::clone(path), wanted)).1,
+            Entry::Vacant(entry) => entry.insert(Known {
+                path: Arc::clone(path),
+                wanted,
+                is_held: false,
+            }),
         };
-        // The values at the start need not wait for the interval.
+        let total = known.wanted;
         self.start_group(total.every, now);
-        self.mark(inst, u128::MAX, true);
+        let changes = Changes {
+            keys: total.values(),
+            book: total.wants(CLASS_BOOK),
+        };
+        if changes.is_none() {
+            return;
+        }
+        // The values at the start need not wait for the interval.
+        let pending = self.changed.entry(inst).or_insert(Pending {
+            changes,
+            is_due: false,
+        });
+        pending.changes = changes;
+        if !std::mem::replace(&mut pending.is_due, true) {
+            self.due.push_back(inst);
+        }
     }
 
     /// End all requests with this id. Returns the instruments that nothing asks for any more.
@@ -257,29 +348,30 @@ impl Subscriptions {
         let (gone, left) = std::mem::take(&mut self.requests)
             .into_iter()
             .partition::<Vec<_>, _>(|r| r.id == id);
+        self.exact.clear();
+        self.wide.clear();
+        for request in &left {
+            self.ask(request);
+        }
         self.requests = left;
         let concerned = self.by_inst.iter();
-        let concerned = concerned.filter(|(_, (path, _))| gone.iter().any(|r| r.matches(path)));
+        let concerned = concerned.filter(|(_, known)| gone.iter().any(|r| r.matches(&known.path)));
         let concerned: Vec<_> = concerned
-            .map(|(&inst, (path, _))| (inst, Arc::clone(path)))
+            .map(|(&inst, known)| (inst, self.wanted_for(&known.path)))
             .collect();
         let mut ended = Vec::new();
-        for (inst, path) in concerned {
-            if let Some(wanted) = self.wanted_for(&path) {
-                self.by_inst.insert(inst, (path, wanted));
+        for (inst, wanted) in concerned {
+            if let (Some(wanted), Some(known)) = (wanted, self.by_inst.get_mut(&inst)) {
+                known.wanted = wanted;
             } else {
                 self.by_inst.remove(&inst);
                 ended.push(inst);
             }
         }
-        for group in &mut self.groups {
-            group
-                .changed
-                .retain(|inst, _| self.by_inst.contains_key(inst));
-        }
+        self.forget_unwanted();
         let is_used = |every| self.requests.iter().any(|r| r.wanted.every == every);
         self.groups
-            .retain(|g| !g.changed.is_empty() || is_used(g.every));
+            .retain(|g| !g.waiting.is_empty() || is_used(g.every));
         ended
     }
 
@@ -287,29 +379,34 @@ impl Subscriptions {
     /// them by number, with what was asked of each.
     pub(crate) fn hide(&mut self, is_shown: impl Fn(&str) -> bool) -> Vec<(InstrumentId, Wanted)> {
         let hidden = self.by_inst.iter();
-        let hidden = hidden.filter(|(_, (path, _))| !is_shown(path));
-        let mut hidden: Vec<_> = hidden.map(|(&inst, &(_, wanted))| (inst, wanted)).collect();
+        let hidden = hidden.filter(|(_, known)| !is_shown(&known.path));
+        let mut hidden: Vec<_> = hidden.map(|(&inst, known)| (inst, known.wanted)).collect();
         hidden.sort_unstable_by_key(|&(inst, _)| inst);
         for (inst, _) in &hidden {
             self.by_inst.remove(inst);
         }
-        for group in &mut self.groups {
-            group
-                .changed
-                .retain(|inst, _| self.by_inst.contains_key(inst));
-        }
+        self.forget_unwanted();
         hidden
     }
 
-    /// Let the changes with this interval be sent now.
+    /// Forget the changes of instruments that are gone from `by_inst`.
+    fn forget_unwanted(&mut self) {
+        let is_known = |inst: &InstrumentId| self.by_inst.contains_key(inst);
+        self.changed.retain(|inst, _| is_known(inst));
+        self.due.retain(is_known);
+        self.held.retain(is_known);
+        for group in &mut self.groups {
+            group.waiting.retain(is_known);
+        }
+    }
+
+    /// Make sure that there is a group for this interval.
     fn start_group(&mut self, every: Duration, now: Instant) {
-        if let Some(group) = self.groups.iter_mut().find(|g| g.every == every) {
-            group.next = now;
-        } else {
+        if !self.groups.iter().any(|g| g.every == every) {
             self.groups.push(Group {
                 every,
-                next: now,
-                changed: HashMap::with_hasher(RandomState::new()),
+                next: now.checked_add(every).unwrap_or(now),
+                waiting: Vec::new(),
             });
         }
     }
@@ -319,19 +416,35 @@ impl Subscriptions {
         let Some(wanted) = self.get(inst) else {
             return;
         };
-        let (keys, book) = (keys & wanted.values(), book && wanted.wants(CLASS_BOOK));
-        if keys == 0 && !book {
+        let more = wanted.of(Changes { keys, book });
+        if more.is_none() {
             return;
         }
-        let Some(group) = self.groups.iter_mut().find(|g| g.every == wanted.every) else {
-            return;
-        };
-        let changes = group.changed.entry(inst).or_insert(Changes {
-            keys: 0,
-            book: false,
-        });
-        changes.keys |= keys;
-        changes.book |= book;
+        match self.changed.entry(inst) {
+            Entry::Occupied(mut entry) => {
+                let changes = &mut entry.get_mut().changes;
+                changes.keys |= more.keys;
+                changes.book |= more.book;
+            }
+            Entry::Vacant(entry) => {
+                let mut groups = self.groups.iter_mut();
+                let Some(group) = groups.find(|g| g.every == wanted.every) else {
+                    return;
+                };
+                group.waiting.push(inst);
+                entry.insert(Pending {
+                    changes: more,
+                    is_due: false,
+                });
+            }
+        }
+    }
+
+    /// The entries of all lists of instruments that wait.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        let waiting = self.groups.iter().map(|g| g.waiting.len());
+        waiting.sum::<usize>() + self.due.len() + self.held.len()
     }
 
     /// Note that everything may have changed.
@@ -342,30 +455,72 @@ impl Subscriptions {
         }
     }
 
-    /// Send the changes that are due. `send` returns what it could not send yet, which is
-    /// offered again the next time.
+    /// Offer the changes that are due to `send`, first come first served. What it does not take
+    /// is offered again the next time.
     pub(crate) fn send_due(
         &mut self,
         now: Instant,
-        mut send: impl FnMut(InstrumentId, Wanted, Changes) -> Option<Changes>,
+        mut send: impl FnMut(InstrumentId, Wanted, Changes) -> Sent,
     ) {
+        self.end_intervals(now);
+        self.send_held(&mut send);
+        while let Some(inst) = self.due.pop_front() {
+            let pending = self.changed.get(&inst);
+            let (Some(known), Some(pending)) = (self.by_inst.get_mut(&inst), pending) else {
+                continue;
+            };
+            let mut changes = known.wanted.of(pending.changes);
+            // Otherwise `send_held` does it.
+            changes.book &= !known.is_held;
+            let sent = if changes.is_none() {
+                Sent::All
+            } else {
+                send(inst, known.wanted, changes)
+            };
+            match sent {
+                Sent::All => {}
+                Sent::NotBook => {
+                    known.is_held = true;
+                    self.held.push(inst);
+                }
+                Sent::NoRoom => {
+                    self.due.push_front(inst);
+                    return;
+                }
+            }
+            self.changed.remove(&inst);
+        }
+    }
+
+    /// Let those take their turn whose interval is over. The next one starts now, whatever
+    /// becomes of them.
+    fn end_intervals(&mut self, now: Instant) {
         for group in &mut self.groups {
-            if group.next > now || group.changed.is_empty() {
+            if group.next > now || group.waiting.is_empty() {
                 continue;
             }
-            group.changed.retain(|&inst, changes| {
-                let Some(&(_, wanted)) = self.by_inst.get(&inst) else {
-                    return false;
-                };
-                let rest = send(inst, wanted, *changes);
-                rest.is_some_and(|rest| {
-                    *changes = rest;
-                    true
-                })
-            });
-            if group.changed.is_empty() {
-                group.next = now.checked_add(group.every).unwrap_or(now);
+            group.next = now.checked_add(group.every).unwrap_or(now);
+            for inst in group.waiting.drain(..) {
+                if let Some(pending) = self.changed.get_mut(&inst) {
+                    pending.is_due = true;
+                    self.due.push_back(inst);
+                }
             }
         }
+    }
+
+    fn send_held(&mut self, send: &mut impl FnMut(InstrumentId, Wanted, Changes) -> Sent) {
+        let by_inst = &mut self.by_inst;
+        self.held.retain(|&inst| {
+            let Some(known) = by_inst.get_mut(&inst) else {
+                return false;
+            };
+            let book = known.wanted.of(Changes {
+                keys: 0,
+                book: true,
+            });
+            known.is_held = !book.is_none() && send(inst, known.wanted, book) != Sent::All;
+            known.is_held
+        });
     }
 }

@@ -26,7 +26,6 @@ use mio::{Events, Interest, Poll, Registry, Token};
 use crate::accept::Newcomer;
 use crate::access::{self, Access};
 use crate::auth::{count_failure, Ask, Check, Verdict};
-use crate::books::Books;
 use crate::client::{trade_frame, Action, Client, Context, Login, Source};
 use crate::feed::is_set;
 use crate::frames::Frames;
@@ -119,7 +118,6 @@ pub(crate) struct Server<'a> {
     access: Option<Access>,
     store: Arc<Store>,
     reader: BroadcastReader,
-    books: Books,
     frames: Frames,
     /// What the records of this tick have changed: keys, and whether the book.
     changed: HashMap<InstrumentId, (u128, bool), RandomState>,
@@ -144,7 +142,6 @@ impl<'a> Server<'a> {
             thread,
             lines,
             access: None,
-            books: books_of(&store, &reader),
             store,
             reader,
             frames: Frames::default(),
@@ -199,6 +196,11 @@ impl<'a> Server<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn only_client(&mut self) -> &mut Client {
+        self.clients.values_mut().next().unwrap()
+    }
+
     fn gather_events(&mut self, poll: &mut Poll, events: &mut Events) -> io::Result<()> {
         loop {
             match poll.poll(events, Some(Duration::ZERO)) {
@@ -244,7 +246,6 @@ impl<'a> Server<'a> {
         self.close_all(CloseReason::HubRestarted, now);
         self.index.clear();
         self.reader = store.ring.reader();
-        self.books = books_of(&store, &self.reader);
         self.frames.clear();
         self.changed.clear();
         self.store = store;
@@ -355,7 +356,7 @@ impl<'a> Server<'a> {
         if self.settings.private {
             client.keep_token(secret);
         }
-        client.login(Ok(()), now);
+        self.login(token, Ok(()), now);
     }
 
     /// Decide a login, or have the hub asked about it.
@@ -406,8 +407,14 @@ impl<'a> Server<'a> {
     }
 
     fn login(&mut self, token: usize, outcome: Result<(), CloseReason>, now: Instant) {
-        if let Some(client) = self.clients.get_mut(&token) {
-            client.login(outcome, now);
+        let Some(client) = self.clients.get_mut(&token) else {
+            return;
+        };
+        let was_open = client.is_open();
+        client.login(outcome, now);
+        if client.is_open() && !was_open && !self.shared.is_connected() {
+            // The others heard of it when it happened.
+            client.status(SourceId::System.as_u16(), 0, SourceStatus::Stale);
         }
     }
 
@@ -426,7 +433,7 @@ impl<'a> Server<'a> {
                 let first = first_recheck(self.settings.recheck, token);
                 client.next_check = now.checked_add(first);
             }
-            client.login(outcome, now);
+            self.login(token, outcome, now);
         }
     }
 
@@ -435,15 +442,13 @@ impl<'a> Server<'a> {
             match self.reader.try_read() {
                 ReadOutcome::Empty => return,
                 ReadOutcome::Record(slot) => self.record(&slot, now),
-                ReadOutcome::Overrun { latest_seq, .. } => self.overrun(latest_seq, now),
+                ReadOutcome::Overrun { .. } => self.overrun(now),
             }
         }
     }
 
     fn record(&mut self, slot: &BusSlot, now: Instant) {
         let (kind, inst) = (slot.kind(), slot.hdr.inst);
-        self.books
-            .see(&slot.hdr, kind == RecordKind::BookDelta, now);
         match kind {
             RecordKind::KvUpdate => {
                 let Some(kv) = slot.as_kv_update() else {
@@ -542,10 +547,9 @@ impl<'a> Server<'a> {
     }
 
     /// This thread was too slow, and records are gone. Values and books come from the store.
-    fn overrun(&mut self, latest_seq: u64, now: Instant) {
+    fn overrun(&mut self, now: Instant) {
         warn!("fell behind the feed; sending all values again");
         self.shared.counters.overruns.add(1);
-        self.books.skip_to(latest_seq);
         self.frames.clear();
         for client in self.clients.values_mut().filter(|c| c.is_open()) {
             client.missed_records();
@@ -562,7 +566,6 @@ impl<'a> Server<'a> {
         let mut bytes = 0_usize;
         let mut source = Source {
             store: &self.store,
-            books: &self.books,
             frames: &mut self.frames,
         };
         for (&token, client) in &mut self.clients {
@@ -630,9 +633,4 @@ pub(crate) fn unindex(index: &mut Index, token: usize, instruments: &[Instrument
             }
         }
     }
-}
-
-fn books_of(store: &Store, reader: &BroadcastReader) -> Books {
-    let seen = reader.next_seq().saturating_sub(1);
-    Books::new(store.lvc.capacity(), seen)
 }

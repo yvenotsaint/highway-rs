@@ -16,6 +16,9 @@ const ONE: &str = "TEST.BOARD.ONE";
 const TWO: &str = "TEST.BOARD.TWO";
 const PRIVATE: &str = "PRIV.DESK.ACC.CASH";
 
+/// A test that waits this long has failed, even if other messages keep coming.
+const PATIENCE: Duration = Duration::from_secs(20);
+
 pub(super) struct Ws {
     socket: WebSocket<TcpStream>,
     /// Messages of the last websocket message that were not asked for yet.
@@ -34,9 +37,7 @@ fn connect_to(
     headers: &[(&'static str, &str)],
 ) -> Result<(WebSocket<TcpStream>, Response), Box<Error>> {
     let stream = TcpStream::connect(address).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     // CANCEL-SAFE: a test that waits this long has failed.
     let mut request = format!("ws://{address}/v2/stream")
         .into_client_request()
@@ -79,6 +80,10 @@ impl Ws {
         self.socket.send(Message::Binary(bytes)).unwrap();
     }
 
+    pub(super) fn send_message(&mut self, message: Message) {
+        self.socket.send(message).unwrap();
+    }
+
     pub(super) fn login(&mut self, token: &str) {
         self.send(|b| encode_login(b, token, "test"));
     }
@@ -99,7 +104,9 @@ impl Ws {
     }
 
     pub(super) fn next(&mut self) -> ServerMsg {
+        let deadline = Instant::now() + PATIENCE;
         while self.waiting.is_empty() {
+            assert!(Instant::now() < deadline, "no message came");
             let Message::Binary(bytes) = self.socket.read().unwrap() else {
                 continue;
             };
@@ -115,7 +122,9 @@ impl Ws {
 
     /// Wait for a message for which `pick` returns something.
     pub(super) fn find<T>(&mut self, pick: impl Fn(&ServerMsg) -> Option<T>) -> T {
+        let deadline = Instant::now() + PATIENCE;
         loop {
+            assert!(Instant::now() < deadline, "it never came");
             if let Some(found) = pick(&self.next()) {
                 return found;
             }

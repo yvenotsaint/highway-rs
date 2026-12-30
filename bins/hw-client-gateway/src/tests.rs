@@ -2,11 +2,14 @@
 
 mod access;
 mod clients;
+mod faults;
 mod limits;
 mod parts;
+mod pressure;
 mod private;
 mod protocol;
 mod ticks;
+mod turns;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -258,7 +261,9 @@ impl Hub {
         }
     }
 
-    fn publish(&self, slot: BusSlot) {
+    fn publish(&self, mut slot: BusSlot) {
+        // As `hw-core` does it.
+        slot.hdr.seq = self.ring.latest_seq() + 1;
         self.lvc.apply(&slot);
         self.ring.publish(slot);
     }

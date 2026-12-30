@@ -18,14 +18,13 @@ use log::warn;
 use mio::net::TcpStream;
 use mio::Registry;
 
-use crate::books::Books;
 use crate::frames::Frames;
 use crate::private::{HubRun, NewRules, Private, PrivateError};
 use crate::quota::{Owner, PrivatePlace};
 use crate::server::Settings;
 use crate::store::{is_protected, Store};
 use crate::subs::{
-    Changes, Request, SubsError, Subscriptions, Wanted, MAX_PATTERNS_BYTES, MAX_PATTERN_BYTES,
+    Request, Sent, SubsError, Subscriptions, Wanted, MAX_PATTERNS_BYTES, MAX_PATTERN_BYTES,
 };
 use crate::wire::{
     handshake, CloseReason, Decoder, Input, Output, Refusal, RequestLimit, MAX_HEAD_BYTES,
@@ -45,13 +44,14 @@ const STUCK_LIMIT: Duration = Duration::from_secs(10);
 
 /// While more output than this waits, values and books are held back; only the latest are sent
 /// later.
-const SOFT_LIMIT: usize = 256 * 1024;
+pub(crate) const SOFT_LIMIT: usize = 256 * 1024;
 
 /// While more output than this waits, trades are lost and requests are left unread.
-const HARD_LIMIT: usize = 1024 * 1024;
+pub(crate) const HARD_LIMIT: usize = 1024 * 1024;
 
-/// Reads in one pass, so that a fast sender cannot hold up the others.
-const MAX_READS: usize = 8;
+/// Reads in one pass, so that a fast sender cannot hold up the others. In tests less than the
+/// system takes from a sender at once, so that nothing announces the rest.
+const MAX_READS: usize = if cfg!(test) { 2 } else { 8 };
 
 /// Bytes of a token, which is kept while the client is connected.
 const MAX_TOKEN_BYTES: usize = 4 * 1024;
@@ -103,7 +103,6 @@ struct Ask<'a> {
 /// Where the output of clients comes from.
 pub(crate) struct Source<'a> {
     pub(crate) store: &'a Store,
-    pub(crate) books: &'a Books,
     pub(crate) frames: &'a mut Frames,
 }
 
@@ -142,6 +141,9 @@ pub(crate) struct Client {
     lost: HashMap<InstrumentId, u16, RandomState>,
     /// Trades of any instrument may be missing, and there was no room to say so.
     untold_gap: bool,
+    /// The last status that found no room, by instrument and source, with its place among them.
+    untold: HashMap<(InstrumentId, u16), (u64, SourceStatus), RandomState>,
+    untold_count: u64,
     limit: RequestLimit,
     last_input: Instant,
     last_ping: Instant,
@@ -172,6 +174,8 @@ impl Client {
             subs: Subscriptions::default(),
             lost: HashMap::with_hasher(RandomState::new()),
             untold_gap: false,
+            untold: HashMap::with_hasher(RandomState::new()),
+            untold_count: 0,
             limit: RequestLimit::new(now),
             last_input: now,
             last_ping: now,
@@ -267,7 +271,7 @@ impl Client {
         };
         let view = &login.identity.view;
         let hidden = self.subs.hide(|path| view.shows(path));
-        self.lost.retain(|&inst, _| self.subs.get(inst).is_some());
+        self.forget_unwanted();
         hidden
     }
 
@@ -521,8 +525,16 @@ impl Client {
             private.unsubscribe(id);
         }
         let ended = self.subs.remove(id);
-        self.lost.retain(|inst, _| !ended.contains(inst));
+        self.forget_unwanted();
         Action::Unindex(ended)
+    }
+
+    /// Drop the notices about instruments that the client no longer gets.
+    fn forget_unwanted(&mut self) {
+        let is_wanted = |inst| self.subs.get(inst).is_some();
+        self.lost.retain(|&inst, _| is_wanted(inst));
+        self.untold
+            .retain(|&(inst, _), _| inst == 0 || is_wanted(inst));
     }
 
     /// Whether a request goes to the hub: only for private paths, and not for somebody without
@@ -606,7 +618,8 @@ impl Client {
 
     /// A new instrument. Returns whether this client gets it.
     pub(crate) fn registered(&mut self, inst: InstrumentId, path: &Arc<str>, now: Instant) -> bool {
-        if !self.shows(path) {
+        // Most clients do not ask for it, and that is quicker to see.
+        if self.subs.wanted_for(path).is_none() || !self.shows(path) {
             return false;
         }
         match self.subs.registered(inst, path, now) {
@@ -623,12 +636,29 @@ impl Client {
     }
 
     pub(crate) fn status(&mut self, source: u16, inst: InstrumentId, status: SourceStatus) {
-        if self.output.pending() < HARD_LIMIT {
+        let has_room = self.output.pending() < HARD_LIMIT;
+        let is_gap = status == SourceStatus::Gap;
+        if has_room && (is_gap || self.untold.is_empty()) {
             encode_status(&mut self.output.batch, source, inst, status);
-        } else if status == SourceStatus::Gap {
+        } else if is_gap {
             self.untold_gap = true;
         } else {
-            // The value of the status follows with the other values.
+            // Not before those that wait already. Clients without values have only these.
+            self.untold_count = self.untold_count.saturating_add(1);
+            let newest = (self.untold_count, status);
+            self.untold.insert((inst, source), newest);
+        }
+    }
+
+    /// Tell what found no room before, in the order in which it happened. There must be room.
+    fn tell_untold(&mut self) {
+        let untold = self.untold.drain();
+        let mut untold: Vec<_> = untold
+            .map(|(of, (place, status))| (place, of, status))
+            .collect();
+        untold.sort_unstable_by_key(|&(place, _, _)| place);
+        for (_, (inst, source), status) in untold {
+            encode_status(&mut self.output.batch, source, inst, status);
         }
     }
 
@@ -666,6 +696,7 @@ impl Client {
     pub(crate) fn queue_due(&mut self, source: &mut Source<'_>, now: Instant) {
         if self.output.pending() < SOFT_LIMIT {
             self.tell_gap();
+            self.tell_untold();
         }
         let output = &mut self.output;
         self.lost.retain(|&inst, &mut lost_from| {
@@ -677,13 +708,15 @@ impl Client {
         });
         self.subs.send_due(now, |inst, wanted, changes| {
             if output.pending() >= SOFT_LIMIT {
-                return Some(changes);
+                return Sent::NoRoom;
             }
-            let (batch, data) = (&mut output.batch, (source.store, source.books));
-            let keys = changes.keys & wanted.values();
-            source.frames.values(batch, source.store, inst, keys);
-            let is_done = !changes.book || source.frames.book(batch, data, inst, wanted.depth, now);
-            (!is_done).then_some(Changes { keys: 0, ..changes })
+            let (batch, store) = (&mut output.batch, source.store);
+            source.frames.values(batch, store, inst, changes.keys);
+            if !changes.book || source.frames.book(batch, store, inst, wanted.depth, now) {
+                Sent::All
+            } else {
+                Sent::NotBook
+            }
         });
     }
 
@@ -720,7 +753,16 @@ impl Client {
         Ok(taken)
     }
 
+    #[cfg(test)]
+    pub(crate) fn took_output(&mut self, now: Instant) {
+        self.last_progress = now;
+    }
+
     fn check_life(&mut self, now: Instant) {
+        if self.output.pending() >= HARD_LIMIT {
+            // Its input is not read, so nothing can be said about it.
+            self.last_input = now;
+        }
         let since = |then: Instant| now.saturating_duration_since(then);
         if since(self.last_progress) >= STUCK_LIMIT {
             return self.close(CloseReason::TooSlow, now);

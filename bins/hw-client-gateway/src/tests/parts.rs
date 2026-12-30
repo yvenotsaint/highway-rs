@@ -6,7 +6,6 @@ use hw_types::keys::{KEY_OFFER, KEY_SRC_STATUS};
 
 use super::*;
 use crate::accept::Places;
-use crate::books::Books;
 use crate::frames::Frames;
 
 fn decoded(batch: &[u8]) -> (u8, ServerMsg) {
@@ -70,8 +69,6 @@ fn a_view_of_values_is_kept_until_its_instrument_changes() {
 #[test]
 fn a_book_is_kept_for_each_depth_and_waits_for_its_last_part() {
     let store = store();
-    let mut reader = store.ring.reader();
-    let mut books = Books::new(LIMITS.instruments, store.ring.latest_seq());
     let mut frames = Frames::default();
     let now = Instant::now();
     let part = |place, price| ServerMsg::BookDelta {
@@ -84,13 +81,10 @@ fn a_book_is_kept_for_each_depth_and_waits_for_its_last_part() {
     let mut read = |depth, now, slot_flags: Option<(u8, ServerMsg)>| {
         if let Some((slot_flags, msg)) = slot_flags {
             store.apply(slot_flags, &msg, 11).unwrap();
-            while let hw_ring::ReadOutcome::Record(slot) = reader.try_read() {
-                books.see(&slot.hdr, true, now);
-            }
             frames.forget(1, true);
         }
         let mut batch = Vec::new();
-        let is_sent = frames.book(&mut batch, (&store, &books), 1, depth, now);
+        let is_sent = frames.book(&mut batch, &store, 1, depth, now);
         assert!(is_sent || batch.is_empty());
         is_sent.then(|| match decoded(&batch).1 {
             ServerMsg::BookSnap { bids, .. } => bids.iter().map(|l| l.0).collect::<Vec<_>>(),
