@@ -33,6 +33,16 @@ use crate::rows::overview;
 use crate::rows::Listed;
 use crate::stream::{End, News};
 
+/// What a load of the spot wallet says against its stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Against {
+    Nothing,
+    /// Another balance.
+    Other,
+    /// Loads have won over a message.
+    Overruled,
+}
+
 /// How often everything happens.
 #[derive(Debug)]
 pub(crate) struct Pace {
@@ -513,7 +523,12 @@ impl Session {
             self.hurry(job);
         }
         if wallet == Wallet::Spot {
-            self.check_stream(asked, is_different, is_overruled);
+            let told = match (is_overruled, is_different) {
+                (true, _) => Against::Overruled,
+                (false, true) => Against::Other,
+                (false, false) => Against::Nothing,
+            };
+            self.check_stream(asked, told);
         }
     }
 
@@ -526,14 +541,13 @@ impl Session {
         *loads < wanted.unwrap_or(1)
     }
 
-    fn check_stream(&mut self, asked: Instant, is_different: bool, is_overruled: bool) {
-        let reason = if is_overruled {
+    fn check_stream(&mut self, asked: Instant, told: Against) {
+        let is_different = told == Against::Other;
+        let follow = self.follows.get_mut(&Feed::Spot);
+        let is_lost = follow.is_some_and(|follow| follow.has_lost(asked, is_different));
+        let reason = if told == Against::Overruled {
             "the loads contradict the stream"
-        } else if self
-            .follows
-            .get_mut(&Feed::Spot)
-            .is_some_and(|follow| follow.has_lost(asked, is_different))
-        {
+        } else if is_lost {
             "a load shows another balance than the stream"
         } else {
             return;

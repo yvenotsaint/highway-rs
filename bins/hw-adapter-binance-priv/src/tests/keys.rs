@@ -93,7 +93,6 @@ impl KeyServer {
     }
 }
 
-#[allow(clippy::result_large_err)] // The error type is that of the library.
 async fn serve(stream: TcpStream, all: Connections) {
     let mut address = String::new();
     let note = |request: &Request, response: Response| {
@@ -113,6 +112,7 @@ async fn serve(stream: TcpStream, all: Connections) {
     let (mut out, mut incoming) = socket.split();
     loop {
         tokio::select! {
+            // CANCEL-SAFE: `recv` and `next` lose nothing when the other one wins.
             order = orders.recv() => match order {
                 Some(Order::Send(text)) => drop(out.send(Message::Text(text)).await),
                 Some(Order::Close(reason)) => {

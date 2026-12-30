@@ -111,6 +111,7 @@ impl Api {
         let path = call.path;
         let status = answer.status;
         if status == 200 {
+            // The error of the parser is dropped: it could quote the key.
             let made = serde_json::from_slice::<Made>(&answer.body).ok();
             let key = made.map(|made| made.listen_key);
             if let Some(key) = key.filter(|key| is_plain(key.expose())) {
