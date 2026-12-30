@@ -391,9 +391,13 @@ const SILENCE_MS = 45_000;
 const LOGIN_MS = 15_000;
 const FIRST_DELAY_MS = 1_000;
 const MAX_DELAY_MS = 30_000;
+/** After a connection of this length, the waits start over. */
+const STEADY_MS = 30_000;
 /** After a restart of the hub all clients come back, but not all at once. */
 const RESTART_SPREAD_MS = 5_000;
 const CODE_RESTART = 4012;
+/** Another connection of the same user has to close first, so the first wait is long already. */
+const CODE_FULL = 4011;
 /** The rights of the token have changed and the gateway could not say what is new. */
 const CODE_ACCESS = 4014;
 /** A second such close within this time waits as after any lost connection. */
@@ -480,6 +484,7 @@ export class HighwaySocket {
   #socket: WebSocket | null = null;
   #state: SocketState = "connecting";
   #attempts = 0;
+  #openedAt = 0;
   #nextId = 1;
   /** When the connection was last closed because the rights changed. */
   #accessAt = Number.NEGATIVE_INFINITY;
@@ -583,7 +588,12 @@ export class HighwaySocket {
     this.#byId = new Map();
     socket?.close();
     if (state === "waiting") {
-      const delay = Math.min(FIRST_DELAY_MS * 2 ** this.#attempts, MAX_DELAY_MS);
+      // A good login alone says little: the gateway can close the connection right after it.
+      const isSteady = this.#state === "open" && Date.now() - this.#openedAt >= STEADY_MS;
+      if (isSteady) this.#attempts = 0;
+      const delay = code === CODE_FULL
+        ? MAX_DELAY_MS
+        : Math.min(FIRST_DELAY_MS * 2 ** this.#attempts, MAX_DELAY_MS);
       this.#attempts += 1;
       // At once, but not over and over.
       const isAtOnce = code === CODE_ACCESS && Date.now() - this.#accessAt >= ACCESS_AGAIN_MS;
@@ -731,7 +741,7 @@ export class HighwaySocket {
   #loggedIn(): void {
     const isReconnect = this.#hasBeenOpen;
     this.#hasBeenOpen = true;
-    this.#attempts = 0;
+    this.#openedAt = Date.now();
     this.#budget = REQUEST_BURST;
     this.#budgetAt = Date.now();
     this.#nextHeartbeat = Date.now() + HEARTBEAT_MS;

@@ -176,6 +176,35 @@ fn wrong_tokens_use_up_the_logins_of_an_address() {
 }
 
 #[test]
+fn wrong_tokens_are_counted_also_where_anonymous_clients_may_log_in() {
+    let file = File::with(&[("public", ALL), ("alice", ALL)]);
+    let mut text = std::fs::read_to_string(&file.0).unwrap();
+    text.push_str("[anonymous]\nshow = ['SIM.*']\n");
+    file.replace(&text);
+    let hub = Hub::with_rules("127.0.0.1:0", &[SPOT], rules(&file));
+    let settings = Settings {
+        max_failed_logins: 3,
+        ..settings()
+    };
+    let watcher = Watcher::open(file.0.clone()).unwrap();
+    let program = Program::launch(hub.addr, "public", settings, Some(watcher));
+    wait_for("ready", || program.shared.is_ready());
+    // Neither those without a token nor good ones count.
+    for _ in 0..5 {
+        user(&program, "");
+        user(&program, "alice");
+    }
+    for _ in 0..3 {
+        // As before, somebody with an unknown token is anonymous.
+        user(&program, "wrong");
+    }
+    assert_eq!(close_code_of(&program, "wrong"), 4015);
+    assert_eq!(close_code_of(&program, "alice"), 4015);
+    let mut nobody = user(&program, "");
+    assert_eq!(nobody.subscribe(1, CLASS_KV, SPOT), 1);
+}
+
+#[test]
 fn a_flood_of_wrong_tokens_does_not_hold_up_others() {
     let file = File::with(&[("public", ALL), ("alice", ALL)]);
     let hub = Hub::with_rules("127.0.0.1:0", &[SPOT], rules(&file));

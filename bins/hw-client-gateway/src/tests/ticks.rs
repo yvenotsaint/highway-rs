@@ -11,6 +11,7 @@ use super::clients::Ws;
 use super::*;
 use crate::accept::Newcomer;
 use crate::access::Access;
+use crate::auth::{Ask, Verdict};
 use crate::client::Client;
 use crate::private::HubRun;
 use crate::server::Server;
@@ -29,10 +30,15 @@ pub(super) struct Bench {
 impl Bench {
     /// There is no hub: the test fills the store.
     pub(super) fn new(settings: Settings, access: Option<Access>) -> Self {
+        let (ask, _) = crate::auth::channel();
+        Self::asking(&ask, settings, access)
+    }
+
+    /// The questions about tokens go to `ask`.
+    fn asking(ask: &Ask, settings: Settings, access: Option<Access>) -> Self {
         let settings: &Settings = Box::leak(Box::new(settings));
         let shared: &Shared = Box::leak(Box::new(Shared::new(LIMITS)));
-        let (ask, _) = crate::auth::channel();
-        let (door, lines) = crate::lines(&ask);
+        let (door, lines) = crate::lines(ask);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         Self {
@@ -172,4 +178,34 @@ fn a_cut_drops_what_was_not_sent() {
     }
     // At most the frame that says why follows.
     assert!((sent..sent + 100).contains(&received), "{sent} {received}");
+}
+
+#[test]
+fn with_little_room_for_questions_every_token_is_still_checked_again() {
+    const CLIENTS: usize = 8;
+    let (logins, asked) = mpsc::sync_channel(CLIENTS);
+    let (again, asked_again) = mpsc::sync_channel(1);
+    let settings = Settings {
+        // All are due all the time, as with a hub that is much too slow.
+        recheck: Duration::ZERO,
+        ..settings()
+    };
+    let mut bench = Bench::asking(&Ask { logins, again }, settings, None);
+    let _clients = bench.during(move |address| {
+        let enter = |i: usize| {
+            let mut ws = Ws::at(address);
+            ws.login(&i.to_string());
+            let check = asked.recv().unwrap();
+            check.answer.send((check.client, Verdict::Known)).unwrap();
+            assert!(matches!(ws.next(), ServerMsg::LoginAck { ok: true, .. }));
+            ws
+        };
+        (0..CLIENTS).map(enter).collect::<Vec<_>>()
+    });
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..4 * CLIENTS {
+        bench.tick();
+        seen.extend(asked_again.try_iter().map(|check| check.token));
+    }
+    assert_eq!(seen.len(), CLIENTS, "{seen:?}");
 }

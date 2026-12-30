@@ -3,6 +3,7 @@
 //! It works in ticks, so that each client gets at most one write in a tick, however many records
 //! came. It reads the store and the ring of the feed and never makes the feed wait.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
@@ -125,6 +126,8 @@ pub(crate) struct Server<'a> {
     // INVARIANT: agrees with the subscriptions of the clients.
     index: Index,
     next_token: usize,
+    /// Whose tokens the hub is still to be asked about again, in turn.
+    rechecks: VecDeque<usize>,
 }
 
 impl<'a> Server<'a> {
@@ -150,6 +153,7 @@ impl<'a> Server<'a> {
             index: HashMap::with_hasher(RandomState::new()),
             // The numbers of clients differ also between threads.
             next_token: thread,
+            rechecks: VecDeque::new(),
         }
     }
 
@@ -348,9 +352,16 @@ impl<'a> Server<'a> {
             identity,
             token: hash,
         });
-        if client.login.is_none() {
+        // A wrong token is a guess also where it only makes its client anonymous.
+        let is_guess = client.login.as_ref().is_none_or(|login| {
+            let is_anonymous = login.identity.user.is_none();
+            is_anonymous && !secret.trim().is_empty()
+        });
+        if is_guess {
             let failed = &self.shared.failed_logins;
             count_failure(failed, client.peer, self.settings.max_failed_logins, now);
+        }
+        if client.login.is_none() {
             return client.login(Err(CloseReason::LoginRefused), now);
         }
         if self.settings.private {
@@ -365,7 +376,13 @@ impl<'a> Server<'a> {
             return;
         };
         let (failed, limit) = (&self.shared.failed_logins, self.settings.max_failed_logins);
-        if failed.is_blocked(client.peer, limit, now) {
+        // Who sends no token guesses nothing, if the access file has `[anonymous]`.
+        let is_anonymous = secret.trim().is_empty()
+            && self
+                .access
+                .as_ref()
+                .is_some_and(|access| access.policy.login(&TokenHash::of("")).is_some());
+        if !is_anonymous && failed.is_blocked(client.peer, limit, now) {
             return client.login(Err(CloseReason::TooManyFailures), now);
         }
         if self.access.is_some() {
@@ -380,15 +397,24 @@ impl<'a> Server<'a> {
 
     /// Without an access file only the hub knows when a token is no longer good.
     fn check_again(&mut self, now: Instant) {
-        for (&token, client) in &mut self.clients {
-            let Some(secret) = client.token_to_check(now).map(str::to_owned) else {
-                continue;
-            };
-            let check = question(&self.lines, token, client.peer, secret, now);
-            // If there is no room, the next tick tries it again.
-            if self.lines.ask.again.try_send(check).is_ok() {
-                client.next_check = now.checked_add(self.settings.recheck);
+        // A new round only after the last one, so that everybody gets a turn if the hub is slow.
+        if self.rechecks.is_empty() {
+            let is_due = |client: &Client| client.token_to_check(now).is_some();
+            let due = self.clients.iter().filter(|(_, client)| is_due(client));
+            self.rechecks.extend(due.map(|(&token, _)| token));
+        }
+        while let Some(&token) = self.rechecks.front() {
+            if let Some(client) = self.clients.get_mut(&token) {
+                if let Some(secret) = client.token_to_check(now).map(str::to_owned) {
+                    let check = question(&self.lines, token, client.peer, secret, now);
+                    if self.lines.ask.again.try_send(check).is_err() {
+                        // No room. The next tick goes on here.
+                        return;
+                    }
+                    client.next_check = now.checked_add(self.settings.recheck);
+                }
             }
+            self.rechecks.pop_front();
         }
     }
 

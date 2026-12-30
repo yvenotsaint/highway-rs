@@ -298,10 +298,46 @@ test("attempts get rarer, and start over after a success", async () => {
   }
   const limits = [1, 2, 4, 8, 16, 30, 30, 30].map((s) => s * 1_000);
   waits.forEach((w, i) => assert.ok(w >= limits[i]! / 2 && w <= limits[i]! + 100, `${i}: ${w}`));
-  opened().onclose!({ code: 1006, reason: "" });
+  const socket = opened();
+  mock.timers.tick(30_000);
+  socket.onclose!({ code: 1006, reason: "" });
   mock.timers.tick(1_000);
   await settle();
   assert.equal(states.at(-1)![0], "connecting");
+});
+
+/** How often it connects in ten minutes, if each login is good and `code` comes right after it. */
+async function attemptsWith(code: number): Promise<number> {
+  await connected();
+  let seen = 0;
+  for (let i = 0; i < 6_000; i++) {
+    if (FakeSocket.all.length > seen) {
+      seen = FakeSocket.all.length;
+      if (seen > 1) opened();
+      FakeSocket.last.onclose!({ code, reason: "" });
+    }
+    mock.timers.tick(100);
+    await settle();
+  }
+  return seen;
+}
+
+for (const [code, what] of [[4011, "too many connections of the user"], [4013, "no room"]] as const) {
+  test(`a login that ends at once in ${code}, ${what}, is not tried every second`, async () => {
+    const attempts = await attemptsWith(code);
+    assert.ok(attempts >= 10 && attempts <= 47, `${attempts}`);
+  });
+}
+
+test("with too many connections of the user the first wait is long already", async () => {
+  const socket = await connected();
+  socket.onclose!({ code: 4011, reason: "" });
+  mock.timers.tick(14_900);
+  await settle();
+  assert.equal(FakeSocket.all.length, 1);
+  mock.timers.tick(15_200);
+  await settle();
+  assert.equal(FakeSocket.all.length, 2);
 });
 
 test("a silent connection is replaced, one that answers is kept", async () => {
