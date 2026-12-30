@@ -80,6 +80,15 @@ impl Schedule {
         self.due = self.due.min(earliest);
     }
 
+    /// Like [`Schedule::hurry`], but not before `wait` from now. For something that stays
+    /// missing, with waits that the caller lets grow.
+    pub fn hurry_after(&mut self, wait: Duration) {
+        let apart = self
+            .last
+            .map_or_else(Instant::now, |last| later(last, self.gap));
+        self.due = self.due.min(apart.max(later(Instant::now(), wait)));
+    }
+
     /// The load has brought an answer. `used_percent` is that of the
     /// [`Budget`](crate::Budget).
     pub fn succeeded(&mut self, used_percent: u32) {

@@ -522,3 +522,198 @@ async fn it_tells_what_a_stream_lacks_and_what_a_load_leaves_open() {
     assert!(!bench.table.is_in_doubt(Wallet::Contracts));
     assert!(bench.table.missing(Wallet::Contracts, &listed).is_empty());
 }
+
+fn status(bench: &Bench) -> Option<Seen> {
+    bench.hub.see("PRIV.C001.IV_1.ACCOUNT", KEY_STATUS)
+}
+
+/// A deposit or a first position of a part without holdings would not be seen.
+#[tokio::test(start_paused = true)]
+async fn a_silent_part_without_holdings_makes_the_account_incomplete() {
+    let mut bench = Bench::loaded().await;
+    assert_eq!(status(&bench), live(account_status::COMPLETE));
+    advance(31 * SECOND).await;
+    assert!(bench.table.check_silence(Wallet::Funding, 1));
+    bench.serve();
+    assert_eq!(status(&bench), live(account_status::INCOMPLETE));
+    bench.table.hear(Wallet::Funding);
+    bench.serve();
+    assert_eq!(status(&bench), live(account_status::COMPLETE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_repeat_does_not_keep_an_ended_holding() {
+    let mut bench = Bench::loaded().await;
+    let only_btc = [("BTC", 1, 5)];
+    for _ in 0..2 {
+        bench.update(open(position("ETH"), 1, 7));
+        // An older one is no news either.
+        bench.update(open(position("ETH"), 0, 3));
+        bench.contracts(&only_btc).await;
+    }
+    assert_eq!(bench.see("POS_ETH"), CLOSED);
+    // It is still repeated, and stays closed.
+    bench.update(open(position("ETH"), 1, 7));
+    assert_eq!(bench.see("POS_ETH"), CLOSED);
+    // A real change opens it again.
+    bench.update(open(position("ETH"), 2, 7));
+    assert_eq!(bench.see("POS_ETH"), live(7));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_part_that_never_loads_ends_the_load_with_a_gap() {
+    let mut bench = Bench::new("full");
+    for _ in 0..3 {
+        advance(11 * SECOND).await;
+        // The stream has news of it, but no load comes.
+        bench.table.hear(Wallet::Funding);
+        bench.load(Wallet::Trading, vec![open(coin("USDT"), 1, 100)]);
+        bench.contracts(&[("BTC", 1, 5)]).await;
+        bench.table.check_silence(Wallet::Funding, 1);
+    }
+    bench.serve();
+    assert!(bench.table.is_loaded());
+    assert_eq!(bench.hub.complete(), Some(POSITIONS));
+    assert_eq!(status(&bench), live(account_status::INCOMPLETE));
+    bench.load(Wallet::Funding, Vec::new());
+    assert_eq!(bench.hub.complete(), Some(POSITIONS | CASH));
+    assert_eq!(status(&bench), live(account_status::COMPLETE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn loads_overrule_a_message_after_three_in_a_row() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    bench.update(open(position("BTC"), 9, 6));
+    for size in [5, 5] {
+        bench.contracts(&[("BTC", 2, size), ("ETH", 1, 7)]).await;
+    }
+    // One that agrees starts the count again.
+    bench.contracts(&[("BTC", 2, 6), ("ETH", 1, 7)]).await;
+    for _ in 0..2 {
+        bench.contracts(&[("BTC", 2, 5), ("ETH", 1, 7)]).await;
+    }
+    assert_eq!(bench.see("POS_BTC"), live(6));
+    bench.contracts(&[("BTC", 2, 5), ("ETH", 1, 7)]).await;
+    assert_eq!(bench.see("POS_BTC"), live(5));
+    // The old message is repeated, and loads go on to decide.
+    bench.update(open(position("BTC"), 9, 6));
+    assert_eq!(bench.see("POS_BTC"), live(5));
+    bench.contracts(&[("BTC", 3, 4), ("ETH", 1, 7)]).await;
+    assert_eq!(bench.see("POS_BTC"), live(4));
+    // A newer message wins again.
+    bench.update(open(position("BTC"), 10, 8));
+    bench.contracts(&[("BTC", 3, 4), ("ETH", 1, 7)]).await;
+    assert_eq!(bench.see("POS_BTC"), live(8));
+}
+
+/// An adapter lists a holding without values so that it is not closed, and says nothing else.
+#[tokio::test(start_paused = true)]
+async fn a_row_without_values_never_overrules_a_message() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    bench.update(open(position("BTC"), 9, 6));
+    for _ in 0..5 {
+        advance(SECOND).await;
+        let kept = row(position("BTC"), 0, State::Open(Vec::new()));
+        let corrections = bench.load(Wallet::Contracts, vec![kept, open(position("ETH"), 1, 7)]);
+        assert_eq!(corrections, Corrections::default());
+    }
+    assert_eq!(bench.see("POS_BTC"), live(6));
+}
+
+/// A server that lags says three times that a holding is empty. The next good load takes that
+/// back: nothing else would, until the exchange changes the holding.
+#[tokio::test(start_paused = true)]
+async fn a_good_load_takes_back_an_overruling_that_closed() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    bench.update(open(position("BTC"), 9, 6));
+    for _ in 0..3 {
+        advance(SECOND).await;
+        let empty = row(position("BTC"), 2, State::Closed);
+        bench.load(Wallet::Contracts, vec![empty, open(position("ETH"), 1, 7)]);
+    }
+    assert_eq!(bench.see("POS_BTC"), CLOSED);
+    // Repeats of the overruled message change nothing.
+    bench.update(open(position("BTC"), 9, 6));
+    assert_eq!(bench.see("POS_BTC"), CLOSED);
+    bench.contracts(&[("BTC", 9, 6), ("ETH", 1, 7)]).await;
+    assert_eq!(bench.see("POS_BTC"), live(6));
+    // The server and the messages agree again, so messages count again.
+    bench.update(open(position("BTC"), 9, 8));
+    assert_eq!(bench.see("POS_BTC"), live(8));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_good_load_takes_back_an_overruling_to_a_wrong_size() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    bench.update(open(position("BTC"), 9, 6));
+    for _ in 0..3 {
+        bench.contracts(&[("BTC", 2, 5), ("ETH", 1, 7)]).await;
+    }
+    assert_eq!(bench.see("POS_BTC"), live(5));
+    bench.contracts(&[("BTC", 9, 6), ("ETH", 1, 7)]).await;
+    assert_eq!(bench.see("POS_BTC"), live(6));
+    bench.update(open(position("BTC"), 9, 8));
+    assert_eq!(bench.see("POS_BTC"), live(8));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_position_that_is_really_closed_does_not_come_back_and_forth() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    bench.update(open(position("BTC"), 9, 6));
+    for round in 0..8 {
+        advance(SECOND).await;
+        let empty = row(position("BTC"), 2, State::Closed);
+        bench.load(Wallet::Contracts, vec![empty, open(position("ETH"), 1, 7)]);
+        bench.update(open(position("BTC"), 9, 6));
+        if round >= 2 {
+            assert_eq!(bench.see("POS_BTC"), CLOSED, "{round}");
+        }
+        // One that lacks it says the same.
+        bench.contracts(&[("ETH", 1, 7)]).await;
+    }
+    assert_eq!(bench.see("POS_BTC"), CLOSED);
+}
+
+/// Every load takes longer than the time between two repeats of the last message.
+#[tokio::test(start_paused = true)]
+async fn repeats_during_every_load_do_not_keep_an_ended_holding() {
+    let mut bench = Bench::loaded().await;
+    for _ in 0..2 {
+        advance(SECOND).await;
+        let asked = Instant::now();
+        advance(SECOND).await;
+        bench.update(open(position("ETH"), 1, 7));
+        let load = Load {
+            asked,
+            rows: vec![open(position("BTC"), 1, 5)],
+            is_whole: true,
+        };
+        bench.table.load(Wallet::Contracts, load);
+        bench.serve();
+    }
+    assert_eq!(bench.see("POS_ETH"), CLOSED);
+}
+
+/// One load closes what it lacks here, so any message since it was asked for keeps a holding,
+/// also one that says nothing new.
+#[tokio::test(start_paused = true)]
+async fn a_repeat_during_a_load_keeps_what_one_load_alone_would_close() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    let asked = Instant::now();
+    advance(SECOND).await;
+    bench.update(open(coin("USDT"), 1, 100));
+    let load = Load {
+        asked,
+        rows: Vec::new(),
+        is_whole: true,
+    };
+    bench.table.load(Wallet::Trading, load);
+    bench.serve();
+    assert_eq!(bench.see("CASH_UTA_USDT"), live(100));
+}

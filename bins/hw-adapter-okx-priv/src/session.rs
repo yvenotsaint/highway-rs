@@ -3,7 +3,7 @@
 //!
 //! The loads alone are enough. The stream makes it faster, and while it runs they come less often.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +22,7 @@ use crate::access::{check, Access, Refused};
 use crate::api::{Api, ApiError, Reply, BALANCE, CONFIG, FUNDING, POSITIONS};
 use crate::follow::{is_repeated, Follow};
 use crate::holding::{Holding, Part};
-use crate::rows::{balance, funding, instruments_of, positions, Listed};
+use crate::rows::{balance, funding, instruments_of, positions, Listed, Source};
 use crate::stream::{End, News, Rows, Stream};
 
 /// How often everything happens.
@@ -129,6 +129,10 @@ pub(crate) struct Session {
     stream_end: Option<End>,
     /// When the last good load of each part was asked for.
     loaded: BTreeMap<Part, Instant>,
+    /// The parts whose call the key may not use.
+    held: BTreeSet<Part>,
+    /// How long the next load of each part waits that is not complete.
+    waits: BTreeMap<Part, Duration>,
     /// What was last logged, so that it is not repeated.
     problems: BTreeMap<Job, String>,
 }
@@ -151,6 +155,8 @@ impl Session {
             stream_wait: first_wait(pace),
             stream_end: None,
             loaded: BTreeMap::new(),
+            held: BTreeSet::new(),
+            waits: BTreeMap::new(),
             problems: BTreeMap::new(),
             pace,
         }
@@ -234,10 +240,40 @@ impl Session {
             Ok(Found::Rows(_, None)) => {
                 self.failed(job, "the balance is not one whole account".to_string());
             }
-            Err(problem @ ApiError::Key { .. }) => self.stop(job, &Stop::Key(problem)),
-            Err(problem) => self.failed(job, problem.to_string()),
+            Err(problem) => self.refused(job, problem),
         }
         Ok(())
+    }
+
+    /// The account stops for a key that is not accepted, and if it may not even tell what it may
+    /// do. A right that is missing for one other call holds only that part.
+    fn refused(&mut self, job: Job, problem: ApiError) {
+        match (job, problem) {
+            (_, problem @ ApiError::Key { .. })
+            | (Job::Check, problem @ ApiError::Denied { .. }) => {
+                self.stop(job, &Stop::Key(problem));
+            }
+            (Job::Load(part), problem @ ApiError::Denied { .. }) => self.hold(part, &problem),
+            (_, problem) => self.failed(job, problem.to_string()),
+        }
+    }
+
+    /// The part is stale and not complete, and asked for again after 10 minutes.
+    fn hold(&mut self, part: Part, problem: &ApiError) {
+        let job = Job::Load(part);
+        self.log(job, format!("{problem}; {part:?} is stale"));
+        if let Some(schedule) = self.schedules.get_mut(&job) {
+            schedule.refused();
+        }
+        self.held.insert(part);
+        if let Output::Account(table) = &mut self.output {
+            let load = Load {
+                asked: Instant::now(),
+                rows: Vec::new(),
+                is_whole: false,
+            };
+            table.load(part, load);
+        }
     }
 
     /// The exchange has told what the key may do and whose it is.
@@ -310,11 +346,18 @@ impl Session {
                 is_whole,
             },
         );
-        if !table.is_loaded() || table.is_in_doubt(part) {
+        let is_in_doubt = table.is_in_doubt(part);
+        let is_complete = table.is_complete(part);
+        if is_in_doubt {
             self.hurry(job);
+        } else if is_complete {
+            self.waits.remove(&part);
+        } else {
+            self.hurry_missing(part);
         }
-        // Without a stream, this is how every change arrives.
-        let is_different = corrections.sizes > 0;
+        // A newer change can still be on its way in a message. Another size of a change that
+        // was known already is what a message should have told.
+        let is_different = corrections.same_change > 0;
         let Some(follow) = self.follow.as_mut().filter(|_| STREAMED.contains(&part)) else {
             return;
         };
@@ -327,6 +370,15 @@ impl Session {
             return;
         };
         self.end_stream(End::Lost(reason));
+    }
+
+    /// Only what is not complete is loaded soon again, with waits that grow.
+    fn hurry_missing(&mut self, part: Part) {
+        let wait = self.waits.entry(part).or_insert(self.pace.gap);
+        if let Some(schedule) = self.schedules.get_mut(&Job::Load(part)) {
+            schedule.hurry_after(*wait);
+        }
+        *wait = wait.saturating_mul(2).min(self.pace.followed);
     }
 
     fn hurry(&mut self, job: Job) {
@@ -379,11 +431,22 @@ impl Session {
             return;
         };
         let part = message.part;
+        // What the loads cannot confirm is not used.
+        if self.held.contains(&part) {
+            return;
+        }
         for note in message.notes {
             table.report(note);
         }
+        let mut shows_ended = false;
         for row in message.rows {
+            shows_ended |= table.repeats_ended(&row);
             table.update(row);
+        }
+        if shows_ended {
+            let reason = format!("it still shows what the loads of {part:?} lack");
+            self.end_stream(End::Lost(reason));
+            return;
         }
         let Some(snapshot) = message.snapshot else {
             return;
@@ -436,6 +499,9 @@ impl Session {
         if let Some(schedule) = self.schedules.get_mut(&job) {
             schedule.succeeded(used);
         }
+        if let Job::Load(part) = job {
+            self.held.remove(&part);
+        }
         if self.problems.remove(&job).is_some() {
             info!("[{}] {job:?} works again", self.api.name);
         }
@@ -484,6 +550,8 @@ impl Session {
         self.stream = None;
         self.follow = None;
         self.schedules.retain(|job, _| *job == Job::Check);
+        self.held.clear();
+        self.waits.clear();
         if let Some(check) = self.schedules.get_mut(&Job::Check) {
             check.cancelled();
         }
@@ -548,8 +616,11 @@ async fn find(api: &Api, job: Job) -> Result<Found, ApiError> {
     }
     let listed = api.lookup(|lookup| match part {
         Part::Positions => Some(positions(&data, lookup)),
-        Part::Trading => balance(&data, true, lookup),
+        Part::Trading => balance(&data, Source::Load, lookup),
         Part::Funding => Some(funding(&data, asked_ms, lookup)),
     });
     Ok(Found::Rows(asked, listed))
 }
+
+#[cfg(test)]
+mod tests;

@@ -12,10 +12,15 @@ use std::time::Duration;
 use hw_accounts::{Account, Scope};
 use hw_publisher::{Absent, InstrumentRef, Publisher};
 use hw_types::complete_load;
+#[cfg(test)]
 use hw_types::keys::{KEY_CASH_CURRENT, KEY_POS_CURRENT};
 use hw_types::{InstrumentClass, KeyId, Names};
 use log::{info, warn};
 use tokio::time::Instant;
+
+mod entry;
+
+use entry::{Body, ClosedBy, Entry, Origin};
 
 /// Holdings of one account, also closed ones. The largest exchange lists some thousand.
 const MAX_HOLDINGS: usize = 20_000;
@@ -117,122 +122,32 @@ pub struct Corrections {
     /// Holdings that were closed because loads lacked them, and that are there after all, without
     /// any change since.
     pub reopened: usize,
+    /// Those of `sizes` with the same mark as before: a change that was known already, with
+    /// another size. A message should have told it right.
+    pub same_change: usize,
+    /// Holdings whose loads count now, although they are older than a message.
+    pub overruled: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClosedBy {
-    Message,
-    Absence,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Body {
-    /// `None` if the values are not understood.
-    Open(Option<Values>),
-    Closed(ClosedBy),
-}
-
-/// What is known of a holding. A closed one stays, so that a late row cannot bring it back.
-struct Entry {
-    mark: u64,
-    /// When the exchange last told a change.
-    told: Instant,
-    /// Whole loads in a row that lack it.
-    missed: u32,
-    /// Nobody knows whether the values are still true.
-    is_doubtful: bool,
-    body: Body,
-}
-
-/// Where a row came from.
-#[derive(Clone, Copy)]
-enum Origin {
-    Message,
-    Load { asked: Instant },
-}
-
-impl Entry {
-    /// Take a row that was `told` at that time. `None` if it is older than what is known.
-    fn take(
-        &mut self,
-        mark: Option<u64>,
-        told: Instant,
-        body: Body,
-        origin: Origin,
-    ) -> Option<Corrections> {
-        self.missed = 0;
-        let mark = mark.unwrap_or(self.mark);
-        if mark < self.mark {
-            return None;
-        }
-        self.is_doubtful = false;
-        let is_unclear = body == Body::Open(None);
-        if !is_unclear && !self.can_take(mark, origin) {
-            // It says the same, so what is known is still true.
-            return Some(Corrections::default());
-        }
-        let corrections = self.corrections(mark, &body, origin);
-        self.mark = mark;
-        self.told = self.told.max(told);
-        self.body = body;
-        Some(corrections)
+impl Corrections {
+    fn add(&mut self, more: Self) {
+        self.sizes = self.sizes.saturating_add(more.sizes);
+        self.closed = self.closed.saturating_add(more.closed);
+        self.reopened = self.reopened.saturating_add(more.reopened);
+        self.same_change = self.same_change.saturating_add(more.same_change);
+        self.overruled = self.overruled.saturating_add(more.overruled);
     }
-
-    /// Whether a row with this mark says more than what is known.
-    fn can_take(&self, mark: u64, origin: Origin) -> bool {
-        if mark != self.mark {
-            return mark > self.mark;
-        }
-        match (&self.body, origin) {
-            (Body::Open(None) | Body::Closed(ClosedBy::Absence), _) => true,
-            (Body::Closed(ClosedBy::Message), _) => false,
-            (Body::Open(Some(_)), Origin::Message) => true,
-            // Prices and profits change without a mark. An answer to an older question can
-            // have older ones.
-            (Body::Open(Some(_)), Origin::Load { asked }) => asked >= self.told,
-        }
-    }
-
-    fn is_open(&self) -> bool {
-        matches!(self.body, Body::Open(_))
-    }
-
-    fn size(&self) -> Option<i64> {
-        let Body::Open(Some(values)) = &self.body else {
-            return None;
-        };
-        size_in(values)
-    }
-
-    /// What a load says that no message has told.
-    fn corrections(&self, mark: u64, body: &Body, origin: Origin) -> Corrections {
-        let Origin::Load { .. } = origin else {
-            return Corrections::default();
-        };
-        // With a newer mark it was opened again.
-        let was_absent = mark == self.mark && self.body == Body::Closed(ClosedBy::Absence);
-        let new_size = match body {
-            Body::Open(Some(values)) => size_in(values),
-            Body::Open(None) | Body::Closed(_) => None,
-        };
-        let sizes = self.size().zip(new_size);
-        Corrections {
-            sizes: usize::from(sizes.is_some_and(|(old, new)| old != new)),
-            closed: 0,
-            reopened: usize::from(was_absent && matches!(body, Body::Open(_))),
-        }
-    }
-}
-
-fn size_in(values: &Values) -> Option<i64> {
-    let is_size = |key: KeyId| key == KEY_POS_CURRENT || key == KEY_CASH_CURRENT;
-    values.iter().find(|(key, _)| is_size(*key))?.1
 }
 
 /// How far a part is loaded.
 struct Progress<H> {
     heard: Instant,
+    /// No good news for too long.
     is_silent: bool,
+    /// When the last load came, or when the part was begun.
+    loaded: Instant,
+    /// Not complete, and no load for too long. The first load ends without it.
+    is_late: bool,
     /// The holdings of the last whole load, and how many in a row had the same.
     listed: BTreeSet<H>,
     repeats: u32,
@@ -247,6 +162,8 @@ impl<H> Progress<H> {
         Self {
             heard: Instant::now(),
             is_silent: false,
+            loaded: Instant::now(),
+            is_late: false,
             listed: BTreeSet::new(),
             repeats: 0,
             was_whole: None,
@@ -320,10 +237,7 @@ impl<H: Holding> Table<H> {
         self.parts
             .values_mut()
             .for_each(|part| *part = Progress::new());
-        for entry in self.entries.values_mut() {
-            entry.is_doubtful = true;
-            entry.missed = 0;
-        }
+        self.entries.values_mut().for_each(Entry::forget_looks);
     }
 
     /// Take a row of a message.
@@ -346,8 +260,7 @@ impl<H: Holding> Table<H> {
         for row in rows {
             let holding = row.holding.clone();
             if let Some(correction) = self.take(row, Origin::Load { asked }) {
-                corrections.sizes = corrections.sizes.saturating_add(correction.sizes);
-                corrections.reopened = corrections.reopened.saturating_add(correction.reopened);
+                corrections.add(correction);
             }
             listed.insert(holding);
         }
@@ -360,29 +273,56 @@ impl<H: Holding> Table<H> {
 
     /// Good news without rows, such as a message that nothing has changed.
     pub fn hear(&mut self, part: H::Part) {
-        if let Some(progress) = self.parts.get_mut(&part) {
-            progress.heard = Instant::now();
-            progress.is_silent = false;
+        let Some(progress) = self.parts.get_mut(&part) else {
+            return;
+        };
+        progress.heard = Instant::now();
+        if std::mem::replace(&mut progress.is_silent, false) {
+            self.mark_unsure();
         }
     }
 
-    /// Make the holdings of `part` stale if there was no good news for too long. `stretch` is
-    /// that of its [`Schedule`](crate::Schedule). Returns whether it has just become silent.
+    /// Make the holdings of `part` stale if there was no good news for too long, and the
+    /// account incomplete until there is some again. A part that is not complete and that no
+    /// load has come for in that time no longer keeps the first load from ending: its kind is
+    /// not complete then. `stretch` is that of its [`Schedule`](crate::Schedule). Returns
+    /// whether it has just become silent.
     pub fn check_silence(&mut self, part: H::Part, stretch: u32) -> bool {
         let limit = part.longest_silence().saturating_mul(stretch.max(1));
         let Some(progress) = self.parts.get_mut(&part) else {
             return false;
         };
-        if progress.is_silent || progress.heard.elapsed() < limit {
-            return false;
+        let is_late = !progress.is_complete && progress.loaded.elapsed() >= limit;
+        let is_newly_late = is_late && !progress.is_late;
+        progress.is_late |= is_late;
+        let is_newly_silent = !progress.is_silent && progress.heard.elapsed() >= limit;
+        if is_newly_silent {
+            progress.is_silent = true;
+            warn!("[{}] no news of {part:?}; it is stale", self.login);
+            for (_, entry) in self.entries.iter_mut().filter(|(h, _)| h.part() == part) {
+                entry.doubt();
+            }
+            self.publish_part(part);
         }
-        progress.is_silent = true;
-        warn!("[{}] no news of {part:?}; it is stale", self.login);
-        for (_, entry) in self.entries.iter_mut().filter(|(h, _)| h.part() == part) {
-            entry.is_doubtful = true;
+        if is_newly_silent || is_newly_late {
+            self.settle();
         }
-        self.publish_part(part);
-        true
+        is_newly_silent
+    }
+
+    /// Whether everything that `part` lists is known. `true` for a part that is not loaded.
+    #[must_use]
+    pub fn is_complete(&self, part: H::Part) -> bool {
+        self.parts.get(&part).is_none_or(|part| part.is_complete)
+    }
+
+    /// Whether this row of a message shows a holding as it was before loads that lack it have
+    /// closed it. Then the messages say something that the loads do not.
+    #[must_use]
+    pub fn repeats_ended(&self, row: &Row<H>) -> bool {
+        let entry = self.entries.get(&row.holding);
+        matches!(row.state, State::Open(_))
+            && entry.is_some_and(|entry| entry.was_ended_at(row.mark))
     }
 
     /// The holdings of `part` that are not closed and not `listed`, for example by a stream.
@@ -400,7 +340,7 @@ impl<H: Holding> Table<H> {
         let Some(entry) = entry.filter(|entry| entry.is_open() && !entry.is_doubtful) else {
             return;
         };
-        entry.is_doubtful = true;
+        entry.doubt();
         self.publish(&holding.item());
     }
 
@@ -485,25 +425,21 @@ impl<H: Holding> Table<H> {
             Origin::Load { asked } => asked,
         };
         let Some(entry) = self.entries.get_mut(&holding) else {
-            let entry = Entry {
-                mark: mark.unwrap_or(0),
-                told,
-                missed: 0,
-                is_doubtful: false,
-                body,
-            };
+            let entry = Entry::new(mark.unwrap_or(0), told, body);
             self.entries.insert(holding, entry);
             return Some(Corrections::default());
         };
-        let is_contradiction = matches!(origin, Origin::Load { .. })
-            && mark.is_some_and(|mark| mark < entry.mark)
-            && told > entry.told;
+        let is_contradiction =
+            matches!(origin, Origin::Load { .. }) && entry.is_older(mark) && told > entry.told;
         let corrections = entry.take(mark, told, body, origin);
         let item = holding.item();
         if is_contradiction {
             self.report(format!(
                 "{item}: a load is older than the messages before it"
             ));
+        }
+        if corrections.is_some_and(|corrections| corrections.overruled > 0) {
+            warn!("[{}] {item}: loads have overruled a message", self.login);
         }
         if corrections.is_some_and(|corrections| corrections.reopened > 0) {
             self.report(format!(
@@ -544,12 +480,20 @@ impl<H: Holding> Table<H> {
         let mut closed: usize = 0;
         for (holding, entry) in &mut self.entries {
             let is_missing = holding.part() == part && !listed.contains(holding);
-            if !is_missing || !entry.is_open() || entry.told > asked {
+            // Where one load closes, any message since it was asked for keeps the holding.
+            // Where several are needed, a repeat must not: if every load took longer than the
+            // time between two repeats, an ended holding would stay for ever.
+            let since = if part.looks() > 1 {
+                entry.changed
+            } else {
+                entry.told
+            };
+            if !is_missing || !entry.is_open() || since > asked {
                 continue;
             }
             if !is_whole {
                 // One of the rows that were not understood could be this one.
-                entry.is_doubtful = true;
+                entry.doubt();
                 continue;
             }
             entry.missed = entry.missed.saturating_add(1);
@@ -563,6 +507,10 @@ impl<H: Holding> Table<H> {
 
     fn note_progress(&mut self, part: H::Part, listed: BTreeSet<H>, is_whole: bool) {
         self.hear(part);
+        if let Some(progress) = self.parts.get_mut(&part) {
+            progress.loaded = Instant::now();
+            progress.is_late = false;
+        }
         let of_part = self.entries.iter().filter(|(h, _)| h.part() == part);
         let mut open = of_part.filter(|(_, entry)| entry.is_open());
         let is_consistent = open.all(|(holding, _)| listed.contains(holding));
@@ -583,15 +531,21 @@ impl<H: Holding> Table<H> {
         progress.is_complete |= is_consistent && progress.repeats >= part.looks();
     }
 
+    /// Say that accounts are incomplete while something of a part is missing or not heard of.
+    fn mark_unsure(&mut self) {
+        let is_missing = |part: &Progress<H>| {
+            part.was_whole == Some(false) || part.is_silent || (part.is_late && !part.is_complete)
+        };
+        let has_gap = self.parts.values().any(is_missing);
+        self.out.set_unsure(has_gap || self.has_unplaced);
+    }
+
     /// End the first load as soon as every part is known as well as it can be. If a part becomes
     /// complete later, `hw-core` hears of it then.
     fn settle(&mut self) {
-        let has_gap = self
-            .parts
-            .values()
-            .any(|part| part.was_whole == Some(false));
-        self.out.set_unsure(has_gap || self.has_unplaced);
-        let is_settled = |part: &Progress<H>| part.is_complete || part.was_whole == Some(false);
+        self.mark_unsure();
+        let is_settled =
+            |part: &Progress<H>| part.is_complete || part.was_whole == Some(false) || part.is_late;
         if self.announced.is_none() && !self.parts.values().all(is_settled) {
             return;
         }

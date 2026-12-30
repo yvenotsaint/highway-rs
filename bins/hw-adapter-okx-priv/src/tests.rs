@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use hw_crypto_priv::test_support::{Asked, FakeExchange, FakeStream, Hub, Reply, Seen};
 use hw_crypto_priv::{Call, Credentials, KeySource};
+use hw_types::account::account_status;
 use hw_types::complete_load::{CASH, POSITIONS as ALL_POSITIONS};
-use hw_types::keys::{KEY_CASH_CURRENT, KEY_CASH_EQUITY, KEY_POS_CURRENT};
+use hw_types::keys::{KEY_CASH_CURRENT, KEY_CASH_EQUITY, KEY_POS_CURRENT, KEY_STATUS};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
@@ -19,7 +20,7 @@ use super::*;
 use crate::api::{BALANCE, CONFIG, FUNDING, INSTRUMENTS, POSITIONS};
 
 /// Everything happens at once, but in the same order as usual.
-const FAST: Pace = Pace {
+pub(crate) const FAST: Pace = Pace {
     beat: Duration::from_millis(10),
     check: Duration::from_millis(200),
     longest_trust: Duration::from_secs(600),
@@ -48,6 +49,8 @@ const UIDS: [&str; 3] = [
     "799999999999999999",
 ];
 const UNIT: i64 = 100_000_000;
+/// Amounts that are easy to find in any output.
+const AMOUNTS: [&str; 2] = ["4242.4243", "6060.6061"];
 
 /// Everything that any test logs. Of the websocket library only what the program can print: below
 /// that it writes whole messages.
@@ -84,11 +87,17 @@ struct Client {
     funding: Vec<Value>,
 }
 
-struct Okx {
+pub(crate) struct Okx {
     clients: Vec<Client>,
     /// Instead of the answer to this path, for the key with this number.
-    instead: Option<(&'static str, usize, Reply)>,
+    pub(crate) instead: Option<(&'static str, usize, Reply)>,
     is_demo: bool,
+    /// So long OKX takes to answer.
+    pub(crate) delay: Duration,
+    /// How often `instead` was the answer.
+    refusals: usize,
+    /// Instead of the next answer to this path, for the key with this number.
+    once: Option<(&'static str, usize, Reply)>,
     /// The connections of the stream that have subscribed, with the number of the key and the
     /// channels.
     streams: BTreeMap<usize, (usize, Vec<String>)>,
@@ -101,6 +110,8 @@ struct Okx {
     stream_positions: Option<Vec<Value>>,
     /// The stream leaves out this coin.
     hidden_coin: &'static str,
+    /// Every answer with the positions of the first key has another size and a newer time.
+    is_moving: u64,
     asked: Vec<String>,
     signatures: Vec<String>,
 }
@@ -118,14 +129,14 @@ fn exchange_ms() -> u64 {
 fn position(id: &str, size: &str, time: u64) -> Value {
     json!({
         "instType": "SWAP", "instId": id, "mgnMode": "cross", "posSide": "net", "pos": size,
-        "ccy": "USDT", "avgPx": "1", "markPx": "1", "upl": "0", "liqPx": "", "lever": "5",
+        "ccy": "USDT", "avgPx": AMOUNTS[0], "markPx": "1", "upl": "0", "liqPx": "", "lever": "5",
         "imr": "1", "margin": "", "mmr": "1", "uTime": time.to_string(),
     })
 }
 
 fn coin(name: &str, balance: &str) -> Value {
     json!({
-        "ccy": name, "cashBal": balance, "eq": balance, "availBal": balance, "frozenBal": "0",
+        "ccy": name, "cashBal": balance, "eq": balance, "availBal": balance, "frozenBal": AMOUNTS[1],
         "liab": "", "interest": "", "imr": "", "mmr": "", "uTime": "1",
     })
 }
@@ -167,6 +178,7 @@ fn is_signed(asked: &Asked, number: usize) -> bool {
 impl Okx {
     fn answer(&mut self, asked: &Asked) -> Reply {
         assert_eq!(asked.method, "GET");
+        std::thread::sleep(self.delay);
         self.asked.push(format!("{}?{}", asked.path, asked.query));
         if asked.path == "/api/v5/public/time" {
             return reply("0", &json!([{"ts": exchange_ms().to_string()}]));
@@ -187,9 +199,19 @@ impl Okx {
             };
         };
         assert_eq!(asked.header("x-simulated-trading") == "1", self.is_demo);
+        let is_once = |(path, of, _): &(&str, usize, Reply)| (*path, *of) == (&asked.path, number);
+        if self.once.as_ref().is_some_and(is_once) {
+            return self.once.take().unwrap().2;
+        }
         let instead = self.instead.as_ref();
         if let Some((.., reply)) = instead.filter(|(p, n, _)| (*p, *n) == (&asked.path, number)) {
+            self.refusals += 1;
             return reply.clone();
+        }
+        if asked.path == POSITIONS.path && number == 0 && self.is_moving > 0 {
+            self.is_moving += 1;
+            let size = self.is_moving.to_string();
+            self.clients[0].positions[0] = position("BTC-USDT-SWAP", &size, self.is_moving);
         }
         let client = &self.clients[number];
         let data = match &asked.path {
@@ -331,21 +353,21 @@ impl Drop for Folder {
 }
 
 /// The program with two logins.
-struct World {
+pub(crate) struct World {
     pace: &'static Pace,
     /// The first account shows only balances.
     is_limited: bool,
     stream: Arc<FakeStream>,
     ticker: JoinHandle<()>,
     okx: Arc<Mutex<Okx>>,
-    hubs: [Hub; 2],
+    pub(crate) hubs: [Hub; 2],
     folder: Folder,
     server: FakeExchange,
     program: Option<JoinHandle<Result<()>>>,
 }
 
 impl World {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         static LOGGER: Once = Once::new();
         LOGGER.call_once(|| {
             log::set_logger(&LOG).unwrap();
@@ -355,12 +377,16 @@ impl World {
             clients: vec![client(0), client(1)],
             instead: None,
             is_demo: false,
+            refusals: 0,
+            once: None,
+            delay: Duration::ZERO,
             streams: BTreeMap::new(),
             has_snapshots: true,
             begun: BTreeSet::new(),
             stream_code: None,
             stream_positions: None,
             hidden_coin: "",
+            is_moving: 0,
             asked: Vec::new(),
             signatures: Vec::new(),
         }));
@@ -400,6 +426,12 @@ impl World {
     /// Start the program. `keys` says which logins have the right secret.
     async fn start(&mut self, network: &str, keys: [bool; 2]) {
         self.stop().await;
+        let shared = self.shared(network, keys);
+        self.program = Some(tokio::spawn(run(sessions(shared, self.pace).unwrap())));
+    }
+
+    /// The settings of the program, for the invented exchange.
+    pub(crate) fn shared(&self, network: &str, keys: [bool; 2]) -> Shared {
         let account = |number: usize| {
             let (uid, owner) = (UIDS[number], number + 1);
             format!("[[account]]\ncode = \"{uid}\"\nowner = \"C{owner}\"\naccount = \"OK_1\"\n")
@@ -427,8 +459,7 @@ impl World {
         let settings = Settings::load(&config, &EXCHANGE).unwrap();
         let directory = Directory::load(&settings.accounts, &EXCHANGE).unwrap();
         let shared = Shared::new(settings, directory).unwrap();
-        let shared = shared.at(self.server.host(), self.stream.address());
-        self.program = Some(tokio::spawn(run(sessions(shared, self.pace).unwrap())));
+        shared.at(self.server.host(), self.stream.address())
     }
 
     /// It has given back its rings afterwards.
@@ -439,11 +470,11 @@ impl World {
         }
     }
 
-    fn change(&self, change: impl FnOnce(&mut Okx)) {
+    pub(crate) fn change(&self, change: impl FnOnce(&mut Okx)) {
         change(&mut self.okx.lock().unwrap());
     }
 
-    fn see(&mut self, number: usize, item: &str) -> Option<Seen> {
+    pub(crate) fn see(&mut self, number: usize, item: &str) -> Option<Seen> {
         let key = match item {
             "CASH_TOTAL_UTA_USD" => KEY_CASH_EQUITY,
             _ if item.starts_with("CASH") => KEY_CASH_CURRENT,
@@ -452,6 +483,12 @@ impl World {
         self.hubs[number].drain();
         let path = format!("PRIV.C{}.OK_1.{item}", number + 1);
         self.hubs[number].see(&path, key)
+    }
+
+    fn status(&mut self, number: usize) -> Option<Seen> {
+        self.hubs[number].drain();
+        let path = format!("PRIV.C{}.OK_1.ACCOUNT", number + 1);
+        self.hubs[number].see(&path, KEY_STATUS)
     }
 
     /// Wait until the hub sees this. Waits long, because the computer can be busy.
@@ -488,7 +525,7 @@ impl World {
     }
 
     /// How often a path was asked for.
-    fn asked(&self, call: &Call) -> usize {
+    pub(crate) fn asked(&self, call: &Call) -> usize {
         let okx = self.okx.lock().unwrap();
         let of_call = okx.asked.iter().filter(|text| text.starts_with(call.path));
         of_call.count()
@@ -546,6 +583,13 @@ impl World {
     /// No key, signature, whole account number or text of the exchange may be in the log.
     fn check_log(&self) {
         assert!(!logged("HIDDEN"));
+        // As sent, and as published.
+        for amount in AMOUNTS {
+            assert!(
+                !logged(amount) && !logged(&amount.replace('.', "")),
+                "{amount}"
+            );
+        }
         assert!(UIDS.iter().all(|uid| !logged(uid)));
         let okx = self.okx.lock().unwrap();
         assert!(!okx.signatures.is_empty());
@@ -984,6 +1028,131 @@ async fn without_loads_only_what_the_stream_lacks_is_stale() {
     });
     world.wait(0, "POS_ETH-USDT-SWAP", stale(-7)).await;
     assert_eq!(world.see(0, "POS_BTC-USDT-SWAP"), live(5));
+}
+
+/// ASSUMED: a missing right is told for each call, and account/config still answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_right_for_one_call_holds_only_that_part() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let refused = reply("50120", &json!([]));
+    world.change(|okx| okx.instead = Some((POSITIONS.path, 0, refused)));
+    world.wait(0, "POS_BTC-USDT-SWAP", stale(5)).await;
+    // The rest of the account goes on.
+    world.change(|okx| okx.clients[0].funding[0]["bal"] = json!("3"));
+    world.wait(0, "CASH_FUND_ETH", live(3)).await;
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), live(100));
+    let incomplete = Some(Seen::Live(account_status::INCOMPLETE));
+    assert_eq!(world.status(0), incomplete);
+    // It is not asked for again soon, and the stream does not bring it back.
+    let refusals = world.okx.lock().unwrap().refusals;
+    tokio::time::sleep(FAST.trading * 3).await;
+    assert_eq!(world.okx.lock().unwrap().refusals, refusals);
+    assert_eq!(world.see(0, "POS_BTC-USDT-SWAP"), stale(5));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_of_the_configuration_stops_the_account() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|okx| okx.instead = Some((CONFIG.path, 0, reply("50120", &json!([])))));
+    world.wait(0, "CASH_FUND_ETH", stale(2)).await;
+    assert_eq!(world.see(0, "POS_BTC-USDT-SWAP"), stale(5));
+}
+
+/// A refused key is refused for everything, whichever call says it first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_key_on_a_load_stops_the_account() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|okx| okx.instead = Some((POSITIONS.path, 0, reply("50113", &json!([])))));
+    world.wait(0, "CASH_FUND_ETH", stale(2)).await;
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), stale(100));
+    assert_eq!(world.see(0, "POS_BTC-USDT-SWAP"), stale(5));
+}
+
+/// A change that is newer than what is known can still be on its way.
+#[tokio::test(flavor = "multi_thread")]
+async fn newer_changes_in_the_loads_do_not_restart_the_stream() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let first = world.wait_connected(0, None).await;
+    // The stream goes on with the old positions, which count no more.
+    let old = vec![
+        position("BTC-USDT-SWAP", "5", 1),
+        position("ETH-USDT-SWAP", "-7", 1),
+    ];
+    world.change(|okx| {
+        okx.stream_positions = Some(old);
+        okx.is_moving = 5;
+    });
+    let asked = world.asked(&POSITIONS);
+    while world.asked(&POSITIONS) < asked + 10 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(world.connection(0), Some(first));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_repeats_an_ended_position_is_opened_again() {
+    let mut world = World::new().await;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let first = world.wait_connected(0, None).await;
+    let both = world.okx.lock().unwrap().clients[0].positions.clone();
+    world.change(|okx| {
+        okx.stream_positions = Some(both);
+        okx.clients[0].positions.remove(1);
+    });
+    world.wait(0, "POS_ETH-USDT-SWAP", CLOSED).await;
+    world.wait_connected(0, Some(first)).await;
+    assert_eq!(world.see(0, "POS_ETH-USDT-SWAP"), CLOSED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_of_the_real_network_without_an_address_is_refused() {
+    let mut world = World::new().await;
+    world.change(|okx| okx.clients[0].config["ip"] = json!(""));
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(1).await;
+    world
+        .wait_logged("the key is valid from every address")
+        .await;
+    world.hubs[0].drain();
+    assert_eq!(world.hubs[0].holdings().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_answer_without_a_position_does_not_close_it() {
+    let mut world = World::new().await;
+    // Without a stream, only the loads count.
+    world.change(|okx| okx.stream_code = Some("60009"));
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|okx| okx.once = Some((POSITIONS.path, 0, reply("0", &json!([])))));
+    while world.okx.lock().unwrap().once.is_some() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for _ in 0..100 {
+        assert_eq!(world.see(0, "POS_ETH-USDT-SWAP"), live(-7));
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+}
+
+/// ASSUMED: OKX can send a balance without `totalEq`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_balance_without_a_total_makes_the_total_stale() {
+    let mut world = World::new().await;
+    world.change(|okx| okx.stream_code = Some("60009"));
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    let data = json!([{"uTime": exchange_ms().to_string(), "details": [coin("USDT", "100")]}]);
+    world.change(|okx| okx.instead = Some((BALANCE.path, 0, reply("0", &data))));
+    world.wait(0, "CASH_TOTAL_UTA_USD", stale(100)).await;
 }
 
 #[test]
