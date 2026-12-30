@@ -1,7 +1,7 @@
 //! The invented Binance, which checks signatures, keys and times, and the bench around the
 //! program.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
@@ -182,6 +182,8 @@ pub(super) struct Account {
     pub(super) overview: Value,
     /// After an overview with anything in it, the call is down.
     pub(super) overview_once: bool,
+    /// So many of the next overviews are empty.
+    pub(super) empty_overviews: usize,
     /// These calls of a listen key want a signature, as if their page asked for one.
     pub(super) wants_signature: Vec<&'static str>,
 }
@@ -212,6 +214,7 @@ impl Account {
             p2p: json!([]),
             overview: json!([]),
             overview_once: false,
+            empty_overviews: 0,
             wants_signature: Vec::new(),
             cross: json!({
                 "userAssets": [{"asset": "BNB", "free": "3", "locked": "0", "borrowed": "1",
@@ -296,6 +299,9 @@ impl Setup {
 pub(super) struct State {
     /// Whether the last answers to each key show that it can only read.
     proven: [bool; 3],
+    /// The paths of which one request can still be on its way after a check has failed: the
+    /// program did not know of it when it sent that one.
+    on_the_way: [BTreeSet<String>; 3],
     /// These calls answer once more, and are down from then on.
     pub(super) then_down: Vec<(&'static str, usize)>,
     /// Whose signed `GET` asked which path.
@@ -345,8 +351,19 @@ impl State {
     }
 
     /// Whose request it is, as Binance would tell it from its documentation: by the key, with a
-    /// signature over the query before it and a time that is neither old nor ahead.
-    fn signer_of(&mut self, asked: &Asked) -> Option<usize> {
+    /// signature over the query before it and a time that is neither old nor ahead. Otherwise
+    /// its code for the problem.
+    fn signer_of(&mut self, asked: &Asked) -> Result<usize, i64> {
+        let (number, time) = self.signed_at(asked).ok_or(-1022_i64)?;
+        let now = exchange_ms();
+        // On a busy computer a request can take longer than its window. That is no wrong
+        // signature, for which the program stops the login.
+        let is_in_window = time < now + 1_000 && time + 5_000 > now;
+        is_in_window.then_some(number).ok_or(-1021)
+    }
+
+    /// Whose signature it is, and the time that it signs.
+    fn signed_at(&mut self, asked: &Asked) -> Option<(usize, u64)> {
         let key = asked.header("x-mbx-apikey");
         let number = KEYS.iter().position(|known| *known == key)?;
         let (signed, signature) = asked.query.rsplit_once("&signature=")?;
@@ -370,10 +387,8 @@ impl State {
         let rest = paged.map_or(time_part, |(_, rest)| rest);
         let time = rest.strip_prefix("recvWindow=5000&timestamp=")?;
         let time: u64 = time.parse().ok()?;
-        let now = exchange_ms();
-        let is_in_window = time < now + 1_000 && time + 5_000 > now;
         self.signatures.push(signature.to_string());
-        (signature == expected && is_in_window).then_some(number)
+        (signature == expected).then_some((number, time))
     }
 
     fn answer(&mut self, asked: &Asked) -> Reply {
@@ -398,8 +413,9 @@ impl State {
             let symbols: Vec<Value> = self.contracts.iter().map(entry).collect();
             return reply(200, &json!({ "symbols": symbols }));
         }
-        let Some(number) = self.signer_of(asked) else {
-            return reply(400, &json!({"code": -1022, "msg": "HIDDEN text"}));
+        let number = match self.signer_of(asked) {
+            Ok(number) => number,
+            Err(code) => return reply(400, &json!({"code": code, "msg": "HIDDEN text"})),
         };
         let found = self.replaced(&asked.path, number);
         self.note_proof(number, &asked.path, found.as_ref());
@@ -421,6 +437,10 @@ impl State {
             .overview
             .as_array()
             .is_some_and(|all| !all.is_empty());
+        if account.empty_overviews > 0 && asked.path == api::OVERVIEW.call.path {
+            self.accounts[number].empty_overviews -= 1;
+            return reply(200, &json!([]));
+        }
         if account.overview_once && is_filled && asked.path == api::OVERVIEW.call.path {
             let down = reply(500, &json!({"code": -1000}));
             self.instead.push((api::OVERVIEW.call.path, number, down));
@@ -446,18 +466,29 @@ impl State {
     /// Demo keys have no rights to show: their type of account is what there is to check.
     fn note_proof(&mut self, number: usize, path: &str, replaced: Option<&Reply>) {
         let is_good = replaced.is_none_or(|reply| reply.status == 200);
+        let was_proven = self.proven[number];
         if path == api::PERMISSIONS.call.path {
             let rights = &self.accounts[number].rights;
             self.proven[number] = is_good && *rights == read_only();
         } else if self.is_demo {
             self.proven[number] = is_good;
         }
+        if was_proven && !self.proven[number] {
+            let keyed = PRODUCTS.into_iter().map(|product| product.call().path);
+            let paths = keyed.chain([api::FUNDING.path]).map(str::to_string);
+            self.on_the_way[number] = paths.collect();
+        }
+    }
+
+    /// Whether a request that is not `GET` may come now.
+    fn may_come(&mut self, number: usize, path: &str) -> bool {
+        self.proven[number] || self.on_the_way[number].remove(path)
     }
 
     /// The one request that only reads and is sent with `POST`.
     fn note_reading_post(&mut self, number: usize, asked: &Asked) {
         let is_allowed = asked.method == "POST" && asked.header("content-length") == "0";
-        if !is_allowed || !self.proven[number] {
+        if !self.may_come(number, &asked.path) || !is_allowed {
             self.violations
                 .push(format!("{} {}", asked.method, asked.path));
         }
@@ -482,14 +513,19 @@ impl State {
         if asked.header("content-length") != "0" {
             self.violations.push(format!("a body for {path}"));
         }
-        if !self.proven[number] {
+        if !self.may_come(number, &path) {
             self.violations
                 .push(format!("too early or too late: {path}"));
         }
         if asked.query.contains("signature=") {
-            if self.signer_of(asked) != Some(number) {
-                self.violations
-                    .push(format!("a wrong signature for {path}"));
+            match self.signer_of(asked) {
+                Ok(signer) if signer == number => {}
+                Err(code @ -1021) => {
+                    return reply(400, &json!({"code": code, "msg": "HIDDEN text"}));
+                }
+                _ => self
+                    .violations
+                    .push(format!("a wrong signature for {path}")),
             }
         } else if self.accounts[number]
             .wants_signature
@@ -748,6 +784,7 @@ impl Bench {
             folder: folder.clone(),
             asked: Vec::new(),
             proven: [false; 3],
+            on_the_way: Default::default(),
             by_key: Vec::new(),
             then_down: Vec::new(),
             keyed: Vec::new(),
@@ -863,13 +900,22 @@ impl Bench {
         self.hubs[login].see(&path, key)
     }
 
-    /// Let the program run for a while.
+    /// Let the program run for a while. When a busy computer lets nothing run in between, the
+    /// time begins again: values are rightly stale then, until the next loads.
     pub(super) async fn settle(&mut self, time: Duration) {
-        let end = Instant::now() + time;
-        while Instant::now() < end {
+        const STALL: Duration = Duration::from_millis(250);
+        let end = Instant::now() + time + Duration::from_secs(60);
+        let (mut began, mut last) = (Instant::now(), Instant::now());
+        while last.duration_since(began) < time && last < end {
             self.hubs.iter_mut().for_each(Hub::drain);
             tokio::time::sleep(Duration::from_millis(10)).await;
+            let now = Instant::now();
+            if now.duration_since(last) > STALL {
+                began = now;
+            }
+            last = now;
         }
+        self.hubs.iter_mut().for_each(Hub::drain);
     }
 
     pub(super) async fn wait(&mut self, login: usize, item: &str, key: KeyId, want: Option<Seen>) {

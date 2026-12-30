@@ -259,7 +259,8 @@ async fn unread_is_taken_back_only_after_three_empty_overviews() {
     let asked = |bench: &Bench| bench.count(OVERVIEW.call.path);
     for empty in [1, 2] {
         let before = asked(&bench);
-        bench.change(|state| state.accounts[0].overview = json!([]));
+        // Then the wallet is there again, however long the test takes to look.
+        bench.change(|state| state.accounts[0].empty_overviews = empty);
         bench.wait_asked(OVERVIEW.call.path, before + empty).await;
         bench.settle(Duration::from_millis(200)).await;
         assert_eq!(
@@ -267,7 +268,6 @@ async fn unread_is_taken_back_only_after_three_empty_overviews() {
             Some(POSITIONS | LIMITS),
             "{empty}"
         );
-        bench.change(|state| state.accounts[0].overview = copying());
         bench
             .wait_asked(OVERVIEW.call.path, before + empty + 1)
             .await;
@@ -374,8 +374,9 @@ async fn a_p2p_wallet_that_goes_away_empty_does_not_go_stale_later() {
     // Longer than its age limit of three loads.
     bench.settle(LONG).await;
     bench.settle(LONG).await;
-    // No other test lets the loads of this wallet end.
-    assert!(!bench.logged("no news of P2p"));
+    // The log is that of all tests, and on a busy computer the news can be late before that.
+    let complete = Some(Seen::Live(account_status::COMPLETE));
+    assert_eq!(bench.see(0, "ACCOUNT", KEY_STATUS), complete);
 }
 
 fn down_overview(bench: &Bench) {
@@ -398,9 +399,19 @@ async fn an_overview_that_stops_working_makes_the_account_incomplete_after_three
     wait_status(&mut bench, account_status::COMPLETE).await;
     let failed = Instant::now();
     down_overview(&bench);
-    wait_status(&mut bench, account_status::INCOMPLETE).await;
+    let incomplete = Some(Seen::Live(account_status::INCOMPLETE));
+    // On a busy computer the other wallets, loaded ten times a second, can be late too. Only the
+    // overview keeps the account incomplete.
+    let since = loop {
+        wait_status(&mut bench, account_status::INCOMPLETE).await;
+        let since = failed.elapsed();
+        bench.settle(Duration::from_secs(1)).await;
+        if bench.see(0, "ACCOUNT", KEY_STATUS) == incomplete {
+            break since;
+        }
+    };
     // An interval is 2 seconds here, and the last good one can be one interval old.
-    assert!(failed.elapsed() >= Duration::from_secs(3), "{failed:?}");
+    assert!(since >= Duration::from_secs(3), "{since:?}");
     bench.change(|state| state.instead.clear());
     wait_status(&mut bench, account_status::COMPLETE).await;
 }

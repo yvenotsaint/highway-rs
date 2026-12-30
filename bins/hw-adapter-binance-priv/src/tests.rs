@@ -150,6 +150,9 @@ async fn positions_close_only_with_proof() {
     bench
         .wait(0, "POS_BTCUSD_PERP", KEY_POS_CURRENT, live(40 * UNIT))
         .await;
+    bench
+        .wait(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT, live(2 * UNIT))
+        .await;
     bench.change(|state| {
         state.accounts[0].um_positions.clear();
         state.accounts[0].cm_positions.clear();

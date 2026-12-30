@@ -115,7 +115,13 @@ fn bare(balance: i64, dollars: Option<i64>) -> Value {
 /// Keep every answer of balances of a login back until a message has overtaken it.
 async fn overtaken(world: &World, number: usize, message: Value) {
     world.instead("private/get_account_summaries", number, Instead::Hold);
-    world.wait_held().await;
+    // Not one of the other login, from a round before.
+    let connection = world.connection(number).unwrap();
+    until("a kept answer of this login", || {
+        let fake = world.exchange.lock().unwrap();
+        fake.held.iter().any(|(of, _)| *of == connection)
+    })
+    .await;
     world.tell(number, PORTFOLIO, message);
     tokio::time::sleep(Duration::from_millis(100)).await;
     world.release();
@@ -290,13 +296,17 @@ async fn a_good_login_forgets_that_one_was_not_authorized() {
     let mut world = World::started().await;
     for _ in 0..2 {
         let logins = world.asked(0, "public/auth");
+        // The new login waits until the error is over. A second error in a row is another case.
+        world.instead("public/auth", 0, Instead::Hold);
         world.instead("private/get_positions", 0, Instead::Error(13_009));
         world.wait(0, "POS_BTC-PERPETUAL", stale(-5_000)).await;
-        world.usual();
         until("a quick new login", || {
             world.asked(0, "public/auth") > logins
         })
         .await;
+        world.wait_held().await;
+        world.usual();
+        world.release();
         world.wait(0, "POS_BTC-PERPETUAL", live(-5_000)).await;
         world.wait(0, "CASH_MAIN_USDC", live(1_000)).await;
     }
@@ -311,7 +321,7 @@ async fn a_refusal_at_the_renewal_stops_the_login() {
     // The key of the first login now belongs to another account.
     world.change(|fake| fake.clients[0].uid = UIDS[2]);
     world.wait(0, "POS_BTC-PERPETUAL", stale(-5_000)).await;
-    assert_eq!(world.see(0, "CASH_MAIN_USDC"), stale(1_000));
+    world.wait(0, "CASH_MAIN_USDC", stale(1_000)).await;
     let logins = world.asked(0, "public/auth");
     world.wait_asked(1, "private/get_positions", 8).await;
     assert_eq!(world.asked(0, "public/auth"), logins);

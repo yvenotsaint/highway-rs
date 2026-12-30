@@ -9,7 +9,7 @@ use hw_types::complete_load::{CASH, POSITIONS};
 use hw_types::keys::{KEY_CASH_CURRENT, KEY_CASH_EQUITY, KEY_POS_CURRENT, KEY_POS_VM};
 use hw_types::KeyId;
 use serde_json::{json, Value};
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 
 use super::Folder;
 use crate::api::{Shared, EXCHANGE};
@@ -95,7 +95,8 @@ struct World {
     hubs: [Hub; 2],
     folder: Folder,
     server: FakeExchange,
-    program: Option<JoinHandle<anyhow::Result<()>>>,
+    /// The sessions of the program.
+    program: JoinSet<anyhow::Result<()>>,
 }
 
 impl World {
@@ -117,7 +118,7 @@ impl World {
             hubs: [301, 302].map(|source| Hub::new(source).unwrap()),
             folder: Folder::new(),
             server: FakeExchange::start(fake::instruments).await.unwrap(),
-            program: None,
+            program: JoinSet::new(),
         }
     }
 
@@ -125,7 +126,9 @@ impl World {
     async fn start(&mut self, network: &str, keys: [bool; 2]) {
         self.stop().await;
         let sessions = crate::sessions(self.shared(network, keys), self.pace).unwrap();
-        self.program = Some(tokio::spawn(crate::run(sessions)));
+        for session in sessions {
+            self.program.spawn(session.run());
+        }
     }
 
     /// The settings and files of such a start.
@@ -166,11 +169,12 @@ impl World {
         shared
     }
 
-    /// It has given back its rings afterwards.
+    /// No session runs any more afterwards, and the rings are free. One in the middle of a step
+    /// would still write, also into the ring of a new `hw-core`.
     async fn stop(&mut self) {
-        if let Some(program) = self.program.take() {
-            program.abort();
-            assert!(program.await.unwrap_err().is_cancelled());
+        self.program.abort_all();
+        while let Some(ended) = self.program.join_next().await {
+            assert!(ended.unwrap_err().is_cancelled());
         }
     }
 
@@ -297,14 +301,6 @@ impl World {
         let fake = self.exchange.lock().unwrap();
         assert!(!fake.signatures.is_empty());
         assert!(fake.signatures.iter().all(|s| s.len() == 64 && !logged(s)));
-    }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        if let Some(program) = &self.program {
-            program.abort();
-        }
     }
 }
 

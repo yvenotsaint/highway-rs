@@ -87,13 +87,14 @@ async fn a_key_that_gets_more_rights_is_not_used_any_more() {
     let mut world = World::started().await;
     world.change(|fake| fake.clients[0].max_scope = "account:read trade:read_write".into());
     world.wait(0, "POS_BTC-PERPETUAL", stale(-5_000)).await;
-    assert_eq!(world.see(0, "CASH_MAIN_USDC"), stale(1_000));
+    world.wait(0, "CASH_MAIN_USDC", stale(1_000)).await;
     assert_eq!(world.see(1, "POS_BTC-PERPETUAL"), live(-5_000));
-    assert_eq!(world.hubs[0].complete(), None);
     // A refused key is not tried again soon.
     let logins = world.asked(0, "public/auth");
     world.wait_asked(1, "private/get_positions", 5).await;
     assert_eq!(world.asked(0, "public/auth"), logins);
+    world.hubs[0].drain();
+    assert_eq!(world.hubs[0].complete(), None);
     world.check_log();
 }
 
@@ -180,7 +181,7 @@ async fn a_currency_that_disappears_is_asked_for() {
         fake.clients[0].summaries.remove(0);
     });
     world.wait(0, "CASH_MAIN_BTC", stale(2)).await;
-    assert_eq!(world.see(0, "CASH_TOTAL_SEG_BTC"), stale(2));
+    world.wait(0, "CASH_TOTAL_SEG_BTC", stale(2)).await;
     assert_eq!(world.see(0, "CASH_MAIN_USDC"), live(1_000));
     // Asked again with growing waits, over the same connection.
     let proofs = world.asked(0, "private/get_account_summary");
@@ -216,8 +217,8 @@ async fn a_new_margin_model_replaces_the_totals() {
     });
     world.wait(0, "CASH_TOTAL_CROSS_USD", live(126_000)).await;
     world.wait(0, "CASH_TOTAL_SEG_BTC", stale(2)).await;
-    assert_eq!(world.see(0, "CASH_MAIN_USDC"), live(9));
-    assert_eq!(world.see(0, "CASH_TOTAL_SEG_USDC"), stale(1_000));
+    world.wait(0, "CASH_MAIN_USDC", live(9)).await;
+    world.wait(0, "CASH_TOTAL_SEG_USDC", stale(1_000)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -225,10 +226,10 @@ async fn a_cut_connection_makes_the_account_stale_at_once_and_a_new_one_loads_it
     let mut world = World::started().await;
     let first = world.connection(0).unwrap();
     // The next login gets no answer, so the stale state can be seen.
-    world.instead("public/auth", usize::MAX, Instead::Silence);
+    world.instead("public/auth", 0, Instead::Silence);
     world.socket.cut(first);
     world.wait(0, "POS_BTC-PERPETUAL", stale(-5_000)).await;
-    assert_eq!(world.see(0, "CASH_MAIN_USDC"), stale(1_000));
+    world.wait(0, "CASH_MAIN_USDC", stale(1_000)).await;
     assert_eq!(world.see(1, "POS_BTC-PERPETUAL"), live(-5_000));
     world.usual();
     world.wait(0, "POS_BTC-PERPETUAL", live(-5_000)).await;
@@ -279,7 +280,7 @@ async fn a_row_of_another_account_is_never_published() {
     });
     world.wait(0, "POS_BTC-PERPETUAL", stale(-5_000)).await;
     until("the log", || logged("a position is about another account")).await;
-    assert_eq!(world.see(0, "CASH_MAIN_USDC"), stale(1_000));
+    world.wait(0, "CASH_MAIN_USDC", stale(1_000)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
