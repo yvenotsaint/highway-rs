@@ -1,0 +1,27 @@
+# Settings of hw-adapter-bybit-priv, which publishes the balances and positions of Bybit accounts.
+# All values are examples. See chapter 5 of the guide.
+
+# "mainnet", "testnet", or "demo" with keys that were made for demo trading.
+network = "demo"
+# Whose account each one is, see hw-adapter-bybit-priv.accounts.example.toml.
+accounts = "/etc/highway/hw-adapter-bybit-priv.accounts.toml"
+# Set this to true to accept keys that are valid from every address. A stolen key works from
+# everywhere then.
+# allow_unbound_key = false
+# Fewer decimal places for coins of which an account can have more than 92 billion. A change needs
+# a restart.
+# places = { PEPE = 2 }
+
+# One for each account. Without key_file, a single login takes its key from HW_BYBIT_KEY and
+# HW_BYBIT_SECRET.
+[[login]]
+# Only for the log.
+name = "a1"
+# The site where the account is registered: "global" (bybit.com), "tr", "kz", "ge", "ae", "eu",
+# "id", "jp" or "hk". The demo is only at "global", the testnet also at "jp" and "hk".
+region = "global"
+# See hw-adapter-bybit-priv.key.example.toml.
+key_file = "/etc/highway/keys/bybit-a1.toml"
+# The same two values as in the config of hw-core. Every login needs its own.
+shm_path = "/dev/shm/hw-in-bybit-priv-a1.ring"
+source_id = 201

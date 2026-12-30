@@ -65,13 +65,17 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-adapter-sim` | Deterministic synthetic market-data & L2 book reference adapter (offline quickstart / load gen) |
 | `hw-adapter-contrib` | HTTP-to-SHM user-contribution reference adapter |
 | `hw-adapter-binance` | Binance Spot / USD-M / COIN-M / options public market-data adapter |
+| `hw-adapter-binance-priv` | Balances and positions of Binance accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-bybit` | Bybit Spot / Linear / Inverse / Options public adapter |
+| `hw-adapter-bybit-priv` | Balances and positions of Bybit accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-hyperliquid` | Hyperliquid Perp / Spot public adapter |
 | `hw-adapter-hyperliquid-priv` | Balances and positions of a Hyperliquid account, read only. Needs the address, no key |
 | `hw-adapter-okx-priv` | Balances and positions of OKX accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-okx` | OKX Spot / Swap / Derivatives public adapter |
 | `hw-adapter-bitget` | Bitget Spot / Futures public adapter |
+| `hw-adapter-bitget-priv` | Balances and positions of Bitget unified accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-deribit` | Deribit Derivatives / Options public adapter |
+| `hw-adapter-deribit-priv` | Balances and positions of Deribit accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-databento` | Databento: definitions, order books, trades, statistics and the trading status of any dataset, live or from DBN files. Tested only with a made-up gateway, never on a live feed |
 | `hw-adapter-moex-fast` | MOEX FAST multicast adapter: equities, currency, derivatives (never run on a live feed) |
 | `hw-adapter-moex-plaza2` | MOEX futures and options over Plaza2 (CGate): instruments, statistics, books. Not yet run against MOEX |

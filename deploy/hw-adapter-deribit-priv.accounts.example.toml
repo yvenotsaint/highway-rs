@@ -1,0 +1,15 @@
+# Whose account each one is. The code is the id that Deribit shows for the account. The paths are
+# PRIV.<owner>.<account>..., and every account must begin with DB_.
+# An account that is not in this file is not published.
+
+[[account]]
+code = "700001"
+owner = "C001"
+account = "DB_1"
+
+# Only balances, no positions.
+[[account]]
+code = "700002"
+owner = "C002"
+account = "DB_1"
+scope = "limits"

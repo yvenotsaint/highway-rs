@@ -193,6 +193,8 @@ pub fn init_stderr_logger() {
     struct StderrLogger;
     impl log::Log for StderrLogger {
         fn enabled(&self, metadata: &log::Metadata) -> bool {
+            // Never more: below that, the websocket library writes whole messages, and the
+            // login of an account has a key in it.
             metadata.level() <= log::Level::Info
         }
         fn log(&self, record: &log::Record) {

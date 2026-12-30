@@ -199,7 +199,7 @@ fn usdt(changes: Value) -> Value {
 }
 
 fn read_balance(coins: Value) -> Listed {
-    lookup(|lookup| balance(&[account(coins)], lookup)).unwrap()
+    lookup(|lookup| balance(&[account(coins)], Source::Load, lookup)).unwrap()
 }
 
 #[test]
@@ -260,14 +260,16 @@ fn a_coin_is_gone_only_if_nothing_of_it_is_left() {
 
 #[test]
 fn an_answer_without_an_account_is_no_balance() {
-    let none = |data: &[Value]| lookup(|lookup| balance(data, lookup)).is_none();
+    let none = |data: &[Value]| lookup(|lookup| balance(data, Source::Load, lookup)).is_none();
     assert!(none(&[]));
     assert!(none(&[json!({"totalEq": "0"})]));
     assert!(none(&[account(json!([])), account(json!([]))]));
     let mut damaged = account(json!([]));
     damaged["totalEq"] = json!("");
-    let listed = lookup(|lookup| balance(&[damaged], lookup)).unwrap();
+    let listed = lookup(|lookup| balance(&[damaged.clone()], Source::Load, lookup)).unwrap();
     assert_eq!(listed.rows[0].state, State::Unclear);
+    let listed = lookup(|lookup| balance(&[damaged], Source::Message, lookup)).unwrap();
+    assert!(listed.rows.is_empty());
     assert!(!read_balance(json!([usdt(json!({"ccy": ""}))])).is_whole);
 }
 
@@ -290,4 +292,34 @@ fn funding_has_the_time_when_it_was_asked() {
     let state = &listed.rows[0].state;
     assert_eq!(value(state, KEY_CASH_CURRENT), Some(250_000_000));
     assert_eq!(value(state, KEY_CASH_BLOCKED), Some(50_000_000));
+}
+
+#[test]
+fn a_margin_row_without_size_is_closed_whatever_its_currency() {
+    for position in ["", "USDT", "BTC", "ETH"] {
+        let mut row = margin("USDT", position);
+        row["pos"] = json!("0");
+        row["margin"] = json!("");
+        assert_eq!(one(row).1, State::Closed, "{position}");
+    }
+}
+
+#[test]
+fn a_message_leaves_out_what_it_does_not_have() {
+    let message = json!({"uTime": "1798545601000", "totalEq": "12000", "upl": "", "details": []});
+    let keys = |source| {
+        let listed =
+            lookup(|lookup| balance(std::slice::from_ref(&message), source, lookup)).unwrap();
+        let State::Open(values) = &listed.rows[0].state else {
+            panic!("{:?}", listed.rows[0].state);
+        };
+        values.iter().map(|(key, _)| *key).collect::<Vec<_>>()
+    };
+    let collateral = [KEY_CASH_COLLATERAL, KEY_POS_VM, KEY_POS_IM];
+    assert!(collateral
+        .iter()
+        .all(|key| !keys(Source::Message).contains(key)));
+    assert!(collateral
+        .iter()
+        .all(|key| keys(Source::Load).contains(key)));
 }

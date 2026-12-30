@@ -1,0 +1,31 @@
+[package]
+name = "hw-adapter-deribit-priv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Isolated read-only Deribit balance and position adapter for highway-rs"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hw-accounts.workspace = true
+hw-crypto.workspace = true
+hw-crypto-priv.workspace = true
+hw-publisher.workspace = true
+hw-types.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+hw-crypto-priv = { workspace = true, features = ["test-support"] }

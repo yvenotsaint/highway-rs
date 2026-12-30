@@ -6,16 +6,25 @@
 //!   that only the user of the program can read.
 //! - [`Signer`]: signatures. What is signed is up to the adapter of each exchange.
 //! - [`ExchangeClock`]: the time of the exchange, without changing the clock of the computer.
-//! - [`Rest`] and [`Budget`]: requests that read, and one limit for all logins together.
+//! - [`Rest`] and [`Budget`]: requests, and one limit for all logins together.
 //! - [`Directory`]: whose account it is. The exchange says so itself, not the settings.
 //! - [`Table`]: what an account holds, what is newer, what is gone and what is stale.
 //! - [`Schedule`]: when to load again. [`amount`], [`size`] and the functions for items: exact
 //!   numbers and names.
 //!
-//! **Nothing here can change an account.** [`Rest`] can only send `GET`, and only to paths that
-//! are constants in the source.
+//! **Nothing here is made to change an account.** [`Rest`] sends requests without a body to
+//! paths that are constants in the source, with a method that the type of the constant fixes:
 //!
-//! No error and no `Debug` text contains a key, a signature, a query or an account number.
+//! - `GET` to a [`Call`];
+//! - `POST` to a [`ReadingPost`], for what an exchange lets read only so;
+//! - `POST` and `PUT` to a [`ListenKeyCall`], to make and to renew the key of a stream.
+//!
+//! It never sends `DELETE`, and has no function that takes a method. It cannot know what an
+//! exchange does with a path. That each constant is what its type says is for the adapter to
+//! keep, and the check that its key can only read is what holds if a constant is wrong.
+//!
+//! No error and no `Debug` text of this crate contains a key, a listen key, a signature, a query
+//! or an account number. The body of an [`Answer`] is as the exchange sent it.
 
 // CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
 // rather than in Cargo.toml because that table would bind the test targets too.
@@ -75,7 +84,7 @@ pub use credentials::{Credentials, CredentialsError};
 pub use directory::{ClaimError, Directory, DirectoryError};
 pub use item::{balance_item, position_item, position_limit_item, total_item, Margin, Slot};
 pub use number::{amount, price_places, size, BadNumber, PLACES};
-pub use rest::{Answer, Call, Host, Refusal, Request, Rest, RestError};
+pub use rest::{Answer, Call, Host, ListenKeyCall, ReadingPost, Refusal, Request, Rest, RestError};
 pub use schedule::Schedule;
 pub use secret::Secret;
 pub use settings::{Exchange, KeySource, Login, Settings, SettingsError};

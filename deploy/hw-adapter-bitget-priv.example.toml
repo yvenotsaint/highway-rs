@@ -1,0 +1,26 @@
+# Settings of hw-adapter-bitget-priv, which publishes the balances and positions of Bitget unified
+# accounts. All values are examples. The program was never tried with a real account.
+
+# "mainnet", or "demo" with keys that were made for demo trading.
+network = "demo"
+# Whose account each one is, see hw-adapter-bitget-priv.accounts.example.toml.
+accounts = "/etc/highway/hw-adapter-bitget-priv.accounts.toml"
+# Set this to true to accept keys that are valid from every address. A stolen key works from
+# everywhere then.
+# allow_unbound_key = false
+# Fewer decimal places for coins of which an account can have more than 92 billion. A change needs
+# a restart.
+# places = { PEPE = 2 }
+
+# One for each account. Without key_file, a single login takes its key from HW_BITGET_KEY,
+# HW_BITGET_SECRET and HW_BITGET_PASSPHRASE.
+[[login]]
+# Only for the log.
+name = "a1"
+# Bitget has no other one.
+region = "global"
+# See hw-adapter-bitget-priv.key.example.toml.
+key_file = "/etc/highway/keys/bitget-a1.toml"
+# The same two values as in the config of hw-core. Every login needs its own.
+shm_path = "/dev/shm/hw-in-bitget-priv-a1.ring"
+source_id = 231

@@ -976,6 +976,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-adapter-binance-priv"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "futures-util",
+ "hw-accounts",
+ "hw-crypto",
+ "hw-crypto-priv",
+ "hw-publisher",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "hw-adapter-bitget"
 version = "0.7.0"
 dependencies = [
@@ -994,6 +1016,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-adapter-bitget-priv"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hw-accounts",
+ "hw-crypto",
+ "hw-crypto-priv",
+ "hw-publisher",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "hw-adapter-bybit"
 version = "0.7.0"
 dependencies = [
@@ -1008,6 +1048,24 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hw-adapter-bybit-priv"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hw-accounts",
+ "hw-crypto",
+ "hw-crypto-priv",
+ "hw-publisher",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -1064,6 +1122,26 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "hw-adapter-deribit-priv"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures-util",
+ "hw-accounts",
+ "hw-crypto",
+ "hw-crypto-priv",
+ "hw-publisher",
+ "hw-types",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
@@ -1353,6 +1431,7 @@ name = "hw-crypto-priv"
 version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "hw-accounts",
  "hw-crypto",
  "hw-lvc",
@@ -1367,6 +1446,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "xxhash-rust",
  "zeroize",

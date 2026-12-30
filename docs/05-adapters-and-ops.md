@@ -123,7 +123,7 @@ Every adapter for account data publishes one record for each account, and one fo
 | `PRIV.<OWNER>.<ACCOUNT>.ACCOUNT` | `STATUS`, `COUNT`, `LOADED_AT`, `UPDATE_NO` |
 | `PRIV.OPS.SOURCE_<SOURCE_ID>.FEED` | `STATUS`, `COUNT`, `LOADED_AT` |
 
-- **`STATUS` of an account** is 1 while everything is loaded, 2 if it is complete, and 3 if something of it is missing or not up to date. The log says what. When the connection is lost, the record is `STALE` like all others.
+- **`STATUS` of an account** is 1 while everything is loaded, 2 if it is complete, and 3 if something of it is missing or not up to date. The log says what. With the adapters for OKX, Bybit, Bitget and Deribit, 3 also means that a part of the account, such as its funding wallet, has not been heard of for too long, even if nothing was in it: a deposit or a first position would not be seen. A part that does not load for that long no longer keeps the account at 1. When the connection is lost, the record is `STALE` like all others.
 - **`hw-adapter-moex-asts-priv` often cannot say which account is incomplete.** After a row that belongs to no holding, and while the trading date is missing, all accounts of the adapter have `STATUS` 3.
 - **`COUNT` of an account** is the number of holdings that are neither `STALE` nor `DELETED`. Those with an amount of 0 count too. **If a client sees fewer, `hw-core` has refused some**, for example because it has no room for more instruments.
 - **`LOADED_AT`** is when the adapter last finished loading everything, in nanoseconds since 1970. Changes since then do not move it.
@@ -159,7 +159,7 @@ shm_path = "/dev/shm/hw-in-asts-priv-2.ring"
 capacity = 4096
 ```
 
-- **`hw-adapter-okx-priv` is different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
+- **The adapters for the accounts of OKX, Bybit, Bitget, Deribit and Binance are different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
 - **Give each pair of `owner` and `account` to one adapter only**, also if one login has the money of a client and another one the securities. Otherwise both write the same `ACCOUNT` record, and it can say that the account is complete when it is not. Use two names, such as `MXS_1` and `MXS_2`. Nothing checks this.
 - **If two logins see the same account of the exchange**, put it into the accounts file of one of them.
 - **A ring takes one program.** A second one ends with an error that names the process of the first. This does not work on Windows, and not with adapters or programs of version 0.7.0 and older.
@@ -168,7 +168,7 @@ capacity = 4096
 
 ### Borrowed Money
 
-`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. Only `hw-adapter-okx-priv` sends it.
+`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. Only `hw-adapter-okx-priv`, `hw-adapter-bybit-priv`, `hw-adapter-bitget-priv` and `hw-adapter-binance-priv` send it. Bitget tells it without interest, see its section.
 
 **Do not subtract `CASH_DEBT` from `CASH_CURRENT`.** Many exchanges count borrowed money in the balance, but not every debt: one that comes from losses or fees was never added to it. `CASH_EQUITY` is what belongs to the client, where the exchange sends it.
 
@@ -380,7 +380,7 @@ All of them have 8 decimal places.
 
 ## Account Data of OKX
 
-`hw-adapter-okx-priv` publishes the balances and positions of any number of OKX accounts. Every account needs an API key of its own that **can only read**. The program refuses every other key, and it can send nothing but six requests that read. Orders and fills are not published.
+`hw-adapter-okx-priv` publishes the balances and positions of any number of OKX accounts. Every account needs an API key of its own that **can only read**. The program refuses every other key, and it can send nothing but six requests that read, and on its stream a login and a subscription to balances and positions. Orders and fills are not published.
 
 > **It has never run with a real key.** Its tests use an invented exchange on the same computer. Try it with a demo account first, and compare what it shows with the page of OKX.
 
@@ -406,7 +406,11 @@ Examples of all three files are in `deploy/`: `hw-adapter-okx-priv.example.toml`
 - The key file must belong to the user that runs the program, with the mode `0600`. Keys are never given on the command line.
 - `region` is the site where the account is registered: `global` (www.okx.com), `eea` (my.okx.com) or `us` (app.okx.com). A key works only there. Turkey is not supported.
 - A sub-account needs a key of its own. The key of the main account does not show it.
-- The program asks every minute what the key can do. If it got more rights, or OKX refuses it, all holdings of the account become `STALE`, the other accounts go on, and it checks again after 10 minutes.
+- The program asks every minute what the key can do. If it got more rights, or OKX does not accept it or its signature, all holdings of the account become `STALE`, the other accounts go on, and it checks again after 10 minutes.
+- **A right that is missing for one call** holds only that part, for example the positions: it is `STALE`, the account is not complete, and it is asked again after 10 minutes. The rest goes on. If OKX refuses the question about the key itself, the whole account stops.
+- **A refused address.** If something before OKX answers with status 403, all logins send no request for a minute, or longer if the answer says so.
+
+**The connections.** Each login keeps one connection to the stream, on port 443: `ws.okx.com`, `wseea.okx.com` or `wsus.okx.com`, for the demo `wspap.okx.com`, `wseeapap.okx.com` or `wsuspap.okx.com`. OKX allows 30 for each account, with those of other programs, and three new ones in a second from one address. The program starts at most two in a second, so 100 logins need about 50 seconds after a start. The loads do not wait for that.
 
 **The accounts file** says whose account each one is, by the `uid` that OKX itself reports for the key. So a key in the wrong place never shows a client the data of another. An account that is not in the file is not published. All account names begin with `OK_`.
 
@@ -424,8 +428,12 @@ Examples of all three files are in `deploy/`: `hw-adapter-okx-priv.example.toml`
 - **Decimal places** are in `DECIMALS` for prices, `QTY_DECIMALS` for sizes and `AMT_DECIMALS` for amounts. Usually they are 8. With 8 places an amount ends at 92 billion. For coins of which an account has more, set `places = { PEPE = 2 }`. Otherwise that balance is `STALE`.
 - **`POS_VM` is in the currency of the margin**, such as USDT or BTC, and not always in dollars. `NameInfo` has it.
 - **A value of 0 can mean "not given".** OKX leaves out some values, depending on the mode of the account. The field is then missing, or 0 if it had a value before. **`POS_LIQ_PRICE` 0 or missing does not mean that a position cannot be liquidated.**
-- **How fresh the values are.** Positions and the trading account are loaded every 10 seconds, the funding account every 30 seconds. Without a good answer they become `STALE` after 30 and 120 seconds. When more than 70 percent of the request limit is used, both get longer. Do not use the values for the risk check of an order.
-- **A closed holding becomes 0** after two answers in a row lack it, so after up to 20 seconds. In the funding account one answer is enough. An error never closes anything.
+- **How fresh the values are.** A stream brings every change of a position or of the trading account at once, and prices, profits and margins about every 5 seconds. Everything is also loaded every 60 seconds, as a check. Do not use the values for the risk check of an order.
+- **Without the stream nothing becomes stale at once.** Positions and the trading account are then loaded every 10 seconds until it is back. If the loads fail as well, they become `STALE` after 30 seconds. The program gives the stream up and starts a new one if its regular messages stay away for more than 20 seconds, or if two loads in a row show another size for a change that the stream had told already, or if the stream still shows a holding that the loads have closed. A newer change in a load alone is no reason, because its message may still come. OKX repeats only what there is: without a position or a coin, silence is normal, and the loads come every 10 seconds instead.
+- **The funding account has no stream.** It is loaded every 30 seconds, and is `STALE` after 120 seconds without a good answer. When more than 70 percent of the request limit is used, all loads become slower, and these times longer.
+- **A closed holding becomes 0** as soon as the stream says so. OKX says nothing when an option or a future expires. Then two loads in a row must lack it, which takes up to about 20 seconds. A message of the stream that only repeats the old state does not keep it open. If the loads fail meanwhile, it becomes `STALE` after 90 seconds. In the funding account one load is enough. An error never closes anything. A spot margin position of size 0 is closed, unless margin is left in it.
+- **If loads and stream disagree for good.** A load with an older time than a message is not used at first. If three loads in a row that were asked after the message still say otherwise, they count, and the log says so. A later load that shows the holding after all counts too, and so does a newer message.
+- **Totals.** A message of the stream that lacks a field of the total leaves its value as it was; only a load takes it away.
 
 **Not shown**
 
@@ -433,6 +441,256 @@ Examples of all three files are in `deploy/`: `hw-adapter-okx-priv.example.toml`
 - The margin of a single position, for the same reason. The totals have it.
 - Money in trading bots, copy trading and earn products, and positions of bots and of copied traders. The log says so if OKX reports any. Bot money is part of `CASH_EQUITY`.
 - Event contracts.
+
+## Account Data of Bybit
+
+`hw-adapter-bybit-priv` publishes the balances and positions of any number of Bybit accounts. It works like the program for OKX: every account needs a key of its own that **can only read**, and the program can send nothing but seven requests that read, and on the stream a login, two subscriptions and pings. Orders and fills are not published.
+
+> **It has never run with a real key.** Its tests use an invented exchange on the same computer. Try it with a demo account first, and compare what it shows with the page of Bybit.
+
+```bash
+hw-adapter-bybit-priv --config /etc/highway/hw-adapter-bybit-priv.toml
+```
+
+`hw-core` needs an entry in `[[adapters]]` for each account, as for OKX. Examples of the three files are in `deploy/`: `hw-adapter-bybit-priv.example.toml`, `hw-adapter-bybit-priv.accounts.example.toml` and `hw-adapter-bybit-priv.key.example.toml`.
+
+**The account** must be a unified account of version 2.0. Older ones are refused.
+
+**The key**
+
+- Make a **read-only** key of the type "system-generated", for positions, options, spot and the wallet. The program refuses every key that can write.
+- It also refuses a read-only key with rights that it does not need: withdrawals, Bybit Pay, P2P, cards, affiliates, block trades, posts, FIX, and every right that it does not know.
+- **Bind it to the address of the server.** Without that the login does not start, unless `allow_unbound_key = true` is set. Such a key ends after 90 days, and the log warns 14 days before. Keys for the demo and the testnet do not need an address.
+- `region` is the site where the account is registered: `global` (bybit.com), `tr`, `kz`, `ge`, `ae`, `eu`, `id`, `jp` or `hk`. A key works only there. Ask Bybit first whether `eu` gives keys for a program of your own. The demo is only at `global`.
+- A sub-account needs a key of its own.
+- The program asks every 30 seconds what the key can do and which margin mode the account has. If the key got more rights, or Bybit refuses it, all holdings of the account become `STALE`, and it checks again after 10 minutes. They also become `STALE` if the key could not be checked for 15 minutes.
+
+**The accounts file** says whose account each `uid` is, as for OKX. All account names begin with `BY_`.
+
+| Path | Values |
+|---|---|
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<SYMBOL>`, such as `POS_BTCUSDT` | `POS_CURRENT` (negative if short), `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` (unrealised profit), `POS_LIQ_PRICE`, `POS_LEVERAGE`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_UTA_<COIN>`, the unified account | `CASH_CURRENT`, `CASH_BLOCKED` (only spot orders), `CASH_EQUITY`, `CASH_DEBT`, `POS_IM`, `POS_MM`, and with isolated margin `CASH_AVAIL` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_FUND_<COIN>`, the funding wallet | `CASH_CURRENT`, `CASH_AVAIL` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_UTA_USD`, the whole unified account in dollars | `CASH_CURRENT`, `CASH_EQUITY`, `CASH_COLLATERAL`, `CASH_AVAIL`, `POS_IM`, `POS_MM`, `POS_VM` (without options) |
+
+- **The unit of a size depends on the contract.** Linear contracts and options count in the coin, inverse contracts such as `BTCUSD` in dollars. Profit and margins are in the currency of the settlement: USDT, USDC, or the coin for inverse contracts. `NameInfo` has both.
+- **In hedge mode** a position ends with `_L` or `_S`, for the long and the short side.
+- **With isolated margin there is no total.** If there was one before, it stays `STALE`. `CASH_UTA_USDT` is then always there, also with 0.
+- **With portfolio margin** Bybit gives no margin, leverage or liquidation price for a single position, and no margin for a single coin. These fields are then missing, or 0 if they had a value before. **`POS_LIQ_PRICE` 0 or missing does not mean that a position cannot be liquidated.**
+- **`CASH_CURRENT` contains coins that were borrowed for spot margin.** `CASH_EQUITY` is what belongs to the client.
+- **Totals and coins are two views of the same money.** Never add them up.
+- **How fresh the values are.** A stream brings a change of a position or of the balance of a coin at once. Bybit sends nothing when only prices move, so profits, margins, equity and totals come with the loads: positions and the unified account every 10 seconds, the funding wallet every 60 seconds. They become `STALE` after 30 and 180 seconds without a good answer, even if the stream goes on. Do not use them for the risk check of an order.
+- **Without the stream only the speed is lost.** The loads go on as before. The program gives the stream up and starts a new one if a load shows a new size of a position and the stream has not told it within 10 seconds. A quiet stream alone is normal. For the sites `ae` and `eu`, and for the testnet of `jp` and `hk`, Bybit documents no private stream, so the program uses none there.
+- **If the stream and the loads disagree**, the newer one counts. If three loads in a row contradict a message, the loads win, also if the message comes again and again.
+- **A closed holding becomes 0** as soon as the stream says so, or when two loads in a row lack it, at least 5 seconds apart. That takes up to about 20 seconds, in the funding wallet about 70. After each of these loads the program also asks for that symbol or coin alone, and closes nothing that Bybit still shows there. It asks for at most 20 in one load, and for at most 5 seconds. The others are `STALE` until it is their turn. An error never closes anything.
+- **A key without the right for a part** makes that part `STALE`. The rest goes on. The program sends a refused request again only after 10 minutes.
+- **An error for one settlement currency**, such as USDC, does not stop the other linear contracts. From the second failed load on, the positions in that currency are `STALE`. So are, until the error is over, positions that the loads no longer show, because nothing is closed while an answer is missing.
+- **The request limit.** Bybit counts all requests from one address: 600 in 5 seconds. The program uses at most 300, for all accounts together. One account needs about 35 to 60 in a minute, because each list with positions takes one request more, and a few more while its balances change. With more than about 40 to 70 accounts the loads become slower, and the times above longer. If Bybit blocks the address, the program asks nothing for 10 minutes, and everything becomes `STALE`.
+
+**Not shown:** money in earn products, trading bots, copy trading and loans, the greeks of options, and the funding wallet of the demo. Bybit does not say whether its balances contain stocks.
+
+## Account Data of Bitget
+
+`hw-adapter-bitget-priv` publishes the balances and positions of any number of Bitget accounts. It works like the program for OKX: every account needs a key of its own that **can only read**, and the program can send nothing but requests that read. Orders and fills are not published.
+
+> **It has never run with a real key.** Its tests use an invented exchange on the same computer. Try it with a demo account first, and compare what it shows with the page of Bitget.
+
+```bash
+hw-adapter-bitget-priv --config /etc/highway/hw-adapter-bitget-priv.toml
+```
+
+`hw-core` needs an entry in `[[adapters]]` for each account, as for OKX. Examples of the three files are in `deploy/`: `hw-adapter-bitget-priv.example.toml`, `hw-adapter-bitget-priv.accounts.example.toml` and `hw-adapter-bitget-priv.key.example.toml`.
+
+**The account** must be a unified account, with the level basic, advanced or isolated. Classic and hybrid accounts and other levels are refused. While Bitget moves an account, its holdings are `STALE`.
+
+**The key**
+
+- Make a **read-only** key with a passphrase, of the HMAC kind. The program refuses every key that can write.
+- Give it exactly the areas "Unified account management" and "Unified account trade". "Copy trading positions" may be there too. Any other area is refused, and so is a missing one of the first two.
+- **Bind it to the address of the server.** Without that the login does not start, unless `allow_unbound_key = true` is set. Demo keys do not need an address.
+- `region` is `global`, the only one.
+- A sub-account needs a key of its own.
+- The program asks every 30 seconds what the key can do and which kind of account it has. If the key got more rights, or Bitget refuses it, all holdings of the account become `STALE`, and it checks again after 10 minutes. If it cannot check for 10 minutes, they become `STALE` too.
+- **For the demo**, make the key in the demo trading of Bitget and set `network = "demo"`. There is no testnet.
+
+**The accounts file** says whose account each user id is, as for OKX. All account names begin with `BG_`.
+
+| Path | Values |
+|---|---|
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<SYMBOL>`, such as `POS_BTCUSDT` | `POS_CURRENT` (negative if short), `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` (unrealised profit), `POS_LIQ_PRICE`, `POS_LEVERAGE`, `POS_IM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_UTA_<COIN>`, the unified account | `CASH_CURRENT`, `CASH_EQUITY`, `CASH_AVAIL`, `CASH_BLOCKED` (only spot orders), `CASH_DEBT` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_FUND_<COIN>`, the funding account | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_UTA_USD`, the whole unified account in dollars | `CASH_EQUITY`, `CASH_COLLATERAL`, `POS_VM`, `POS_IM`, `POS_MM` |
+
+- **Sizes of USDT and USDC futures count in the coin.** Their profit and margin are in USDT or USDC.
+- **Coin-margined futures are shown without values, as `STALE`.** Bitget does not say in which unit their sizes count. The path tells that there is a position, and it becomes 0 when it is closed.
+- **In hedge mode** a position ends with `_L` or `_S`, for the long and the short side. **With isolated margin** it also ends with `_I`, such as `POS_BTCUSDT_L_I`.
+- **With the account level isolated**, the total has only `CASH_EQUITY`.
+- A position has no `POS_MM`: Bitget gives a rate and no amount. `POS_LIQ_PRICE` 0 or missing does not mean that a position cannot be liquidated.
+- **`CASH_CURRENT` contains coins that were borrowed.** `CASH_EQUITY` has the loans taken off.
+- **`CASH_DEBT` is the borrowed amount without interest.** It is left out when more may be owed than that: when the balance is negative, when the equity is more negative than the loan, or when Bitget gives no equity or loan. A client may then see 0 where a number was before. **So 0 or missing does not prove that nothing is owed.** Look at `CASH_EQUITY`.
+- **Totals and coins are two views of the same money.** Never add them up.
+- **How fresh the values are.** Positions and the unified account are loaded every 10 seconds, the funding account every 60 seconds. A stream brings changes of positions, coins and totals sooner; `CASH_DEBT` and `POS_IM` of a position come only with the loads. Positions and the unified account become `STALE` after 30 seconds without a good load, the funding account after 180 seconds. A quiet stream makes nothing `STALE`. Do not use these values for the risk check of an order.
+- **The loads decide.** If three loads in a row show an older state than a message of the stream, the third one is taken.
+- **A closed holding becomes 0** at once when the stream says that a position has ended. Otherwise a position needs about 10 seconds, a coin of the unified account about 20, and in the funding account about 60. A coin with a loan stays until Bitget's list of loans lacks it too. An error never closes anything.
+- **A part that Bitget refuses for the key**, or does not offer in the demo, becomes `STALE` and is asked again after 10 minutes. The rest goes on.
+- **The request limit.** The program uses at most 5,600 requests in a minute from one address, for all accounts together. One account needs about 30, more when its stream is busy. With more than about 100 accounts the loads can become slower, and the times above longer. If Bitget says that there are too many requests, all accounts pause for 30 seconds to 5 minutes. Only the first 80 accounts of a program have a stream; the others have loads only.
+
+**Not shown:** earn products and Cash+, trading bots, copy trading, loans outside the unified account, CFD, Stock+ and the OTC account. An account that leads copy trading may lack those positions, and the log says so.
+
+## Account Data of Deribit
+
+`hw-adapter-deribit-priv` publishes the balances and positions of any number of Deribit accounts. It works like the program for OKX: every account needs a key of its own that **can only read**, and the program can send nothing that changes an account. Orders and fills are not published.
+
+> **It has never run with a real key.** Its tests use an invented exchange on the same computer. Try it with an account of the testnet first, and compare what it shows with the page of Deribit.
+
+```bash
+hw-adapter-deribit-priv --config /etc/highway/hw-adapter-deribit-priv.toml
+```
+
+`hw-core` needs an entry in `[[adapters]]` for each account, as for OKX. Examples of the three files are in `deploy/`: `hw-adapter-deribit-priv.example.toml`, `hw-adapter-deribit-priv.accounts.example.toml` and `hw-adapter-deribit-priv.key.example.toml`.
+
+**The account** can be a main account or a subaccount. Each one needs a key of its own, and one `[[login]]`.
+
+**The key**
+
+- Give it `account:read` and `trade:read`. The program refuses every key that can write, and every right that it does not know. Read rights for the wallet, block trades, block RFQ and custody are accepted, but not needed.
+- **Bind it to the address of the server.** Without that the login does not start, unless `allow_unbound_key = true` is set. Keys of the testnet (`network = "testnet"`) do not need an address. There is no demo network.
+- The key file has the client id and either the client secret, or for an Ed25519 key the file with the private key. The secret is never sent to Deribit.
+- The program checks the key at every login and then every minute. If the key got more rights, or Deribit refuses it, all holdings of the account become `STALE`, and the program tries again after 10 minutes. It warns 30 days before a key expires.
+- **At most 31 accounts on one server address.** Deribit takes 32 connections from an address, and a renewal of a login needs one more for a moment. Other programs on the same address count too, such as the one for the public prices of Deribit, so the real number is lower then. Above 31 the program warns, but starts.
+
+**The accounts file** says whose account each id is, as for OKX. The code is the id that Deribit shows for the account. All account names begin with `DB_`. With `scope = "limits"` only balances are published. An account that is not in the file is not published.
+
+| Path | Values |
+|---|---|
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<INSTRUMENT>`, such as `POS_BTC-PERPETUAL` | `POS_CURRENT` (negative if short), `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` (profit), `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_MAIN_<COIN>`, one coin | `CASH_CURRENT` (balance), `CASH_EQUITY`, `CASH_AVAIL` (what can be withdrawn), `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_CROSS_USD`, the whole account with cross collateral | `CASH_EQUITY`, `CASH_COLLATERAL` (margin balance), `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_SEG_<COIN>`, the margin account of one coin | `CASH_EQUITY`, `CASH_COLLATERAL` (margin balance), `CASH_AVAIL` (available funds), `POS_IM`, `POS_MM` |
+
+All of them also have `DECIMALS`, `QTY_DECIMALS` and `AMT_DECIMALS`. A value that Deribit does not give is missing, or 0 if it had one before. **There is no `CASH_DEBT`**, no leverage and no liquidation price.
+
+- **The unit of a size depends on the contract.** Inverse futures and perpetuals, such as `BTC-PERPETUAL`, count in dollars. Linear futures and all options count in the coin. `NameInfo` has it.
+- **Prices are as Deribit quotes them**, so an option that settles in its coin has its price in that coin. Profit and margins are in the currency of the settlement, which `NameInfo` has too.
+- **`POS_VM` of a future** is the floating profit since the last settlement; older profit is already in the balance. **Of an option** it is the whole profit of the position.
+- **Cross or segregated is a setting of the account.** With cross collateral there is one total in dollars, otherwise one total for each coin. Totals and coins are two views of the same money. Never add them up. If the setting changes, the totals of the old one stay `STALE` until the program starts again.
+- **Which coins appear.** Coins with money, and coins that had some since the program started. An account with nothing at all shows `CASH_MAIN_USDC` with 0.
+- **How fresh the values are.** A stream brings changes of balances at once, and positions after a trade. Positions are also loaded every 5 seconds and balances every 10 seconds. They become `STALE` after 20 and 35 seconds without a good load, also if the stream goes on, and later if the loads are slowed down by the request limit. A lost connection makes everything `STALE` at once. Do not use these values for the risk check of an order.
+- **`CASH_BLOCKED` comes only with a load**, so it can be a few seconds older than the other values of the coin.
+- **A total can be `STALE` for a short time** after a message that changes a coin but does not tell the total. The next load brings it back; if messages never stop, this takes up to about a minute.
+- **A closed holding becomes 0** at once if a load shows it with size 0. If a message shows size 0, the size is 0 at once, and the next load closes the position. A position that is only missing needs two loads that lack it, a few seconds. A coin that is missing from a load is `STALE` and asked for by its name: it becomes 0 if balance and equity are 0, else its values are published again. `CASH_MAIN_USDC` is not closed this way. An error never closes anything.
+- **The request limit** is counted by Deribit for each account, and one account needs only a small part of it. If Deribit still says that there are too many requests, that account is `STALE` and waits 5 to 60 seconds; the others go on.
+- **Sizes must be exact to 8 places.** Deribit can send a size with a tiny error from adding binary numbers, such as `0.30000000000000004`; that is accepted. A larger difference makes the position `STALE`. A very large size that was added up in hundreds of steps can for this reason be `STALE`, or differ by one in the 8th place.
+- **Other amounts have 8 places** and are rounded. For a coin of which an account can have more than 92 billion, set fewer in `places`.
+- **A position is `STALE`** if the program cannot read it: a combination, an instrument that is not in the list of Deribit yet, or a linear future whose two sizes do not agree.
+
+**Not shown:** orders and fills, greeks, spot trades as positions (they are balances), locks of a currency (only in the log), and isolated positions of subaccounts that the key of the main account cannot see (the log says that there are some).
+
+## Account Data of Binance
+
+`hw-adapter-binance-priv` publishes the balances and positions of any number of Binance accounts. Every account needs a key of its own that **can only read**, and the program can send nothing but requests that read. Orders and fills are not published.
+
+> **It has never run with a real key.** An early version was tried on a demo account: spot, USD-M and COIN-M balances and positions were read and were right, options could be reached, and the streams of spot, USD-M, COIN-M and options connected. **Everything under `/sapi` (the key check, the kind of the account, margin, Earn, the funding and P2P wallets, the wallet overview), portfolio margin, and a change that arrives through a stream have only run against an invented exchange** on the same computer. Compare what it shows with the pages of Binance before you rely on it.
+
+```toml
+# In the config of hw-core, once for each account
+[[adapters]]
+name = "binance-priv-a1"
+source_id = 221
+shm_path = "/dev/shm/hw-in-binance-priv-a1.ring"
+capacity = 4096
+```
+
+```bash
+hw-adapter-binance-priv --config /etc/highway/hw-adapter-binance-priv.toml
+```
+
+Examples of all three files are in `deploy/`: `hw-adapter-binance-priv.example.toml` for the settings, `hw-adapter-binance-priv.accounts.example.toml` for the owners of the accounts, and `hw-adapter-binance-priv.key.example.toml` for a key.
+
+**The account** is a classic account or a portfolio margin account of the kind `PM_2`. Portfolio Margin Pro and other kinds are refused. Only binance.com is supported, so `region` is `global`. The testnet is not supported; `network` is `mainnet` or `demo`.
+
+**The key**
+
+- Give it **Enable Reading** and no other right. The program refuses a key with any right to trade, borrow, transfer or withdraw, and with any right that it does not know. The right to read through FIX is accepted too.
+- **Bind it to the address of the server.** Without that the login does not start, unless `allow_unbound_key = true` is set.
+- An Ed25519 key, which Binance prefers, or a key with a secret. The key file must belong to the user that runs the program, with the mode `0600`. Keys are never given on the command line.
+- A sub-account needs a key of its own.
+- The program asks every 5 minutes what the key can do, and also when the spot stream ends. If the key got more rights, or Binance refuses it, all holdings of the account become `STALE`, the other accounts go on, and it checks again after 10 minutes. If the check itself cannot be made for 10 minutes, everything becomes `STALE` too.
+- **A demo key cannot be checked**, because Binance has no such call for demo. The program says so in the log. Never put a real key into a demo setup.
+
+**The calls that are not `GET`.** Binance wants `POST` for the funding wallet, although the call only reads. `POST` also creates, and `PUT` keeps alive, the "listen key" of a stream of USD-M, COIN-M, options, margin and portfolio margin. A listen key only opens the stream that tells about the account. None of these calls can trade or move money, they are made only after the key check has succeeded, and the program has no way to send `DELETE` or a body. The listen key is kept out of the log.
+
+**The accounts file** says whose account each one is, by the `uid` that Binance itself reports for the key. So a key in the wrong place never shows a client the data of another. An account that is not in the file is not published. All account names begin with `BN_`. With `scope = "limits"` an account shows balances and limits, and no positions.
+
+| Path | Values |
+|---|---|
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_SPOT_<COIN>`, the spot wallet | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_USDM_<COIN>` and `CASH_COINM_<COIN>`, the futures wallets | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_EQUITY`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_USDM_USDT`, or `CASH_TOTAL_USDM_USD` in the multi-assets mode | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_EQUITY`, `POS_VM`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<SYMBOL>`, a USD-M position, such as `POS_BTCUSDT` | `POS_CURRENT` (negative if short), `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` (unrealised profit), `POS_LIQ_PRICE`, `POS_LEVERAGE`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<SYMBOL>`, a COIN-M position, such as `POS_BTCUSD_PERP` | the same, with `POS_CURRENT` in contracts |
+| `PRIV.<OWNER>.<ACCOUNT>.LIMIT_POS_<SYMBOL>`, for each symbol with a USD-M position | `LIMIT_VALUE` (the largest value allowed), `LIMIT_USED` (not given while both sides are open) |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_CROSS_<COIN>`, cross margin | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED`, `CASH_DEBT`, `CASH_EQUITY` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_ISO_<PAIR>_<COIN>`, isolated margin, such as `CASH_ISO_BTCUSDT_BTC` | the same five |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_CROSS_BTC` | `CASH_EQUITY`, `CASH_DEBT` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_CROSS_USDT` | `CASH_COLLATERAL` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_OPT_<COIN>`, the options wallet | `CASH_CURRENT`, `CASH_AVAIL` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_OPT_USDT` | `CASH_EQUITY`, `POS_VM`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<SYMBOL>`, an option, such as `POS_BTC-270326-100000-C` | `POS_CURRENT` in contracts, `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_PM_<COIN>`, portfolio margin | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED`, `CASH_DEBT` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_PM_USD` | `CASH_EQUITY`, `CASH_COLLATERAL`, `CASH_AVAIL`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_EARNF_<COIN>`, Simple Earn flexible | `CASH_CURRENT` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_EARNL_<COIN>`, Simple Earn locked | `CASH_CURRENT`, `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_FUND_<COIN>`, the funding wallet | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_P2P_<COIN>`, the P2P wallet | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED` |
+
+A portfolio margin account has its futures positions and limits at the same paths as a classic account.
+
+- **The unit of a size** is the coin for USD-M, and contracts for COIN-M and options. `NameInfo` says `contract` for those, but not how much one contract stands for. Profit and margins of a COIN-M position are in its coin, such as BTC, and those of options in USDT. COIN-M has no total.
+- **In hedge mode** a position ends with `_L` or `_S`, for the long and the short side.
+- **An isolated futures position** has the same path as a cross one.
+- **In the multi-assets mode** of USD-M, Binance does not say in what the margins of a single position are, so `POS_IM` and `POS_MM` of a position are missing. Without that mode the USD-M total counts USDT only, and the log says so if a position is settled in another coin.
+- **`CASH_DEBT`** is what was borrowed plus the interest. `CASH_CURRENT` of a cross or isolated margin coin contains borrowed coins; `CASH_EQUITY` is the net amount.
+- **US shares** are in the funding wallet as `CASH_FUND_EQ_<TICKER>`, such as `CASH_FUND_EQ_AAPL`. **Their unit is shares, not money.** This has not been seen with a real account.
+- **bStocks** (tokenised shares) are ordinary coins here. Binance can apply a multiplier to the quantity that it displays, and **it is not verified whether the balances are before or after it.**
+- **The same money can show in several places. Never add them up.** A flexible Earn position can also appear in the spot wallet, as a coin that begins with `LD`. Totals and coins of a margin wallet are two views of the same money.
+- **Decimal places** are in `DECIMALS` for prices, `QTY_DECIMALS` for sizes and `AMT_DECIMALS` for amounts. Usually they are 8. With 8 places an amount ends at 92 billion. For coins of which an account has more, set `places = { PEPE = 2 }`.
+- **A value can be missing.** Where Binance gives none, the field is missing. **A missing `POS_LIQ_PRICE`, or 0, does not mean that a position cannot be liquidated.**
+
+**How fresh the values are**
+
+| Wallet | Loaded every | `STALE` without a good answer after |
+|---|---|---|
+| Spot | 30 seconds, 60 while its stream runs | 90 seconds |
+| USD-M, COIN-M, portfolio margin | 30 seconds | 90 seconds |
+| Margin, options, funding | 60 seconds | 3 minutes |
+| Earn, P2P | 5 minutes | 15 minutes |
+
+- The spot stream brings changed balances at once. The other streams only say that something changed, and the program then loads: at once after a quiet time, and then at most every 5 seconds for futures, 10 for margin and portfolio margin, and 15 for options. These pauses double when more than half of a request limit is used. Funding, P2P and Earn have no stream.
+- Without a stream, the loads go on as in the table. There is none for margin and portfolio margin on demo.
+- With many accounts, or when much of a request limit is used, all of these times become longer.
+- Do not use the values for the risk check of an order.
+
+**A closed holding becomes 0** when Binance lists it with nothing in it, or, for positions, limits, Earn, funding and P2P, when two whole answers in a row lack it. The second one follows a few seconds after the first. An option also closes when its day of expiry (UTC) is over and two answers lack it. A coin or an isolated pair that is only missing from a list of spot, futures, margin, options or portfolio margin becomes `STALE`, not 0, and so do an option that has not expired and a COIN-M position of portfolio margin. `CASH_SPOT_USDT` is always there, also with 0. An error never closes anything.
+
+**`STATUS` and completeness.** `PRIV.<OWNER>.<ACCOUNT>.ACCOUNT` is described under "The State of an Account". With Binance an account is often not complete, because a list cannot prove that nothing is missing: **an account with margin, options or portfolio margin never is.** So **a demo account never becomes complete**, since it always asks for options. Read the values anyway; they are marked `STALE` one by one.
+
+**Money elsewhere.** Every 10 minutes the program asks which wallets of the account have money. If one has money that it does not read, such as copy trading or trading bots, or a wallet with a name that it does not know, the account is not complete, the log names the wallet, and an account that was loaded is loaded once more. It can be complete again after three such answers in a row show nothing unread, which takes about half an hour. The names of the wallets are assumed and have not been seen with a real account. If the question itself fails, the last answer stays for 30 minutes (longer where many logins make the program ask less often); after that the account is not complete until the question succeeds again. Before the first answer, the account is not complete.
+
+**The request limit.** Binance counts requests by the address, together with all other programs there, and the program keeps to about half of each limit. As a rough figure, one address serves about 20 accounts with futures and options at the times above, and about 200 with loads up to ten times slower; busy accounts lower both numbers. Beyond that, values become `STALE`. If Binance says there were too many requests, the program waits, and nothing is closed.
+
+**Demo** has spot, USD-M, COIN-M and options only. Margin, portfolio margin, Earn, funding, P2P and the wallet overview are not read. Demo options use the options testnet of Binance.
+
+**Not shown**
+
+- Orders and fills, and the greeks of options.
+- Stock options, dual investment, on-chain yields, soft staking, Discount Buy, Portfolio Account investor, shares on loan, unsettled money, copy trading and trading bots.
+- Loans and other debts, apart from `CASH_DEBT` of margin and portfolio margin.
+- The options of a portfolio margin account.
+- USD-M of an account in the credits trading mode (`BNFCR`).
+- Accounts of Portfolio Margin Pro.
 
 ## Databento
 
