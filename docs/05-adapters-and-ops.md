@@ -159,7 +159,7 @@ shm_path = "/dev/shm/hw-in-asts-priv-2.ring"
 capacity = 4096
 ```
 
-- **The adapters for the accounts of OKX, Bybit, Bitget and Deribit are different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
+- **The adapters for the accounts of OKX, Bybit, Bitget, Deribit and Binance are different**: one program takes any number of accounts, each as a `[[login]]` with a ring and a source id of its own. If one login is refused, the others go on. If the program stops, all of them become stale.
 - **Give each pair of `owner` and `account` to one adapter only**, also if one login has the money of a client and another one the securities. Otherwise both write the same `ACCOUNT` record, and it can say that the account is complete when it is not. Use two names, such as `MXS_1` and `MXS_2`. Nothing checks this.
 - **If two logins see the same account of the exchange**, put it into the accounts file of one of them.
 - **A ring takes one program.** A second one ends with an error that names the process of the first. This does not work on Windows, and not with adapters or programs of version 0.7.0 and older.
@@ -168,7 +168,7 @@ capacity = 4096
 
 ### Borrowed Money
 
-`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. Only `hw-adapter-okx-priv`, `hw-adapter-bybit-priv` and `hw-adapter-bitget-priv` send it. Bitget tells it without interest, see its section.
+`CASH_DEBT` on a `CASH_*` path is everything that the account owes in that currency, with interest. It is never negative, and has the decimal places of the other amounts. Only `hw-adapter-okx-priv`, `hw-adapter-bybit-priv`, `hw-adapter-bitget-priv` and `hw-adapter-binance-priv` send it. Bitget tells it without interest, see its section.
 
 **Do not subtract `CASH_DEBT` from `CASH_CURRENT`.** Many exchanges count borrowed money in the balance, but not every debt: one that comes from losses or fees was never added to it. `CASH_EQUITY` is what belongs to the client, where the exchange sends it.
 
@@ -583,6 +583,110 @@ All of them also have `DECIMALS`, `QTY_DECIMALS` and `AMT_DECIMALS`. A value tha
 - **A position is `STALE`** if the program cannot read it: a combination, an instrument that is not in the list of Deribit yet, or a linear future whose two sizes do not agree.
 
 **Not shown:** orders and fills, greeks, spot trades as positions (they are balances), locks of a currency (only in the log), and isolated positions of subaccounts that the key of the main account cannot see (the log says that there are some).
+
+## Account Data of Binance
+
+`hw-adapter-binance-priv` publishes the balances and positions of any number of Binance accounts. Every account needs a key of its own that **can only read**, and the program can send nothing but requests that read. Orders and fills are not published.
+
+> **It has never run with a real key.** An early version was tried on a demo account: spot, USD-M and COIN-M balances and positions were read and were right, options could be reached, and the streams of spot, USD-M, COIN-M and options connected. **Everything under `/sapi` (the key check, the kind of the account, margin, Earn, the funding and P2P wallets, the wallet overview), portfolio margin, and a change that arrives through a stream have only run against an invented exchange** on the same computer. Compare what it shows with the pages of Binance before you rely on it.
+
+```toml
+# In the config of hw-core, once for each account
+[[adapters]]
+name = "binance-priv-a1"
+source_id = 221
+shm_path = "/dev/shm/hw-in-binance-priv-a1.ring"
+capacity = 4096
+```
+
+```bash
+hw-adapter-binance-priv --config /etc/highway/hw-adapter-binance-priv.toml
+```
+
+Examples of all three files are in `deploy/`: `hw-adapter-binance-priv.example.toml` for the settings, `hw-adapter-binance-priv.accounts.example.toml` for the owners of the accounts, and `hw-adapter-binance-priv.key.example.toml` for a key.
+
+**The account** is a classic account or a portfolio margin account of the kind `PM_2`. Portfolio Margin Pro and other kinds are refused. Only binance.com is supported, so `region` is `global`. The testnet is not supported; `network` is `mainnet` or `demo`.
+
+**The key**
+
+- Give it **Enable Reading** and no other right. The program refuses a key with any right to trade, borrow, transfer or withdraw, and with any right that it does not know. The right to read through FIX is accepted too.
+- **Bind it to the address of the server.** Without that the login does not start, unless `allow_unbound_key = true` is set.
+- An Ed25519 key, which Binance prefers, or a key with a secret. The key file must belong to the user that runs the program, with the mode `0600`. Keys are never given on the command line.
+- A sub-account needs a key of its own.
+- The program asks every 5 minutes what the key can do, and also when the spot stream ends. If the key got more rights, or Binance refuses it, all holdings of the account become `STALE`, the other accounts go on, and it checks again after 10 minutes. If the check itself cannot be made for 10 minutes, everything becomes `STALE` too.
+- **A demo key cannot be checked**, because Binance has no such call for demo. The program says so in the log. Never put a real key into a demo setup.
+
+**The calls that are not `GET`.** Binance wants `POST` for the funding wallet, although the call only reads. `POST` also creates, and `PUT` keeps alive, the "listen key" of a stream of USD-M, COIN-M, options, margin and portfolio margin. A listen key only opens the stream that tells about the account. None of these calls can trade or move money, they are made only after the key check has succeeded, and the program has no way to send `DELETE` or a body. The listen key is kept out of the log.
+
+**The accounts file** says whose account each one is, by the `uid` that Binance itself reports for the key. So a key in the wrong place never shows a client the data of another. An account that is not in the file is not published. All account names begin with `BN_`. With `scope = "limits"` an account shows balances and limits, and no positions.
+
+| Path | Values |
+|---|---|
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_SPOT_<COIN>`, the spot wallet | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_USDM_<COIN>` and `CASH_COINM_<COIN>`, the futures wallets | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_EQUITY`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_USDM_USDT`, or `CASH_TOTAL_USDM_USD` in the multi-assets mode | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_EQUITY`, `POS_VM`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<SYMBOL>`, a USD-M position, such as `POS_BTCUSDT` | `POS_CURRENT` (negative if short), `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` (unrealised profit), `POS_LIQ_PRICE`, `POS_LEVERAGE`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<SYMBOL>`, a COIN-M position, such as `POS_BTCUSD_PERP` | the same, with `POS_CURRENT` in contracts |
+| `PRIV.<OWNER>.<ACCOUNT>.LIMIT_POS_<SYMBOL>`, for each symbol with a USD-M position | `LIMIT_VALUE` (the largest value allowed), `LIMIT_USED` (not given while both sides are open) |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_CROSS_<COIN>`, cross margin | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED`, `CASH_DEBT`, `CASH_EQUITY` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_ISO_<PAIR>_<COIN>`, isolated margin, such as `CASH_ISO_BTCUSDT_BTC` | the same five |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_CROSS_BTC` | `CASH_EQUITY`, `CASH_DEBT` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_CROSS_USDT` | `CASH_COLLATERAL` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_OPT_<COIN>`, the options wallet | `CASH_CURRENT`, `CASH_AVAIL` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_OPT_USDT` | `CASH_EQUITY`, `POS_VM`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.POS_<SYMBOL>`, an option, such as `POS_BTC-270326-100000-C` | `POS_CURRENT` in contracts, `POS_AVG_PRICE`, `MARK_PRICE`, `POS_VM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_PM_<COIN>`, portfolio margin | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED`, `CASH_DEBT` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_PM_USD` | `CASH_EQUITY`, `CASH_COLLATERAL`, `CASH_AVAIL`, `POS_IM`, `POS_MM` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_EARNF_<COIN>`, Simple Earn flexible | `CASH_CURRENT` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_EARNL_<COIN>`, Simple Earn locked | `CASH_CURRENT`, `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_FUND_<COIN>`, the funding wallet | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED` |
+| `PRIV.<OWNER>.<ACCOUNT>.CASH_P2P_<COIN>`, the P2P wallet | `CASH_CURRENT`, `CASH_AVAIL`, `CASH_BLOCKED` |
+
+A portfolio margin account has its futures positions and limits at the same paths as a classic account.
+
+- **The unit of a size** is the coin for USD-M, and contracts for COIN-M and options. `NameInfo` says `contract` for those, but not how much one contract stands for. Profit and margins of a COIN-M position are in its coin, such as BTC, and those of options in USDT. COIN-M has no total.
+- **In hedge mode** a position ends with `_L` or `_S`, for the long and the short side.
+- **An isolated futures position** has the same path as a cross one.
+- **In the multi-assets mode** of USD-M, Binance does not say in what the margins of a single position are, so `POS_IM` and `POS_MM` of a position are missing. Without that mode the USD-M total counts USDT only, and the log says so if a position is settled in another coin.
+- **`CASH_DEBT`** is what was borrowed plus the interest. `CASH_CURRENT` of a cross or isolated margin coin contains borrowed coins; `CASH_EQUITY` is the net amount.
+- **US shares** are in the funding wallet as `CASH_FUND_EQ_<TICKER>`, such as `CASH_FUND_EQ_AAPL`. **Their unit is shares, not money.** This has not been seen with a real account.
+- **bStocks** (tokenised shares) are ordinary coins here. Binance can apply a multiplier to the quantity that it displays, and **it is not verified whether the balances are before or after it.**
+- **The same money can show in several places. Never add them up.** A flexible Earn position can also appear in the spot wallet, as a coin that begins with `LD`. Totals and coins of a margin wallet are two views of the same money.
+- **Decimal places** are in `DECIMALS` for prices, `QTY_DECIMALS` for sizes and `AMT_DECIMALS` for amounts. Usually they are 8. With 8 places an amount ends at 92 billion. For coins of which an account has more, set `places = { PEPE = 2 }`.
+- **A value can be missing.** Where Binance gives none, the field is missing. **A missing `POS_LIQ_PRICE`, or 0, does not mean that a position cannot be liquidated.**
+
+**How fresh the values are**
+
+| Wallet | Loaded every | `STALE` without a good answer after |
+|---|---|---|
+| Spot | 30 seconds, 60 while its stream runs | 90 seconds |
+| USD-M, COIN-M, portfolio margin | 30 seconds | 90 seconds |
+| Margin, options, funding | 60 seconds | 3 minutes |
+| Earn, P2P | 5 minutes | 15 minutes |
+
+- The spot stream brings changed balances at once. The other streams only say that something changed, and the program then loads: at once after a quiet time, and then at most every 5 seconds for futures, 10 for margin and portfolio margin, and 15 for options. These pauses double when more than half of a request limit is used. Funding, P2P and Earn have no stream.
+- Without a stream, the loads go on as in the table. There is none for margin and portfolio margin on demo.
+- With many accounts, or when much of a request limit is used, all of these times become longer.
+- Do not use the values for the risk check of an order.
+
+**A closed holding becomes 0** when Binance lists it with nothing in it, or, for positions, limits, Earn, funding and P2P, when two whole answers in a row lack it. The second one follows a few seconds after the first. An option also closes when its day of expiry (UTC) is over and two answers lack it. A coin or an isolated pair that is only missing from a list of spot, futures, margin, options or portfolio margin becomes `STALE`, not 0, and so do an option that has not expired and a COIN-M position of portfolio margin. `CASH_SPOT_USDT` is always there, also with 0. An error never closes anything.
+
+**`STATUS` and completeness.** `PRIV.<OWNER>.<ACCOUNT>.ACCOUNT` is described under "The State of an Account". With Binance an account is often not complete, because a list cannot prove that nothing is missing: **an account with margin, options or portfolio margin never is.** So **a demo account never becomes complete**, since it always asks for options. Read the values anyway; they are marked `STALE` one by one.
+
+**Money elsewhere.** Every 10 minutes the program asks which wallets of the account have money. If one has money that it does not read, such as copy trading or trading bots, or a wallet with a name that it does not know, the account is not complete, the log names the wallet, and an account that was loaded is loaded once more. It can be complete again after three such answers in a row show nothing unread, which takes about half an hour. The names of the wallets are assumed and have not been seen with a real account. If the question itself fails, the last answer stays; before the first answer, the account is not complete.
+
+**The request limit.** Binance counts requests by the address, together with all other programs there, and the program keeps to about half of each limit. As a rough figure, one address serves about 20 accounts with futures and options at the times above, and about 200 with loads up to ten times slower; busy accounts lower both numbers. Beyond that, values become `STALE`. If Binance says there were too many requests, the program waits, and nothing is closed.
+
+**Demo** has spot, USD-M, COIN-M and options only. Margin, portfolio margin, Earn, funding, P2P and the wallet overview are not read. Demo options use the options testnet of Binance.
+
+**Not shown**
+
+- Orders and fills, and the greeks of options.
+- Stock options, dual investment, on-chain yields, soft staking, Discount Buy, Portfolio Account investor, shares on loan, unsettled money, copy trading and trading bots.
+- Loans and other debts, apart from `CASH_DEBT` of margin and portfolio margin.
+- The options of a portfolio margin account.
+- USD-M of an account in the credits trading mode (`BNFCR`).
+- Accounts of Portfolio Margin Pro.
 
 ## Databento
 
