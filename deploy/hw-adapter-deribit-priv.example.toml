@@ -1,0 +1,27 @@
+# Settings of hw-adapter-deribit-priv, which publishes the balances and positions of Deribit
+# accounts. All values are examples. See the guide.
+
+# "mainnet", or "testnet" with keys that were made on the test site.
+network = "testnet"
+# Whose account each one is, see hw-adapter-deribit-priv.accounts.example.toml.
+accounts = "/etc/highway/hw-adapter-deribit-priv.accounts.toml"
+# Set this to true to accept keys that are valid from every address. A stolen key works from
+# everywhere then.
+# allow_unbound_key = false
+# Fewer decimal places for currencies of which an account can have more than 92 billion. A change
+# needs a restart.
+# places = { PEPE = 2 }
+
+# Deribit takes 32 connections from one address, and a new token needs one more for a moment:
+# with more than 31 accounts, not all can keep their connections.
+# One for each account. Without key_file, a single login takes its key from HW_DERIBIT_KEY and
+# HW_DERIBIT_SECRET, or HW_DERIBIT_PRIVATE_KEY_FILE.
+[[login]]
+# Only for the log.
+name = "a1"
+region = "global"
+# See hw-adapter-deribit-priv.key.example.toml.
+key_file = "/etc/highway/keys/deribit-a1.toml"
+# The same two values as in the config of hw-core. Every login needs its own.
+shm_path = "/dev/shm/hw-in-deribit-priv-a1.ring"
+source_id = 301
