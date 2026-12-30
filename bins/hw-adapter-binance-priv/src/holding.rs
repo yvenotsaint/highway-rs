@@ -27,9 +27,11 @@ pub(crate) enum Part {
     EarnLocked,
     Fund,
     P2p,
+    /// Money in wallets that this program does not read. It never holds anything.
+    Unread,
 }
 
-pub(crate) const PARTS: [Part; 15] = [
+pub(crate) const PARTS: [Part; 16] = [
     Part::Spot,
     Part::UsdmCoins,
     Part::UsdmPositions,
@@ -45,6 +47,7 @@ pub(crate) const PARTS: [Part; 15] = [
     Part::EarnLocked,
     Part::Fund,
     Part::P2p,
+    Part::Unread,
 ];
 
 impl Part {
@@ -62,6 +65,7 @@ impl Part {
             Self::EarnLocked => "EARNL",
             Self::Fund => "FUND",
             Self::P2p => "P2P",
+            Self::Unread => "OTHER",
         }
     }
 }
@@ -81,7 +85,8 @@ impl hw_crypto_priv::Part for Part {
             | Self::EarnFlexible
             | Self::EarnLocked
             | Self::Fund
-            | Self::P2p => Kind::Cash,
+            | Self::P2p
+            | Self::Unread => Kind::Cash,
         }
     }
 
@@ -102,7 +107,8 @@ impl hw_crypto_priv::Part for Part {
             | Self::Cross
             | Self::Isolated
             | Self::OptionCoins
-            | Self::PmCoins => 1,
+            | Self::PmCoins
+            | Self::Unread => 1,
         }
     }
 

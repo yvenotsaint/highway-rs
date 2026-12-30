@@ -13,13 +13,13 @@ use crate::access::{
 };
 use crate::api::{
     Api, ApiError, Endpoint, PoolName, CM_ACCOUNT, CM_CONTRACTS, CM_RISK, CROSS, EARN_FLEXIBLE,
-    EARN_LOCKED, FUNDING, INFO, ISOLATED, OPT_ACCOUNT, OPT_POSITIONS, P2P, PERMISSIONS, PM_ACCOUNT,
-    PM_BALANCE, PM_CM_ACCOUNT, PM_CM_RISK, PM_UM_ACCOUNT, PM_UM_CONFIG, PM_UM_RISK, PORTFOLIO,
-    SPOT, UM_ACCOUNT, UM_CONFIG, UM_INFO, UM_POSITIONS, UM_SYMBOLS,
+    EARN_LOCKED, FUNDING, INFO, ISOLATED, OPT_ACCOUNT, OPT_POSITIONS, OVERVIEW, P2P, PERMISSIONS,
+    PM_ACCOUNT, PM_BALANCE, PM_CM_ACCOUNT, PM_CM_RISK, PM_UM_ACCOUNT, PM_UM_CONFIG, PM_UM_RISK,
+    PORTFOLIO, SPOT, UM_ACCOUNT, UM_CONFIG, UM_INFO, UM_POSITIONS, UM_SYMBOLS,
 };
 use crate::holding::Part;
 use crate::rows::futures::{Coinm, Usdm};
-use crate::rows::{earn, funding, margin, options, pm, spot, Listed, Places};
+use crate::rows::{earn, funding, margin, options, overview, pm, spot, Listed, Places};
 
 /// COIN-M takes the modes that the load of USD-M has just asked for, if they are not older.
 const SHARED_MODES_AGE: Duration = Duration::from_secs(60);
@@ -43,10 +43,12 @@ pub(crate) enum Wallet {
     EarnLocked,
     Fund,
     P2p,
+    /// Which wallets have money in them.
+    Overview,
 }
 
 impl Wallet {
-    pub(crate) const ALL: [Self; 13] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::Spot,
         Self::Usdm,
         Self::Coinm,
@@ -60,6 +62,7 @@ impl Wallet {
         Self::EarnLocked,
         Self::Fund,
         Self::P2p,
+        Self::Overview,
     ];
 
     pub(crate) fn parts(self) -> &'static [Part] {
@@ -77,6 +80,7 @@ impl Wallet {
             Self::EarnLocked => &[Part::EarnLocked],
             Self::Fund => &[Part::Fund],
             Self::P2p => &[Part::P2p],
+            Self::Overview => &[Part::Unread],
         }
     }
 
@@ -89,7 +93,8 @@ impl Wallet {
             | Self::EarnFlexible
             | Self::EarnLocked
             | Self::Fund
-            | Self::P2p => PoolName::Sapi,
+            | Self::P2p
+            | Self::Overview => PoolName::Sapi,
             Self::Options => PoolName::Options,
             Self::Pm | Self::PmUm | Self::PmCm => PoolName::Portfolio,
         }
@@ -100,6 +105,7 @@ impl Wallet {
         let calls: &[Endpoint] = match self {
             Self::Fund => return FUNDING.weight,
             Self::P2p => &[P2P],
+            Self::Overview => &[OVERVIEW],
             Self::Spot => &[SPOT],
             Self::Usdm | Self::Coinm => &[UM_ACCOUNT, UM_CONFIG, UM_POSITIONS, CM_ACCOUNT, CM_RISK],
             Self::Cross | Self::Isolated => &[CROSS, ISOLATED],
@@ -127,6 +133,7 @@ impl Wallet {
             Self::Cross | Self::Isolated | Self::Options | Self::Fund => 2,
             // A page of Earn is heavy.
             Self::EarnFlexible | Self::EarnLocked | Self::P2p => 10,
+            Self::Overview => 20,
         }
     }
 }
@@ -173,6 +180,11 @@ pub(crate) enum Found {
         /// The modes of the futures with which the rows were read, asked after them.
         modes: Option<Modes>,
     },
+    /// The names of the wallets that have something in them.
+    Overview {
+        asked: Instant,
+        names: Vec<String>,
+    },
     /// Binance does not have the call. No fault, and no money is known to be there.
     Absent,
     /// The wallet cannot be read.
@@ -198,6 +210,10 @@ pub(crate) async fn run_job(api: Arc<Api>, job: Job, contracts_age: Duration) ->
     };
     Done { job, result }
 }
+
+const NOT_SHOWN: &str = "not shown: stock options, dual investment, on-chain yields, loans \
+     and other debts, soft staking, PM Pro, Discount Buy, Portfolio Account investor, shares \
+     on loan, unsettled money, copy trading and trading bots";
 
 /// The rights of the key come first. Nothing else is asked with a key that may do more.
 async fn check(api: &Api) -> Result<Checked, Problem> {
@@ -226,7 +242,9 @@ async fn check(api: &Api) -> Result<Checked, Problem> {
             Wallet::EarnLocked,
             Wallet::Fund,
             Wallet::P2p,
+            Wallet::Overview,
         ]);
+        checked.notes.push(NOT_SHOWN.to_string());
     }
     match kind {
         AccountKind::Classic => classic_wallets(products, &mut checked),
@@ -297,6 +315,7 @@ async fn load(api: &Api, wallet: Wallet, contracts_age: Duration) -> Result<Foun
         Wallet::EarnLocked => earn_load(api, &EARN_LOCKED, Part::EarnLocked).await,
         Wallet::Fund => fund_load(api).await,
         Wallet::P2p => p2p_load(api).await,
+        Wallet::Overview => overview_load(api).await,
     };
     match found {
         Err(Problem::Api(problem)) if is_refused(&problem) => Ok(Found::Left {
@@ -488,6 +507,19 @@ async fn p2p_load(api: &Api) -> Result<Found, Problem> {
         uid: None,
         listed: vec![funding::read(Part::P2p, &reply.body, &places)],
         modes: None,
+    })
+}
+
+async fn overview_load(api: &Api) -> Result<Found, Problem> {
+    let reply = api.ask(&OVERVIEW).await?;
+    let unreadable = ApiError::Unreadable {
+        path: OVERVIEW.call.path,
+        status: 200,
+    };
+    let names = overview::holding(&reply.body).ok_or(unreadable)?;
+    Ok(Found::Overview {
+        asked: reply.asked,
+        names,
     })
 }
 

@@ -40,6 +40,7 @@ fn the_program_only_reads() {
             "/sapi/v1/simple-earn/flexible/position",
             "/sapi/v1/simple-earn/locked/position",
             "/sapi/v1/asset/get-p2p-asset",
+            "/sapi/v1/asset/wallet/balance",
         ]
     );
     for endpoint in CALLS {

@@ -73,6 +73,13 @@ pub(super) static RENEWING: Pace = Pace {
     ..FAST
 };
 
+/// The overview, 20 intervals apart, comes often.
+pub(super) static OFTEN_LOOKED: Pace = Pace {
+    load: Duration::from_millis(100),
+    followed: Duration::from_millis(300),
+    ..FAST
+};
+
 pub(super) static SHORT_SILENCE: Pace = Pace {
     silence: Duration::from_millis(900),
     ..FAST
@@ -167,6 +174,7 @@ pub(super) struct Account {
     /// The rows of the funding wallet.
     pub(super) funding: Value,
     pub(super) p2p: Value,
+    pub(super) overview: Value,
 }
 
 impl Account {
@@ -193,6 +201,7 @@ impl Account {
             earn_total_grows: false,
             funding: json!([]),
             p2p: json!([]),
+            overview: json!([]),
             cross: json!({
                 "userAssets": [{"asset": "BNB", "free": "3", "locked": "0", "borrowed": "1",
                                 "interest": "0", "netAsset": "2"}],
@@ -528,6 +537,7 @@ impl State {
             }),
             _ if path == api::FUNDING.path => account.funding.clone(),
             _ if path == api::P2P.call.path => account.p2p.clone(),
+            _ if path == api::OVERVIEW.call.path => account.overview.clone(),
             _ if path == api::CROSS.call.path => account.cross.clone(),
             _ if path == api::ISOLATED.call.path => account.isolated.clone(),
             _ if path == api::OPT_ACCOUNT.call.path => account.options.clone(),
@@ -772,6 +782,12 @@ impl Bench {
 
     pub(super) fn state<T>(&self, read: impl FnOnce(&State) -> T) -> T {
         read(&lock(&self.state))
+    }
+
+    /// Whether any line of the log has this text.
+    pub(super) fn logged(&self, text: &str) -> bool {
+        let log = LOG.0.lock().unwrap_or_else(PoisonError::into_inner);
+        log.contains(text)
     }
 
     pub(super) fn assert_no_violations(&self) {

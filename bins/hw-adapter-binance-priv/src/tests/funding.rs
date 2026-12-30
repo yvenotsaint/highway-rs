@@ -5,9 +5,9 @@ use hw_types::complete_load::{CASH, LIMITS, POSITIONS};
 use hw_types::keys::{KEY_CASH_AVAIL, KEY_CASH_BLOCKED, KEY_CASH_CURRENT};
 use serde_json::{json, Value};
 
-use super::fake::{reply, Bench, Setup, RENEWING};
+use super::fake::{reply, Bench, Setup, OFTEN_LOOKED, RENEWING};
 use super::{live, LONG, UNIT};
-use crate::api::{FUNDING, P2P, PERMISSIONS};
+use crate::api::{FUNDING, OVERVIEW, P2P, PERMISSIONS};
 use hw_crypto_priv::test_support::Reply;
 
 pub(super) fn row(asset: &str, amounts: [&str; 4]) -> Value {
@@ -136,4 +136,75 @@ async fn the_p2p_wallet_is_published_like_the_funding_wallet() {
         .await;
     bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
     bench.assert_no_violations();
+}
+
+fn wallet(name: &str, balance: &str) -> Value {
+    json!({"activate": true, "walletName": name, "balance": balance})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn money_in_a_wallet_that_is_not_read_makes_cash_incomplete() {
+    let mut setup = funded();
+    setup.pace = &OFTEN_LOOKED;
+    setup.accounts[0].overview = json!([
+        wallet("Spot", "1.5"),
+        wallet("Funding", "0.2"),
+        wallet("Copy Trading", "0.00000001"),
+        wallet("Trading Bots", "0"),
+        wallet("Something New", "7"),
+    ]);
+    let mut bench = Bench::start(setup).await;
+    bench
+        .wait(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT, live(2 * UNIT))
+        .await;
+    bench.wait_complete(0, POSITIONS | LIMITS).await;
+    bench.settle(LONG).await;
+    assert_eq!(bench.hubs[0].complete(), Some(POSITIONS | LIMITS));
+    assert!(bench.logged("Copy Trading"));
+    assert!(bench.logged("Something New"));
+    assert!(!bench.logged("Trading Bots has"));
+    assert!(!bench.logged("Funding has"));
+    assert!(!bench.logged("0.00000001"));
+    bench.change(|state| state.accounts[0].overview = json!([wallet("Spot", "1.5")]));
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    bench.assert_no_secrets();
+}
+
+async fn an_overview_that_fails(status: u16, code: i64) {
+    let mut setup = funded();
+    let down = reply(status, &json!({"code": code, "msg": "HIDDEN text"}));
+    setup.instead.push((OVERVIEW.call.path, 0, down));
+    let mut bench = Bench::start(setup).await;
+    bench.wait_asked(OVERVIEW.call.path, 1).await;
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    bench.settle(LONG).await;
+    assert_eq!(bench.hubs[0].complete(), Some(POSITIONS | CASH | LIMITS));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overview_that_is_down_disturbs_nothing() {
+    an_overview_that_fails(500, -1000).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overview_that_the_key_may_not_read_disturbs_nothing() {
+    an_overview_that_fails(401, -2015).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn money_that_comes_later_into_an_unread_wallet_takes_complete_back() {
+    let mut setup = funded();
+    setup.pace = &OFTEN_LOOKED;
+    let mut bench = Bench::start(setup).await;
+    bench.wait_complete(0, POSITIONS | CASH | LIMITS).await;
+    bench.change(|state| {
+        state.accounts[0].overview = json!([wallet("Late Money", "1")]);
+    });
+    bench.wait_complete(0, POSITIONS | LIMITS).await;
+    bench.settle(LONG).await;
+    assert_eq!(bench.hubs[0].complete(), Some(POSITIONS | LIMITS));
+    assert_eq!(
+        bench.see(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT),
+        live(2 * UNIT)
+    );
 }

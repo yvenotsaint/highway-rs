@@ -21,13 +21,15 @@ use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use self::follow::{Feed, Follow};
-use self::jobs::{run_job, Checked, Done, Found, Job, Problem, Wallet};
+pub(crate) use self::jobs::Wallet;
+use self::jobs::{run_job, Checked, Done, Found, Job, Problem};
 use self::memory::Memory;
 use crate::access::{Modes, Refused};
 use crate::api::listen::Product;
 use crate::api::{Api, ApiError};
 use crate::holding::{Holding, Part, PARTS};
 use crate::rows::futures::outside_totals;
+use crate::rows::overview;
 use crate::rows::Listed;
 use crate::stream::{End, News};
 
@@ -136,6 +138,10 @@ pub(crate) struct Session {
     loads: BTreeMap<Wallet, u32>,
     /// Jobs that Binance has refused: they are not to be hurried.
     refused: BTreeSet<Job>,
+    /// Whether the overview has had its say since the account was begun.
+    is_looked: bool,
+    /// Whether the last overview has found money that is not read.
+    has_unread: bool,
     /// Numbers the loads, so that each is newer than the one before.
     marks: u64,
     /// What was last logged, so that it is not repeated.
@@ -162,6 +168,8 @@ impl Session {
             modes: None,
             loads: BTreeMap::new(),
             refused: BTreeSet::new(),
+            is_looked: false,
+            has_unread: false,
             marks: 0,
             problems: BTreeMap::new(),
             pace,
@@ -309,11 +317,20 @@ impl Session {
             },
             Ok(Found::Left { reason }) => self.left_out(job, reason),
             Ok(Found::Absent) => self.absent(job),
+            Ok(Found::Overview { asked, names }) => {
+                self.succeeded(job);
+                self.look(asked, &names);
+            }
             Err(Problem::Refused(refused)) => self.stop(job, &Stop::Refused(refused)),
             Err(Problem::Api(problem @ (ApiError::Key { .. } | ApiError::Signature { .. }))) => {
                 self.stop(job, &Stop::Key(problem));
             }
-            Err(Problem::Api(problem)) => self.failed(job, problem.to_string()),
+            Err(Problem::Api(problem)) => {
+                if job == Job::Load(Wallet::Overview) {
+                    self.look_no_further();
+                }
+                self.failed(job, problem.to_string());
+            }
         }
         Ok(())
     }
@@ -410,7 +427,16 @@ impl Session {
         // Portfolio margin has its positions in the parts of the futures.
         let loaded: BTreeSet<Part> = wallets.iter().flat_map(|w| w.parts()).copied().collect();
         for wallet in Wallet::ALL {
-            if wallets.contains(&wallet) {
+            if wallet == Wallet::Overview {
+                // The first load waits for what the overview says. It has no age: a failing
+                // one changes nothing.
+                if wallets.contains(&wallet) {
+                    let schedule = Schedule::new(self.interval(wallet), self.pace.gap);
+                    self.schedules.insert(Job::Load(wallet), schedule);
+                } else {
+                    self.look_no_further();
+                }
+            } else if wallets.contains(&wallet) {
                 let schedule = Schedule::new(self.interval(wallet), self.pace.gap);
                 self.schedules.insert(Job::Load(wallet), schedule);
                 let until = self.good_until(wallet);
@@ -530,6 +556,11 @@ impl Session {
         if let Output::Account(table) = &mut self.output {
             table.report(format!("{wallet:?} is left out: {reason}"));
         }
+        // What the overview cannot tell changes nothing.
+        if wallet == Wallet::Overview {
+            self.look_no_further();
+            return;
+        }
         self.gap(wallet);
         if let Some(seen) = self.seen.get_mut(&wallet) {
             seen.is_stale = true;
@@ -551,6 +582,59 @@ impl Session {
         if let Output::Account(table) = &mut self.output {
             table.report(format!("Binance does not have the call of {wallet:?} yet"));
         }
+    }
+
+    /// Money in a wallet that is not read: nobody may take the cash for all of it.
+    fn look(&mut self, asked: Instant, names: &[String]) {
+        let is_loaded = |wallet: &Wallet| {
+            let job = Job::Load(*wallet);
+            self.schedules.contains_key(&job) && !self.refused.contains(&job)
+        };
+        let unread: Vec<&String> = names
+            .iter()
+            .filter(|name| !overview::is_read(name, is_loaded))
+            .collect();
+        let had_unread = std::mem::replace(&mut self.has_unread, !unread.is_empty());
+        let Output::Account(table) = &mut self.output else {
+            return;
+        };
+        for name in &unread {
+            let shown = overview::shown(name);
+            table.report(format!("{shown} has money that is not read"));
+        }
+        // What was complete cannot be taken back: the account has to be loaded anew.
+        if self.has_unread && !had_unread && table.is_loaded() {
+            self.begin_anew();
+            return;
+        }
+        self.is_looked = true;
+        let load = Load {
+            asked,
+            rows: Vec::new(),
+            is_whole: unread.is_empty(),
+        };
+        table.load(Part::Unread, load);
+    }
+
+    /// There is no overview: nothing is known to be elsewhere.
+    fn look_no_further(&mut self) {
+        if !self.is_looked {
+            self.is_looked = true;
+            self.without(Wallet::Overview, &BTreeSet::new());
+        }
+    }
+
+    /// Load everything again, for what `hw-core` was told is complete.
+    fn begin_anew(&mut self) {
+        let Some(checked) = &self.checked else {
+            return;
+        };
+        let (wallets, unread) = (checked.wallets.clone(), checked.unread.clone());
+        self.stop_loads();
+        if let Output::Account(table) = &mut self.output {
+            table.begin();
+        }
+        self.begin_wallets(&wallets, &unread);
     }
 
     fn is_ready(&self, feed: Feed) -> bool {
@@ -735,6 +819,7 @@ impl Session {
         self.follows.values_mut().for_each(Follow::stop);
         self.seen.clear();
         self.loads.clear();
+        self.is_looked = false;
         self.refused.retain(|job| *job == Job::Check);
         self.schedules.retain(|job, _| *job == Job::Check);
         if let Some(check) = self.schedules.get_mut(&Job::Check) {
@@ -759,7 +844,11 @@ fn feed_of(wallet: Wallet) -> Option<Feed> {
         Wallet::Options => Product::Options,
         Wallet::Cross | Wallet::Isolated => Product::Margin,
         Wallet::Pm | Wallet::PmUm | Wallet::PmCm => Product::Portfolio,
-        Wallet::EarnFlexible | Wallet::EarnLocked | Wallet::Fund | Wallet::P2p => return None,
+        Wallet::EarnFlexible
+        | Wallet::EarnLocked
+        | Wallet::Fund
+        | Wallet::P2p
+        | Wallet::Overview => return None,
     };
     Some(Feed::Key(product))
 }

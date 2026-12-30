@@ -218,9 +218,12 @@ const PAGE_SIZE: u32 = 100;
 /// New on 2026-12-31; before that, Binance may not have it.
 pub(crate) const P2P: Endpoint = at(Venue::Sapi, "/sapi/v1/asset/get-p2p-asset", 1);
 
+/// What each wallet of the account holds, of which only the names are used.
+pub(crate) const OVERVIEW: Endpoint = at(Venue::Sapi, "/sapi/v1/asset/wallet/balance", 60);
+
 /// Everything that the program can ask. All of it only reads.
 #[cfg(test)]
-pub(crate) const CALLS: [Endpoint; 27] = [
+pub(crate) const CALLS: [Endpoint; 28] = [
     TIME,
     PERMISSIONS,
     INFO,
@@ -248,6 +251,7 @@ pub(crate) const CALLS: [Endpoint; 27] = [
     EARN_FLEXIBLE,
     EARN_LOCKED,
     P2P,
+    OVERVIEW,
 ];
 
 const WINDOW: Duration = Duration::from_secs(60);
