@@ -1368,3 +1368,162 @@ async fn lost_streams_are_started_again_ever_later() {
     }
     world.check();
 }
+
+/// The stream repeats positions every few seconds. A repeat says nothing new, so the loads that
+/// are behind it still add up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_message_does_not_keep_the_loads_out() {
+    let mut world = started().await;
+    let connection = world.wait_connected(0, None).await;
+    let change = json!([streamed("ACMEUSDT", "long", "6", 10)]);
+    world.send(connection, "position", exchange_ms(), &change);
+    world.wait(0, "POS_ACMEUSDT_L", live(6)).await;
+    for tick in 0..1_500 {
+        if world.see(0, "POS_ACMEUSDT_L") == live(5) {
+            return world.check();
+        }
+        if tick % 10 == 0 {
+            let newest = world.connection(0).unwrap();
+            world.send(newest, "position", exchange_ms(), &change);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the loads never decide");
+}
+
+/// The time of a message about the account is the time of sending, so every repeat looks new.
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_account_messages_do_not_keep_the_loads_out() {
+    let mut world = started().await;
+    let connection = world.wait_connected(0, None).await;
+    let message = account_message("150");
+    world.send(connection, "account", exchange_ms() + 60_000, &message);
+    world.wait(0, "CASH_UTA_USDT", live(150)).await;
+    for tick in 0..1_500 {
+        if world.see(0, "CASH_UTA_USDT") == live(100) {
+            return world.check();
+        }
+        if tick % 10 == 0 {
+            world.send(connection, "account", exchange_ms() + 60_000, &message);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the loads never decide");
+}
+
+const USDT_LIST: &str = "/api/v3/position/current-position?category=USDT-FUTURES";
+
+/// A position that opens or closes before every answer with the list.
+fn toggle(client: &mut Client, asked: &str) {
+    if asked != USDT_LIST {
+        return;
+    }
+    if client
+        .positions
+        .iter()
+        .any(|row| row["symbol"] == "BETAUSDT")
+    {
+        client.positions.retain(|row| row["symbol"] != "BETAUSDT");
+    } else {
+        let now = exchange_ms();
+        let opened = position("USDT-FUTURES", "BETAUSDT", "long", "1", now);
+        client.positions.push(opened);
+    }
+}
+
+/// On a busy account a list often shows a change before its message has come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_follows_the_load_is_not_lost() {
+    let world = started().await;
+    let connection = world.wait_connected(0, None).await;
+    // The loads after the subscription are over.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let count = |world: &World| world.asked(0, USDT_LIST);
+    let mut seen = count(&world);
+    world.change(|bitget| bitget.each = Some(toggle));
+    for _ in 0..8 {
+        while count(&world) == seen {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        seen = count(&world);
+        let is_open = {
+            let bitget = world.bitget.lock().unwrap();
+            let positions = &bitget.clients[0].positions;
+            positions.iter().any(|row| row["symbol"] == "BETAUSDT")
+        };
+        // The answer is processed first.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let size = if is_open { "1" } else { "0" };
+        let message = json!([streamed("BETAUSDT", "long", size, exchange_ms())]);
+        world.send(connection, "position", exchange_ms(), &message);
+    }
+    assert_eq!(world.connection(0), Some(connection));
+    world.check();
+}
+
+/// A new start of the loads asks a refused request once more. Without that the part would never
+/// be loaded, and the load of the account would not end.
+async fn refused_then_started_again(
+    pace: &'static Pace,
+    start_again: fn(&mut Bitget),
+    back: fn(&mut Bitget),
+) {
+    let mut world = World::new().await;
+    world.pace = pace;
+    world.start("mainnet", [true, true]).await;
+    world.wait_loaded(0).await;
+    world.change(|bitget| bitget.instead = Some((ASSETS.path, 0, reply("40014", &json!([])))));
+    world.wait_asked(0, &ASSETS, 1).await;
+    // What was on its way arrives.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = world.asked(0, ASSETS.path);
+    world.change(start_again);
+    // Longer than a key is trusted without a check.
+    tokio::time::sleep(pace.longest_trust.min(Duration::from_secs(3)) + Duration::from_secs(1))
+        .await;
+    let checks = world.asked(0, SETTINGS.path);
+    world.change(back);
+    // Still refused: asked once, then the load ends without this part being whole.
+    world.wait_asked(0, &SETTINGS, 2).await;
+    assert!(world.asked(0, SETTINGS.path) > checks);
+    world.wait_complete(0, ALL_POSITIONS).await;
+    assert_eq!(world.see(0, "CASH_UTA_USDT"), stale(100));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.asked(0, ASSETS.path), asked + 1);
+    world.check();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_mode_asks_a_refused_request_once_more() {
+    refused_then_started_again(
+        &FAST,
+        |bitget| bitget.clients[0].settings["accountLevel"] = json!("basic"),
+        |_| {},
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_account_asks_a_refused_request_once_more() {
+    refused_then_started_again(
+        &FAST,
+        |bitget| bitget.clients[0].settings["accountMode"] = json!("switching"),
+        |bitget| bitget.clients[0].settings["accountMode"] = json!("unified"),
+    )
+    .await;
+}
+
+/// The key could not be checked for too long, and is accepted again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_is_accepted_again_asks_a_refused_request_once_more() {
+    const SHORT: Pace = Pace {
+        longest_trust: Duration::from_secs(3),
+        ..FAST
+    };
+    refused_then_started_again(
+        &SHORT,
+        |bitget| bitget.instead = Some((INFO.path, 0, reply("45001", &Value::Null))),
+        |bitget| bitget.instead = Some((ASSETS.path, 0, reply("40014", &json!([])))),
+    )
+    .await;
+}

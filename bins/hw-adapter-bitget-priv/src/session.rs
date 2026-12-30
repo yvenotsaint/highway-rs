@@ -401,7 +401,7 @@ impl Session {
         let judged = self.changes.load(&mut listed.rows, asked);
         let found: BTreeSet<Holding> = listed.rows.iter().map(|row| row.holding.clone()).collect();
         let missing = table.missing(part, &found);
-        let unclear = judge_missing(
+        let (unclear, gone) = judge_missing(
             &mut self.changes,
             &mut self.absence,
             (part, asked),
@@ -430,18 +430,18 @@ impl Session {
         if is_in_doubt {
             self.hurry(job);
         }
-        let lost = Lost {
+        // The first load of a part finds everything.
+        let opened = judged.opened.into_iter().filter(|_| was_loaded);
+        let difference = Difference {
             sizes: corrections.sizes,
-            // The first load of a part finds everything.
-            opened: if was_loaded { judged.opened } else { 0 },
-            closed: corrections.closed.saturating_add(judged.closed),
+            changed: opened.chain(judged.closed).chain(gone).collect(),
         };
-        self.compare(part, asked, lost, judged.contradicted.len());
+        self.compare(part, asked, difference, judged.contradicted.len());
     }
 
     /// Whether the stream has lost something, or says something else than the loads. Only
     /// positions can show that: money moves all the time between two loads.
-    fn compare(&mut self, part: Part, asked: Instant, lost: Lost, contradicted: usize) {
+    fn compare(&mut self, part: Part, asked: Instant, found: Difference, contradicted: usize) {
         if part.is_positions() && contradicted > 0 {
             let reason = format!("{contradicted} positions are older in the loads than in it");
             self.end_stream(End::Lost(reason));
@@ -455,18 +455,19 @@ impl Session {
             return;
         }
         if !part.is_positions() {
-            self.note_balances(lost.total().saturating_add(contradicted));
+            let count = found.sizes.saturating_add(found.changed.len());
+            self.note_balances(count.saturating_add(contradicted));
             return;
         }
-        let is_lost = follow.compare(part, asked, lost.total());
-        if lost.total() > 0 {
+        let unheard = follow.found(part, found.changed);
+        let lost = found.sizes.saturating_add(unheard);
+        let is_lost = follow.compare(part, asked, lost);
+        if lost > 0 {
             info!(
-                "[{}] {part:?} had no message for {} sizes, {} new and {} gone; {} in all since \
-                 the stream began",
+                "[{}] {part:?} had no message for {} sizes and {unheard} openings or closings; \
+                 {} in all since the stream began",
                 self.api.name,
-                lost.sizes,
-                lost.opened,
-                lost.closed,
+                found.sizes,
                 follow.missed()
             );
         }
@@ -565,6 +566,12 @@ impl Session {
         };
         for note in listed.notes {
             table.report(note);
+        }
+        if let Some(follow) = self.follow.as_mut() {
+            listed
+                .rows
+                .iter()
+                .for_each(|row| follow.heard(&row.holding));
         }
         let sorted = self.changes.sort(listed.rows);
         for row in sorted.rows {
@@ -680,6 +687,9 @@ impl Session {
         self.stream = None;
         self.follow = None;
         self.changes.restart();
+        // A new start asks a refused request once more. Without that its part would never count
+        // as loaded, and the load would not end.
+        self.held.retain(|job, _| *job == Job::Check);
         self.schedules.retain(|job, _| *job == Job::Check);
         if let Some(check) = self.schedules.get_mut(&Job::Check) {
             check.cancelled();
@@ -694,23 +704,14 @@ impl Session {
     }
 }
 
-/// What a load shows that no message has told.
-#[derive(Clone, Copy)]
-struct Lost {
+/// What a load shows that no message has told before it.
+struct Difference {
     sizes: usize,
-    opened: usize,
-    closed: usize,
+    /// Holdings that have opened or closed. Their messages may still come.
+    changed: BTreeSet<Holding>,
 }
 
-impl Lost {
-    fn total(self) -> usize {
-        self.sizes
-            .saturating_add(self.opened)
-            .saturating_add(self.closed)
-    }
-}
-
-/// Rows for the `missing` holdings that are not proven to be gone; the others are noted.
+/// Rows for the `missing` holdings that are not proven to be gone, and those that are.
 fn judge_missing(
     changes: &mut Changes,
     absence: &mut Absence,
@@ -718,7 +719,7 @@ fn judge_missing(
     listed: &Listed,
     mut missing: BTreeSet<Holding>,
     proof: &Proof,
-) -> Vec<Row<Holding>> {
+) -> (Vec<Row<Holding>>, BTreeSet<Holding>) {
     // A load says nothing about what a message has told after it was asked for.
     missing.retain(|holding| !changes.is_heard_since(holding, asked));
     let unclear = absence.judge(part, listed.is_whole, &listed.rows, missing.clone(), proof);
@@ -726,10 +727,11 @@ fn judge_missing(
         missing.remove(&row.holding);
         changes.unclear(&row.holding);
     });
-    if listed.is_whole {
-        missing.iter().for_each(|holding| changes.gone(holding));
+    if !listed.is_whole {
+        missing.clear();
     }
-    unclear
+    missing.iter().for_each(|holding| changes.gone(holding));
+    (unclear, missing)
 }
 
 /// Whether the last good load of `part` is young enough.

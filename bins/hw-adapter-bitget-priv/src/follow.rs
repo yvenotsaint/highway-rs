@@ -22,6 +22,8 @@ pub(crate) struct Follow {
     wrong_loads: BTreeMap<Part, u32>,
     /// Sizes that a load had and no message had told.
     missed: usize,
+    /// Openings and closings that the last load of each part has found, and no message since.
+    unheard: BTreeMap<Part, BTreeSet<Holding>>,
 }
 
 impl Follow {
@@ -30,6 +32,21 @@ impl Follow {
             since: Instant::now(),
             wrong_loads: BTreeMap::new(),
             missed: 0,
+            unheard: BTreeMap::new(),
+        }
+    }
+
+    /// A load of `part` has found these openings and closings. Their messages may still come, so
+    /// returns how many of those of the load before have none.
+    pub(crate) fn found(&mut self, part: Part, changed: BTreeSet<Holding>) -> usize {
+        let before = self.unheard.insert(part, changed);
+        before.map_or(0, |unheard| unheard.len())
+    }
+
+    /// A message about `holding` has come.
+    pub(crate) fn heard(&mut self, holding: &Holding) {
+        for unheard in self.unheard.values_mut() {
+            unheard.remove(holding);
         }
     }
 
@@ -128,9 +145,9 @@ pub(crate) struct Judged {
     /// Holdings whose row the table will not take.
     pub(crate) behind: BTreeSet<Holding>,
     /// Open holdings that were not known.
-    pub(crate) opened: usize,
+    pub(crate) opened: BTreeSet<Holding>,
     /// Holdings that the rows report as closed.
-    pub(crate) closed: usize,
+    pub(crate) closed: BTreeSet<Holding>,
 }
 
 impl Changes {
@@ -181,6 +198,7 @@ impl Changes {
 
     /// Whether the table takes this row of a message. Only then it counts as heard.
     pub(crate) fn accept(&mut self, row: &Row<Holding>) -> bool {
+        let is_news = row.mark.is_some() && !self.is_repeat(row);
         if let Some(mark) = row.mark {
             let is_ignored = self.seen.get(&row.holding).is_some_and(|known| {
                 let is_ended = known.status == Status::Ended && row.state != State::Closed;
@@ -193,12 +211,28 @@ impl Changes {
         } else {
             self.unclear(&row.holding);
         }
-        self.older.remove(&row.holding);
-        self.adopted.remove(&row.holding);
+        // The stream repeats itself every few seconds. Only news start the count again.
+        if is_news {
+            self.older.remove(&row.holding);
+            self.adopted.remove(&row.holding);
+        }
         if self.heard.len() < MOST_REMEMBERED || self.heard.contains_key(&row.holding) {
             self.heard.insert(row.holding.clone(), Instant::now());
         }
         true
+    }
+
+    /// Whether a message says nothing that is not known. About a coin and about the totals none
+    /// can be told from a repeat: their messages have the time of sending, not of a change.
+    fn is_repeat(&self, row: &Row<Holding>) -> bool {
+        if !matches!(row.holding, Holding::Contract { .. }) {
+            return true;
+        }
+        self.seen.get(&row.holding).is_some_and(|known| {
+            Some(known.mark) == row.mark
+                && known.status == status_of(row)
+                && known.size == size_of(row)
+        })
     }
 
     fn record(&mut self, row: &Row<Holding>, mark: u64) {
@@ -232,12 +266,12 @@ impl Changes {
             row.mark = Some(mark);
             let was_there = known.is_some_and(|known| known.status.is_there());
             let is_there = status_of(row).is_there();
-            judged.opened = judged
-                .opened
-                .saturating_add(usize::from(is_there && !was_there));
-            judged.closed = judged
-                .closed
-                .saturating_add(usize::from(!is_there && was_there));
+            if is_there && !was_there {
+                judged.opened.insert(row.holding.clone());
+            }
+            if was_there && !is_there {
+                judged.closed.insert(row.holding.clone());
+            }
             self.record(row, mark);
         }
         judged
@@ -427,6 +461,30 @@ mod tests {
             assert_eq!(changes.open_mark(&unclear.holding), None, "{mark:?}");
             assert!(changes.accept(&row(6, Some(1))));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeat_does_not_start_the_count_again() {
+        let mut changes = Changes::default();
+        for expected in [None, None, Some(6)] {
+            assert!(changes.accept(&row(5, Some(1))));
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            assert_eq!(load(&mut changes, 1, Some(9)), expected);
+        }
+    }
+
+    /// An opening or closing is lost only if its message has not come by the next load.
+    #[tokio::test]
+    async fn a_change_without_a_message_counts_at_the_next_load() {
+        let mut follow = Follow::new();
+        let holding = row(1, None).holding;
+        let found = || BTreeSet::from([holding.clone()]);
+        assert_eq!(follow.found(Part::Trading, found()), 0);
+        follow.heard(&holding);
+        assert_eq!(follow.found(Part::Trading, found()), 0);
+        assert_eq!(follow.found(Part::Funding, BTreeSet::new()), 0);
+        assert_eq!(follow.found(Part::Trading, BTreeSet::new()), 1);
+        assert_eq!(follow.found(Part::Trading, BTreeSet::new()), 0);
     }
 
     #[tokio::test(start_paused = true)]
