@@ -347,11 +347,13 @@ async fn a_used_up_limit_does_not_keep_the_heartbeat_answer() {
     assert_eq!(world.asked(0, "private/get_positions"), polls);
     let question = json!({"jsonrpc": "2.0", "method": "heartbeat",
         "params": {"type": "test_request"}});
+    // Counted before the question: the answer can come at once.
+    let before = world.asked(0, "public/test");
     world
         .socket
         .send(world.connection(0).unwrap(), &question.to_string());
     let began = tokio::time::Instant::now();
-    world.wait_asked(0, "public/test", 1).await;
+    until("public/test", || world.asked(0, "public/test") > before).await;
     assert!(began.elapsed() < Duration::from_secs(3));
 }
 

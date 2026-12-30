@@ -242,8 +242,10 @@ async fn a_heartbeat_question_is_answered() {
     let connection = world.connection(0).unwrap();
     let question = json!({"jsonrpc": "2.0", "method": "heartbeat",
         "params": {"type": "test_request"}});
+    // Counted before the question: the answer can come at once.
+    let before = world.asked(0, "public/test");
     world.socket.send(connection, &question.to_string());
-    world.wait_asked(0, "public/test", 1).await;
+    until("public/test", || world.asked(0, "public/test") > before).await;
     // An answer that nobody waits for changes nothing.
     let answer = json!({"jsonrpc": "2.0", "id": 999_999, "result": [], "testnet": false});
     world.socket.send(connection, &answer.to_string());
