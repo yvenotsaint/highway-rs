@@ -522,3 +522,102 @@ async fn it_tells_what_a_stream_lacks_and_what_a_load_leaves_open() {
     assert!(!bench.table.is_in_doubt(Wallet::Contracts));
     assert!(bench.table.missing(Wallet::Contracts, &listed).is_empty());
 }
+
+fn status(bench: &Bench) -> Option<Seen> {
+    bench.hub.see("PRIV.C001.IV_1.ACCOUNT", KEY_STATUS)
+}
+
+/// A deposit or a first position of a part without holdings would not be seen.
+#[tokio::test(start_paused = true)]
+async fn a_silent_part_without_holdings_makes_the_account_incomplete() {
+    let mut bench = Bench::loaded().await;
+    assert_eq!(status(&bench), live(account_status::COMPLETE));
+    advance(31 * SECOND).await;
+    assert!(bench.table.check_silence(Wallet::Funding, 1));
+    bench.serve();
+    assert_eq!(status(&bench), live(account_status::INCOMPLETE));
+    bench.table.hear(Wallet::Funding);
+    bench.serve();
+    assert_eq!(status(&bench), live(account_status::COMPLETE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_repeat_does_not_keep_an_ended_holding() {
+    let mut bench = Bench::loaded().await;
+    let only_btc = [("BTC", 1, 5)];
+    for _ in 0..2 {
+        bench.update(open(position("ETH"), 1, 7));
+        // An older one is no news either.
+        bench.update(open(position("ETH"), 0, 3));
+        bench.contracts(&only_btc).await;
+    }
+    assert_eq!(bench.see("POS_ETH"), CLOSED);
+    // It is still repeated, and stays closed.
+    bench.update(open(position("ETH"), 1, 7));
+    assert_eq!(bench.see("POS_ETH"), CLOSED);
+    // A real change opens it again.
+    bench.update(open(position("ETH"), 2, 7));
+    assert_eq!(bench.see("POS_ETH"), live(7));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_part_that_never_loads_ends_the_load_with_a_gap() {
+    let mut bench = Bench::new("full");
+    for _ in 0..3 {
+        advance(11 * SECOND).await;
+        // The stream has news of it, but no load comes.
+        bench.table.hear(Wallet::Funding);
+        bench.load(Wallet::Trading, vec![open(coin("USDT"), 1, 100)]);
+        bench.contracts(&[("BTC", 1, 5)]).await;
+        bench.table.check_silence(Wallet::Funding, 1);
+    }
+    bench.serve();
+    assert!(bench.table.is_loaded());
+    assert_eq!(bench.hub.complete(), Some(POSITIONS));
+    assert_eq!(status(&bench), live(account_status::INCOMPLETE));
+    bench.load(Wallet::Funding, Vec::new());
+    assert_eq!(bench.hub.complete(), Some(POSITIONS | CASH));
+    assert_eq!(status(&bench), live(account_status::COMPLETE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn loads_overrule_a_message_after_three_in_a_row() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    bench.update(open(position("BTC"), 9, 6));
+    for size in [5, 5] {
+        bench.contracts(&[("BTC", 2, size), ("ETH", 1, 7)]).await;
+    }
+    // One that agrees starts the count again.
+    bench.contracts(&[("BTC", 2, 6), ("ETH", 1, 7)]).await;
+    for _ in 0..2 {
+        bench.contracts(&[("BTC", 2, 5), ("ETH", 1, 7)]).await;
+    }
+    assert_eq!(bench.see("POS_BTC"), live(6));
+    bench.contracts(&[("BTC", 2, 5), ("ETH", 1, 7)]).await;
+    assert_eq!(bench.see("POS_BTC"), live(5));
+    // The old message is repeated, and loads go on to decide.
+    bench.update(open(position("BTC"), 9, 6));
+    assert_eq!(bench.see("POS_BTC"), live(5));
+    bench.contracts(&[("BTC", 3, 4), ("ETH", 1, 7)]).await;
+    assert_eq!(bench.see("POS_BTC"), live(4));
+    // A newer message wins again.
+    bench.update(open(position("BTC"), 10, 8));
+    bench.contracts(&[("BTC", 3, 4), ("ETH", 1, 7)]).await;
+    assert_eq!(bench.see("POS_BTC"), live(8));
+}
+
+/// An adapter lists a holding without values so that it is not closed, and says nothing else.
+#[tokio::test(start_paused = true)]
+async fn a_row_without_values_never_overrules_a_message() {
+    let mut bench = Bench::loaded().await;
+    advance(SECOND).await;
+    bench.update(open(position("BTC"), 9, 6));
+    for _ in 0..5 {
+        advance(SECOND).await;
+        let kept = row(position("BTC"), 0, State::Open(Vec::new()));
+        let corrections = bench.load(Wallet::Contracts, vec![kept, open(position("ETH"), 1, 7)]);
+        assert_eq!(corrections, Corrections::default());
+    }
+    assert_eq!(bench.see("POS_BTC"), live(6));
+}
