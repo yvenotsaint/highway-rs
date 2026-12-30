@@ -313,6 +313,7 @@ export interface Instrument {
   readonly path: string;
   /** Latest values by key. Prices are whole numbers with `decimals` digits after the point. */
   readonly values: ReadonlyMap<number, bigint>;
+  /** `null` until one comes. After a reconnect, `book` and `values` start over. */
   readonly book: Book | null;
   readonly decimals: number;
   /** The data may be old: its source or the connection is lost. */
@@ -753,6 +754,10 @@ export class HighwaySocket {
       instrument = new InstrumentState(path);
       instrument.subs = subs;
       this.#instruments.set(path, instrument);
+    } else if (this.#byId.get(id) !== instrument) {
+      // New on this connection. The hub may have lost some of what the last one brought.
+      instrument.values.clear();
+      instrument.book = null;
     }
     this.#byId.set(id, instrument);
   }

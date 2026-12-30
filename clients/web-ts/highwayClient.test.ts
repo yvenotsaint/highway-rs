@@ -227,6 +227,29 @@ test("after a restart of the hub everything is asked for again, with new numbers
   assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", false], ["values", "TEST.BOARD.ONE", [8]]]);
 });
 
+test("what the new run of the hub does not send is gone, and not live", async () => {
+  const first = await connected();
+  const { handlers, take } = recorder();
+  let shown: Instrument | undefined;
+  const onStale = (i: Instrument) => void (shown = i);
+  client.subscribe({ pattern: "TEST.*", keys: [KEYS.BID, KEYS.LAST], book: 5 }, { ...handlers, onStale });
+  first.receive(path(1, "TEST.BOARD.ONE"), values(1, 0, [[KEYS.BID, 5], [KEYS.LAST, 4]]), book(1, [5]));
+  first.onclose!({ code: 4012, reason: "data source restarted" });
+  // Until then the old values stay, marked stale.
+  assert.deepEqual([shown!.stale, shown!.values.size, shown!.book?.bids.length], [true, 2, 1]);
+  mock.timers.tick(5_000);
+  await settle();
+  const second = opened();
+  take();
+  second.receive(path(3, "TEST.BOARD.ONE"), values(3, 0, [[KEYS.BID, 7]]));
+  assert.equal(shown!.stale, false);
+  assert.deepEqual([...shown!.values], [[KEYS.BID, 7n]]);
+  assert.equal(shown!.book, null);
+  // The answer to the second request names it again, which changes nothing.
+  second.receive(book(3, [8]), path(3, "TEST.BOARD.ONE"));
+  assert.deepEqual([shown!.values.size, shown!.book!.bids.length], [1, 1]);
+});
+
 test("a refused login is not repeated", async () => {
   const socket = await connected();
   socket.receive(loginAck(false));
