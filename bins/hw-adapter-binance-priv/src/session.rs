@@ -959,7 +959,7 @@ mod tests {
         let seconds =
             |wallet, logins| regular_interval(Duration::from_secs(30), wallet, logins).as_secs();
         assert_eq!(seconds(Wallet::Usdm, 1), 30);
-        // 100 logins with 16 for the futures: 1600 in a minute at 60 s is above 45 percent of 2400.
+        // 100 logins with 21 for the futures: 2100 in a minute at 60 s is above 45 percent of 2400.
         assert_eq!(seconds(Wallet::Usdm, 100), 120);
         assert_eq!(seconds(Wallet::Spot, 100), 60);
         assert_eq!(seconds(Wallet::Usdm, 10_000), 300);
