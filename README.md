@@ -64,6 +64,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-adapter-sim` | Deterministic synthetic market-data & L2 book reference adapter (offline quickstart / load gen) |
 | `hw-adapter-contrib` | HTTP-to-SHM user-contribution reference adapter |
 | `hw-adapter-binance` | Binance Spot / USD-M / COIN-M / options public market-data adapter |
+| `hw-adapter-binance-priv` | Balances and positions of Binance accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-bybit` | Bybit Spot / Linear / Inverse / Options public adapter |
 | `hw-adapter-bybit-priv` | Balances and positions of Bybit accounts, read only. Needs a key for each account that can only read |
 | `hw-adapter-hyperliquid` | Hyperliquid Perp / Spot public adapter |
