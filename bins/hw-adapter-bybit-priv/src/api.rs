@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::bail;
+use hw_crypto::ws::ConnectPace;
 use hw_crypto::Network;
 use hw_crypto_priv::{
     Answer, Budget, Call, ClockError, Credentials, Directory, Exchange, ExchangeClock, Host, Login,
@@ -12,7 +13,7 @@ use hw_crypto_priv::{
 };
 use log::warn;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -64,6 +65,11 @@ const MEASURE_INTERVAL: Duration = Duration::from_secs(300);
 /// After a failure, and also if the exchange does not accept the time.
 const MEASURE_RETRY: Duration = Duration::from_secs(10);
 const NOTABLE_MS: u64 = 1_000;
+
+/// Bybit allows 500 new streams in 5 minutes from one address.
+const CONNECT_GAP: Duration = Duration::from_secs(1);
+/// How long the login of a stream can be on its way.
+const LOGIN_WINDOW_MS: u64 = 10_000;
 
 /// More would be more holdings than the table takes.
 const MAX_PAGES: usize = 100;
@@ -137,8 +143,11 @@ pub(crate) struct Shared {
     clock: Clock,
     /// Bybit counts all requests of our address, for every site and every account.
     budget: Arc<Budget>,
+    /// Keeps the starts of all streams apart.
+    pub(crate) connects: ConnectPace,
     /// Instead of the hosts of the exchange, for tests.
     host: Option<Host>,
+    stream_url: Option<String>,
 }
 
 impl Shared {
@@ -155,13 +164,17 @@ impl Shared {
             contracts: Contracts::default(),
             clock: Clock::new(),
             budget: Arc::new(Budget::new(REQUESTS, WINDOW)),
+            connects: ConnectPace::new(CONNECT_GAP),
             host: None,
+            stream_url: None,
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn at(mut self, host: Host) -> Self {
+    pub(crate) fn at(mut self, host: Host, stream: std::net::SocketAddr) -> Self {
         self.host = Some(host);
+        self.stream_url = Some(format!("ws://{stream}/v5/private"));
+        self.connects = ConnectPace::new(Duration::ZERO);
         self
     }
 
@@ -192,6 +205,22 @@ fn host_of(network: Network, region: &str) -> Option<&'static str> {
         (Network::Testnet, "jp") => Some("api-testnet.manepa.jp"),
         (Network::Testnet, "hk") => Some("api-testnet.spark-fintech.com"),
         (Network::Demo, "global") => Some("api-demo.bybit.com"),
+        _ => None,
+    }
+}
+
+/// The host of the private stream. For the other sites Bybit names none.
+fn stream_host_of(network: Network, region: &str) -> Option<&'static str> {
+    match (network, region) {
+        (Network::Mainnet, "global") => Some("stream.bybit.com"),
+        (Network::Mainnet, "tr") => Some("stream.bybit.tr"),
+        (Network::Mainnet, "kz") => Some("stream.bybit.kz"),
+        (Network::Mainnet, "ge") => Some("stream.bybitgeorgia.ge"),
+        (Network::Mainnet, "id") => Some("stream.bybit.id"),
+        (Network::Mainnet, "jp") => Some("stream.manepa.jp"),
+        (Network::Mainnet, "hk") => Some("stream.spark-fintech.com"),
+        (Network::Testnet, "global") => Some("stream-testnet.bybit.com"),
+        (Network::Demo, "global") => Some("stream-demo.bybit.com"),
         _ => None,
     }
 }
@@ -246,7 +275,35 @@ impl Api {
         work(&Lookup {
             price_places: &|symbol| self.shared.contracts.price_places(self.region, symbol),
             places: &|coin| self.shared.settings.places(coin),
+            settle: &|symbol| self.shared.contracts.settle(self.region, symbol),
         })
+    }
+
+    /// `None` if this site of Bybit has no private stream.
+    pub(crate) fn stream_url(&self) -> Option<String> {
+        let host = stream_host_of(self.shared.settings.network, self.region);
+        let url = host.map(|host| format!("wss://{host}/v5/private"));
+        self.shared.stream_url.clone().or(url)
+    }
+
+    /// The arguments of the login on the stream.
+    pub(crate) async fn stream_login(&self) -> Result<Value, ApiError> {
+        self.shared.clock.measure(&self.public).await?;
+        let now_ms = self.shared.clock.time.now_ms()?;
+        let expires = now_ms.saturating_add(LOGIN_WINDOW_MS);
+        let signer = self.credentials.signer();
+        let signature = signer.sign(&stream_text_to_sign(expires)).to_hex();
+        let key = self.credentials.key().expose();
+        Ok(json!([key, expires, signature]))
+    }
+
+    /// The time of the exchange, if it is known.
+    pub(crate) fn now_ms(&self) -> Option<u64> {
+        self.shared.clock.time.now_ms().ok()
+    }
+
+    pub(crate) async fn distrust_time(&self) {
+        self.shared.clock.distrust().await;
     }
 
     /// How much of the limit is used.
@@ -307,6 +364,10 @@ impl Api {
 
 fn text_to_sign(time: &str, key: &str, query: &str) -> String {
     format!("{time}{key}{RECEIVE_WINDOW}{query}")
+}
+
+fn stream_text_to_sign(expires: u64) -> String {
+    format!("GET/realtime{expires}")
 }
 
 /// Ask for all pages of the contracts in `category`, which everybody can see.
@@ -495,7 +556,6 @@ mod tests {
     use std::collections::BTreeSet;
 
     use hw_crypto_priv::{Secret, Signer};
-    use serde_json::json;
 
     use super::*;
 
@@ -531,6 +591,11 @@ mod tests {
             signer.sign(&text).to_hex(),
             "823d0e4351ee687fa46aff06e308100f52ee152d576044b4fa2912c83c5ca42f"
         );
+        let text = stream_text_to_sign(1_798_550_010_000);
+        assert_eq!(
+            signer.sign(&text).to_hex(),
+            "55abff6df6025039f6f3551ff6fbd8195724b688927fe48e3a98f1bf41bc6766"
+        );
     }
 
     #[test]
@@ -547,6 +612,13 @@ mod tests {
             Some("api.bybit.com")
         );
         assert_eq!(host_of(Network::Mainnet, "nl"), None);
+        let of = |network| {
+            let regions = EXCHANGE.regions.iter();
+            regions.filter_map(move |region| stream_host_of(network, region))
+        };
+        let streams: BTreeSet<_> = networks.into_iter().flat_map(of).collect();
+        assert_eq!(streams.len(), 7 + 1 + 1);
+        assert_eq!(stream_host_of(Network::Mainnet, "eu"), None);
     }
 
     #[test]

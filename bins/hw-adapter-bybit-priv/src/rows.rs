@@ -71,6 +71,8 @@ pub(crate) struct Lookup<'a> {
     pub(crate) price_places: &'a dyn Fn(&str) -> u8,
     /// The decimal places of amounts in a coin.
     pub(crate) places: &'a dyn Fn(&str) -> u8,
+    /// The currency of a linear contract, if the contract is known.
+    pub(crate) settle: &'a dyn Fn(&str) -> Option<String>,
 }
 
 fn text<'a>(row: &'a Value, name: &str) -> Option<&'a str> {
@@ -136,6 +138,28 @@ pub(crate) fn positions(
     listed
 }
 
+/// The rows of a message about positions. They are those that have changed, so it is whole if
+/// each of them is known.
+pub(crate) fn changed_positions(rows: &[Value], lookup: &Lookup<'_>) -> Listed {
+    let mut listed = Listed::empty();
+    for row in rows {
+        let category = text(row, "category").and_then(Category::of);
+        let settle = match category {
+            Some(Category::Linear) => code(row, "symbol").and_then(lookup.settle),
+            Some(Category::Inverse | Category::Option) => Some(String::new()),
+            None => None,
+        };
+        let Some((category, settle)) = category.zip(settle) else {
+            listed.lack("a message about a contract that is not known; loading the positions");
+            continue;
+        };
+        let page = std::slice::from_ref(row);
+        // The last row about a position is the newest.
+        listed.add(positions(category, &settle, page, lookup));
+    }
+    listed
+}
+
 /// Which position it is. `None` if that is not certain.
 fn position(category: Category, settle: &str, row: &Value) -> Option<(Holding, Slot)> {
     let symbol = code(row, "symbol")?;
@@ -186,11 +210,15 @@ fn position_state(
         Category::Inverse | Category::Option => PLACES,
     };
     let money = (lookup.places)(settle);
+    // Its name in the stream, and in the answers.
+    let names = ["entryPrice", "avgPrice"];
+    let average = names.into_iter().find(|name| row.get(name).is_some());
+    let average = average.ok_or(BadNumber)?;
     let mut values = decimals(price, PLACES, money);
     let sent = |key, name, places| Ok((key, optional(row, name, places)?));
     values.extend([
         (KEY_POS_CURRENT, Some(size)),
-        (KEY_POS_AVG_PRICE, Some(required(row, "avgPrice", price)?)),
+        (KEY_POS_AVG_PRICE, Some(required(row, average, price)?)),
         sent(KEY_MARK_PRICE, "markPrice", price)?,
         sent(KEY_POS_LIQ_PRICE, "liqPrice", price)?,
         sent(KEY_POS_LEVERAGE, "leverage", PLACES)?,
@@ -221,29 +249,62 @@ pub(crate) fn unified(
     asked_ms: u64,
     lookup: &Lookup<'_>,
 ) -> Listed {
+    let accounts = result.get("list").and_then(Value::as_array);
+    let accounts = accounts.map_or(&[][..], Vec::as_slice);
+    let mut listed = balances(accounts, is_isolated, asked_ms, lookup);
+    if is_isolated && listed.is_whole {
+        keep_dollars(&mut listed, asked_ms, (lookup.places)(DOLLARS));
+    }
+    listed
+}
+
+/// The rows of a message about the unified account. It is not documented whether it has all
+/// coins, so nothing follows from a coin that it lacks.
+pub(crate) fn changed_balances(
+    accounts: &[Value],
+    is_isolated: bool,
+    created_ms: u64,
+    lookup: &Lookup<'_>,
+) -> Listed {
+    let mut listed = balances(accounts, is_isolated, created_ms, lookup);
+    // Nor whether it has all totals.
+    listed
+        .rows
+        .retain(|row| row.holding != Holding::Total || is_filled(&row.state));
+    let dollars = Holding::Unified(DOLLARS.into());
+    if is_isolated && listed.rows.iter().any(|row| row.holding == dollars) {
+        keep_dollars(&mut listed, created_ms, (lookup.places)(DOLLARS));
+    }
+    listed
+}
+
+fn is_filled(state: &State) -> bool {
+    match state {
+        State::Open(values) => values.iter().all(|(_, value)| value.is_some()),
+        State::Unclear | State::Closed => false,
+    }
+}
+
+fn balances(accounts: &[Value], is_isolated: bool, time_ms: u64, lookup: &Lookup<'_>) -> Listed {
     let mut listed = Listed::empty();
-    let account = match result.get("list").and_then(Value::as_array) {
-        Some(accounts) => match accounts.as_slice() {
-            [account] if text(account, "accountType") == Some("UNIFIED") => Some(account),
-            _ => None,
-        },
-        None => None,
+    let account = match accounts {
+        [account] if text(account, "accountType") == Some("UNIFIED") => Some(account),
+        _ => None,
     };
     let coins = account.and_then(|account| account.get("coin")?.as_array());
     let Some((account, coins)) = account.zip(coins) else {
-        listed.lack("the balance is not that of one unified account; it is stale");
+        listed.lack("a balance is not that of one unified account");
         return listed;
     };
-    let mark = Some(asked_ms);
+    let mark = Some(time_ms);
     let row = |holding, state| Row {
         holding,
         mark,
         state,
     };
     if !is_isolated {
-        listed
-            .rows
-            .push(row(Holding::Total, state_of(total(account))));
+        let state = state_of(total(account));
+        listed.rows.push(row(Holding::Total, state));
     }
     for coin in coins {
         let Some(name) = code(coin, "coin") else {
@@ -257,9 +318,6 @@ pub(crate) fn unified(
             other @ (State::Unclear | State::Closed) => other,
         };
         listed.rows.push(row(Holding::Unified(name.into()), state));
-    }
-    if is_isolated {
-        keep_dollars(&mut listed, asked_ms, (lookup.places)(DOLLARS));
     }
     listed
 }

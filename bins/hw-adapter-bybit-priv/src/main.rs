@@ -8,7 +8,8 @@
 //! - `PRIV.<OWNER>.<ACCOUNT>.CASH_TOTAL_UTA_USD`: the unified account in dollars
 //!
 //! Every login has a key of its own that may only read. The program refuses any other key, and
-//! can send nothing but the requests in [`api::CALLS`].
+//! can send nothing but the requests in [`api::CALLS`], and on the stream a login, two
+//! subscriptions and pings.
 
 // CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
 // rather than in Cargo.toml because that table would bind the test targets too.
@@ -47,9 +48,12 @@
 mod access;
 mod api;
 mod contracts;
+mod follow;
 mod holding;
+mod link;
 mod rows;
 mod session;
+mod stream;
 #[cfg(test)]
 mod tests;
 
