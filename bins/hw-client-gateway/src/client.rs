@@ -139,6 +139,9 @@ pub(crate) struct Client {
     pub(crate) subs: Subscriptions,
     /// Instruments with trades that found no room. The client is told when there is some.
     lost: HashMap<InstrumentId, u16, RandomState>,
+    /// The bytes of values and books that come before the next trade. Without it, trades that
+    /// alone are too many would leave no room for anything else, for ever.
+    before_trades: usize,
     /// Trades of any instrument may be missing, and there was no room to say so.
     untold_gap: bool,
     /// The last status that found no room, by instrument and source, with its place among them.
@@ -173,6 +176,7 @@ impl Client {
             output: Output::default(),
             subs: Subscriptions::default(),
             lost: HashMap::with_hasher(RandomState::new()),
+            before_trades: 0,
             untold_gap: false,
             untold: HashMap::with_hasher(RandomState::new()),
             untold_count: 0,
@@ -679,7 +683,11 @@ impl Client {
 
     /// Send a trade. Returns whether there was room.
     pub(crate) fn trade(&mut self, inst: InstrumentId, source: u16, frame: &[u8]) -> bool {
-        let has_room = self.output.pending() < HARD_LIMIT;
+        let is_full = self.output.pending() >= HARD_LIMIT;
+        if is_full {
+            self.before_trades = SOFT_LIMIT;
+        }
+        let has_room = !is_full && self.before_trades == 0;
         if has_room {
             self.tell_gap();
             if let Some(lost_from) = self.lost.remove(&inst) {
@@ -699,13 +707,16 @@ impl Client {
             self.tell_untold();
         }
         let output = &mut self.output;
+        // Not while more are being lost, or each of them would be told.
+        let can_tell = self.before_trades == 0;
         self.lost.retain(|&inst, &mut lost_from| {
-            let has_room = output.pending() < SOFT_LIMIT;
+            let has_room = can_tell && output.pending() < SOFT_LIMIT;
             if has_room {
                 encode_loss(&mut output.batch, lost_from, inst);
             }
             !has_room
         });
+        let before = output.pending();
         self.subs.send_due(now, |inst, wanted, changes| {
             if output.pending() >= SOFT_LIMIT {
                 return Sent::NoRoom;
@@ -718,6 +729,12 @@ impl Client {
                 Sent::NotBook
             }
         });
+        let sent = self.output.pending().saturating_sub(before);
+        self.before_trades = if self.subs.is_waiting() {
+            self.before_trades.saturating_sub(sent)
+        } else {
+            0
+        };
     }
 
     /// Write what is queued. An error means that the connection is gone or has been given up.

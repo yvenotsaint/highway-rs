@@ -220,3 +220,65 @@ fn a_status_of_the_whole_hub_reaches_the_values() {
     store.mark_stale(12);
     bench.during(|_| ws.wait_for_value(1, hw_types::keys::KEY_SRC_STATUS, 1));
 }
+
+/// A line that takes no more than some bytes at a time.
+struct Line(usize);
+
+impl std::io::Write for Line {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = bytes.len().min(self.0);
+        self.0 -= count;
+        match count {
+            0 => Err(std::io::ErrorKind::WouldBlock.into()),
+            _ => Ok(count),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn trades_that_alone_are_too_many_leave_a_part_of_the_line_to_the_values() {
+    const INSTRUMENTS: u32 = 60;
+    let mut bench = open_bench();
+    let store = bench.store();
+    let every_key: Vec<_> = (0..120).map(|key| (key, 1)).collect();
+    for inst in 2..=INSTRUMENTS {
+        store
+            .apply(0, &path(inst, &format!("T.{inst}")), 10)
+            .unwrap();
+        store.apply(0, &values(inst, &every_key), 11).unwrap();
+    }
+    let _ws = bench.during(|address| {
+        let mut ws = logged_in(address, "any");
+        ws.subscribe(1, CLASS_KV | CLASS_TRADE, "T.*");
+        ws
+    });
+    crowd(&mut bench, HARD_LIMIT);
+    let client = bench.server.only_client();
+    let mut frames = Frames::default();
+    let mut source = crate::client::Source {
+        store: &store,
+        frames: &mut frames,
+    };
+    let start = Instant::now();
+    let (mut turns, mut trades) = (0, 0);
+    for round in 1..=2_000 {
+        // Twice as many trades as the line takes, and values enough to fill it.
+        for inst in (2..=INSTRUMENTS).chain(2..=INSTRUMENTS) {
+            let frame = crate::client::trade_frame(inst, 1, 5, &hw_types::TradePayload::default());
+            trades += usize::from(client.trade(inst, 5, &frame));
+            client.subs.mark(inst, u128::MAX, false);
+        }
+        let queued = client.subs.queued();
+        client.queue_due(&mut source, start + Duration::from_millis(100) * round);
+        turns += queued - client.subs.queued();
+        client.output.seal();
+        client.output.write_to(&mut Line(3_000)).unwrap();
+    }
+    assert!(turns > 500, "{turns} turns of the values");
+    // 79,000 if the client is told of the losses in every round.
+    assert!(trades > 84_000, "{trades} trades");
+}
