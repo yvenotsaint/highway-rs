@@ -40,6 +40,13 @@ pub(crate) enum CloseReason {
     TooSlow,
     TooManyInstruments,
     TooManyRequests,
+    /// A pattern, or a token.
+    TooLong,
+    /// Of one user, for private data.
+    TooManyConnections,
+    /// Of all users, for private data.
+    PrivateFull,
+    TooManyFailures,
     /// The access file changed, and output with what may be hidden now was still waiting.
     AccessChanged,
 }
@@ -51,17 +58,19 @@ impl CloseReason {
             Self::ShuttingDown => 1001,
             Self::Protocol => 1002,
             Self::NotBinary => 1003,
-            Self::TooBig => 1009,
+            Self::TooBig | Self::TooLong => 1009,
             Self::LoginRefused => 4001,
             Self::LoginExpected => 4002,
             Self::Silent => 4007,
             Self::TooSlow => 4008,
             Self::TooManyInstruments => 4009,
             Self::TooManyRequests => 4010,
+            Self::TooManyConnections => 4011,
             // Not 1012 and 1013, which Safari shows to the page as 1005, without a reason.
             Self::HubRestarted => 4012,
-            Self::HubUnavailable => 4013,
+            Self::HubUnavailable | Self::PrivateFull => 4013,
             Self::AccessChanged => 4014,
+            Self::TooManyFailures => 4015,
         }
     }
 
@@ -80,6 +89,10 @@ impl CloseReason {
             Self::TooSlow => "output not read in time",
             Self::TooManyInstruments => "too many instruments",
             Self::TooManyRequests => "too many requests",
+            Self::TooLong => "pattern or token too long",
+            Self::TooManyConnections => "too many connections of this user for private data",
+            Self::PrivateFull => "no connection left for private data, try again later",
+            Self::TooManyFailures => "too many failed logins, try again later",
             Self::AccessChanged => "access has changed, connect again",
         }
     }

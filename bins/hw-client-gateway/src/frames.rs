@@ -11,14 +11,13 @@ use hw_lvc::{KvRecord, PriceLevel};
 use hw_proto::{encode_book_snap, encode_kv_batch};
 use hw_types::{flags, InstrumentId, KeyId, SourceStatus};
 
-use crate::books::Books;
 use crate::store::Store;
 
 /// Clients choose their keys, so there is no natural limit to the views of an instrument.
 const MAX_VIEWS: usize = 64;
 
 /// Beyond this all frames are dropped and made again when they are needed.
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 struct Values {
@@ -65,6 +64,15 @@ impl Frames {
         self.bytes = 0;
     }
 
+    /// The bytes of all frames.
+    #[cfg(test)]
+    pub(crate) fn size(&self) -> usize {
+        let values = self.by_inst.values().flat_map(|e| &e.values.views);
+        let books = self.by_inst.values().flat_map(|e| &e.book.views);
+        let sizes = values.map(|v| v.1.len()).chain(books.map(|v| v.1.len()));
+        sizes.sum()
+    }
+
     fn count(&mut self, more: usize) {
         self.bytes = self.bytes.saturating_add(more);
         if self.bytes >= MAX_BYTES {
@@ -109,7 +117,7 @@ impl Frames {
     pub(crate) fn book(
         &mut self,
         batch: &mut Vec<u8>,
-        (store, books): (&Store, &Books),
+        store: &Store,
         inst: InstrumentId,
         depth: u8,
         now: Instant,
@@ -130,7 +138,7 @@ impl Frames {
         let Some(book) = store.lvc.read_book(inst) else {
             return true;
         };
-        if !books.is_complete(inst, book.seq, now) {
+        if !store.books.is_whole(inst, book.seq) {
             self.by_inst.entry(inst).or_default().book.incomplete_at = Some(now);
             return false;
         }
@@ -163,8 +171,13 @@ fn values_frame(inst: InstrumentId, record: &KvRecord, keys: u128) -> Vec<u8> {
         .filter(|(key, _)| keys & (1 << key) != 0)
         .map(|(key, &value)| (key, value))
         .collect();
-    let stale = if record.status == SourceStatus::Stale.as_u8() {
+    let stale = if record.source_status() == SourceStatus::Stale {
         flags::STALE
+    } else {
+        0
+    };
+    let closed = if record.is_closed() {
+        flags::DELETED
     } else {
         0
     };
@@ -173,7 +186,7 @@ fn values_frame(inst: InstrumentId, record: &KvRecord, keys: u128) -> Vec<u8> {
         &mut frame,
         inst,
         record.seq,
-        flags::SNAPSHOT | stale,
+        flags::SNAPSHOT | stale | closed,
         &pairs,
     );
     frame

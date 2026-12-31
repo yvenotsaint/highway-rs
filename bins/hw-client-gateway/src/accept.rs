@@ -15,6 +15,7 @@ use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token};
 
 use crate::feed::is_set;
+use crate::quota::network_of;
 use crate::server::Settings;
 use crate::shared::Shared;
 use crate::wire::Refusal;
@@ -34,6 +35,7 @@ pub(crate) struct Newcomer {
 // INVARIANT: both count the same clients.
 #[derive(Default)]
 struct Taken {
+    /// By what `network_of` makes of the address.
     per_address: HashMap<IpAddr, usize, RandomState>,
     /// One entry for each client thread.
     per_thread: Vec<usize>,
@@ -52,6 +54,7 @@ impl Places {
     /// Take a place for a client from `address`. Returns its thread, or nothing if the
     /// gateway or the address is full.
     pub(crate) fn take(&self, address: IpAddr, settings: &Settings) -> Option<usize> {
+        let address = network_of(address);
         let mut taken = self.taken();
         let Taken {
             per_address,
@@ -76,10 +79,10 @@ impl Places {
         if let Some(count) = taken.per_thread.get_mut(thread) {
             *count = count.saturating_sub(1);
         }
-        if let Some(count) = taken.per_address.get_mut(&address) {
+        if let Some(count) = taken.per_address.get_mut(&network_of(address)) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                taken.per_address.remove(&address);
+                taken.per_address.remove(&network_of(address));
             }
         }
     }

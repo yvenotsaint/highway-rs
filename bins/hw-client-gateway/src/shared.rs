@@ -8,6 +8,7 @@ use log::warn;
 
 use crate::accept::Places;
 use crate::private::HubRun;
+use crate::quota::{FailedLogins, PrivatePlaces};
 use crate::store::{Applied, Limits, Store};
 
 /// A number that only grows and that nothing but `/metrics` reads.
@@ -101,6 +102,8 @@ pub(crate) struct Shared {
     connected: AtomicBool,
     ready: AtomicBool,
     pub(crate) places: Places,
+    pub(crate) private_places: PrivatePlaces,
+    pub(crate) failed_logins: FailedLogins,
     pub(crate) counters: Counters,
 }
 
@@ -113,6 +116,8 @@ impl Shared {
             connected: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             places: Places::default(),
+            private_places: PrivatePlaces::default(),
+            failed_logins: FailedLogins::default(),
             counters: Counters::default(),
         }
     }
@@ -140,12 +145,18 @@ impl Shared {
         *self.hub.write().unwrap_or_else(PoisonError::into_inner) = hub;
     }
 
-    pub(crate) fn set_connected(&self, connected: bool) {
-        self.connected.store(connected, Ordering::Release);
+    pub(crate) fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    /// Returns whether the hub was connected before.
+    pub(crate) fn set_connected(&self, connected: bool) -> bool {
+        let before = self.connected.swap(connected, Ordering::AcqRel);
         if !connected {
             self.set_hub(None);
             self.set_ready(false);
         }
+        before
     }
 
     /// Whether the hub is connected and has sent its state.
@@ -162,7 +173,7 @@ impl Shared {
         let store = self.store();
         let c = &self.counters;
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-        let connected = u64::from(self.connected.load(Ordering::Acquire));
+        let connected = u64::from(self.is_connected());
         let rows = [
             ("hub_connected", "gauge", connected),
             ("ready", "gauge", u64::from(self.is_ready())),

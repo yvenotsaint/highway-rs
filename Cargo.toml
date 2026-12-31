@@ -94,6 +94,7 @@ libloading         = "0.8"
 log                = "0.4"
 memmap2            = "0.9"
 mio                = { version = "1.0", features = ["os-poll", "net"] }
+socket2            = { version = "0.6", features = ["all"] }
 redis              = { version = "0.27", default-features = false }
 reqwest            = { version = "0.12", default-features = false, features = ["gzip", "json", "rustls-tls"] }
 ring               = "0.17"

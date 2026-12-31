@@ -102,9 +102,16 @@ impl SharedPolicy {
     }
 }
 
+fn warn_if_exposed(watcher: &Watcher) {
+    if let Some(exposure) = watcher.exposure() {
+        eprintln!("[hw-http-gateway] WARNING: the access file: {exposure}");
+    }
+}
+
 /// Read the access file, and follow its changes on a thread of its own.
 pub(crate) fn follow(path: &Path) -> Result<Arc<SharedPolicy>, hw_access::AccessError> {
     let watcher = Watcher::open(path.to_path_buf())?;
+    warn_if_exposed(&watcher);
     let shared = Arc::new(SharedPolicy {
         rules: RwLock::new(watcher.policy()),
         watcher: Mutex::new(watcher),

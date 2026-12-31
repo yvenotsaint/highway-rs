@@ -50,12 +50,14 @@ mod client;
 mod feed;
 mod frames;
 mod private;
+mod quota;
 mod server;
 mod shared;
 mod store;
 mod subs;
 #[cfg(test)]
 mod tests;
+mod trades;
 mod wire;
 
 use std::any::Any;
@@ -77,7 +79,7 @@ use signal_hook::flag;
 
 use crate::accept::Newcomer;
 use crate::access::Access;
-use crate::auth::Check;
+use crate::auth::{Ask, Auth};
 use crate::feed::Feed;
 use crate::server::{Lines, Server, Settings};
 use crate::shared::{Gauge, Shared};
@@ -122,6 +124,18 @@ struct Cli {
     /// sees what `hw-core` lets that token see.
     #[arg(long, conflicts_with = "allow_anonymous")]
     private_data: bool,
+    /// Clients with private data at the same time. Keep it well below `max_sessions` of
+    /// `hw-core`, which also needs room for the gateway itself and all its other clients.
+    #[arg(long, default_value_t = 1_000)]
+    max_private_clients: usize,
+    /// Clients with private data of the same user, or with the same token if there is no
+    /// `--access-file`.
+    #[arg(long, default_value_t = 20)]
+    max_private_clients_per_user: usize,
+    /// Failed logins of one address in a minute. After that its logins are refused for a while,
+    /// also good ones, so raise it behind a proxy. 0 means no limit.
+    #[arg(long, default_value_t = 20)]
+    max_failed_logins: u32,
     /// Threads that serve clients.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=64))]
     client_threads: u8,
@@ -199,6 +213,25 @@ impl Cli {
     }
 }
 
+impl Cli {
+    fn settings(&self, intervals: Intervals) -> Settings {
+        Settings {
+            max_clients: self.max_clients,
+            max_per_address: self.max_clients_per_address,
+            origins: self.allow_origin.clone(),
+            allow_anonymous: self.allow_anonymous,
+            private: self.private_data,
+            max_private: self.max_private_clients,
+            max_private_per_user: self.max_private_clients_per_user,
+            max_failed_logins: self.max_failed_logins,
+            recheck: RECHECK,
+            threads: self.client_threads.into(),
+            intervals,
+            fast_for: self.fast_for.clone(),
+        }
+    }
+}
+
 struct StderrLogger;
 
 impl log::Log for StderrLogger {
@@ -248,21 +281,12 @@ fn main() -> Result<()> {
     let stop = stop_on_signal()?;
     let program = Program {
         feed: Feed {
-            addr: cli.hub,
+            addr: cli.hub.clone(),
             token,
         },
         admin,
         clients,
-        settings: Settings {
-            max_clients: cli.max_clients,
-            max_per_address: cli.max_clients_per_address,
-            origins: cli.allow_origin,
-            allow_anonymous: cli.allow_anonymous,
-            private: cli.private_data,
-            threads: cli.client_threads.into(),
-            intervals,
-            fast_for: cli.fast_for,
-        },
+        settings: cli.settings(intervals),
         access,
     };
     run(program, &Shared::new(limits), &stop)
@@ -278,11 +302,17 @@ struct Program {
 }
 
 fn open_access(path: &Path) -> Result<Watcher> {
-    Watcher::open(path.to_path_buf()).with_context(|| format!("the access file {}", path.display()))
+    let watcher = Watcher::open(path.to_path_buf())
+        .with_context(|| format!("the access file {}", path.display()))?;
+    access::warn_if_exposed(&watcher);
+    Ok(watcher)
 }
 
-/// Tokens that wait to be checked, and for each client thread the answers that wait to be read.
-const MAX_CHECKS: usize = 1024;
+/// Without an access file, about how often the hub is asked whether it still knows a token.
+const RECHECK: Duration = Duration::from_secs(60);
+
+/// Answers about tokens that wait to be read by a client thread.
+const MAX_ANSWERS: usize = 1024;
 
 /// Clients that wait for their client thread to notice them.
 const MAX_NEWCOMERS: usize = 1024;
@@ -302,7 +332,7 @@ fn run(program: Program, shared: &Shared, stop: &AtomicBool) -> Result<()> {
         shared.counters.access_file_ok.get_or_init(Gauge::healthy);
     }
     let (feed, settings) = (&feed, &settings);
-    let (ask, asked) = mpsc::sync_channel(MAX_CHECKS);
+    let (ask, asked) = auth::channel();
     thread::scope(|scope| {
         let pages = part("admin").spawn_scoped(scope, || {
             let _stop = StopAtEnd(stop);
@@ -314,7 +344,12 @@ fn run(program: Program, shared: &Shared, stop: &AtomicBool) -> Result<()> {
         })?;
         let auth = part("auth").spawn_scoped(scope, move || {
             let _stop = StopAtEnd(stop);
-            auth::run(&feed.addr, &asked, stop);
+            let auth = Auth {
+                hub: &feed.addr,
+                failed: &shared.failed_logins,
+                max_failed: settings.max_failed_logins,
+            };
+            auth.run(&asked, stop);
         })?;
         let follower = follower.map(|follower| {
             part("access-file").spawn_scoped(scope, move || {
@@ -347,7 +382,7 @@ fn panicked(_: Box<dyn Any + Send>) -> anyhow::Error {
 fn serve(
     listener: TcpListener,
     access: Option<Vec<Access>>,
-    ask: &SyncSender<Check>,
+    ask: &Ask,
     settings: &Settings,
     shared: &Shared,
     stop: &AtomicBool,
@@ -381,9 +416,9 @@ fn serve(
 }
 
 /// What connects a client thread with the thread that accepts clients, and with the others.
-fn lines(ask: &SyncSender<Check>) -> (SyncSender<Newcomer>, Lines) {
+fn lines(ask: &Ask) -> (SyncSender<Newcomer>, Lines) {
     let (door, newcomers) = mpsc::sync_channel(MAX_NEWCOMERS);
-    let (answer, verdicts) = mpsc::sync_channel(MAX_CHECKS);
+    let (answer, verdicts) = mpsc::sync_channel(MAX_ANSWERS);
     let lines = Lines {
         newcomers,
         ask: ask.clone(),
@@ -418,6 +453,9 @@ fn stop_on_signal() -> Result<Arc<AtomicBool>> {
 fn read_token(path: &Path) -> Result<String> {
     let text =
         fs::read_to_string(path).with_context(|| format!("hub token file {}", path.display()))?;
+    if let Some(exposure) = hw_access::exposure_of_token_file(path) {
+        warn!("the hub token file: {exposure}");
+    }
     let token = text.trim();
     ensure!(
         !token.is_empty(),

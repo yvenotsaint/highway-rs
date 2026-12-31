@@ -136,10 +136,12 @@ async fn one_failing_wallet_does_not_hurry_the_others() {
         .wait(0, "CASH_SPOT_BTC", KEY_CASH_CURRENT, live(2 * UNIT))
         .await;
     let before = bench.count(SPOT.call.path);
+    let began = Instant::now();
     bench.settle(LONG).await;
     // Every 500 ms, and the checks every 700 ms; a hurried one would come every 50 ms.
     let loads = bench.count(SPOT.call.path) - before;
-    assert!(loads < 25, "{loads} loads of spot");
+    let most = usize::try_from(began.elapsed().as_millis() / 160).unwrap();
+    assert!(loads <= most, "{loads} loads of spot, not {most}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

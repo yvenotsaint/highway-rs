@@ -14,3 +14,4 @@ hw-access = { workspace = true }
 hw-proto = { workspace = true }
 hw-types = { workspace = true }
 mio      = { workspace = true }
+socket2  = { workspace = true }

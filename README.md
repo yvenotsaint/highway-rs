@@ -26,7 +26,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 - **Per-Key `u128` Bitmask Filtering & Dirty-Bitset Conflation (`hw-gateway`):** Each client subscribes with a `u128` key mask and `throttle_ms` (e.g., `0 ms` for algos, `250 ms` for Excel RTD). Slow or throttled clients automatically conflate state updates via dirty bitsets without blocking fast consumers or bloating memory.
 - **Differentiated Stream Semantics & Native L2 Books (`hw-lvc`):** State (`KvUpdate`, `BookDelta`) is safely conflatable with automatic L1 BBO sync and depth-clipped virtual routes (`OB10.*`, `OB20.*`). Trades (`CLASS_TRADE`) are reliable events — never conflated, with explicit `SlowConsumer` + `Gap` notifications on overflow.
 - **Atomic Snapshot + Live Stream & Staleness Propagation:** Subscribing returns `SubAck { snapshot_seq }` plus an atomic LVC snapshot followed by sequenced deltas. Adapter heartbeat timeouts (>3 s) and warm-start `xxh3` snapshot restores automatically mark live feeds `STALE` until adapters reconnect.
-- **Zero-Per-Tick Path RBAC (`hw-gateway/rbac`):** Public market data stays open while `PRIV.<ENTITY>.<ACCOUNT>.<ITEM>` paths are authorized once at `SUBSCRIBE` against SHA-256-hashed bearer tokens and role allow/deny globs with zero existence leakage.
+- **Zero-Per-Tick Path RBAC (`hw-gateway/rbac`):** Public market data stays open while `PRIV.<ENTITY>.<ACCOUNT>.<ITEM>` paths are authorized once at `SUBSCRIBE` against SHA-256-hashed bearer tokens and role allow/deny globs. Hidden paths are not named to a client.
 
 ## Workspace Crates & Binaries
 

@@ -12,7 +12,7 @@
 | **Snapshot + stream** | Racy `HGETALL` + `SUBSCRIBE` (gaps/duplicates) | Atomic `SubAck { snapshot_seq }` + LVC snapshot + sequenced deltas + automatic overrun resync |
 | **Stream semantics** | All messages treated identically | Conflatable state (`KvUpdate`, `BookDelta` + native 50-level L2 `OrderBook`) vs. reliable unconflated `Trade` events |
 | **Staleness & restarts** | RDB/AOF silently serves stale keys unless consumers coordinate TTLs | Adapter heartbeat timeouts (>3 s) & `xxh3` warm-start snapshots automatically mark live feeds `STALE` |
-| **Access control** | Coarse key-prefix ACLs | Zero-per-tick-cost `PRIV.<ENTITY>.<ACCOUNT>.<ITEM>` RBAC checked once at `SUBSCRIBE` with zero existence leakage |
+| **Access control** | Coarse key-prefix ACLs | Zero-per-tick-cost `PRIV.<ENTITY>.<ACCOUNT>.<ITEM>` RBAC checked once at `SUBSCRIBE`; hidden paths are not named |
 
 ## Where Redis Still Fits
 

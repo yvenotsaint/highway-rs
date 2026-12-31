@@ -11,13 +11,15 @@
 #   BIN          directory of the programs                       (target/release)
 #   GATEWAY      the gateway to test, to compare two versions    ($BIN/hw-client-gateway)
 #   INSTRUMENTS  simulated instruments                           (200)
-#   RATE         updates of each instrument in a second          (20)
+#   RATE         updates of each instrument in a second, well above 2  (20)
 #   SECONDS_RUN  length of the measurement                       (20)
 #   MIX          normal, live, stuck or idle                     (normal)
-#   USERS        users with rules in an access file; they change once in the middle  (0: none)
+#   USERS        users with rules in an access file, an even number; the rules change once in the middle  (0: none)
 #   PRIVATE      private instruments of each user, needs USERS   (0: no private data)
 #   TARGET       gateway, or hub for clients on hw-core itself   (gateway)
 #   GATEWAY_ARGS more arguments for the gateway, such as --fast-for *, without quotes inside
+#   MAX_DELAY    milliseconds that 99 of 100 values, books and trades may wait  (500)
+#   MAX_SLOW_DELAY  the same for values and books of slow clients  (1.5 times what their lines need)
 #   PORT         the first of three free ports                   (17600)
 
 set -euo pipefail
@@ -33,6 +35,8 @@ USERS=${USERS:-0}
 PRIVATE=${PRIVATE:-0}
 TARGET=${TARGET:-gateway}
 PORT=${PORT:-17600}
+MAX_DELAY=${MAX_DELAY:-500}
+MAX_SLOW_DELAY=${MAX_SLOW_DELAY:-}
 HUB=127.0.0.1:$PORT
 WS=127.0.0.1:$((PORT + 1))
 ADMIN=127.0.0.1:$((PORT + 2))
@@ -86,6 +90,10 @@ access_file = \"$dir/access.toml\""
     fi
     if [ "$PRIVATE" -gt 0 ]; then
         gateway_args+=(--private-data)
+        # An older gateway, to compare with, has no such limits.
+        if "$GATEWAY" --help | grep -c -- --max-private-clients >/dev/null; then
+            gateway_args+=(--max-private-clients 100000 --max-private-clients-per-user 100000)
+        fi
     fi
     cat >"$dir/core.toml" <<T
 [node]
@@ -111,6 +119,7 @@ T
     "$BIN/hw-adapter-sim" --shm "$dir/sim.ring" --rate-hz "$RATE" \
         --symbols "$("$BIN/hw-gateway-load" symbols "${size[@]}")" >"$dir/sim.log" 2>&1 &
     pids="$pids $!"
+    source=$!
     target=(--addr "$HUB" --tcp)
     if [ "$TARGET" = gateway ]; then
         # Words, but no file names for a `*`.
@@ -124,12 +133,17 @@ T
         wait_until hw-client-gateway curl -sf "http://$ADMIN/readyz"
     fi
     change=()
+    slow=()
+    if [ -n "$MAX_SLOW_DELAY" ]; then
+        slow=(--max-slow-delay "$MAX_SLOW_DELAY")
+    fi
     if [ "$USERS" -gt 0 ]; then
         change=(--change-access "$dir")
     fi
     echo "TEST target=$TARGET clients=$clients mix=$MIX instruments=$INSTRUMENTS rate=$RATE users=$USERS private=$PRIVATE seconds=$SECONDS_RUN load=$(uptime | sed 's/.*averages*: //')"
     "$BIN/hw-gateway-load" run "${size[@]}" "${target[@]}" --clients "$clients" --mix "$MIX" \
-        --seconds "$SECONDS_RUN" ${change[@]+"${change[@]}"} "${watch[@]}" || failed=1
+        --hub "$HUB" --source "$source" --rate "$RATE" --max-delay "$MAX_DELAY" \
+        --seconds "$SECONDS_RUN" ${change[@]+"${change[@]}"} ${slow[@]+"${slow[@]}"} "${watch[@]}" || failed=1
     if [ "$TARGET" = gateway ]; then
         curl -sf "http://$ADMIN/metrics" | grep -E '^hw_client_gateway_(ring_overruns|lost_trades|connections_closed|hub_losses|private)' |
             sed 's/^hw_client_gateway_/METRIC /'

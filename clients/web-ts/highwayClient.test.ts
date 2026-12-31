@@ -227,6 +227,65 @@ test("after a restart of the hub everything is asked for again, with new numbers
   assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", false], ["values", "TEST.BOARD.ONE", [8]]]);
 });
 
+test("the waits grow while the hub starts again and again", async () => {
+  await connected();
+  const start = FakeSocket.all.length;
+  for (let second = 0; second < 600; second++) {
+    if (!FakeSocket.last.closed && FakeSocket.last.onclose !== null) {
+      FakeSocket.last.onclose({ code: 4012, reason: "data source restarted" });
+    }
+    const before = FakeSocket.all.length;
+    mock.timers.tick(1_000);
+    await settle();
+    if (FakeSocket.all.length > before) opened();
+  }
+  const attempts = FakeSocket.all.length - start;
+  assert.ok(attempts > 10 && attempts < 50, `${attempts} connections in ten minutes`);
+});
+
+test("a book without any values is live, also after a new connection", async () => {
+  const first = await connected();
+  const { handlers, take } = recorder();
+  client.subscribe({ pattern: "TEST.BOARD.ONE", book: 5 }, handlers);
+  first.receive(path(1, "TEST.BOARD.ONE"), book(1, [5]));
+  assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", false], ["book", "TEST.BOARD.ONE", [5]]]);
+  first.onclose!({ code: 4012, reason: "data source restarted" });
+  assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", true]]);
+  mock.timers.tick(5_000);
+  await settle();
+  const second = opened();
+  second.receive(path(2, "TEST.BOARD.ONE"), book(2, [6]));
+  assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", false], ["book", "TEST.BOARD.ONE", [6]]]);
+  // Once the gateway has said that the source is stale, a book does not end that.
+  second.receive(values(2, 4, [[KEYS.SRC_STATUS, 1]]), book(2, [7]));
+  assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", true], ["book", "TEST.BOARD.ONE", [7]]]);
+  second.receive(values(2, 0, [[KEYS.SRC_STATUS, 0]]));
+  assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", false]]);
+});
+
+test("what the new run of the hub does not send is gone, and not live", async () => {
+  const first = await connected();
+  const { handlers, take } = recorder();
+  let shown: Instrument | undefined;
+  const onStale = (i: Instrument) => void (shown = i);
+  client.subscribe({ pattern: "TEST.*", keys: [KEYS.BID, KEYS.LAST], book: 5 }, { ...handlers, onStale });
+  first.receive(path(1, "TEST.BOARD.ONE"), values(1, 0, [[KEYS.BID, 5], [KEYS.LAST, 4]]), book(1, [5]));
+  first.onclose!({ code: 4012, reason: "data source restarted" });
+  // Until then the old values stay, marked stale.
+  assert.deepEqual([shown!.stale, shown!.values.size, shown!.book?.bids.length], [true, 2, 1]);
+  mock.timers.tick(5_000);
+  await settle();
+  const second = opened();
+  take();
+  second.receive(path(3, "TEST.BOARD.ONE"), values(3, 0, [[KEYS.BID, 7]]));
+  assert.equal(shown!.stale, false);
+  assert.deepEqual([...shown!.values], [[KEYS.BID, 7n]]);
+  assert.equal(shown!.book, null);
+  // The answer to the second request names it again, which changes nothing.
+  second.receive(book(3, [8]), path(3, "TEST.BOARD.ONE"));
+  assert.deepEqual([shown!.values.size, shown!.book!.bids.length], [1, 1]);
+});
+
 test("a refused login is not repeated", async () => {
   const socket = await connected();
   socket.receive(loginAck(false));
@@ -275,10 +334,46 @@ test("attempts get rarer, and start over after a success", async () => {
   }
   const limits = [1, 2, 4, 8, 16, 30, 30, 30].map((s) => s * 1_000);
   waits.forEach((w, i) => assert.ok(w >= limits[i]! / 2 && w <= limits[i]! + 100, `${i}: ${w}`));
-  opened().onclose!({ code: 1006, reason: "" });
+  const socket = opened();
+  mock.timers.tick(30_000);
+  socket.onclose!({ code: 1006, reason: "" });
   mock.timers.tick(1_000);
   await settle();
   assert.equal(states.at(-1)![0], "connecting");
+});
+
+/** How often it connects in ten minutes, if each login is good and `code` comes right after it. */
+async function attemptsWith(code: number): Promise<number> {
+  await connected();
+  let seen = 0;
+  for (let i = 0; i < 6_000; i++) {
+    if (FakeSocket.all.length > seen) {
+      seen = FakeSocket.all.length;
+      if (seen > 1) opened();
+      FakeSocket.last.onclose!({ code, reason: "" });
+    }
+    mock.timers.tick(100);
+    await settle();
+  }
+  return seen;
+}
+
+for (const [code, what] of [[4011, "too many connections of the user"], [4013, "no room"]] as const) {
+  test(`a login that ends at once in ${code}, ${what}, is not tried every second`, async () => {
+    const attempts = await attemptsWith(code);
+    assert.ok(attempts >= 10 && attempts <= 47, `${attempts}`);
+  });
+}
+
+test("with too many connections of the user the first wait is long already", async () => {
+  const socket = await connected();
+  socket.onclose!({ code: 4011, reason: "" });
+  mock.timers.tick(14_900);
+  await settle();
+  assert.equal(FakeSocket.all.length, 1);
+  mock.timers.tick(15_200);
+  await settle();
+  assert.equal(FakeSocket.all.length, 2);
 });
 
 test("a silent connection is replaced, one that answers is kept", async () => {

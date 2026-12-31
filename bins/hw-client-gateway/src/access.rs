@@ -18,6 +18,13 @@ use crate::shared::Shared;
 use crate::store::Store;
 use crate::wire::CloseReason;
 
+/// Warn if others than the owner can change the rules.
+pub(crate) fn warn_if_exposed(watcher: &Watcher) {
+    if let Some(exposure) = watcher.exposure() {
+        warn!("the access file: {exposure}");
+    }
+}
+
 /// The rules in force, and those that wait to be applied.
 pub(crate) struct Access {
     pub(crate) policy: Arc<AccessPolicy>,
@@ -74,12 +81,13 @@ impl Follower {
             FileChange::None => true,
             FileChange::New(policy) => {
                 info!("the access file changed; applying the new rules");
+                warn_if_exposed(&self.watcher);
                 shared.counters.access_changes.add(1);
                 let mut senders = self.senders.iter();
                 senders.all(|sender| sender.send(Arc::clone(&policy)).is_ok())
             }
             FileChange::Broken(error) => {
-                warn!("the access file is broken, the old rules stay in force: {error}");
+                warn!("the access file is broken, the old rules stay in force, also for users it no longer has: {error}");
                 true
             }
         }
@@ -160,10 +168,17 @@ impl Change {
         let Some(identity) = self.policy.login(&login.token) else {
             let instruments: Vec<_> = client.subs.instruments().collect();
             unindex(index, token, &instruments);
-            return self.end(client, CloseReason::LoginRefused);
+            client.expel(CloseReason::LoginRefused, self.now);
+            return Outcome::Closed(CloseReason::LoginRefused);
         };
         let old = std::mem::replace(&mut login.identity, identity);
         let new = Arc::clone(&login.identity.view);
+        let is_other_user = old.user != login.identity.user;
+        // The hub was asked in the name of the old user.
+        if is_other_user && client.has_private() {
+            client.expel(CloseReason::AccessChanged, self.now);
+            return Outcome::Closed(CloseReason::AccessChanged);
+        }
         if old.view == new {
             return Outcome::Unchanged;
         }
@@ -175,16 +190,6 @@ impl Change {
             return Outcome::Unchanged;
         }
         self.resubscribe(token, client, index, (old.view, new))
-    }
-
-    /// Tell a refused client why it has to go.
-    fn end(&self, client: &mut Client, reason: CloseReason) -> Outcome {
-        if client.flush_all() {
-            client.close(reason, self.now);
-        } else {
-            client.cut(reason, self.now);
-        }
-        Outcome::Closed(reason)
     }
 
     /// Take away what the new view hides and add what it newly shows.

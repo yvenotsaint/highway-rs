@@ -4,7 +4,7 @@
 //! depth up to `MAX_BOOK_DEPTH = 50` (default 20).
 
 use bytemuck::{Pod, Zeroable};
-use hw_types::{book_action, BookDeltaPayload, BookLevelOp, InstrumentId, Seq, Ts};
+use hw_types::{book_action, flags, BookDeltaPayload, BookLevelOp, InstrumentId, Seq, Ts};
 
 /// Maximum compile-time book depth (runtime `max_depth` is configurable at startup up to 50).
 pub const MAX_BOOK_DEPTH: usize = 50;
@@ -13,6 +13,10 @@ pub const DEFAULT_BOOK_DEPTH: usize = 20;
 /// The two depths above, as the type `OrderBook` stores them in.
 const MAX_DEPTH: u8 = 50;
 const DEFAULT_DEPTH: u8 = 20;
+/// Not every adapter marks the last part of an update. After this long, a book counts as whole
+/// without the mark, so such an adapter is waited for only once. In nanoseconds.
+const PATIENCE: Ts = 500_000_000;
+
 const _: () = assert!(MAX_BOOK_DEPTH == 50 && DEFAULT_BOOK_DEPTH == 20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Pod, Zeroable)]
@@ -29,6 +33,8 @@ pub struct PriceLevel {
 pub struct OrderBook {
     pub seq: Seq,
     pub ts_recv: Ts,
+    /// When the first part of an update came that has not had its last part. 0: none is open.
+    pub open_since: Ts,
     pub inst: InstrumentId,
     pub rpt_seq: u32,
     pub bid_len: u8,
@@ -82,6 +88,27 @@ impl OrderBook {
             .unwrap_or(&self.asks)
     }
 
+    /// Whether no part of an update is still to come, as far as that is known at the time `now`.
+    /// In between, a book can lack levels or have some twice.
+    #[inline]
+    #[must_use]
+    pub fn is_whole(&self, now: Ts) -> bool {
+        self.open_since == 0 || now.saturating_sub(self.open_since) >= PATIENCE
+    }
+
+    /// Note that a part of an update with these flags of its record came at `ts_recv`.
+    #[inline]
+    pub(crate) fn note_part(&mut self, record_flags: u8, ts_recv: Ts) {
+        if record_flags & flags::LAST_IN_TXN != 0 {
+            self.open_since = 0;
+        } else if self.open_since == 0 {
+            // A record without a time counts as old.
+            self.open_since = ts_recv.max(1);
+        } else {
+            // It belongs to the update that is open.
+        }
+    }
+
     /// Levels this book keeps per side.
     #[inline]
     fn depth_limit(&self) -> u8 {
@@ -100,6 +127,7 @@ impl OrderBook {
         self.inst = inst;
         self.seq = seq;
         self.decimals = decimals;
+        self.open_since = 0;
         let limit = self.depth_limit();
         self.bid_len = fill_levels(&mut self.bids, bids, limit);
         self.ask_len = fill_levels(&mut self.asks, asks, limit);

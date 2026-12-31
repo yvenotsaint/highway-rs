@@ -1,19 +1,35 @@
 //! One simulated client: connects, logs in, subscribes and looks at what arrives.
 
+use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream as StdStream;
+use std::net::{SocketAddr, TcpStream as StdStream};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use hw_proto::{decode_server_msg, encode_login, peek_frame, ProtoError, ServerMsg};
-use hw_types::keys::KEY_UPDATETIME;
+use hw_types::keys::{KEY_TIME, KEY_UPDATETIME};
 use hw_types::{flags, InstrumentId, SourceStatus};
 use mio::net::TcpStream;
 use mio::{Interest, Registry, Token};
+use socket2::{Domain, SockRef, Socket, Type};
 
+use crate::expect::Counts;
 use crate::mix::{Kind, Plan};
 use crate::stats::Stats;
+use crate::truth::{Last, Level};
 use crate::users::{self, Rules};
+
+const HELLO: &[u8] = b"GET /v2/stream HTTP/1.1\r\nHost: load\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: highway.v1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
+/// The code with which the gateway ends a connection after a change of the rules.
+const ACCESS_CHANGED: u16 = 4014;
+
+/// The code for a client that takes nothing for a while.
+const TOO_SLOW: u16 = 4008;
+
+/// What the system keeps for a slow client. By default it is so much that the client would read
+/// old data for seconds, whatever the gateway does. A slow line keeps next to nothing.
+pub(crate) const SLOW_BUFFER: usize = 32 * 1024;
 
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
@@ -34,7 +50,28 @@ pub(crate) enum Phase {
     Closed(Option<u16>),
 }
 
+/// An instrument that the client was told of.
+struct Known {
+    path: String,
+    last: Last,
+    /// The time of its last values.
+    updated: u64,
+    /// When the client was told of it.
+    named: u64,
+    /// The bytes of the last values and of the last book.
+    sizes: [usize; 2],
+    /// The time of the last book.
+    book_updated: u64,
+}
+
+impl Known {
+    fn is_private(&self) -> bool {
+        self.path.starts_with("PRIV")
+    }
+}
+
 pub(crate) struct Session {
+    addr: String,
     stream: TcpStream,
     protocol: Protocol,
     pub(crate) plan: Plan,
@@ -44,11 +81,16 @@ pub(crate) struct Session {
     raw: Vec<u8>,
     frames: Vec<u8>,
     acks: usize,
+    connected_at: Instant,
     /// When all requests were answered.
     pub(crate) ready_at: Option<Instant>,
-    /// Instruments that this client was told of and that its user may see, by the rules of the
-    /// moment, or by those after the change.
-    paths: Vec<(InstrumentId, String)>,
+    known: HashMap<InstrumentId, Known>,
+    /// What came while it was measured, apart from private data.
+    pub(crate) got: Counts,
+    /// Whether it had to connect again.
+    pub(crate) came_back: bool,
+    /// Whether even a slow client reads all it can.
+    pub(crate) hurries: bool,
     /// Whether a value of private data has come.
     has_private: bool,
 }
@@ -60,23 +102,10 @@ impl Session {
         token: String,
         plan: Plan,
     ) -> Result<Self> {
-        let mut stream = StdStream::connect(addr)?;
-        stream.set_nodelay(true)?;
-        let mut hello = Vec::new();
-        let phase = match protocol {
-            Protocol::Tcp => {
-                encode_login(&mut hello, &token, "hw-gateway-load");
-                Phase::Login
-            }
-            Protocol::Websocket => {
-                hello.extend_from_slice(b"GET /v2/stream HTTP/1.1\r\nHost: load\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: highway.v1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
-                Phase::Upgrade
-            }
-        };
-        stream.write_all(&hello)?;
-        stream.set_nonblocking(true)?;
+        let (stream, phase) = dial(addr, protocol, &token, plan.kind)?;
         Ok(Self {
-            stream: TcpStream::from_std(stream),
+            addr: addr.into(),
+            stream,
             protocol,
             plan,
             token,
@@ -84,14 +113,73 @@ impl Session {
             raw: Vec::new(),
             frames: Vec::new(),
             acks: 0,
+            connected_at: Instant::now(),
             ready_at: None,
-            paths: Vec::new(),
+            known: HashMap::new(),
+            got: Counts::default(),
+            came_back: false,
+            hurries: false,
             has_private: false,
         })
     }
 
     pub(crate) fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
         registry.register(&mut self.stream, token, Interest::READABLE)
+    }
+
+    /// Connect again if the gateway asked for it, as real clients do. Once: a second time is
+    /// an error.
+    pub(crate) fn come_back(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        rules: Option<Rules>,
+    ) -> Result<()> {
+        if self.came_back || !is_sent_back(self.phase, rules, !self.raw.is_empty()) {
+            return Ok(());
+        }
+        self.came_back = true;
+        (self.stream, self.phase) = dial(&self.addr, self.protocol, &self.token, self.plan.kind)?;
+        self.raw.clear();
+        self.frames.clear();
+        self.known.clear();
+        self.connected_at = Instant::now();
+        (self.acks, self.ready_at, self.has_private) = (0, None, false);
+        Ok(self.register(registry, token)?)
+    }
+
+    /// How old the oldest values or book of a client are that asks for everything, apart from
+    /// what it may no longer see, in nanoseconds. Private data has no books, and the hub itself
+    /// sends them in parts, which nobody puts together here.
+    pub(crate) fn age(&self, now: u64, rules: Option<Rules>) -> u64 {
+        let shown = self.known.values().filter(|k| self.may_see(&k.path, rules));
+        let times = shown.map(|known| {
+            let has_book = self.protocol == Protocol::Websocket && !known.is_private();
+            let updated = if !has_book {
+                known.updated
+            } else {
+                known.updated.min(known.book_updated)
+            };
+            updated.max(known.named)
+        });
+        let oldest = times.min().unwrap_or(now);
+        // It may not even know what there is, or have no answer to what it asked for.
+        let has_nothing = self.known.is_empty() || self.lacks_private();
+        let waited = has_nothing.then(|| self.connected_at.elapsed().as_nanos());
+        let waited = u64::try_from(waited.unwrap_or(0)).unwrap_or(u64::MAX);
+        waited.max(now.saturating_sub(oldest))
+    }
+
+    /// The size of the buffer in which the system keeps what the client has not read.
+    pub(crate) fn buffer(&self) -> usize {
+        let size = SockRef::from(&self.stream).recv_buffer_size();
+        size.unwrap_or(SLOW_BUFFER)
+    }
+
+    /// The bytes of all values and books of the client together.
+    pub(crate) fn round(&self) -> usize {
+        let sizes = self.known.values().flat_map(|known| known.sizes);
+        sizes.fold(0, usize::saturating_add)
     }
 
     /// Whether it reads only now and then once it has subscribed.
@@ -112,7 +200,7 @@ impl Session {
             let is_open = self.phase == Phase::Open;
             let waits = match self.plan.kind {
                 Kind::Stuck => is_open,
-                Kind::Slow => is_open && limit == usize::MAX,
+                Kind::Slow => is_open && limit == usize::MAX && !self.hurries,
                 Kind::Screen | Kind::Trader | Kind::Program | Kind::Idle => false,
             };
             if waits || matches!(self.phase, Phase::Closed(_)) {
@@ -155,6 +243,8 @@ impl Session {
             };
             let (_, msg) = decode_server_msg(rest)?;
             stats.frame(kind);
+            self.count(&msg, stats.is_measuring);
+            self.note_size(&msg, used);
             self.message(&msg, frame_flags, rules, stats)?;
             rest = rest.get(used..).unwrap_or_default();
         }
@@ -228,7 +318,7 @@ impl Session {
             ServerMsg::LoginAck { ok, .. } => {
                 if *ok && self.phase == Phase::Login {
                     self.phase = Phase::Open;
-                    let requests = std::mem::take(&mut self.plan.requests);
+                    let requests = self.plan.requests.clone();
                     self.send(BINARY, &requests)?;
                     self.answered(0);
                 }
@@ -236,17 +326,23 @@ impl Session {
             ServerMsg::SubAck { .. } => self.answered(1),
             ServerMsg::PathInfo { inst, path } => {
                 stats.leaks(usize::from(!self.may_see(path, rules)));
-                self.paths.push((*inst, path.clone()));
+                self.named(*inst, path);
             }
-            ServerMsg::KvBatch { inst, pairs, .. } => {
-                if frame_flags & flags::STALE == 0 {
+            ServerMsg::KvBatch {
+                inst, seq, pairs, ..
+            } => {
+                let is_live = frame_flags & flags::STALE == 0;
+                if is_live {
                     self.look_for_leak(*inst, rules, stats);
-                    self.value_delay(pairs, stats);
-                    self.has_private = self.has_private || self.is_private(*inst);
                 }
+                self.values(*inst, *seq, pairs, is_live, stats);
             }
             ServerMsg::BookSnap {
-                inst, bids, asks, ..
+                inst,
+                seq,
+                bids,
+                asks,
+                ..
             } => {
                 self.look_for_leak(*inst, rules, stats);
                 let is_crossed = match (bids.first(), asks.first()) {
@@ -255,12 +351,12 @@ impl Session {
                 };
                 // Every simulated book has as many bids as offers.
                 stats.wrong_book(is_crossed || bids.len() != asks.len());
+                self.book(*inst, *seq, (bids, asks), stats);
             }
             ServerMsg::Trade { inst, ts_venue, .. } => {
                 self.look_for_leak(*inst, rules, stats);
-                if self.is_healthy() {
-                    stats.trade_delay(now_ns().saturating_sub(*ts_venue));
-                }
+                let delay = now_ns().saturating_sub(*ts_venue);
+                stats.trade_delay(delay, self.is_healthy());
             }
             ServerMsg::Status { status, .. } => {
                 stats.gap(*status == SourceStatus::Gap && self.is_healthy());
@@ -271,14 +367,139 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the connection ended although this client gave no reason for it.
+    pub(crate) fn was_closed_for_nothing(&self) -> bool {
+        let is_stuck = self.plan.kind == Kind::Stuck;
+        matches!(self.phase, Phase::Closed(code) if !(is_stuck && code == Some(TOO_SLOW)))
+    }
+
     /// Whether late or missing data is the fault of the gateway and not of this client.
     pub(crate) fn is_healthy(&self) -> bool {
         !matches!(self.plan.kind, Kind::Slow | Kind::Stuck)
     }
 
-    fn is_private(&self, inst: InstrumentId) -> bool {
-        let mut of_inst = self.paths.iter().filter(|(known, _)| *known == inst);
-        of_inst.any(|(_, path)| path.starts_with("PRIV"))
+    fn named(&mut self, inst: InstrumentId, path: &str) {
+        let known = self.known.entry(inst).or_insert_with(|| Known {
+            path: path.into(),
+            last: Last::default(),
+            updated: 0,
+            named: now_ns(),
+            sizes: [0, 0],
+            book_updated: 0,
+        });
+        if known.path != path {
+            known.path = path.into();
+        }
+    }
+
+    fn count(&mut self, msg: &ServerMsg, is_measuring: bool) {
+        let (inst, one) = match msg {
+            ServerMsg::KvBatch { inst, .. } => (inst, Counts::VALUES),
+            ServerMsg::BookSnap { inst, .. } | ServerMsg::BookDelta { inst, .. } => {
+                (inst, Counts::BOOK)
+            }
+            ServerMsg::Trade { inst, .. } => (inst, Counts::TRADE),
+            ServerMsg::LoginAck { .. }
+            | ServerMsg::SubAck { .. }
+            | ServerMsg::PathInfo { .. }
+            | ServerMsg::NameInfo { .. }
+            | ServerMsg::Status { .. }
+            | ServerMsg::Heartbeat { .. } => return,
+        };
+        if is_measuring && self.known.get(inst).is_some_and(|k| !k.is_private()) {
+            self.got = self.got.plus(one);
+        }
+    }
+
+    /// Note new values, and how late they are.
+    fn values(
+        &mut self,
+        inst: InstrumentId,
+        seq: u64,
+        pairs: &[(u16, i64)],
+        is_live: bool,
+        stats: &mut Stats,
+    ) {
+        let is_healthy = self.is_healthy();
+        let Some(known) = self.known.get_mut(&inst) else {
+            return;
+        };
+        known.last.values(pairs);
+        if !is_live {
+            return;
+        }
+        let is_private = known.is_private();
+        self.has_private = self.has_private || is_private;
+        let own_time = updated(pairs);
+        let time = if is_private {
+            // A change has no time of its own, but one with a trade has that of the trade.
+            if let Some(time) = own_time.or_else(|| time_in(pairs, KEY_TIME)) {
+                stats.hub_clock.note(seq, time);
+            }
+            stats.hub_clock.time_of(seq)
+        } else {
+            if let Some(time) = own_time {
+                stats.clock.note(seq, time);
+            }
+            own_time
+        };
+        let Some(updated) = time else {
+            return;
+        };
+        let before = std::mem::replace(&mut known.updated, updated);
+        // The first values can be old, and a change of the status alone has no time.
+        if before != 0 && updated > before {
+            stats.value_delay(now_ns(), before, updated, is_healthy);
+        }
+    }
+
+    /// Note a new book, and how late it is.
+    fn book(
+        &mut self,
+        inst: InstrumentId,
+        seq: u64,
+        (bids, asks): (&[Level], &[Level]),
+        stats: &mut Stats,
+    ) {
+        let is_healthy = self.is_healthy();
+        let Some(known) = self.known.get_mut(&inst) else {
+            return;
+        };
+        known.last.book(bids, asks);
+        let Some(updated) = stats.clock.time_of(seq) else {
+            return;
+        };
+        let before = std::mem::replace(&mut known.book_updated, updated);
+        if before != 0 && updated > before {
+            stats.book_delay(now_ns(), before, updated, is_healthy);
+        }
+    }
+
+    fn note_size(&mut self, msg: &ServerMsg, bytes: usize) {
+        let (inst, is_book) = match msg {
+            ServerMsg::KvBatch { inst, .. } => (inst, false),
+            ServerMsg::BookSnap { inst, .. } => (inst, true),
+            ServerMsg::BookDelta { .. }
+            | ServerMsg::Trade { .. }
+            | ServerMsg::LoginAck { .. }
+            | ServerMsg::SubAck { .. }
+            | ServerMsg::PathInfo { .. }
+            | ServerMsg::NameInfo { .. }
+            | ServerMsg::Status { .. }
+            | ServerMsg::Heartbeat { .. } => return,
+        };
+        if let Some(known) = self.known.get_mut(inst) {
+            let [values, book] = &mut known.sizes;
+            *(if is_book { book } else { values }) = bytes;
+        }
+    }
+
+    /// Whether the last that came of `path` is `end`.
+    pub(crate) fn has_last(&self, path: &str, end: &Last, needs_book: bool) -> bool {
+        // The hub itself sends books in parts, which nobody puts together here.
+        let needs_book = needs_book && self.protocol == Protocol::Websocket;
+        let mut known = self.known.values().filter(|known| known.path == path);
+        known.any(|k| k.last.same_values(end) && (!needs_book || k.last.same_book(end)))
     }
 
     /// Whether it asked for private data and never got any.
@@ -288,7 +509,7 @@ impl Session {
 
     fn answered(&mut self, more: usize) {
         self.acks = self.acks.saturating_add(more);
-        if self.acks >= self.plan.request_count && self.ready_at.is_none() {
+        if self.acks >= self.plan.asks.len() && self.ready_at.is_none() {
             self.ready_at = Some(Instant::now());
         }
     }
@@ -302,28 +523,66 @@ impl Session {
     }
 
     fn look_for_leak(&self, inst: InstrumentId, rules: Option<Rules>, stats: &mut Stats) {
-        // Only the clients with few instruments, or the search would take most of the time.
+        // What a slow client reads can be from before a change of the rules.
         if self.plan.user.is_none() || !self.is_healthy() {
             return;
         }
-        let known = self.paths.iter().find(|(known, _)| *known == inst);
-        let is_wrong = known.is_none_or(|(_, path)| !self.may_see(path, rules));
+        let known = self.known.get(&inst);
+        let is_wrong = known.is_none_or(|known| !self.may_see(&known.path, rules));
         stats.leaks(usize::from(is_wrong));
-    }
-
-    /// Only those who ask for values at once can tell how late they are.
-    fn value_delay(&self, pairs: &[(u16, i64)], stats: &mut Stats) {
-        if !matches!(self.plan.kind, Kind::Trader | Kind::Program) {
-            return;
-        }
-        let updated = pairs.iter().find(|(key, _)| *key == KEY_UPDATETIME);
-        if let Some(updated) = updated.and_then(|(_, time)| u64::try_from(*time).ok()) {
-            stats.value_delay(now_ns().saturating_sub(updated));
-        }
     }
 }
 
-fn now_ns() -> u64 {
+/// Whether the gateway ended a connection because the rules changed. It says so, unless it was
+/// in the middle of a message, whose rest may hold what is hidden now.
+fn is_sent_back(phase: Phase, rules: Option<Rules>, is_in_message: bool) -> bool {
+    match phase {
+        Phase::Closed(Some(code)) => code == ACCESS_CHANGED,
+        Phase::Closed(None) => is_in_message && rules != Some(Rules::First),
+        Phase::Upgrade | Phase::Login | Phase::Open => false,
+    }
+}
+
+/// The time of values.
+fn updated(pairs: &[(u16, i64)]) -> Option<u64> {
+    time_in(pairs, KEY_UPDATETIME)
+}
+
+fn time_in(pairs: &[(u16, i64)], key: u16) -> Option<u64> {
+    let found = pairs.iter().find(|(of, _)| *of == key);
+    found.and_then(|(_, time)| u64::try_from(*time).ok())
+}
+
+/// Connect and send the first words.
+fn dial(addr: &str, protocol: Protocol, token: &str, kind: Kind) -> Result<(TcpStream, Phase)> {
+    let mut stream = if kind == Kind::Slow {
+        let addr: SocketAddr = addr.parse().context("an address with a port")?;
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+        // Only before connecting it also limits what the other side may send.
+        socket.set_recv_buffer_size(SLOW_BUFFER)?;
+        socket.connect(&addr.into())?;
+        socket.into()
+    } else {
+        StdStream::connect(addr)?
+    };
+    stream.set_nodelay(true)?;
+    let mut hello = Vec::new();
+    let phase = match protocol {
+        Protocol::Tcp => {
+            encode_login(&mut hello, token, "hw-gateway-load");
+            Phase::Login
+        }
+        Protocol::Websocket => {
+            hello.extend_from_slice(HELLO);
+            Phase::Upgrade
+        }
+    };
+    stream.write_all(&hello)?;
+    stream.set_nonblocking(true)?;
+    Ok((TcpStream::from_std(stream), phase))
+}
+
+pub(crate) fn now_ns() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     now.map_or(0, |now| u64::try_from(now.as_nanos()).unwrap_or(u64::MAX))
 }
@@ -406,6 +665,117 @@ mod tests {
             assert_eq!((opcode, found, end), (BINARY, payload.as_slice(), whole));
         }
         assert!(message(&[BINARY, 0]).is_err());
+    }
+
+    #[test]
+    fn private_records_do_not_tell_the_time_of_public_books() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let size = crate::Size {
+            instruments: 1,
+            users: 1,
+            private: 1,
+        };
+        let plan = Plan::new(1, crate::mix::Mix::Live, size, Some(0));
+        let mut session = Session::connect(&addr, Protocol::Tcp, String::new(), plan).unwrap();
+        let mut stats = Stats::new(20);
+        session.named(1, "SIM.B0.S00000");
+        session.named(2, "PRIV.L0.ACC.POS_0");
+        let at = |millis: i64| [(KEY_UPDATETIME, millis * 1_000_000)];
+        session.values(1, 10, &at(1), true, &mut stats);
+        // The hub is far ahead with its numbers.
+        session.values(2, 900, &at(2), true, &mut stats);
+        session.values(1, 11, &at(3), true, &mut stats);
+        assert_eq!(stats.clock.time_of(11), Some(3_000_000));
+    }
+
+    /// A fault in an earlier version: such changes counted as if nothing had come.
+    #[test]
+    fn a_private_change_without_a_time_is_as_old_as_the_trade_before_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let size = crate::Size {
+            instruments: 1,
+            users: 1,
+            private: 1,
+        };
+        let session = |number| {
+            let plan = Plan::new(number, crate::mix::Mix::Normal, size, Some(0));
+            let protocol = Protocol::Websocket;
+            let mut session = Session::connect(&addr, protocol, String::new(), plan).unwrap();
+            session.named(2, "PRIV.L0.ACC.POS_0");
+            session
+        };
+        let (mut slow, mut healthy) = (session(0), session(1));
+        assert!(!slow.is_healthy() && healthy.is_healthy());
+        let mut stats = Stats::new(20);
+        let at = |time| [(KEY_TIME, time)];
+        let change = [(hw_types::keys::KEY_LAST, 5)];
+        healthy.values(2, 900, &at(5_000_000), true, &mut stats);
+        healthy.values(2, 910, &change, true, &mut stats);
+        assert_eq!(healthy.known[&2].updated, 5_000_000);
+        healthy.values(2, 920, &at(9_000_000), true, &mut stats);
+        slow.values(2, 919, &change, true, &mut stats);
+        assert_eq!(slow.known[&2].updated, 5_000_000);
+        slow.values(2, 921, &change, true, &mut stats);
+        assert_eq!(slow.known[&2].updated, 9_000_000);
+    }
+
+    #[test]
+    fn missing_books_and_private_data_make_a_client_old() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let size = crate::Size {
+            instruments: 1,
+            users: 1,
+            private: 1,
+        };
+        let plan = Plan::new(0, crate::mix::Mix::Normal, size, Some(0));
+        assert_eq!((plan.kind, plan.is_private), (Kind::Slow, true));
+        let protocol = Protocol::Websocket;
+        let mut session = Session::connect(&addr, protocol, String::new(), plan).unwrap();
+        session.named(1, "SIM.B0.S00000");
+        session.named(2, "PRIV.L0.ACC.POS_0");
+        let now = now_ns() + 60_000_000_000;
+        let mut set = |inst, updated, book_updated| {
+            let known = session.known.get_mut(&inst).unwrap();
+            (known.updated, known.book_updated) = (updated, book_updated);
+            session.age(now, None) / 1_000_000_000
+        };
+        set(1, now, now);
+        assert_eq!(set(2, now, 0), 0);
+        assert_eq!(set(1, now, 0), 60, "no book since it was named");
+        set(1, now, now);
+        assert_eq!(set(2, 0, 0), 60, "no private value since it was named");
+        // Not even a name.
+        session.known.remove(&2);
+        assert_eq!(session.age(now, None) / 1_000_000_000, 0);
+        let long_ago = Instant::now().checked_sub(std::time::Duration::from_secs(9));
+        session.connected_at = long_ago.unwrap();
+        assert_eq!(session.age(now, None) / 1_000_000_000, 9);
+        session.has_private = true;
+        assert_eq!(session.age(now, None), 0);
+        session.known.clear();
+        assert_eq!(
+            session.age(now, None) / 1_000_000_000,
+            9,
+            "it knows nothing"
+        );
+    }
+
+    #[test]
+    fn only_a_change_of_the_rules_excuses_a_closed_connection() {
+        let (first, second) = (Some(Rules::First), Some(Rules::Second));
+        let told = Phase::Closed(Some(ACCESS_CHANGED));
+        assert!(is_sent_back(told, second, false));
+        // While the rules change, and later, because a slow client learns of it late.
+        for rules in [None, second] {
+            assert!(is_sent_back(Phase::Closed(None), rules, true));
+            assert!(!is_sent_back(Phase::Closed(None), rules, false));
+            assert!(!is_sent_back(Phase::Closed(Some(TOO_SLOW)), rules, true));
+            assert!(!is_sent_back(Phase::Open, rules, true));
+        }
+        assert!(!is_sent_back(Phase::Closed(None), first, true));
     }
 
     #[test]

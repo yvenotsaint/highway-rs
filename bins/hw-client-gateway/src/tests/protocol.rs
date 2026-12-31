@@ -4,11 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hw_types::stream_class::{CLASS_BOOK, CLASS_KV};
-use hw_types::{flags, BookLevelOp, BusSlot, SourceId};
 
 use super::INTERVALS;
 use crate::books::Books;
-use crate::subs::{Changes, Request, SubsError, Subscriptions, MAX_INSTRUMENTS, MAX_REQUESTS};
+use crate::subs::{Request, Sent, SubsError, Subscriptions, MAX_INSTRUMENTS, MAX_REQUESTS};
 use crate::wire::{
     handshake, CloseReason, Decoder, Input, Output, Refusal, RequestLimit, MAX_HEAD_BYTES,
     MAX_MESSAGE_BYTES,
@@ -284,7 +283,7 @@ fn due(subs: &mut Subscriptions, now: Instant) -> Vec<(u32, u128, bool)> {
     let mut sent = Vec::new();
     subs.send_due(now, |inst, wanted, changes| {
         sent.push((inst, changes.keys & wanted.values(), changes.book));
-        None
+        Sent::All
     });
     sent.sort_unstable();
     sent
@@ -332,8 +331,7 @@ fn what_cannot_be_sent_is_offered_again() {
     let found = [(1, "TEST.BOARD.ONE".into())];
     let wanted = request(1, 0, 1, CLASS_KV | CLASS_BOOK, "TEST.BOARD.ONE");
     subs.add(wanted, &found, start).unwrap();
-    let left = |_, _, changes| Some(Changes { keys: 0, ..changes });
-    subs.send_due(start, left);
+    subs.send_due(start, |_, _, _| Sent::NotBook);
     assert_eq!(due(&mut subs, start), [(1, 0, true)]);
 }
 
@@ -369,36 +367,34 @@ fn a_client_cannot_ask_for_too_much() {
 }
 
 #[test]
-fn a_book_is_complete_only_after_the_last_part_of_its_update() {
-    let mut books = Books::new(8, 10);
-    let now = Instant::now();
-    let part = |seq, slot_flags| {
-        let op = BookLevelOp::default();
-        let mut slot = BusSlot::book_delta(SourceId::System, 1, 0, 0, slot_flags, 0, 0, &[op]);
-        slot.hdr.seq = seq;
-        slot.hdr
-    };
-    assert!(books.is_complete(1, 9, now), "nothing is known of it");
-    assert!(
-        !books.is_complete(1, 11, now),
-        "its record has not been seen"
-    );
-    books.see(&part(11, 0), true, now);
-    assert!(!books.is_complete(1, 11, now));
-    books.see(&part(12, flags::LAST_IN_TXN), true, now);
-    assert!(books.is_complete(1, 12, now));
-    assert!(
-        !books.is_complete(1, 13, now),
-        "the feed is already further"
-    );
+fn a_book_is_whole_only_after_the_last_part_of_its_update() {
+    let books = Books::new(8);
+    let start = Instant::now();
+    let hear = |ms| books.hear(start + Duration::from_millis(ms));
+    hear(10);
+    books.begin(1);
+    assert!(!books.is_whole(1, 11));
+    books.end(1, 12);
+    assert!(books.is_whole(1, 12));
+    assert!(!books.is_whole(1, 13), "the feed is already further");
     // An adapter that never marks the last part is waited for once, not for each update.
-    let later = now + Duration::from_millis(500);
-    books.see(&part(13, 0), true, now);
-    books.see(&part(14, 0), true, later - Duration::from_millis(1));
-    assert!(!books.is_complete(1, 14, later - Duration::from_millis(1)));
-    assert!(books.is_complete(1, 14, later));
-    books.see(&part(15, 0), true, later);
-    assert!(books.is_complete(1, 15, later));
-    books.skip_to(50);
-    assert!(books.is_complete(1, 50, now));
+    books.begin(1);
+    hear(500);
+    books.begin(1);
+    assert!(!books.is_whole(1, 14));
+    // Without a word of the hub, the rest may still be on its way.
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!books.is_whole(1, 14));
+    hear(520);
+    assert!(books.is_whole(1, 14));
+    books.begin(1);
+    assert!(books.is_whole(1, 15));
+    // After the end of the connection, the rest never comes.
+    books.cut();
+    hear(5_000);
+    assert!(!books.is_whole(1, 15));
+    books.begin(1);
+    assert!(!books.is_whole(1, 16));
+    books.end(1, 17);
+    assert!(books.is_whole(1, 17));
 }

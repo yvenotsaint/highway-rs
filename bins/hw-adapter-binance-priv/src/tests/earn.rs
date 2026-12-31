@@ -1,14 +1,16 @@
 //! Simple Earn, whose answers come in pages.
 
+use std::time::Duration;
+
 use hw_crypto_priv::test_support::Seen;
 use hw_types::complete_load::{CASH, POSITIONS};
 use hw_types::keys::{KEY_CASH_BLOCKED, KEY_CASH_CURRENT};
 use serde_json::json;
+use tokio::time::Instant;
 
 use super::fake::{reply, Bench, Setup};
 use super::{live, stale, LONG, UNIT};
 use crate::api::{EARN_FLEXIBLE, EARN_LOCKED};
-use std::time::Duration;
 
 fn earning() -> Setup {
     let mut setup = Setup::default();
@@ -121,6 +123,8 @@ async fn a_position_that_two_pages_list_is_not_counted_twice() {
         stale(UNIT)
     );
     let asked = bench.count(EARN_FLEXIBLE.call.path);
-    bench.settle(Duration::from_millis(1_500)).await;
-    assert!(bench.count(EARN_FLEXIBLE.call.path) >= asked + 2);
+    let began = Instant::now();
+    bench.wait_asked(EARN_FLEXIBLE.call.path, asked + 2).await;
+    // The regular loads are 5 s apart.
+    assert!(began.elapsed() < Duration::from_secs(5));
 }

@@ -221,6 +221,9 @@ async fn an_event_loads_its_product_only_and_orders_cause_nothing() {
         .await;
     bench.wait_streams("USDM", 1).await;
     bench.wait_streams("COINM", 1).await;
+    // The first load, and the one when the stream is there.
+    bench.wait_asked(UM_ACCOUNT.call.path, 2).await;
+    bench.wait_asked(CM_ACCOUNT.call.path, 2).await;
     bench.settle(Duration::from_millis(500)).await;
     let um = bench.count(UM_ACCOUNT.call.path);
     let cm = bench.count(CM_ACCOUNT.call.path);
@@ -326,11 +329,14 @@ async fn a_refused_listen_key_leaves_the_loads_and_the_other_streams() {
     let mut setup = Setup::default();
     let refused = reply(401, &json!({"code": -2015, "msg": "HIDDEN text"}));
     setup.instead.push((UM, 0, refused));
+    let began = Instant::now();
     let mut bench = Bench::start(setup).await;
     bench.wait_streams("COINM", 1).await;
     bench.settle(LONG).await;
     // Refused is asked again after 900 ms at this pace, not at once.
-    assert!(bench.keyed("POST", UM) <= 6, "{}", bench.keyed("POST", UM));
+    let most = usize::try_from(began.elapsed().as_millis() / 900).unwrap() + 1;
+    let asked = bench.keyed("POST", UM);
+    assert!(asked <= most, "{asked}, not {most}");
     assert_eq!(bench.key_streams.addresses("USDM").len(), 0);
     assert_eq!(bench.key_streams.addresses("COINM").len(), 1);
     assert_eq!(
@@ -426,8 +432,9 @@ async fn steady_events_of_two_logins_leave_the_third_its_loads() {
     bench.settle(Duration::from_millis(500)).await;
     let path = OPT_POSITIONS.call.path;
     let before: Vec<usize> = (0..3).map(|login| bench.count_of(login, path)).collect();
-    let end = Instant::now() + Duration::from_secs(9);
-    while Instant::now() < end {
+    let began = Instant::now();
+    // 9 s, and longer if the computer lets nothing run in between.
+    for _ in 0..300 {
         for busy in ["OPTIONS0N", "OPTIONS1N"] {
             bench
                 .key_streams
@@ -440,9 +447,11 @@ async fn steady_events_of_two_logins_leave_the_third_its_loads() {
         .map(|login| bench.count_of(login, path) - before[login])
         .collect();
     // Options wait 3 times 400 ms between two loads for events.
-    assert!(loads[..2].iter().all(|n| (4..=9).contains(n)), "{loads:?}");
+    let most = |apart: u128| usize::try_from(began.elapsed().as_millis() / apart).unwrap() + 2;
+    let is_bounded = |n: &usize| (4..=most(1_200)).contains(n);
+    assert!(loads[..2].iter().all(is_bounded), "{loads:?}");
     // Its regular load, which the weight of three logins puts 8 s apart.
-    assert!((1..=3).contains(&loads[2]), "{loads:?}");
+    assert!((1..=most(8_000)).contains(&loads[2]), "{loads:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -235,8 +235,19 @@ fn a_right_that_is_taken_away_ends_values_books_and_trades_and_can_come_back() {
     assert_eq!(name, FUT);
     alice.wait_for_value(2, KEY_LAST, 14);
     alice.find(|msg| matches!(msg, ServerMsg::BookSnap { inst: 2, .. }).then_some(()));
+    until_answer(&mut alice, 3);
+    // Everything comes once, also after a right was gone for a while.
     tick(&hub, 2, 15);
-    alice.find(|msg| matches!(msg, ServerMsg::Trade { inst: 2, .. }).then_some(()));
+    tick(&hub, 1, 30);
+    let mut trades = 0;
+    loop {
+        match alice.next() {
+            ServerMsg::Trade { inst: 2, .. } => trades += 1,
+            ServerMsg::Trade { inst: 1, .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(trades, 1);
 }
 
 #[test]
@@ -293,8 +304,12 @@ fn an_instrument_registered_later_on_a_hidden_topic_stays_unknown() {
     hub.value(FUT, KEY_LAST, 1);
     wait_for("it", || program.value(2, KEY_LAST) == Some(1));
     hub.value("SIM.SPOT.NEW", KEY_LAST, 2);
-    bob.wait_for_value(3, KEY_LAST, 2);
-    let seen = until_answer(&mut bob, 1);
+    let mut seen = Vec::new();
+    // Also what comes before the value of the later one.
+    while !matches!(seen.last(), Some(ServerMsg::KvBatch { inst: 3, .. })) {
+        seen.push(bob.next());
+    }
+    seen.extend(until_answer(&mut bob, 1));
     assert!(
         seen.iter().all(|msg| instrument(msg) != Some(2)),
         "{seen:?}"

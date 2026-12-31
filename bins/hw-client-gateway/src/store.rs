@@ -14,9 +14,11 @@ use hw_ring::BroadcastRing;
 use hw_types::keys::{KEY_SEQ, KEY_SRC_STATUS, KEY_UPDATETIME};
 use hw_types::{
     book_action, flags, is_private_path, BookLevelOp, BusSlot, InstrumentClass, InstrumentId,
-    KeyId, SourceId, SourceStatus, MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT,
+    KeyId, RecordKind, SourceId, SourceStatus, MAX_BOOK_OPS_PER_SLOT, MAX_KV_PAIRS_PER_SLOT,
 };
 use thiserror::Error;
+
+use crate::books::Books;
 
 /// The wire does not name the source of a value.
 const SOURCE: SourceId = SourceId::System;
@@ -70,6 +72,7 @@ struct Names {
 pub(crate) struct Store {
     pub(crate) lvc: Arc<Lvc>,
     pub(crate) ring: Arc<BroadcastRing>,
+    pub(crate) books: Books,
     names: RwLock<Names>,
 }
 
@@ -88,6 +91,7 @@ impl Store {
         Self {
             lvc: Lvc::with_book_config(limits.instruments, limits.book_depth, limits.max_books),
             ring: BroadcastRing::new(limits.ring),
+            books: Books::new(limits.instruments),
             names: RwLock::default(),
         }
     }
@@ -157,11 +161,13 @@ impl Store {
         match msg {
             ServerMsg::KvBatch { pairs, .. } => self.values(inst, frame_flags, pairs, now),
             ServerMsg::BookSnap {
+                seq,
                 decimals,
                 bids,
                 asks,
                 ..
-            } => self.book(inst, *decimals, bids, asks, now),
+            } => self.book(inst, *seq, *decimals, bids, asks, now),
+            ServerMsg::BookDelta { seq, .. } if self.books.is_old(inst, *seq) => {}
             ServerMsg::BookDelta {
                 rpt_seq,
                 decimals,
@@ -284,11 +290,13 @@ impl Store {
     fn book(
         &self,
         inst: InstrumentId,
+        seq: u64,
         decimals: u8,
         bids: &[(i64, i64, u32)],
         asks: &[(i64, i64, u32)],
         now: u64,
     ) {
+        self.books.replaced(inst, seq);
         let mut ops = vec![BookLevelOp {
             action: book_action::CLEAR_BOOK,
             ..BookLevelOp::default()
@@ -338,8 +346,8 @@ impl Store {
     /// `STALE` if the instrument is stale. Trades and books do not end that on their own: when
     /// the hub takes them as a sign of life, it says so in a value.
     fn stale_flag(&self, inst: InstrumentId) -> u8 {
-        let stale = SourceStatus::Stale.as_u8();
-        let is_stale = self.lvc.read(inst).is_some_and(|rec| rec.status == stale);
+        let record = self.lvc.read(inst);
+        let is_stale = record.is_some_and(|rec| rec.source_status() == SourceStatus::Stale);
         if is_stale {
             flags::STALE
         } else {
@@ -354,12 +362,20 @@ impl Store {
     /// In this order, so that who reads the record finds its values in the store.
     fn publish(&self, mut slot: BusSlot) {
         slot.hdr.seq = self.next_seq();
+        let (inst, is_book) = (slot.hdr.inst, slot.kind() == RecordKind::BookDelta);
+        if is_book {
+            self.books.begin(inst);
+        }
         self.lvc.apply(&slot);
+        if is_book && slot.hdr.flags & flags::LAST_IN_TXN != 0 {
+            self.books.end(inst, slot.hdr.seq);
+        }
         self.ring.publish(slot);
     }
 
-    /// Mark every instrument stale, because the hub is not there. Readers get one record.
+    /// Mark every instrument stale, because the hub is gone. Readers get one record.
     pub(crate) fn mark_stale(&self, now: u64) {
+        self.books.cut();
         let (seq, stale) = (self.next_seq(), SourceStatus::Stale);
         let ids: Vec<_> = (0..)
             .zip(&self.names().by_id)

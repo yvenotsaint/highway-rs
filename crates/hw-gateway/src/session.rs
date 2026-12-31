@@ -6,20 +6,31 @@ use std::time::{Duration, Instant};
 use ahash::RandomState;
 use hashbrown::{HashMap, HashSet};
 use hw_lvc::book::PriceLevel;
-use hw_lvc::Lvc;
+use hw_lvc::{KvRecord, Lvc};
 use hw_proto::{encode_book_snap, encode_kv_batch, encode_status};
+use hw_ring::BroadcastReader;
 use hw_types::names::MAX_NAMES_LEN;
 use hw_types::path::MAX_PATH_LEN;
-use hw_types::{flags, stream_class, InstrumentId, KeyId, SourceStatus, MAX_SLOTS};
+use hw_types::{flags, stream_class, InstrumentId, KeyId, Seq, SourceStatus, MAX_SLOTS};
 use log::warn;
 use mio::net::TcpStream;
 use smallvec::SmallVec;
 
 use crate::rbac::{Credential, SessionAcl};
+use crate::server::wall_clock_ns;
 
 const INITIAL_OUT_BUF_CAP: usize = 64 * 1024;
 const HIGH_WATERMARK_BYTES: usize = 768 * 1024;
 const MAX_OUT_BUF_BYTES: usize = 1024 * 1024;
+
+/// A client that leaves this much after every write for `BEHIND_AFTER` is behind. It gets only the
+/// latest values until it has caught up, or it would read ever older ones. A client that keeps up
+/// takes a burst sooner.
+const BEHIND_BYTES: usize = 64 * 1024;
+const BEHIND_AFTER: Duration = Duration::from_millis(250);
+
+/// Reads of a stored record whose number the ring does not have yet. It mostly follows at once.
+const MAX_MERGE_READS: usize = 3;
 
 /// Requests per instrument that a session can end one by one. A client that subscribes again
 /// and again must not make the list grow.
@@ -111,6 +122,9 @@ pub(crate) struct Session {
     last_flush: Instant,
     /// Whether the client took output since [`Session::is_stuck`] last looked.
     took_output: bool,
+    /// Since when every write has left `BEHIND_BYTES` or more, and whether that is too long.
+    behind_since: Option<Instant>,
+    is_behind: bool,
     last_progress: Instant,
     /// When it connected, or when a later login was rejected.
     pub(crate) logged_out_since: Instant,
@@ -126,13 +140,37 @@ pub(crate) struct Session {
     pub(crate) subs: HashMap<InstrumentId, SubEntry, RandomState>,
     /// Dirty KV keys waiting for conflated flush (throttled or backpressured).
     dirty: HashMap<InstrumentId, u128, RandomState>,
-    /// Dirty books waiting for conflated `BookSnap` flush.
-    pub(crate) dirty_books: HashSet<InstrumentId, RandomState>,
+    /// The keys of the last conflated values of an instrument and the number of their record. The
+    /// stored values are ahead of the ring, which can still have older ones of these keys.
+    merged: HashMap<InstrumentId, (Seq, u128), RandomState>,
+    /// The largest number in `merged`.
+    merged_until: Seq,
+    books: BookQueue,
     /// Instruments with trades that found no room, and their sources. The client is told once
     /// there is room, so a client that does not read does not make the output grow.
     lost_trades: HashMap<InstrumentId, u16, RandomState>,
     /// Pre-allocated scratch buffer for encoding KV pairs without heap allocs.
     scratch_pairs: Vec<(KeyId, i64)>,
+}
+
+/// The books of a session that wait, and those that are ahead of the ring.
+#[derive(Default)]
+struct BookQueue {
+    /// Waiting for the conflated flush.
+    due: HashSet<InstrumentId, RandomState>,
+    /// Those that were due in the middle of an update. They are sent as soon as they are whole.
+    held: HashSet<InstrumentId, RandomState>,
+    /// The number of the last record in a book that was sent whole. The stored book is ahead of
+    /// the ring, so parts that it has already can still come from there.
+    sent: HashMap<InstrumentId, Seq, RandomState>,
+}
+
+impl BookQueue {
+    fn forget(&mut self, inst: InstrumentId) {
+        self.due.remove(&inst);
+        self.held.remove(&inst);
+        self.sent.remove(&inst);
+    }
 }
 
 /// What each request, by its id, asks for on an instrument. Without an id it cannot be ended on
@@ -152,6 +190,8 @@ impl Session {
             throttle_ms: 0,
             last_flush: now,
             took_output: false,
+            behind_since: None,
+            is_behind: false,
             last_progress: now,
             logged_out_since: now,
             authenticated: false,
@@ -162,7 +202,9 @@ impl Session {
             requests: HashMap::with_hasher(RandomState::new()),
             subs: HashMap::with_hasher(RandomState::new()),
             dirty: HashMap::with_hasher(RandomState::new()),
-            dirty_books: HashSet::with_hasher(RandomState::new()),
+            merged: HashMap::with_hasher(RandomState::new()),
+            merged_until: 0,
+            books: BookQueue::default(),
             lost_trades: HashMap::with_hasher(RandomState::new()),
             scratch_pairs: Vec::with_capacity(MAX_SLOTS),
         }
@@ -178,13 +220,17 @@ impl Session {
         self.pending_bytes() < MAX_OUT_BUF_BYTES
     }
 
+    /// Whether what is queued has to go first, so that values wait and only the latest are sent.
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.is_behind || self.pending_bytes() >= HIGH_WATERMARK_BYTES
+    }
+
     /// Whether values wait for [`Self::flush_dirty`]. As long as one waits all others do too, so
     /// that a newer value of another instrument does not overtake it.
     #[inline]
     pub(crate) fn is_conflating(&self) -> bool {
-        self.throttle_ms > 0
-            || self.pending_bytes() >= HIGH_WATERMARK_BYTES
-            || !self.dirty.is_empty()
+        self.throttle_ms > 0 || self.is_full() || !self.dirty.is_empty()
     }
 
     /// Keep `pattern` for instruments that are registered later.
@@ -267,8 +313,11 @@ impl Session {
             if let Some(mask) = self.dirty.get_mut(&inst) {
                 *mask &= rest.key_mask;
             }
+            if let Some((_, keys)) = self.merged.get_mut(&inst) {
+                *keys &= rest.key_mask;
+            }
             if !rest.wants(stream_class::CLASS_BOOK) {
-                self.dirty_books.remove(&inst);
+                self.books.forget(inst);
             }
         }
         for &inst in &ended {
@@ -282,8 +331,29 @@ impl Session {
         self.requests.remove(&inst);
         self.subs.remove(&inst);
         self.dirty.remove(&inst);
-        self.dirty_books.remove(&inst);
+        self.books.forget(inst);
+        self.merged.remove(&inst);
         self.lost_trades.remove(&inst);
+    }
+
+    /// Whether the part `seq` of an update of a book is to be sent now. Not if the client has it
+    /// already, or gets it with a whole book that waits or has to wait now.
+    #[inline]
+    pub(crate) fn takes_book_part(&mut self, inst: InstrumentId, seq: Seq) -> bool {
+        if !self.books.sent.is_empty() {
+            if self.books.sent.get(&inst).is_some_and(|sent| seq <= *sent) {
+                return false;
+            }
+            self.books.sent.remove(&inst);
+        }
+        if self.books.held.contains(&inst) || self.books.due.contains(&inst) {
+            return false;
+        }
+        let is_direct = !self.is_conflating();
+        if !is_direct {
+            self.books.due.insert(inst);
+        }
+        is_direct
     }
 
     /// Forget everything that could still be read or sent, before the connection is closed.
@@ -309,6 +379,58 @@ impl Session {
     #[inline]
     pub(crate) fn mark_dirty(&mut self, inst: InstrumentId, mask: u128) {
         *self.dirty.entry(inst).or_insert(0) |= mask;
+    }
+
+    /// Those keys of `hit` that the client does not have yet from a record after `seq`.
+    #[inline]
+    pub(crate) fn new_keys(&mut self, inst: InstrumentId, seq: Seq, hit: u128) -> u128 {
+        if self.merged.is_empty() {
+            return hit;
+        }
+        if seq > self.merged_until {
+            self.merged.clear();
+            return hit;
+        }
+        match self.merged.get(&inst) {
+            Some(&(sent, keys)) if seq <= sent => hit & !keys,
+            Some(_) => {
+                self.merged.remove(&inst);
+                hit
+            }
+            None => hit,
+        }
+    }
+
+    /// Send the stored values of `mask`, after which no older ones may come.
+    fn send_merged(&mut self, lvc: &Lvc, ring: &BroadcastReader, inst: InstrumentId, mask: u128) {
+        let read = || {
+            let newest = ring.latest_seq();
+            lvc.read(inst).map(|rec| (rec.seq <= newest, rec))
+        };
+        let Some((mut is_published, mut rec)) = read() else {
+            return;
+        };
+        for _ in 1..MAX_MERGE_READS {
+            if is_published {
+                break;
+            }
+            let Some(again) = read() else {
+                return;
+            };
+            (is_published, rec) = again;
+        }
+        if !is_published {
+            // Of an earlier run of the hub, whose numbers mean nothing now. The ring has no older
+            // record of it, and to compare new ones with its number would drop them. If it is
+            // only not published yet, an older value can come once more before it.
+            self.merged.remove(&inst);
+            return self.send_values(&rec, inst, mask);
+        }
+        self.merged_until = self.merged_until.max(rec.seq);
+        // With those of the time before, or one number could not tell for all of them.
+        let mask = mask | self.merged.get(&inst).map_or(0, |(_, keys)| *keys);
+        self.merged.insert(inst, (rec.seq, mask));
+        self.send_values(&rec, inst, mask);
     }
 
     /// Send the stored values of `mask` now, or with the next conflated flush.
@@ -347,7 +469,19 @@ impl Session {
             self.out_buf.drain(..self.out_head);
             self.out_head = 0;
         }
+        self.note_rest();
         Ok(())
+    }
+
+    /// Note what a write has left.
+    fn note_rest(&mut self) {
+        if self.pending_bytes() < BEHIND_BYTES {
+            (self.behind_since, self.is_behind) = (None, false);
+            return;
+        }
+        let now = Instant::now();
+        let since = *self.behind_since.get_or_insert(now);
+        self.is_behind = now.saturating_duration_since(since) >= BEHIND_AFTER;
     }
 
     /// Flush the socket if anything is queued.
@@ -407,20 +541,18 @@ impl Session {
     }
 
     /// Encode everything marked dirty if the throttle interval has passed and there is room.
-    pub(crate) fn flush_dirty(&mut self, lvc: &Lvc, now: Instant) {
-        let nothing_dirty = self.dirty.is_empty() && self.dirty_books.is_empty();
+    pub(crate) fn flush_dirty(&mut self, lvc: &Lvc, ring: &BroadcastReader, now: Instant) {
+        self.flush_held_books(lvc);
+        let nothing_dirty = self.dirty.is_empty() && self.books.due.is_empty();
         let interval = Duration::from_millis(u64::from(self.throttle_ms));
-        if nothing_dirty
-            || self.pending_bytes() >= HIGH_WATERMARK_BYTES
-            || now.duration_since(self.last_flush) < interval
-        {
+        if nothing_dirty || self.is_full() || now.duration_since(self.last_flush) < interval {
             return;
         }
         let dirty_items: Vec<(InstrumentId, u128)> = self.dirty.drain().collect();
         for (inst, mask) in dirty_items {
-            self.send_snapshot_from_lvc(lvc, inst, mask);
+            self.send_merged(lvc, ring, inst, mask);
         }
-        let dirty_books: Vec<InstrumentId> = self.dirty_books.drain().collect();
+        let dirty_books: Vec<InstrumentId> = self.books.due.drain().collect();
         for inst in dirty_books {
             let depth_cap = self.subs.get(&inst).map_or(0, |s| s.book_depth);
             self.send_book_snapshot_from_lvc(lvc, inst, depth_cap);
@@ -428,11 +560,26 @@ impl Session {
         self.last_flush = now;
     }
 
+    /// Try the books again that were in the middle of an update.
+    fn flush_held_books(&mut self, lvc: &Lvc) {
+        if self.books.held.is_empty() || self.is_full() {
+            return;
+        }
+        let held: Vec<InstrumentId> = self.books.held.drain().collect();
+        for inst in held {
+            let depth_cap = self.subs.get(&inst).map_or(0, |s| s.book_depth);
+            self.send_book_snapshot_from_lvc(lvc, inst, depth_cap);
+        }
+    }
+
     /// Send the stored values of `mask`. Without room they follow once there is some.
     pub(crate) fn send_snapshot_from_lvc(&mut self, lvc: &Lvc, inst: InstrumentId, mask: u128) {
-        let Some(rec) = lvc.read(inst) else {
-            return;
-        };
+        if let Some(rec) = lvc.read(inst) {
+            self.send_values(&rec, inst, mask);
+        }
+    }
+
+    fn send_values(&mut self, rec: &KvRecord, inst: InstrumentId, mask: u128) {
         let mut bits = rec.populated_mask() & mask;
         if bits == 0 {
             return;
@@ -467,7 +614,8 @@ impl Session {
         );
     }
 
-    /// Send the stored book. Without room it follows once there is some.
+    /// Send the stored book. Without room it follows once there is some, and in the middle of an
+    /// update when that has ended.
     pub(crate) fn send_book_snapshot_from_lvc(
         &mut self,
         lvc: &Lvc,
@@ -478,9 +626,14 @@ impl Session {
             return;
         };
         if !self.has_room() {
-            self.dirty_books.insert(inst);
+            self.books.due.insert(inst);
             return;
         }
+        if book.open_since != 0 && !book.is_whole(wall_clock_ns()) {
+            self.books.held.insert(inst);
+            return;
+        }
+        self.books.sent.insert(inst, book.seq);
         let depth = if depth_cap == 0 {
             lvc.book_depth()
         } else {
@@ -510,7 +663,8 @@ fn wire_levels(levels: &[PriceLevel], depth: usize) -> Vec<(i64, i64, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use hw_types::keys::KEY_LAST;
+    use hw_ring::BroadcastRing;
+    use hw_types::keys::{KEY_BID, KEY_LAST};
     use hw_types::{BusSlot, InstrumentClass, SourceId};
 
     use super::*;
@@ -522,6 +676,7 @@ mod tests {
         client.set_nonblocking(true).unwrap();
         let mut session = Session::new(1, TcpStream::from_std(client));
         let lvc = Lvc::new(4);
+        let reader = BroadcastRing::new(8).reader();
         let class = InstrumentClass::Unknown;
         let value = BusSlot::kv_update(SourceId::System, 1, class, 1, 2, 0, &[(KEY_LAST, 5)]);
         lvc.apply(&value);
@@ -531,13 +686,65 @@ mod tests {
         session.out_buf = vec![0; HIGH_WATERMARK_BYTES];
         assert!(session.is_conflating());
         session.mark_dirty(1, 1 << KEY_LAST);
-        session.flush_dirty(&lvc, Instant::now());
+        session.flush_dirty(&lvc, &reader, Instant::now());
 
         // Then it reads everything, but the value has not been sent yet.
         session.out_buf.clear();
         assert!(session.is_conflating());
-        session.flush_dirty(&lvc, Instant::now());
+        session.flush_dirty(&lvc, &reader, Instant::now());
         assert!(!session.out_buf.is_empty());
         assert!(!session.is_conflating());
+    }
+
+    /// A fault in an earlier version: older values that were still in the ring came after merged
+    /// ones.
+    #[test]
+    fn older_records_do_not_follow_merged_values() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut session = Session::new(1, TcpStream::from_std(client));
+        let (last, bid) = (1 << KEY_LAST, 1 << KEY_BID);
+        let (lvc, ring) = (Lvc::new(4), BroadcastRing::new(8));
+        let reader = ring.reader();
+        let store = |seq, key| {
+            let class = InstrumentClass::Unknown;
+            let mut slot = BusSlot::kv_update(SourceId::System, 1, class, 1, 2, 0, &[(key, 5)]);
+            slot.hdr.seq = seq;
+            lvc.apply(&slot);
+            while ring.latest_seq() < seq {
+                ring.publish(slot);
+            }
+        };
+        store(10, KEY_LAST);
+        assert_eq!(session.new_keys(1, 10, last), last, "nothing was merged");
+        session.mark_dirty(1, last);
+        session.flush_dirty(&lvc, &reader, Instant::now());
+        // The client has no bid from that record.
+        assert_eq!(session.new_keys(1, 9, last | bid), bid);
+        store(20, KEY_BID);
+        session.mark_dirty(1, bid);
+        session.flush_dirty(&lvc, &reader, Instant::now());
+        assert_eq!(session.new_keys(1, 20, last | bid), 0);
+        assert_eq!(session.new_keys(1, 21, last | bid), last | bid);
+        assert!(session.merged.is_empty(), "the ring has caught up");
+    }
+
+    /// A fault in an earlier version: a hub that starts again numbers from 1, but what it has
+    /// stored keeps the large numbers of the run before, and new values were dropped.
+    #[test]
+    fn numbers_of_an_earlier_run_do_not_hold_back_new_values() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut session = Session::new(1, TcpStream::from_std(client));
+        let lvc = Lvc::new(4);
+        let class = InstrumentClass::Unknown;
+        let mut old = BusSlot::kv_update(SourceId::System, 1, class, 1, 2, 0, &[(KEY_LAST, 5)]);
+        old.hdr.seq = 5_000_000;
+        lvc.apply(&old);
+        session.mark_dirty(1, 1 << KEY_LAST);
+        let reader = BroadcastRing::new(8).reader();
+        session.flush_dirty(&lvc, &reader, Instant::now());
+        assert!(!session.out_buf.is_empty(), "the old value is sent");
+        assert_eq!(session.new_keys(1, 1, 1 << KEY_LAST), 1 << KEY_LAST);
     }
 }

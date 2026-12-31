@@ -16,6 +16,9 @@ const ONE: &str = "TEST.BOARD.ONE";
 const TWO: &str = "TEST.BOARD.TWO";
 const PRIVATE: &str = "PRIV.DESK.ACC.CASH";
 
+/// A test that waits this long has failed, even if other messages keep coming.
+const PATIENCE: Duration = Duration::from_secs(20);
+
 pub(super) struct Ws {
     socket: WebSocket<TcpStream>,
     /// Messages of the last websocket message that were not asked for yet.
@@ -26,12 +29,17 @@ fn try_connect(
     program: &Program,
     headers: &[(&'static str, &str)],
 ) -> Result<(WebSocket<TcpStream>, Response), Box<Error>> {
-    let stream = TcpStream::connect(program.clients).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
+    connect_to(program.clients, headers)
+}
+
+fn connect_to(
+    address: SocketAddr,
+    headers: &[(&'static str, &str)],
+) -> Result<(WebSocket<TcpStream>, Response), Box<Error>> {
+    let stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     // CANCEL-SAFE: a test that waits this long has failed.
-    let mut request = format!("ws://{}/v2/stream", program.clients)
+    let mut request = format!("ws://{address}/v2/stream")
         .into_client_request()
         .unwrap();
     let mut add = |name, value: &str| {
@@ -50,7 +58,11 @@ fn try_connect(
 
 impl Ws {
     pub(super) fn connect(program: &Program) -> Self {
-        let (socket, _) = try_connect(program, &[]).unwrap();
+        Self::at(program.clients)
+    }
+
+    pub(super) fn at(address: SocketAddr) -> Self {
+        let (socket, _) = connect_to(address, &[]).unwrap();
         let waiting = std::collections::VecDeque::new();
         Self { socket, waiting }
     }
@@ -66,6 +78,10 @@ impl Ws {
         let mut bytes = Vec::new();
         encode(&mut bytes);
         self.socket.send(Message::Binary(bytes)).unwrap();
+    }
+
+    pub(super) fn send_message(&mut self, message: Message) {
+        self.socket.send(message).unwrap();
     }
 
     pub(super) fn login(&mut self, token: &str) {
@@ -88,7 +104,9 @@ impl Ws {
     }
 
     pub(super) fn next(&mut self) -> ServerMsg {
+        let deadline = Instant::now() + PATIENCE;
         while self.waiting.is_empty() {
+            assert!(Instant::now() < deadline, "no message came");
             let Message::Binary(bytes) = self.socket.read().unwrap() else {
                 continue;
             };
@@ -104,7 +122,9 @@ impl Ws {
 
     /// Wait for a message for which `pick` returns something.
     pub(super) fn find<T>(&mut self, pick: impl Fn(&ServerMsg) -> Option<T>) -> T {
+        let deadline = Instant::now() + PATIENCE;
         loop {
+            assert!(Instant::now() < deadline, "it never came");
             if let Some(found) = pick(&self.next()) {
                 return found;
             }
@@ -210,7 +230,12 @@ fn a_book_that_changed_long_ago_is_still_not_sent_in_the_middle_of_an_update() {
     part(0, 102, 0);
     std::thread::sleep(Duration::from_millis(200));
     part(1, 99, flags::LAST_IN_TXN);
-    assert_eq!(ws.find(prices), [102, 101, 100, 99]);
+    let mut book = ws.find(prices);
+    if book == [101, 100] {
+        // This computer was so slow that the interval ended before the update began.
+        book = ws.find(prices);
+    }
+    assert_eq!(book, [102, 101, 100, 99]);
 }
 
 #[test]

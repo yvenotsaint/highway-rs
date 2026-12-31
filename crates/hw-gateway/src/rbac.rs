@@ -118,6 +118,8 @@ pub enum RbacConfigError {
     MissingToken { principal: String },
     #[error("the token_sha256 of {principal:?} is not a SHA-256 hash of 64 hexadecimal digits")]
     InvalidHash { principal: String },
+    #[error("{first:?} and {second:?} have the same token")]
+    DuplicateToken { first: String, second: String },
     #[error("{principal:?} has the role {role:?}, which does not exist")]
     UnknownRole { principal: String, role: String },
     #[error("access_file is set, so the rules come from that file and not from these settings")]
@@ -365,7 +367,14 @@ fn acls_by_token(
             deny,
         });
         let principal = t.principal.clone();
-        by_token_hash.insert(hash, SessionAcl { principal, rights });
+        let acl = SessionAcl { principal, rights };
+        let earlier: Option<SessionAcl> = by_token_hash.insert(hash, acl);
+        if let Some(earlier) = earlier {
+            return Err(RbacConfigError::DuplicateToken {
+                first: earlier.principal,
+                second: t.principal.clone(),
+            });
+        }
     }
     Ok(by_token_hash)
 }
@@ -600,6 +609,29 @@ mod tests {
             ..RbacConfig::default()
         };
         RbacPolicy::from_config(&cfg).map_or_else(|e| e.to_string(), |_| "none".into())
+    }
+
+    #[test]
+    fn two_tokens_with_the_same_value_are_refused() {
+        let hash = sha256_hex(b"example").to_uppercase();
+        let entry =
+            |principal: &str, token: Option<&str>, token_sha256: Option<&str>| TokenConfig {
+                token: token.map(Into::into),
+                token_sha256: token_sha256.map(Into::into),
+                principal: principal.into(),
+                roles: vec![],
+            };
+        let refused = |second: TokenConfig| {
+            let cfg = RbacConfig {
+                tokens: vec![entry("demo", Some("example"), None), second],
+                ..RbacConfig::default()
+            };
+            RbacPolicy::from_config(&cfg).err().map(|e| e.to_string())
+        };
+        assert_eq!(refused(entry("other", Some("different"), None)), None);
+        let expected = Some("\"demo\" and \"other\" have the same token".to_string());
+        assert_eq!(refused(entry("other", Some("example"), None)), expected);
+        assert_eq!(refused(entry("other", None, Some(&hash))), expected);
     }
 
     #[test]

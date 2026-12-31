@@ -2,9 +2,14 @@
 
 mod access;
 mod clients;
+mod faults;
+mod limits;
 mod parts;
+mod pressure;
 mod private;
 mod protocol;
+mod ticks;
+mod turns;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -33,7 +38,7 @@ use crate::subs::Intervals;
 
 const LIMITS: Limits = Limits {
     instruments: 64,
-    max_books: 16,
+    max_books: 64,
     book_depth: 20,
     ring: 1024,
 };
@@ -51,6 +56,10 @@ fn settings() -> Settings {
         origins: vec!["https://desk.example".into()],
         allow_anonymous: false,
         private: false,
+        max_private: 100,
+        max_private_per_user: 100,
+        max_failed_logins: 100,
+        recheck: Duration::from_secs(60),
         threads: 2,
         intervals: INTERVALS,
         fast_for: vec!["fast".into()],
@@ -252,7 +261,9 @@ impl Hub {
         }
     }
 
-    fn publish(&self, slot: BusSlot) {
+    fn publish(&self, mut slot: BusSlot) {
+        // As `hw-core` does it.
+        slot.hdr.seq = self.ring.latest_seq() + 1;
         self.lvc.apply(&slot);
         self.ring.publish(slot);
     }

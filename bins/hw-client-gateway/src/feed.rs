@@ -90,8 +90,10 @@ impl Feed {
                     run_id = None;
                 }
             }
-            shared.set_connected(false);
-            shared.store().mark_stale(now_ns());
+            // Once for each outage, however many attempts to connect fail.
+            if shared.set_connected(false) {
+                shared.store().mark_stale(now_ns());
+            }
             let retry = Instant::now();
             while !is_set(stop) && retry.elapsed() < RECONNECT_DELAY {
                 thread::sleep(Duration::from_millis(50));
@@ -169,6 +171,7 @@ impl Input<'_> {
         self.bytes.extend_from_slice(more);
         let bytes = std::mem::take(&mut self.bytes);
         let now = now_ns();
+        self.store.books.hear(Instant::now());
         let (mut rest, mut frames) = (bytes.as_slice(), 0_u64);
         loop {
             let (used, _, flags, payload) = match peek_frame(rest) {

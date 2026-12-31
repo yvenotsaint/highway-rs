@@ -3,7 +3,9 @@
 //! It works in ticks, so that each client gets at most one write in a tick, however many records
 //! came. It reads the store and the ring of the feed and never makes the feed wait.
 
+use std::collections::VecDeque;
 use std::io;
+use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
@@ -19,13 +21,14 @@ use hw_types::keys::{
     KEY_QTY_DECIMALS, KEY_SEQ, KEY_SRC_STATUS, KEY_TIME, KEY_UPDATETIME,
 };
 use hw_types::{BusSlot, InstrumentId, KeyId, RecordKind, SourceId, SourceStatus};
-use log::{info, warn};
+use log::{debug, info, warn};
+use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Registry, Token};
+use socket2::SockRef;
 
 use crate::accept::Newcomer;
 use crate::access::{self, Access};
-use crate::auth::{Check, Verdict};
-use crate::books::Books;
+use crate::auth::{count_failure, Ask, Check, Verdict};
 use crate::client::{trade_frame, Action, Client, Context, Login, Source};
 use crate::feed::is_set;
 use crate::frames::Frames;
@@ -42,6 +45,10 @@ const MAX_EVENTS: usize = 1024;
 
 /// Records handled in one pass, so that a burst does not hold up the clients.
 const MAX_RECORDS: usize = 16 * 1024;
+
+/// The system keeps about this many bytes of a client that its line has not taken. It would keep
+/// megabytes, and newer values would have to wait behind them.
+const MAX_UNSENT: u32 = 64 * 1024;
 
 /// At the end, clients have this long to take their last output.
 const FAREWELL: Duration = Duration::from_secs(1);
@@ -71,6 +78,13 @@ pub(crate) struct Settings {
     pub(crate) allow_anonymous: bool,
     /// Pass on private data, for each client through the hub and with its own token.
     pub(crate) private: bool,
+    /// Connections to the hub for private data, for all clients together and for one user.
+    pub(crate) max_private: usize,
+    pub(crate) max_private_per_user: usize,
+    /// Failed logins of an address in a minute. 0 means no limit.
+    pub(crate) max_failed_logins: u32,
+    /// How often the hub is asked again about the token of a client.
+    pub(crate) recheck: Duration,
     /// Client threads.
     pub(crate) threads: usize,
     pub(crate) intervals: Intervals,
@@ -90,8 +104,8 @@ impl Settings {
 /// How a client thread is connected with the others.
 pub(crate) struct Lines {
     pub(crate) newcomers: Receiver<Newcomer>,
-    /// The questions to `auth`, where its answers go, and where they arrive.
-    pub(crate) ask: SyncSender<Check>,
+    /// The way to `auth`, where its answers go, and where they arrive.
+    pub(crate) ask: Ask,
     pub(crate) answer: SyncSender<(usize, Verdict)>,
     pub(crate) verdicts: Receiver<(usize, Verdict)>,
 }
@@ -111,7 +125,6 @@ pub(crate) struct Server<'a> {
     access: Option<Access>,
     store: Arc<Store>,
     reader: BroadcastReader,
-    books: Books,
     frames: Frames,
     /// What the records of this tick have changed: keys, and whether the book.
     changed: HashMap<InstrumentId, (u128, bool), RandomState>,
@@ -119,6 +132,8 @@ pub(crate) struct Server<'a> {
     // INVARIANT: agrees with the subscriptions of the clients.
     index: Index,
     next_token: usize,
+    /// Whose tokens the hub is still to be asked about again, in turn.
+    rechecks: VecDeque<usize>,
 }
 
 impl<'a> Server<'a> {
@@ -136,7 +151,6 @@ impl<'a> Server<'a> {
             thread,
             lines,
             access: None,
-            books: books_of(&store, &reader),
             store,
             reader,
             frames: Frames::default(),
@@ -145,6 +159,7 @@ impl<'a> Server<'a> {
             index: HashMap::with_hasher(RandomState::new()),
             // The numbers of clients differ also between threads.
             next_token: thread,
+            rechecks: VecDeque::new(),
         }
     }
 
@@ -170,7 +185,7 @@ impl<'a> Server<'a> {
     }
 
     /// Do what there is to do, then sleep until the next tick.
-    fn tick(&mut self, poll: &mut Poll, events: &mut Events) -> io::Result<()> {
+    pub(crate) fn tick(&mut self, poll: &mut Poll, events: &mut Events) -> io::Result<()> {
         let now = Instant::now();
         self.gather_events(poll, events)?;
         // Before anything else is handled, and while the store is that of the subscriptions.
@@ -182,12 +197,18 @@ impl<'a> Server<'a> {
         self.serve_clients(poll.registry(), now);
         self.serve_private(now);
         self.take_verdicts(now);
+        self.check_again(now);
         self.drain_ring(now);
         self.mark_changes();
         self.flush_clients(now);
         let tick = TICK.min(self.settings.intervals.fast);
         thread::sleep(tick.saturating_sub(now.elapsed()));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn only_client(&mut self) -> &mut Client {
+        self.clients.values_mut().next().unwrap()
     }
 
     fn gather_events(&mut self, poll: &mut Poll, events: &mut Events) -> io::Result<()> {
@@ -235,7 +256,6 @@ impl<'a> Server<'a> {
         self.close_all(CloseReason::HubRestarted, now);
         self.index.clear();
         self.reader = store.ring.reader();
-        self.books = books_of(&store, &self.reader);
         self.frames.clear();
         self.changed.clear();
         self.store = store;
@@ -255,6 +275,10 @@ impl<'a> Server<'a> {
         let token = self.next_token;
         self.next_token = token.wrapping_add(self.settings.threads);
         let interest = Interest::READABLE | Interest::WRITABLE;
+        if let Err(e) = limit_unsent(&stream) {
+            // It is served all the same, only later if its line is slow.
+            debug!("cannot limit what the system keeps for a client: {e}");
+        }
         let polled = stream
             .set_nodelay(true)
             .and_then(|()| registry.register(&mut stream, Token(token), interest));
@@ -307,8 +331,20 @@ impl<'a> Server<'a> {
         };
         self.shared.counters.private_sessions.add(1);
         let user = client.user().unwrap_or("known to hw-core");
+        let place = match self
+            .shared
+            .private_places
+            .take(client.owner(), self.settings)
+        {
+            Ok(place) => place,
+            Err(reason) => {
+                self.shared.counters.private_failures.add(1);
+                warn!("client {token} of user={user}: {}", reason.text());
+                return client.close(reason, now);
+            }
+        };
         info!("audit private data client={token} user={user}");
-        if let Err(e) = client.connect_private(self.shared.hub(), registry, token) {
+        if let Err(e) = client.connect_private(self.shared.hub(), place, registry, token) {
             self.shared.counters.private_failures.add(1);
             warn!("private data of client {token}: {e}");
             client.close(e.reason(), now);
@@ -316,34 +352,86 @@ impl<'a> Server<'a> {
     }
 
     /// Decide a login by the access file, at once.
-    fn admit(&mut self, token: usize, secret: &str, now: Instant) {
+    fn admit(&mut self, token: usize, secret: String, now: Instant) {
         let (Some(access), Some(client)) = (&self.access, self.clients.get_mut(&token)) else {
             return;
         };
-        let hash = TokenHash::of(secret);
+        let hash = TokenHash::of(&secret);
         let identity = access.policy.login(&hash);
         client.login = identity.map(|identity| Login {
             identity,
             token: hash,
         });
-        let refused = CloseReason::LoginRefused;
-        client.login(client.login.as_ref().map(|_| ()).ok_or(refused), now);
+        // A wrong token is a guess also where it only makes its client anonymous.
+        let is_guess = client.login.as_ref().is_none_or(|login| {
+            let is_anonymous = login.identity.user.is_none();
+            is_anonymous && !secret.trim().is_empty()
+        });
+        if is_guess {
+            let failed = &self.shared.failed_logins;
+            count_failure(failed, client.peer, self.settings.max_failed_logins, now);
+        }
+        if client.login.is_none() {
+            return client.login(Err(CloseReason::LoginRefused), now);
+        }
+        if self.settings.private {
+            client.keep_token(secret);
+        }
+        self.login(token, Ok(()), now);
+    }
+
+    /// Decide a login, or have the hub asked about it.
+    fn check(&mut self, token: usize, secret: String, now: Instant) {
+        let Some(client) = self.clients.get_mut(&token) else {
+            return;
+        };
+        let (failed, limit) = (&self.shared.failed_logins, self.settings.max_failed_logins);
+        // Who sends no token guesses nothing, if the access file has `[anonymous]`.
+        let is_anonymous = secret.trim().is_empty()
+            && self
+                .access
+                .as_ref()
+                .is_some_and(|access| access.policy.login(&TokenHash::of("")).is_some());
+        if !is_anonymous && failed.is_blocked(client.peer, limit, now) {
+            return client.login(Err(CloseReason::TooManyFailures), now);
+        }
+        if self.access.is_some() {
+            return self.admit(token, secret, now);
+        }
+        client.keep_token(secret.clone());
+        let check = question(&self.lines, token, client.peer, secret, now);
+        if self.lines.ask.logins.try_send(check).is_err() {
+            client.login(Err(CloseReason::HubUnavailable), now);
+        }
+    }
+
+    /// Without an access file only the hub knows when a token is no longer good.
+    fn check_again(&mut self, now: Instant) {
+        // A new round only after the last one, so that everybody gets a turn if the hub is slow.
+        if self.rechecks.is_empty() {
+            let is_due = |client: &Client| client.token_to_check(now).is_some();
+            let due = self.clients.iter().filter(|(_, client)| is_due(client));
+            self.rechecks.extend(due.map(|(&token, _)| token));
+        }
+        while let Some(&token) = self.rechecks.front() {
+            if let Some(client) = self.clients.get_mut(&token) {
+                if let Some(secret) = client.token_to_check(now).map(str::to_owned) {
+                    let check = question(&self.lines, token, client.peer, secret, now);
+                    if self.lines.ask.again.try_send(check).is_err() {
+                        // No room. The next tick goes on here.
+                        return;
+                    }
+                    client.next_check = now.checked_add(self.settings.recheck);
+                }
+            }
+            self.rechecks.pop_front();
+        }
     }
 
     fn act(&mut self, token: usize, action: Action, registry: &Registry, now: Instant) {
         match action {
-            Action::Check(secret) if self.access.is_some() => self.admit(token, &secret, now),
             Action::Check(_) if self.settings.allow_anonymous => self.login(token, Ok(()), now),
-            Action::Check(secret) => {
-                let check = Check {
-                    client: token,
-                    token: secret,
-                    answer: self.lines.answer.clone(),
-                };
-                if self.lines.ask.try_send(check).is_err() {
-                    self.login(token, Err(CloseReason::HubUnavailable), now);
-                }
-            }
+            Action::Check(secret) => self.check(token, secret, now),
             Action::Index(instruments) => {
                 for inst in instruments {
                     self.index.entry(inst).or_default().push(token);
@@ -355,18 +443,32 @@ impl<'a> Server<'a> {
     }
 
     fn login(&mut self, token: usize, outcome: Result<(), CloseReason>, now: Instant) {
-        if let Some(client) = self.clients.get_mut(&token) {
-            client.login(outcome, now);
+        let Some(client) = self.clients.get_mut(&token) else {
+            return;
+        };
+        let was_open = client.is_open();
+        client.login(outcome, now);
+        if client.is_open() && !was_open && !self.shared.is_connected() {
+            // The others heard of it when it happened.
+            client.status(SourceId::System.as_u16(), 0, SourceStatus::Stale);
         }
     }
 
     fn take_verdicts(&mut self, now: Instant) {
         while let Ok((token, verdict)) = self.lines.verdicts.try_recv() {
+            let Some(client) = self.clients.get_mut(&token) else {
+                continue;
+            };
             let outcome = match verdict {
                 Verdict::Known => Ok(()),
                 Verdict::Unknown => Err(CloseReason::LoginRefused),
                 Verdict::Unavailable => Err(CloseReason::HubUnavailable),
+                Verdict::Blocked => Err(CloseReason::TooManyFailures),
             };
+            if !client.is_open() {
+                let first = first_recheck(self.settings.recheck, token);
+                client.next_check = now.checked_add(first);
+            }
             self.login(token, outcome, now);
         }
     }
@@ -376,15 +478,13 @@ impl<'a> Server<'a> {
             match self.reader.try_read() {
                 ReadOutcome::Empty => return,
                 ReadOutcome::Record(slot) => self.record(&slot, now),
-                ReadOutcome::Overrun { latest_seq, .. } => self.overrun(latest_seq, now),
+                ReadOutcome::Overrun { .. } => self.overrun(now),
             }
         }
     }
 
     fn record(&mut self, slot: &BusSlot, now: Instant) {
         let (kind, inst) = (slot.kind(), slot.hdr.inst);
-        self.books
-            .see(&slot.hdr, kind == RecordKind::BookDelta, now);
         match kind {
             RecordKind::KvUpdate => {
                 let Some(kv) = slot.as_kv_update() else {
@@ -483,10 +583,9 @@ impl<'a> Server<'a> {
     }
 
     /// This thread was too slow, and records are gone. Values and books come from the store.
-    fn overrun(&mut self, latest_seq: u64, now: Instant) {
+    fn overrun(&mut self, now: Instant) {
         warn!("fell behind the feed; sending all values again");
         self.shared.counters.overruns.add(1);
-        self.books.skip_to(latest_seq);
         self.frames.clear();
         for client in self.clients.values_mut().filter(|c| c.is_open()) {
             client.missed_records();
@@ -503,7 +602,6 @@ impl<'a> Server<'a> {
         let mut bytes = 0_usize;
         let mut source = Source {
             store: &self.store,
-            books: &self.books,
             frames: &mut self.frames,
         };
         for (&token, client) in &mut self.clients {
@@ -537,6 +635,31 @@ impl<'a> Server<'a> {
     }
 }
 
+fn question(lines: &Lines, client: usize, address: IpAddr, token: String, now: Instant) -> Check {
+    Check {
+        client,
+        address,
+        token,
+        since: now,
+        answer: lines.answer.clone(),
+    }
+}
+
+/// Between a half and one and a half of `usual`, so that clients that came together, as after a
+/// restart, are not all checked at once.
+fn first_recheck(usual: Duration, client: usize) -> Duration {
+    const PARTS: usize = 64;
+    let part = u32::try_from(client.checked_rem(PARTS).unwrap_or(0)).unwrap_or(0);
+    let extra = usual
+        .checked_div(64)
+        .unwrap_or_default()
+        .saturating_mul(part);
+    usual
+        .checked_div(2)
+        .unwrap_or_default()
+        .saturating_add(extra)
+}
+
 pub(crate) fn unindex(index: &mut Index, token: usize, instruments: &[InstrumentId]) {
     for inst in instruments {
         if let Some(tokens) = index.get_mut(inst) {
@@ -548,7 +671,15 @@ pub(crate) fn unindex(index: &mut Index, token: usize, instruments: &[Instrument
     }
 }
 
-fn books_of(store: &Store, reader: &BroadcastReader) -> Books {
-    let seen = reader.next_seq().saturating_sub(1);
-    Books::new(store.lvc.capacity(), seen)
+/// What is on its way over a long line does not count, so the line can still be used in full.
+#[cfg(target_os = "linux")]
+fn limit_unsent(stream: &TcpStream) -> io::Result<()> {
+    SockRef::from(stream).set_tcp_notsent_lowat(MAX_UNSENT)
+}
+
+/// Other systems are for development. There, what is on its way counts too.
+#[cfg(not(target_os = "linux"))]
+fn limit_unsent(stream: &TcpStream) -> io::Result<()> {
+    let size = usize::try_from(MAX_UNSENT).unwrap_or(usize::MAX);
+    SockRef::from(stream).set_send_buffer_size(size)
 }

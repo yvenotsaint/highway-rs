@@ -45,6 +45,7 @@
 mod edit;
 mod error;
 mod file;
+mod permissions;
 mod policy;
 mod sha256;
 mod store;
@@ -55,6 +56,7 @@ mod watch;
 pub use edit::{Edit, EditError, Setting, Who};
 pub use error::{AccessError, ParseProblem, Subject};
 pub use file::{AccessFile, Admin, Group, Rules, User, Visibility};
+pub use permissions::{exposure_of_access_file, exposure_of_token_file, Exposure};
 pub use policy::{AccessPolicy, HashError, Identity, TokenHash};
 pub use sha256::sha256_hex;
 pub use store::{new_token, Revision, Store, StoreError};
