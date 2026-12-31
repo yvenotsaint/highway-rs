@@ -58,6 +58,13 @@ pub(crate) fn close_limit(instruments: usize) -> usize {
         .saturating_add(2 * MAX_OUT_BUF_BYTES)
 }
 
+/// Something that a client gets at its next turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Waiting {
+    Values(InstrumentId),
+    Book(InstrumentId),
+}
+
 /// Sessions by their poll token.
 pub(crate) type Sessions = HashMap<usize, Session, RandomState>;
 
@@ -128,8 +135,8 @@ pub(crate) struct Session {
     /// their turn while the client is behind.
     written: u64,
     turn_at: u64,
-    /// Where the next turn begins if there was no room for all values.
-    next_inst: InstrumentId,
+    /// What there was no room for at the last turn, so that the next one begins there.
+    next_turn: Option<Waiting>,
     is_behind: bool,
     last_progress: Instant,
     /// When it connected, or when a later login was rejected.
@@ -199,7 +206,7 @@ impl Session {
             behind_since: None,
             written: 0,
             turn_at: 0,
-            next_inst: 0,
+            next_turn: None,
             is_behind: false,
             last_progress: now,
             logged_out_since: now,
@@ -235,10 +242,12 @@ impl Session {
         self.is_behind || self.pending_bytes() >= HIGH_WATERMARK_BYTES
     }
 
-    /// Whether there is room for a trade. Values that wait need some too.
+    /// Whether there is room for a trade, or for the notice that one was lost. Values and books
+    /// that wait need some too.
     #[inline]
     pub(crate) fn has_room_for_trade(&self) -> bool {
-        let nothing_waits = self.dirty.is_empty() && self.books.due.is_empty();
+        let no_book_waits = self.books.due.is_empty() && self.books.held.is_empty();
+        let nothing_waits = self.dirty.is_empty() && no_book_waits;
         self.pending_bytes() < HIGH_WATERMARK_BYTES || (nothing_waits && self.has_room())
     }
 
@@ -554,12 +563,12 @@ impl Session {
 
     /// Tell the client about all lost trades, as far as there is room.
     pub(crate) fn report_lost_trades(&mut self) {
-        if self.lost_trades.is_empty() || !self.has_room() {
+        if self.lost_trades.is_empty() || !self.has_room_for_trade() {
             return;
         }
         let mut lost = std::mem::take(&mut self.lost_trades);
         lost.retain(|&inst, &mut source| {
-            let has_room = self.has_room();
+            let has_room = self.has_room_for_trade();
             if has_room {
                 self.encode_loss(inst, source);
             }
@@ -585,27 +594,37 @@ impl Session {
         if nothing_dirty || !has_turn || now.duration_since(self.last_flush) < interval {
             return;
         }
-        let mut dirty_items: Vec<(InstrumentId, u128)> = self.dirty.drain().collect();
-        if self.is_behind {
-            // There may be room for a part only, and it must not be the same one each time.
-            let next = self.next_inst;
-            dirty_items.sort_unstable_by_key(|&(inst, _)| (inst < next, inst));
+        let values = self.dirty.keys().map(|&inst| Waiting::Values(inst));
+        let books = self.books.due.iter().map(|&inst| Waiting::Book(inst));
+        let mut waiting: Vec<Waiting> = values.chain(books).collect();
+        if let Some(next) = self.next_turn.take() {
+            // Always the same order would leave out the same ones each time.
+            waiting.sort_unstable_by_key(|&item| (item < next, item));
         }
-        self.next_inst = 0;
-        for (inst, mask) in dirty_items {
-            let wanted = self.subs.get(&inst).map_or(0, |sub| sub.key_mask);
-            if self.next_inst == 0 && !self.has_room() {
-                self.next_inst = inst;
+        for item in waiting {
+            if !self.has_room() {
+                self.next_turn = Some(item);
+                break;
             }
-            self.send_merged(lvc, ring, inst, mask & wanted);
-        }
-        let dirty_books: Vec<InstrumentId> = self.books.due.drain().collect();
-        for inst in dirty_books {
-            let depth_cap = self.subs.get(&inst).map_or(0, |s| s.book_depth);
-            self.send_book_snapshot_from_lvc(lvc, inst, depth_cap);
+            self.send_waiting(lvc, ring, item);
         }
         self.end_turn();
         self.last_flush = now;
+    }
+
+    fn send_waiting(&mut self, lvc: &Lvc, ring: &BroadcastReader, item: Waiting) {
+        match item {
+            Waiting::Values(inst) => {
+                let mask = self.dirty.remove(&inst).unwrap_or(0);
+                let wanted = self.subs.get(&inst).map_or(0, |sub| sub.key_mask);
+                self.send_merged(lvc, ring, inst, mask & wanted);
+            }
+            Waiting::Book(inst) => {
+                self.books.due.remove(&inst);
+                let depth_cap = self.subs.get(&inst).map_or(0, |s| s.book_depth);
+                self.send_book_snapshot_from_lvc(lvc, inst, depth_cap);
+            }
+        }
     }
 
     /// Try the books again that were in the middle of an update.
@@ -804,51 +823,92 @@ mod tests {
         assert_eq!(session.new_keys(1, 1, 1 << KEY_LAST), 1 << KEY_LAST);
     }
 
-    /// More values than there is room for, while trades take all that is left.
-    #[test]
-    fn every_value_has_its_turn_while_the_client_is_behind() {
-        const COUNT: InstrumentId = 20_000;
-        let lvc = Lvc::new(20_001);
+    /// More waits than there is room for at once. Returns how much of it never came in `turns`
+    /// turns, before each of which `queued` bytes of trades wait already.
+    fn never_sent(is_behind: bool, queued: usize, turns: usize) -> usize {
+        const COUNT: InstrumentId = 40_000;
+        let lvc = Lvc::new(40_001);
         let class = InstrumentClass::Unknown;
         for inst in 1..=COUNT {
             let pairs = [(KEY_LAST, 5), (KEY_BID, 4)];
-            lvc.apply(&BusSlot::kv_update(
-                SourceId::System,
-                inst,
-                class,
-                1,
-                2,
-                0,
-                &pairs,
-            ));
+            let source = SourceId::System;
+            lvc.apply(&BusSlot::kv_update(source, inst, class, 1, 2, 0, &pairs));
         }
+        let level = hw_types::BookLevelOp::default();
+        let last = flags::LAST_IN_TXN;
+        lvc.apply(&BusSlot::book_delta(
+            SourceId::System,
+            1,
+            1,
+            2,
+            last,
+            2,
+            1,
+            &[level],
+        ));
         let reader = BroadcastRing::new(8).reader();
         let mut session = session(1..=COUNT);
-        session.is_behind = true;
-        let mut missing: std::collections::BTreeSet<_> = (1..=COUNT).collect();
-        for _ in 0..4 {
+        session.is_behind = is_behind;
+        let mut missing: std::collections::BTreeSet<_> = (1..=COUNT)
+            .map(Waiting::Values)
+            .chain([Waiting::Book(1)])
+            .collect();
+        for _ in 0..turns {
             for inst in 1..=COUNT {
                 session.mark_dirty(inst, 1 << KEY_LAST | 1 << KEY_BID);
             }
-            // Trades leave room for the values that wait.
-            session.out_buf = vec![0; HIGH_WATERMARK_BYTES];
-            assert!(session.has_room() && !session.has_room_for_trade());
+            session.books.due.insert(1);
+            session.out_buf = vec![0; queued];
             session.flush_dirty(&lvc, &reader, Instant::now());
-            let mut sent = session.out_buf.split_off(HIGH_WATERMARK_BYTES);
-            while !sent.is_empty() {
-                let (used, msg) = hw_proto::decode_server_msg(&sent).unwrap();
-                if let hw_proto::ServerMsg::KvBatch { inst, .. } = msg {
-                    missing.remove(&inst);
-                }
-                sent.drain(..used);
+            let sent = session.out_buf.split_off(queued);
+            let mut rest = sent.as_slice();
+            while !rest.is_empty() {
+                let (used, msg) = hw_proto::decode_server_msg(rest).unwrap();
+                match msg {
+                    hw_proto::ServerMsg::KvBatch { inst, .. } => {
+                        missing.remove(&Waiting::Values(inst))
+                    }
+                    hw_proto::ServerMsg::BookSnap { inst, .. } => {
+                        missing.remove(&Waiting::Book(inst))
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                rest = &rest[used..];
             }
-            // What was queued before has not gone yet.
             session.out_buf.clear();
-            session.flush_dirty(&lvc, &reader, Instant::now());
-            assert!(session.out_buf.is_empty());
-            session.written = session.turn_at;
+            if is_behind {
+                // What was queued before has not gone yet.
+                session.flush_dirty(&lvc, &reader, Instant::now());
+                assert!(session.out_buf.is_empty());
+                session.written = session.turn_at;
+            }
         }
-        assert!(missing.is_empty(), "{} never came", missing.len());
+        missing.len()
+    }
+
+    #[test]
+    fn everything_has_its_turn_while_the_client_is_behind() {
+        assert_eq!(never_sent(true, HIGH_WATERMARK_BYTES, 9), 0);
+    }
+
+    #[test]
+    fn everything_has_its_turn_if_the_client_reads_all() {
+        assert_eq!(never_sent(false, 0, 4), 0);
+    }
+
+    #[test]
+    fn trades_and_their_notices_leave_room_for_what_waits() {
+        let mut session = session(1..=1);
+        session.out_buf = vec![0; HIGH_WATERMARK_BYTES];
+        assert!(session.has_room_for_trade());
+        session.mark_dirty(1, 1 << KEY_LAST);
+        assert!(!session.has_room_for_trade());
+        session.note_lost_trade(1, 1);
+        session.report_lost_trades();
+        assert_eq!(session.pending_bytes(), HIGH_WATERMARK_BYTES);
+        session.out_buf.clear();
+        session.report_lost_trades();
+        assert!(session.lost_trades.is_empty() && !session.out_buf.is_empty());
     }
 
     /// What is not subscribed any more is not sent, whatever is noted for it.
