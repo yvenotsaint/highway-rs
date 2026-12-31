@@ -601,8 +601,10 @@ impl Client {
         };
         let login = self.login.as_ref();
         let view = login.map(|login| &*login.identity.view);
-        let room = if self.owes_public { 0 } else { REFILL_BELOW };
         let before = self.output.pending();
+        // As much as `queue_due` takes in its turn, so that each kind gets half of the line.
+        let has_turn = !self.owes_public && before < REFILL_BELOW;
+        let room = if has_turn { SOFT_LIMIT } else { 0 };
         private.serve(&mut self.output, room, view, now)?;
         let after = self.output.pending();
         // Only a turn that it has taken: public data can fill the output as well.

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ahash::RandomState;
 use hashbrown::{HashMap, HashSet};
 use hw_lvc::book::PriceLevel;
-use hw_lvc::Lvc;
+use hw_lvc::{KvRecord, Lvc};
 use hw_proto::{encode_book_snap, encode_kv_batch, encode_status};
 use hw_types::names::MAX_NAMES_LEN;
 use hw_types::path::MAX_PATH_LEN;
@@ -133,6 +133,9 @@ pub(crate) struct Session {
     pub(crate) subs: HashMap<InstrumentId, SubEntry, RandomState>,
     /// Dirty KV keys waiting for conflated flush (throttled or backpressured).
     dirty: HashMap<InstrumentId, u128, RandomState>,
+    /// The keys of the last conflated values of an instrument and the number of their record. The
+    /// stored values are ahead of the ring, which can still have older ones of these keys.
+    merged: HashMap<InstrumentId, (Seq, u128), RandomState>,
     books: BookQueue,
     /// Instruments with trades that found no room, and their sources. The client is told once
     /// there is room, so a client that does not read does not make the output grow.
@@ -189,6 +192,7 @@ impl Session {
             requests: HashMap::with_hasher(RandomState::new()),
             subs: HashMap::with_hasher(RandomState::new()),
             dirty: HashMap::with_hasher(RandomState::new()),
+            merged: HashMap::with_hasher(RandomState::new()),
             books: BookQueue::default(),
             lost_trades: HashMap::with_hasher(RandomState::new()),
             scratch_pairs: Vec::with_capacity(MAX_SLOTS),
@@ -298,6 +302,9 @@ impl Session {
             if let Some(mask) = self.dirty.get_mut(&inst) {
                 *mask &= rest.key_mask;
             }
+            if let Some((_, keys)) = self.merged.get_mut(&inst) {
+                *keys &= rest.key_mask;
+            }
             if !rest.wants(stream_class::CLASS_BOOK) {
                 self.books.forget(inst);
             }
@@ -314,6 +321,7 @@ impl Session {
         self.subs.remove(&inst);
         self.dirty.remove(&inst);
         self.books.forget(inst);
+        self.merged.remove(&inst);
         self.lost_trades.remove(&inst);
     }
 
@@ -360,6 +368,33 @@ impl Session {
     #[inline]
     pub(crate) fn mark_dirty(&mut self, inst: InstrumentId, mask: u128) {
         *self.dirty.entry(inst).or_insert(0) |= mask;
+    }
+
+    /// Those keys of `hit` that the client does not have yet from a record after `seq`.
+    #[inline]
+    pub(crate) fn new_keys(&mut self, inst: InstrumentId, seq: Seq, hit: u128) -> u128 {
+        if self.merged.is_empty() {
+            return hit;
+        }
+        match self.merged.get(&inst) {
+            Some(&(sent, keys)) if seq <= sent => hit & !keys,
+            Some(_) => {
+                self.merged.remove(&inst);
+                hit
+            }
+            None => hit,
+        }
+    }
+
+    /// Send the stored values of `mask`, after which no older ones may come.
+    fn send_merged(&mut self, lvc: &Lvc, inst: InstrumentId, mask: u128) {
+        let Some(rec) = lvc.read(inst) else {
+            return;
+        };
+        // With those of the time before, or one number could not tell for all of them.
+        let mask = mask | self.merged.get(&inst).map_or(0, |(_, keys)| *keys);
+        self.merged.insert(inst, (rec.seq, mask));
+        self.send_values(&rec, inst, mask);
     }
 
     /// Send the stored values of `mask` now, or with the next conflated flush.
@@ -468,7 +503,7 @@ impl Session {
         }
         let dirty_items: Vec<(InstrumentId, u128)> = self.dirty.drain().collect();
         for (inst, mask) in dirty_items {
-            self.send_snapshot_from_lvc(lvc, inst, mask);
+            self.send_merged(lvc, inst, mask);
         }
         let dirty_books: Vec<InstrumentId> = self.books.due.drain().collect();
         for inst in dirty_books {
@@ -492,9 +527,12 @@ impl Session {
 
     /// Send the stored values of `mask`. Without room they follow once there is some.
     pub(crate) fn send_snapshot_from_lvc(&mut self, lvc: &Lvc, inst: InstrumentId, mask: u128) {
-        let Some(rec) = lvc.read(inst) else {
-            return;
-        };
+        if let Some(rec) = lvc.read(inst) {
+            self.send_values(&rec, inst, mask);
+        }
+    }
+
+    fn send_values(&mut self, rec: &KvRecord, inst: InstrumentId, mask: u128) {
         let mut bits = rec.populated_mask() & mask;
         if bits == 0 {
             return;
@@ -578,7 +616,7 @@ fn wire_levels(levels: &[PriceLevel], depth: usize) -> Vec<(i64, i64, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use hw_types::keys::KEY_LAST;
+    use hw_types::keys::{KEY_BID, KEY_LAST};
     use hw_types::{BusSlot, InstrumentClass, SourceId};
 
     use super::*;
@@ -607,5 +645,34 @@ mod tests {
         session.flush_dirty(&lvc, Instant::now());
         assert!(!session.out_buf.is_empty());
         assert!(!session.is_conflating());
+    }
+
+    /// A fault in an earlier version: older values that were still in the ring came after merged
+    /// ones.
+    #[test]
+    fn older_records_do_not_follow_merged_values() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut session = Session::new(1, TcpStream::from_std(client));
+        let (last, bid) = (1 << KEY_LAST, 1 << KEY_BID);
+        let lvc = Lvc::new(4);
+        let store = |seq, key| {
+            let class = InstrumentClass::Unknown;
+            let mut slot = BusSlot::kv_update(SourceId::System, 1, class, 1, 2, 0, &[(key, 5)]);
+            slot.hdr.seq = seq;
+            lvc.apply(&slot);
+        };
+        store(10, KEY_LAST);
+        assert_eq!(session.new_keys(1, 10, last), last, "nothing was merged");
+        session.mark_dirty(1, last);
+        session.flush_dirty(&lvc, Instant::now());
+        // The client has no bid from that record.
+        assert_eq!(session.new_keys(1, 9, last | bid), bid);
+        store(20, KEY_BID);
+        session.mark_dirty(1, bid);
+        session.flush_dirty(&lvc, Instant::now());
+        assert_eq!(session.new_keys(1, 20, last | bid), 0);
+        assert_eq!(session.new_keys(1, 21, last | bid), last | bid);
+        assert!(session.merged.is_empty(), "the ring has caught up");
     }
 }

@@ -81,6 +81,7 @@ pub(crate) struct Session {
     raw: Vec<u8>,
     frames: Vec<u8>,
     acks: usize,
+    connected_at: Instant,
     /// When all requests were answered.
     pub(crate) ready_at: Option<Instant>,
     known: HashMap<InstrumentId, Known>,
@@ -112,6 +113,7 @@ impl Session {
             raw: Vec::new(),
             frames: Vec::new(),
             acks: 0,
+            connected_at: Instant::now(),
             ready_at: None,
             known: HashMap::new(),
             got: Counts::default(),
@@ -141,27 +143,30 @@ impl Session {
         self.raw.clear();
         self.frames.clear();
         self.known.clear();
+        self.connected_at = Instant::now();
         (self.acks, self.ready_at, self.has_private) = (0, None, false);
         Ok(self.register(registry, token)?)
     }
 
     /// How old the oldest values or book of a client are that asks for everything, apart from
-    /// what it may no longer see, in nanoseconds. Private data has no books.
+    /// what it may no longer see, in nanoseconds. Private data has no books, and the hub itself
+    /// sends them in parts, which nobody puts together here.
     pub(crate) fn age(&self, now: u64, rules: Option<Rules>) -> u64 {
         let shown = self.known.values().filter(|k| self.may_see(&k.path, rules));
         let times = shown.map(|known| {
-            let updated = if known.is_private() {
+            let has_book = self.protocol == Protocol::Websocket && !known.is_private();
+            let updated = if !has_book {
                 known.updated
             } else {
                 known.updated.min(known.book_updated)
             };
             updated.max(known.named)
         });
-        let oldest = times.min().unwrap_or(0);
-        // It may not even know what there is.
-        let asked = self.ready_at.filter(|_| self.lacks_private());
-        let waited = asked.map_or(0, |at| at.elapsed().as_nanos());
-        let waited = u64::try_from(waited).unwrap_or(u64::MAX);
+        let oldest = times.min().unwrap_or(now);
+        // It may not even know what there is, or have no answer to what it asked for.
+        let has_nothing = self.known.is_empty() || self.lacks_private();
+        let waited = has_nothing.then(|| self.connected_at.elapsed().as_nanos());
+        let waited = u64::try_from(waited.unwrap_or(0)).unwrap_or(u64::MAX);
         waited.max(now.saturating_sub(oldest))
     }
 
@@ -419,22 +424,32 @@ impl Session {
         let Some(known) = self.known.get_mut(&inst) else {
             return;
         };
-        // The gateway numbers the public records itself, but private ones have the numbers of
-        // the hub.
-        if is_live && !known.is_private() {
-            stats.note_time(seq, updated(pairs));
-        }
         known.last.values(pairs);
         if !is_live {
             return;
         }
-        self.has_private = self.has_private || known.is_private();
-        let Some(updated) = updated(pairs) else {
+        let is_private = known.is_private();
+        self.has_private = self.has_private || is_private;
+        let own_time = updated(pairs);
+        let time = if is_private {
+            if is_healthy {
+                stats.hub_clock.note(seq, now_ns());
+            }
+            stats.hub_clock.time_of(seq).or(own_time)
+        } else {
+            if let Some(time) = own_time {
+                stats.clock.note(seq, time);
+            }
+            own_time
+        };
+        let Some(updated) = time else {
             return;
         };
         let before = std::mem::replace(&mut known.updated, updated);
+        // The clock of private data is that of the healthy clients, so it says nothing of them.
+        let is_measured = !(is_private && is_healthy);
         // The first values can be old, and a change of the status alone has no time.
-        if before != 0 && updated > before {
+        if is_measured && before != 0 && updated > before {
             stats.value_delay(now_ns(), before, updated, is_healthy);
         }
     }
@@ -452,7 +467,7 @@ impl Session {
             return;
         };
         known.last.book(bids, asks);
-        let Some(updated) = stats.time_of(seq) else {
+        let Some(updated) = stats.clock.time_of(seq) else {
             return;
         };
         let before = std::mem::replace(&mut known.book_updated, updated);
@@ -668,7 +683,39 @@ mod tests {
         // The hub is far ahead with its numbers.
         session.values(2, 900, &at(2), true, &mut stats);
         session.values(1, 11, &at(3), true, &mut stats);
-        assert_eq!(stats.time_of(11), Some(3_000_000));
+        assert_eq!(stats.clock.time_of(11), Some(3_000_000));
+    }
+
+    /// A fault in an earlier version: such changes counted as if nothing had come.
+    #[test]
+    fn a_private_change_without_a_time_is_as_old_as_when_others_got_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let size = crate::Size {
+            instruments: 1,
+            users: 1,
+            private: 1,
+        };
+        let session = |number| {
+            let plan = Plan::new(number, crate::mix::Mix::Normal, size, Some(0));
+            let protocol = Protocol::Websocket;
+            let mut session = Session::connect(&addr, protocol, String::new(), plan).unwrap();
+            session.named(2, "PRIV.L0.ACC.POS_0");
+            session
+        };
+        let (mut slow, mut healthy) = (session(0), session(1));
+        assert!(!slow.is_healthy() && healthy.is_healthy());
+        let mut stats = Stats::new(20);
+        let change = [(hw_types::keys::KEY_LAST, 5)];
+        let before = now_ns();
+        healthy.values(2, 900, &change, true, &mut stats);
+        let after = now_ns();
+        slow.values(2, 900, &change, true, &mut stats);
+        let updated = slow.known[&2].updated;
+        assert!((before..=after).contains(&updated), "{updated}");
+        // Older than anything that a healthy client got.
+        slow.values(2, 899, &change, true, &mut stats);
+        assert_eq!(slow.known[&2].updated, updated);
     }
 
     #[test]
@@ -682,7 +729,8 @@ mod tests {
         };
         let plan = Plan::new(0, crate::mix::Mix::Normal, size, Some(0));
         assert_eq!((plan.kind, plan.is_private), (Kind::Slow, true));
-        let mut session = Session::connect(&addr, Protocol::Tcp, String::new(), plan).unwrap();
+        let protocol = Protocol::Websocket;
+        let mut session = Session::connect(&addr, protocol, String::new(), plan).unwrap();
         session.named(1, "SIM.B0.S00000");
         session.named(2, "PRIV.L0.ACC.POS_0");
         let now = now_ns() + 60_000_000_000;
@@ -698,9 +746,18 @@ mod tests {
         assert_eq!(set(2, 0, 0), 60, "no private value since it was named");
         // Not even a name.
         session.known.remove(&2);
-        assert_eq!(session.age(now, None), 0);
-        session.ready_at = Instant::now().checked_sub(std::time::Duration::from_secs(9));
+        assert_eq!(session.age(now, None) / 1_000_000_000, 0);
+        let long_ago = Instant::now().checked_sub(std::time::Duration::from_secs(9));
+        session.connected_at = long_ago.unwrap();
         assert_eq!(session.age(now, None) / 1_000_000_000, 9);
+        session.has_private = true;
+        assert_eq!(session.age(now, None), 0);
+        session.known.clear();
+        assert_eq!(
+            session.age(now, None) / 1_000_000_000,
+            9,
+            "it knows nothing"
+        );
     }
 
     #[test]

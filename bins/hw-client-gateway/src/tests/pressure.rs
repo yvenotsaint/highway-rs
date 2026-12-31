@@ -517,8 +517,12 @@ fn private_and_public_data_share_a_slow_line() {
             public += usize::from(matches!(msg, ServerMsg::Trade { .. }));
         }
     }
+    // About half of the line each, in bytes.
+    let mut frame = Vec::new();
+    encode_kv_batch(&mut frame, PRIVATE, 5, 0, &[(KEY_LAST, 1)]);
+    let (private, public) = (private * frame.len(), public * trade.len());
     assert!(
-        private > 2_000 && public > 2_000,
-        "{private} private and {public} public records"
+        2 * private < 3 * public && 2 * public < 3 * private,
+        "{private} bytes private and {public} public"
     );
 }

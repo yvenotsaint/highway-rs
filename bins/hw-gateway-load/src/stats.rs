@@ -24,6 +24,28 @@ const QUEUES: usize = 64 * 1024 + 64 * 1024;
 /// Two times that are kept to tell when a record was made are this far apart, in nanoseconds.
 const CLOCK_STEP: u64 = 1_000_000;
 
+/// The numbers of some records and their times, both in order. Records are numbered over all
+/// instruments.
+#[derive(Default)]
+pub(crate) struct Clock(Vec<(u64, u64)>);
+
+impl Clock {
+    /// Note that the record `seq` is of `time`.
+    pub(crate) fn note(&mut self, seq: u64, time: u64) {
+        let (last_seq, last) = self.0.last().copied().unwrap_or((0, 0));
+        if seq > last_seq && time >= last.saturating_add(CLOCK_STEP) {
+            self.0.push((seq, time));
+        }
+    }
+
+    /// The time of the record `seq`, or a little before.
+    pub(crate) fn time_of(&self, seq: u64) -> Option<u64> {
+        let later = self.0.partition_point(|&(known, _)| known <= seq);
+        let (_, time) = self.0.get(later.checked_sub(1)?)?;
+        Some(*time)
+    }
+}
+
 /// A client that gets less than this part of what it is owed is one that is not served, if it
 /// is owed enough to tell.
 const STARVED_PERCENT: u64 = 50;
@@ -172,9 +194,13 @@ pub(crate) struct Stats {
     /// The largest `Session::round` of a slow client, and its largest `Session::buffer`.
     slow_round: usize,
     slow_buffer: usize,
-    /// The numbers of some public records and their times, both in order. A book has no time, but
-    /// these records are numbered over all instruments.
-    clock: Vec<(u64, u64)>,
+    /// Whether a slow client asks for private data.
+    has_slow_private: bool,
+    /// For public records, which the gateway numbers. A book has no time.
+    pub(crate) clock: Clock,
+    /// For private records, which have the numbers of the hub. Their changes have no time, so it
+    /// is when a healthy client got them.
+    pub(crate) hub_clock: Clock,
     /// What healthy clients got and what they are owed.
     got: Counts,
     owed: Counts,
@@ -209,7 +235,9 @@ impl Stats {
             slow_age_ns: 0,
             slow_round: 0,
             slow_buffer: 0,
-            clock: Vec::new(),
+            has_slow_private: false,
+            clock: Clock::default(),
+            hub_clock: Clock::default(),
             got: Counts::default(),
             owed: Counts::default(),
             starved: 0,
@@ -269,22 +297,6 @@ impl Stats {
         }
     }
 
-    /// Note that the public record `seq` is of the time `updated`.
-    pub(crate) fn note_time(&mut self, seq: u64, updated: Option<u64>) {
-        let (last_seq, last) = self.clock.last().copied().unwrap_or((0, 0));
-        let is_new = |time: &u64| seq > last_seq && *time >= last.saturating_add(CLOCK_STEP);
-        if let Some(updated) = updated.filter(is_new) {
-            self.clock.push((seq, updated));
-        }
-    }
-
-    /// The time of the record `seq`, or a little before.
-    pub(crate) fn time_of(&self, seq: u64) -> Option<u64> {
-        let later = self.clock.partition_point(|&(known, _)| known <= seq);
-        let (_, time) = self.clock.get(later.checked_sub(1)?)?;
-        Some(*time)
-    }
-
     fn waited(&self, now: u64, before: u64, updated: u64) -> u64 {
         let first = before.saturating_add(self.period_ns);
         // A source is not exact to the period. Only a whole one more means that some were left out.
@@ -326,6 +338,7 @@ impl Stats {
         }
         if session.plan.kind == Kind::Slow {
             self.slow_round = self.slow_round.max(session.round());
+            self.has_slow_private |= session.plan.is_private;
         }
         let is_served = session.ready_at.is_some() && !session.lacks_private();
         let was_let_down = session.plan.kind != Kind::Stuck && !is_served;
@@ -395,6 +408,7 @@ impl Stats {
         self.slow_age_ns = self.slow_age_ns.max(other.slow_age_ns);
         self.slow_round = self.slow_round.max(other.slow_round);
         self.slow_buffer = self.slow_buffer.max(other.slow_buffer);
+        self.has_slow_private |= other.has_slow_private;
         self.got = self.got.plus(other.got);
         self.owed = self.owed.plus(other.owed);
         self.starved = self.starved.saturating_add(other.starved);
@@ -443,12 +457,13 @@ impl Stats {
         )
     }
 
-    /// How late the values of a slow client are at most if the gateway does all it can: half of
-    /// the line may belong to trades, so all values and books need twice their size, and what is
-    /// queued already goes first.
+    /// How late the values of a slow client are at most if the gateway does all it can. Half of
+    /// the line may belong to private data, and half of the rest to trades, so all values and
+    /// books need two or four times their size, and what is queued already goes first.
     fn slow_need_ms(&self) -> u64 {
         let queues = QUEUES.saturating_add(self.slow_buffer);
-        let bytes = self.slow_round.saturating_mul(2).saturating_add(queues);
+        let times = if self.has_slow_private { 4 } else { 2 };
+        let bytes = self.slow_round.saturating_mul(times).saturating_add(queues);
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         let interval = u64::try_from(SLOW_INTERVAL.as_millis()).unwrap_or(u64::MAX);
         let each = u64::try_from(SLOW_BYTES).unwrap_or(u64::MAX);
@@ -566,6 +581,9 @@ mod tests {
         stats.value_delay(7_000 * MS, 1, 6_990 * MS, false);
         assert!(stats.verdict(LIMITS).is_ok(), "its line needs that long");
         assert_eq!(stats.value_delays.slow.total, 1);
+        // Then private data has half of the line, and trades a quarter.
+        stats.has_slow_private = true;
+        assert_eq!(stats.slow_need_ms(), 8_400);
     }
 
     #[test]
@@ -614,11 +632,11 @@ mod tests {
 
     #[test]
     fn a_book_has_the_time_of_the_values_before_it() {
-        let mut stats = Stats::new(20);
+        let mut clock = Clock::default();
         for (seq, time) in [(10, 5 * MS), (12, 5 * MS + 1), (9, 7 * MS), (20, 7 * MS)] {
-            stats.note_time(seq, Some(time));
+            clock.note(seq, time);
         }
-        let times = [9, 10, 19, 20, 99].map(|seq| stats.time_of(seq));
+        let times = [9, 10, 19, 20, 99].map(|seq| clock.time_of(seq));
         let (early, late) = (Some(5 * MS), Some(7 * MS));
         assert_eq!(times, [None, early, early, late, late]);
     }

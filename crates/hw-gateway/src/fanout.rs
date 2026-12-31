@@ -115,6 +115,10 @@ impl GatewayServer {
             if hit == 0 || !sub.wants(stream_class::CLASS_KV) {
                 continue;
             }
+            let hit = sess.new_keys(slot.hdr.inst, slot.hdr.seq, hit);
+            if hit == 0 {
+                continue;
+            }
             if sess.is_conflating() {
                 sess.mark_dirty(slot.hdr.inst, hit);
             } else {

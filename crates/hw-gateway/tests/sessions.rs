@@ -108,7 +108,9 @@ impl Gateway {
         }
     }
 
-    fn publish(&self, slot: BusSlot) {
+    /// As the hub does, which numbers a record before it stores it.
+    fn publish(&self, mut slot: BusSlot) {
+        slot.hdr.seq = self.ring.latest_seq() + 1;
         self.lvc.apply(&slot);
         self.ring.publish(slot);
     }

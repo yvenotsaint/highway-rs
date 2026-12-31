@@ -30,7 +30,7 @@ const MAX_READS_PER_PASS: usize = 64;
 
 /// The system keeps about this many bytes of a client that its line has not taken. It would keep
 /// megabytes, and newer values would have to wait behind them.
-const MAX_UNSENT: u32 = 64 * 1024;
+const MAX_UNSENT: u32 = 16 * 1024;
 
 /// Tokens of the sessions to close at the end of a loop pass. May hold one twice.
 pub(crate) type Closing = SmallVec<[usize; 8]>;

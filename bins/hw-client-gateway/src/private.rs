@@ -33,7 +33,7 @@ const MAX_READS: usize = 8;
 
 /// What the system keeps of a connection to the hub that is not read. It would keep megabytes, and
 /// a slow client would get ever older data.
-const HUB_BUFFER: usize = 32 * 1024;
+const HUB_BUFFER: usize = 16 * 1024;
 
 /// After this long without a message, the hub is asked for a sign of life.
 const QUIET: Duration = Duration::from_secs(1);
