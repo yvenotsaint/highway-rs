@@ -1495,6 +1495,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hw-gateway-load"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hw-access",
+ "hw-proto",
+ "hw-types",
+ "mio",
+]
+
+[[package]]
 name = "hw-http-gateway"
 version = "0.7.0"
 dependencies = [

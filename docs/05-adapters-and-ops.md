@@ -867,6 +867,7 @@ You need your own agreements with an exchange, and its terms decide what you may
   - It listens on `127.0.0.1:7492` and does not encrypt. For other computers set `--bind` and put a TLS proxy in front. Behind a proxy all clients have one address, so raise `--max-clients-per-address` (100 by default).
   - Each client needs an open file. Raise the limit of the system (`ulimit -n`) above `--max-clients` (2,500 by default).
   - `/healthz`, `/readyz` (200 once the state of the hub has arrived) and `/metrics` are on `127.0.0.1:7491` without a login.
+  - **Load test:** `scripts/load-gateway.sh 200 500 1000` starts the hub, simulated data and the gateway on this computer, connects that many clients and prints what it costs. Nothing leaves the computer. The head of the script lists the settings: other subscriptions, clients that never read, or users with rules that change during the test. It fails if a client gets what its user may not see, gets an incomplete book, or is closed without reason. Delays compare the clocks of one computer, and the clients use its processor too, so compare only runs on the same, otherwise idle computer.
 - **Full rings:** If `hw-core` does not empty a ring in time, the crypto adapters keep up to 65,536 records and send them later in order. If that is not enough, they start over once `hw-core` reads again, so books and values are right again. The trades that found no room are lost.
 
 - **VM vs. Bare-Metal:** Set `idle_strategy = "spin_then_yield"` on VMs and `"busy_spin"` with isolated CPU cores and `/dev/shm` rings on bare metal.

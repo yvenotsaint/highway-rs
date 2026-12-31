@@ -60,6 +60,7 @@ A lock-free, zero-allocation real-time market-data and private-data distribution
 | `hw-access-admin` | Creates and changes `access.toml`: users, groups, rules and tokens |
 | `hw-tap` | Live binary stream CLI inspector |
 | `hw-client-gateway` | Serves the public data of `hw-core` to many clients over websockets |
+| `hw-gateway-load` | Load test for `hw-client-gateway` with simulated clients, see `scripts/load-gateway.sh` |
 | `hw-eod-marks` | End-of-day LVC closing-mark dumper |
 | `hw-adapter-sim` | Deterministic synthetic market-data & L2 book reference adapter (offline quickstart / load gen) |
 | `hw-adapter-contrib` | HTTP-to-SHM user-contribution reference adapter |
