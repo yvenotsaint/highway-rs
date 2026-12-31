@@ -227,6 +227,22 @@ test("after a restart of the hub everything is asked for again, with new numbers
   assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", false], ["values", "TEST.BOARD.ONE", [8]]]);
 });
 
+test("the waits grow while the hub starts again and again", async () => {
+  await connected();
+  const start = FakeSocket.all.length;
+  for (let second = 0; second < 600; second++) {
+    if (!FakeSocket.last.closed && FakeSocket.last.onclose !== null) {
+      FakeSocket.last.onclose({ code: 4012, reason: "data source restarted" });
+    }
+    const before = FakeSocket.all.length;
+    mock.timers.tick(1_000);
+    await settle();
+    if (FakeSocket.all.length > before) opened();
+  }
+  const attempts = FakeSocket.all.length - start;
+  assert.ok(attempts > 10 && attempts < 50, `${attempts} connections in ten minutes`);
+});
+
 test("a book without any values is live, also after a new connection", async () => {
   const first = await connected();
   const { handlers, take } = recorder();

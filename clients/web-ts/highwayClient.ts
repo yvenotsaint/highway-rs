@@ -594,12 +594,14 @@ export class HighwaySocket {
       const delay = code === CODE_FULL
         ? MAX_DELAY_MS
         : Math.min(FIRST_DELAY_MS * 2 ** this.#attempts, MAX_DELAY_MS);
+      // Only the first time: a hub that starts again and again needs growing waits.
+      const isRestart = code === CODE_RESTART && this.#attempts === 0;
       this.#attempts += 1;
       // At once, but not over and over.
       const isAtOnce = code === CODE_ACCESS && Date.now() - this.#accessAt >= ACCESS_AGAIN_MS;
       if (code === CODE_ACCESS) this.#accessAt = Date.now();
       // At random, so that clients that were cut off together do not come back together.
-      const usual = code === CODE_RESTART
+      const usual = isRestart
         ? Math.random() * RESTART_SPREAD_MS
         : delay * (0.5 + Math.random() / 2);
       const wait = isAtOnce ? 0 : usual;
