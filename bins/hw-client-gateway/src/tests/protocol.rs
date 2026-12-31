@@ -298,11 +298,11 @@ fn changes_are_merged_and_sent_in_their_interval() {
     let values = request(1, 0, 0b0110, CLASS_KV, "test.board.one");
     assert_eq!(subs.add(values, &found, start), Ok(vec![1]));
     assert_eq!(due(&mut subs, start), [(1, 0b0110, false)]);
-    subs.mark(1, 0b1000, true, at(10));
+    subs.mark(1, 0b1000, true);
     assert_eq!(due(&mut subs, at(200)), [], "nothing that is wanted");
-    subs.mark(1, 0b0010, false, at(10));
-    subs.mark(1, 0b0100, false, at(20));
-    subs.mark(2, 0b0100, false, at(20));
+    subs.mark(1, 0b0010, false);
+    subs.mark(1, 0b0100, false);
+    subs.mark(2, 0b0100, false);
     assert_eq!(due(&mut subs, at(99)), []);
     assert_eq!(due(&mut subs, at(100)), [(1, 0b0110, false)]);
     assert_eq!(due(&mut subs, at(300)), []);
@@ -312,11 +312,11 @@ fn changes_are_merged_and_sent_in_their_interval() {
     assert_eq!(subs.add(book, &found, at(300)), Ok(vec![]));
     assert_eq!(subs.get(1).unwrap().depth, 10);
     assert_eq!(due(&mut subs, at(300)), [(1, 0b0110, true)]);
-    subs.mark(1, 0b0010, true, at(310));
+    subs.mark(1, 0b0010, true);
     assert_eq!(due(&mut subs, at(349)), []);
     assert_eq!(due(&mut subs, at(350)), [(1, 0b0010, true)]);
     assert_eq!(subs.remove(2), []);
-    subs.mark(1, 0b0010, true, at(400));
+    subs.mark(1, 0b0010, true);
     assert_eq!(due(&mut subs, at(1_000)), [(1, 0b0010, false)]);
     assert_eq!(subs.remove(1), [1]);
     assert!(subs.get(1).is_none());
@@ -369,19 +369,34 @@ fn a_client_cannot_ask_for_too_much() {
 #[test]
 fn a_book_is_complete_only_after_the_last_part_of_its_update() {
     let mut books = Books::new(8, 10);
+    let now = Instant::now();
     let part = |seq, slot_flags| {
         let op = BookLevelOp::default();
         let mut slot = BusSlot::book_delta(SourceId::System, 1, 0, 0, slot_flags, 0, 0, &[op]);
         slot.hdr.seq = seq;
         slot.hdr
     };
-    assert!(books.is_complete(1, 9), "nothing is known of it");
-    assert!(!books.is_complete(1, 11), "its record has not been seen");
-    books.see(&part(11, 0), true);
-    assert!(!books.is_complete(1, 11));
-    books.see(&part(12, flags::LAST_IN_TXN), true);
-    assert!(books.is_complete(1, 12));
-    assert!(!books.is_complete(1, 13), "the feed is already further");
+    assert!(books.is_complete(1, 9, now), "nothing is known of it");
+    assert!(
+        !books.is_complete(1, 11, now),
+        "its record has not been seen"
+    );
+    books.see(&part(11, 0), true, now);
+    assert!(!books.is_complete(1, 11, now));
+    books.see(&part(12, flags::LAST_IN_TXN), true, now);
+    assert!(books.is_complete(1, 12, now));
+    assert!(
+        !books.is_complete(1, 13, now),
+        "the feed is already further"
+    );
+    // An adapter that never marks the last part is waited for once, not for each update.
+    let later = now + Duration::from_millis(500);
+    books.see(&part(13, 0), true, now);
+    books.see(&part(14, 0), true, later - Duration::from_millis(1));
+    assert!(!books.is_complete(1, 14, later - Duration::from_millis(1)));
+    assert!(books.is_complete(1, 14, later));
+    books.see(&part(15, 0), true, later);
+    assert!(books.is_complete(1, 15, later));
     books.skip_to(50);
-    assert!(books.is_complete(1, 50));
+    assert!(books.is_complete(1, 50, now));
 }

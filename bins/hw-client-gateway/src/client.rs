@@ -573,7 +573,7 @@ fn send_changes(
         return None;
     }
     let book = store.lvc.read_book(inst)?;
-    if !books.is_complete(inst, book.seq) && !Books::waited_enough(changes.since, now) {
+    if !books.is_complete(inst, book.seq, now) {
         return Some(Changes { keys: 0, ..changes });
     }
     let depth = match wanted.depth {

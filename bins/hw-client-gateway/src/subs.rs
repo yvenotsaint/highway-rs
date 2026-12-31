@@ -120,7 +120,6 @@ impl Request {
 pub(crate) struct Changes {
     pub(crate) keys: u128,
     pub(crate) book: bool,
-    pub(crate) since: Instant,
 }
 
 /// Changes that are sent in the same interval.
@@ -222,7 +221,7 @@ impl Subscriptions {
         };
         // The values at the start need not wait for the interval.
         self.start_group(total.every, now);
-        self.mark(inst, u128::MAX, true, now);
+        self.mark(inst, u128::MAX, true);
     }
 
     /// End all requests with this id. Returns the instruments that nothing asks for any more.
@@ -288,7 +287,7 @@ impl Subscriptions {
     }
 
     /// Note that values or the book of `inst` changed, as far as the client wants them.
-    pub(crate) fn mark(&mut self, inst: InstrumentId, keys: u128, book: bool, now: Instant) {
+    pub(crate) fn mark(&mut self, inst: InstrumentId, keys: u128, book: bool) {
         let Some(wanted) = self.get(inst) else {
             return;
         };
@@ -302,17 +301,16 @@ impl Subscriptions {
         let changes = group.changed.entry(inst).or_insert(Changes {
             keys: 0,
             book: false,
-            since: now,
         });
         changes.keys |= keys;
         changes.book |= book;
     }
 
     /// Note that everything may have changed.
-    pub(crate) fn mark_all(&mut self, keys: u128, book: bool, now: Instant) {
+    pub(crate) fn mark_all(&mut self, keys: u128, book: bool) {
         let all: Vec<_> = self.instruments().collect();
         for inst in all {
-            self.mark(inst, keys, book, now);
+            self.mark(inst, keys, book);
         }
     }
 

@@ -5,13 +5,15 @@ use std::time::{Duration, Instant};
 
 use hw_types::{flags, Hdr, InstrumentId};
 
-/// Not every adapter marks the last part. Books without the mark are sent after this time.
-const PATIENCE: Duration = Duration::from_millis(50);
+/// Not every adapter marks the last part. An update counts as complete this long after its
+/// first part, so such an adapter is waited for only once.
+const PATIENCE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, Default)]
 struct LastPart {
     seq: u64,
-    ends_update: bool,
+    /// When the first part of the update came, until its last part comes.
+    open_since: Option<Instant>,
 }
 
 pub(crate) struct Books {
@@ -35,15 +37,16 @@ impl Books {
     }
 
     /// Every record has to be shown to this, in order.
-    pub(crate) fn see(&mut self, hdr: &Hdr, is_book: bool) {
+    pub(crate) fn see(&mut self, hdr: &Hdr, is_book: bool, now: Instant) {
         self.seen = hdr.seq;
         if !is_book {
             return;
         }
         if let Some(last) = self.last.get_mut(index(hdr.inst)) {
+            let ends_update = hdr.flags & flags::LAST_IN_TXN != 0;
             *last = LastPart {
                 seq: hdr.seq,
-                ends_update: hdr.flags & flags::LAST_IN_TXN != 0,
+                open_since: (!ends_update).then(|| last.open_since.unwrap_or(now)),
             };
         }
     }
@@ -56,16 +59,16 @@ impl Books {
 
     /// Whether a book whose last change was the record `seq` has all parts of its update. A
     /// book from before the first record counts as complete, because nothing is known of it.
-    pub(crate) fn is_complete(&self, inst: InstrumentId, seq: u64) -> bool {
+    pub(crate) fn is_complete(&self, inst: InstrumentId, seq: u64, now: Instant) -> bool {
         let last = self.last.get(index(inst)).copied().unwrap_or_default();
-        if last.seq == seq {
-            last.ends_update
+        let waited = last.open_since;
+        let waited = waited.map(|since| now.saturating_duration_since(since));
+        if waited.is_some_and(|waited| waited >= PATIENCE) {
+            true
+        } else if last.seq == seq {
+            waited.is_none()
         } else {
             last.seq == 0 && seq <= self.seen
         }
-    }
-
-    pub(crate) fn waited_enough(since: Instant, now: Instant) -> bool {
-        now.saturating_duration_since(since) >= PATIENCE
     }
 }

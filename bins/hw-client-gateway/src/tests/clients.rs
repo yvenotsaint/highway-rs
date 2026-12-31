@@ -189,6 +189,31 @@ fn a_client_gets_values_books_and_trades() {
 }
 
 #[test]
+fn a_book_that_changed_long_ago_is_still_not_sent_in_the_middle_of_an_update() {
+    let (hub, program) = started(&[ONE]);
+    let mut ws = Ws::logged_in(&program);
+    ws.send(|b| encode_subscribe_classes(b, 1, 300, u128::MAX, CLASS_BOOK, ONE));
+    let part = |place: u8, price, slot_flags| {
+        let ops = [level(book_action::NEW, place, price)];
+        let slot = BusSlot::book_delta(SourceId::System, 1, 5, 6, slot_flags, 2, 1, &ops);
+        hub.publish(slot);
+    };
+    let prices = |msg: &ServerMsg| match msg {
+        ServerMsg::BookSnap { bids, .. } => Some(bids.iter().map(|b| b.0).collect::<Vec<_>>()),
+        _ => None,
+    };
+    part(0, 100, flags::LAST_IN_TXN);
+    assert_eq!(ws.find(prices), [100]);
+    // The first change waits for the interval, and the interval ends within the second.
+    part(0, 101, flags::LAST_IN_TXN);
+    std::thread::sleep(Duration::from_millis(200));
+    part(0, 102, 0);
+    std::thread::sleep(Duration::from_millis(200));
+    part(1, 99, flags::LAST_IN_TXN);
+    assert_eq!(ws.find(prices), [102, 101, 100, 99]);
+}
+
+#[test]
 fn a_pattern_covers_later_instruments_but_never_private_ones() {
     let hub = Hub::start("127.0.0.1:0", &[ONE, PRIVATE]);
     // This token of the gateway could read the private data.
