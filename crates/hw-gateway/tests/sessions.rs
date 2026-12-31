@@ -1040,14 +1040,13 @@ fn starting_values_that_find_no_room_follow_later() {
     gateway.stop();
 }
 
-/// Register an instrument as `hw-core` does when an adapter names it.
 /// A fault in an earlier version: the system and the hub kept megabytes for a client, all of which
 /// it had to read before a new value.
 #[test]
 fn a_client_that_falls_behind_gets_the_latest_values_and_others_get_all() {
     const VALUES: i64 = 100_000;
-    // More than all queues of both sides hold.
-    const MOST: usize = 25_000;
+    // More than the queues of both sides hold with the 768 KB before a client counts as behind.
+    const MOST: usize = 40_000;
     let gateway = Gateway::with_patience(16, Duration::from_secs(600));
     let mut slow = Client::connect(&gateway);
     let small = SockRef::from(&slow.stream).set_recv_buffer_size(32 * 1024);
@@ -1081,6 +1080,89 @@ fn a_client_that_falls_behind_gets_the_latest_values_and_others_get_all() {
     gateway.stop();
 }
 
+/// `count` instruments that the gateway knows before anybody connects.
+fn many(gateway: &Gateway, count: usize) -> Vec<InstrumentId> {
+    let add = |number| {
+        let path = format!("MOEX.TQBR.S{number:05}");
+        let (source, class) = (SourceId::System, InstrumentClass::Unknown);
+        let registered = gateway.registry.get_or_register(&path, source, class);
+        registered.expect("valid path")
+    };
+    (0..count).map(add).collect()
+}
+
+/// Values of eight keys, all of them `number`.
+fn eight_values(gateway: &Gateway, inst: InstrumentId, number: i64) -> BusSlot {
+    let mut slot = kv(
+        gateway,
+        &std::array::from_fn::<_, 8, _>(|key| (u16::try_from(key).expect("small"), number)),
+    );
+    slot.hdr.inst = inst;
+    slot
+}
+
+/// A fault in an earlier version: more than the system takes at once counted as falling behind.
+#[test]
+fn a_client_that_keeps_up_gets_every_change_of_a_burst() {
+    const BURSTS: i64 = 10;
+    let gateway = Gateway::with_capacity(4, 16 * 1024, RbacPolicy::open(), 2_000);
+    let instruments = many(&gateway, 1_500);
+    let mut client = Client::connect(&gateway);
+    client.subscribe(u128::MAX, stream_class::CLASS_KV, 0, "MOEX.*");
+    client.expect_ack(1_501);
+    for burst in 0..BURSTS {
+        // Each one changes twice.
+        for number in [2 * burst, 2 * burst + 1] {
+            for &inst in &instruments {
+                gateway.publish(eight_values(&gateway, inst, number));
+            }
+        }
+        let mut changes = 0;
+        while changes < 2 * instruments.len() {
+            if let ServerMsg::KvBatch { flags, .. } = client.next() {
+                assert_eq!(flags & flags::SNAPSHOT, 0, "merged after {changes} changes");
+                changes += 1;
+            }
+        }
+    }
+    gateway.stop();
+}
+
+/// A fault in an earlier version: stored values keep the large numbers of the run before, and what
+/// came later with small numbers was left out for good.
+#[test]
+fn new_values_pass_after_a_restart_of_the_hub() {
+    const COUNT: usize = 8_000;
+    let gateway = Gateway::with_capacity(4, 32 * 1024, RbacPolicy::open(), COUNT + 8);
+    let instruments = many(&gateway, COUNT);
+    for &inst in &instruments {
+        let mut old = eight_values(&gateway, inst, 1);
+        old.hdr.seq = 5_000_000 + u64::from(inst);
+        gateway.lvc.apply(&old);
+    }
+    let mut client = Client::connect(&gateway);
+    client.subscribe(u128::MAX, stream_class::CLASS_KV, 0, "MOEX.*");
+    let mut have = std::collections::HashMap::new();
+    let mut wait_for = |client: &mut Client, number| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while have.values().filter(|&&value| value == number).count() < COUNT {
+            assert!(Instant::now() < deadline, "old values stay");
+            if let ServerMsg::KvBatch { inst, pairs, .. } = client.next() {
+                let last = pairs.iter().find(|(key, _)| *key == KEY_LAST);
+                have.extend(last.map(|&(_, value)| (inst, value)));
+            }
+        }
+    };
+    // More than there is room for at once.
+    wait_for(&mut client, 1);
+    for &inst in &instruments {
+        gateway.publish(eight_values(&gateway, inst, 2));
+    }
+    wait_for(&mut client, 2);
+    gateway.stop();
+}
+
+/// Register an instrument as `hw-core` does when an adapter names it.
 fn register(gateway: &Gateway, path: &str) -> InstrumentId {
     let (source, class) = (SourceId::System, InstrumentClass::Unknown);
     let registered = gateway.registry.get_or_register(path, source, class);

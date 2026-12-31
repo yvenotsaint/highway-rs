@@ -198,8 +198,7 @@ pub(crate) struct Stats {
     has_slow_private: bool,
     /// For public records, which the gateway numbers. A book has no time.
     pub(crate) clock: Clock,
-    /// For private records, which have the numbers of the hub. Their changes have no time, so it
-    /// is when a healthy client got them.
+    /// For private records, which have the numbers of the hub. Few of them have a time.
     pub(crate) hub_clock: Clock,
     /// What healthy clients got and what they are owed.
     got: Counts,

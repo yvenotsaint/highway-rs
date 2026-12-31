@@ -298,7 +298,7 @@ impl GatewayServer {
         let now = Instant::now();
         for (&tok, sess) in sessions.iter_mut().filter(|(_, sess)| !sess.is_closing) {
             sess.report_lost_trades();
-            sess.flush_dirty(&self.lvc, now);
+            sess.flush_dirty(&self.lvc, &self.reader, now);
             if sess.flush_pending().is_err() {
                 closing.push(tok);
             }

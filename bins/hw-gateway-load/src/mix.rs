@@ -6,7 +6,7 @@ use clap::ValueEnum;
 use hw_proto::encode_subscribe_classes;
 use hw_types::keys::{
     KEY_BID, KEY_BIDDEPTH, KEY_LAST, KEY_NUMTRADES, KEY_OFFER, KEY_OFFERDEPTH, KEY_SRC_STATUS,
-    KEY_UPDATETIME, KEY_VOLTODAY,
+    KEY_TIME, KEY_UPDATETIME, KEY_VOLTODAY,
 };
 use hw_types::stream_class::{CLASS_ALL, CLASS_BOOK, CLASS_KV, CLASS_TRADE};
 
@@ -173,6 +173,8 @@ impl Requests {
             KEY_NUMTRADES,
             KEY_UPDATETIME,
             KEY_SRC_STATUS,
+            // For the age of private changes.
+            KEY_TIME,
         ];
         let mask = keys.iter().fold(0_u128, |all, &key| all | (1 << key));
         self.asks.push(Ask {

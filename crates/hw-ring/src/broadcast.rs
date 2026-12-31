@@ -136,6 +136,12 @@ impl BroadcastReader {
         self.next_seq
     }
 
+    /// The number of the newest record in the ring.
+    #[inline]
+    pub fn latest_seq(&self) -> u64 {
+        self.ring.latest_seq()
+    }
+
     /// Reset cursor to `seq` (typically `snapshot_seq + 1` after an LVC resync).
     #[inline]
     pub fn seek(&mut self, seq: u64) {

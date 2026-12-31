@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use hw_proto::{decode_server_msg, encode_login, peek_frame, ProtoError, ServerMsg};
-use hw_types::keys::KEY_UPDATETIME;
+use hw_types::keys::{KEY_TIME, KEY_UPDATETIME};
 use hw_types::{flags, InstrumentId, SourceStatus};
 use mio::net::TcpStream;
 use mio::{Interest, Registry, Token};
@@ -432,10 +432,11 @@ impl Session {
         self.has_private = self.has_private || is_private;
         let own_time = updated(pairs);
         let time = if is_private {
-            if is_healthy {
-                stats.hub_clock.note(seq, now_ns());
+            // A change has no time of its own, but one with a trade has that of the trade.
+            if let Some(time) = own_time.or_else(|| time_in(pairs, KEY_TIME)) {
+                stats.hub_clock.note(seq, time);
             }
-            stats.hub_clock.time_of(seq).or(own_time)
+            stats.hub_clock.time_of(seq)
         } else {
             if let Some(time) = own_time {
                 stats.clock.note(seq, time);
@@ -446,10 +447,8 @@ impl Session {
             return;
         };
         let before = std::mem::replace(&mut known.updated, updated);
-        // The clock of private data is that of the healthy clients, so it says nothing of them.
-        let is_measured = !(is_private && is_healthy);
         // The first values can be old, and a change of the status alone has no time.
-        if is_measured && before != 0 && updated > before {
+        if before != 0 && updated > before {
             stats.value_delay(now_ns(), before, updated, is_healthy);
         }
     }
@@ -546,8 +545,12 @@ fn is_sent_back(phase: Phase, rules: Option<Rules>, is_in_message: bool) -> bool
 
 /// The time of values.
 fn updated(pairs: &[(u16, i64)]) -> Option<u64> {
-    let updated = pairs.iter().find(|(key, _)| *key == KEY_UPDATETIME);
-    updated.and_then(|(_, time)| u64::try_from(*time).ok())
+    time_in(pairs, KEY_UPDATETIME)
+}
+
+fn time_in(pairs: &[(u16, i64)], key: u16) -> Option<u64> {
+    let found = pairs.iter().find(|(of, _)| *of == key);
+    found.and_then(|(_, time)| u64::try_from(*time).ok())
 }
 
 /// Connect and send the first words.
@@ -688,7 +691,7 @@ mod tests {
 
     /// A fault in an earlier version: such changes counted as if nothing had come.
     #[test]
-    fn a_private_change_without_a_time_is_as_old_as_when_others_got_it() {
+    fn a_private_change_without_a_time_is_as_old_as_the_trade_before_it() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let size = crate::Size {
@@ -706,16 +709,16 @@ mod tests {
         let (mut slow, mut healthy) = (session(0), session(1));
         assert!(!slow.is_healthy() && healthy.is_healthy());
         let mut stats = Stats::new(20);
+        let at = |time| [(KEY_TIME, time)];
         let change = [(hw_types::keys::KEY_LAST, 5)];
-        let before = now_ns();
-        healthy.values(2, 900, &change, true, &mut stats);
-        let after = now_ns();
-        slow.values(2, 900, &change, true, &mut stats);
-        let updated = slow.known[&2].updated;
-        assert!((before..=after).contains(&updated), "{updated}");
-        // Older than anything that a healthy client got.
-        slow.values(2, 899, &change, true, &mut stats);
-        assert_eq!(slow.known[&2].updated, updated);
+        healthy.values(2, 900, &at(5_000_000), true, &mut stats);
+        healthy.values(2, 910, &change, true, &mut stats);
+        assert_eq!(healthy.known[&2].updated, 5_000_000);
+        healthy.values(2, 920, &at(9_000_000), true, &mut stats);
+        slow.values(2, 919, &change, true, &mut stats);
+        assert_eq!(slow.known[&2].updated, 5_000_000);
+        slow.values(2, 921, &change, true, &mut stats);
+        assert_eq!(slow.known[&2].updated, 9_000_000);
     }
 
     #[test]
