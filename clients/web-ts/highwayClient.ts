@@ -792,6 +792,8 @@ export class HighwaySocket {
   #book(instrument: InstrumentState, book: Book): void {
     const { decimals, bids, asks } = book;
     instrument.book = { decimals, bids, asks };
+    // An instrument can have a book and no values. Whatever is stale comes with a value that says so.
+    if (instrument.values.size === 0) this.#setStale(instrument, false);
     for (const sub of [...instrument.subs]) {
       const depth = sub.request.book;
       if (depth === undefined) continue;

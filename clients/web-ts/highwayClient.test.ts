@@ -227,6 +227,26 @@ test("after a restart of the hub everything is asked for again, with new numbers
   assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", false], ["values", "TEST.BOARD.ONE", [8]]]);
 });
 
+test("a book without any values is live, also after a new connection", async () => {
+  const first = await connected();
+  const { handlers, take } = recorder();
+  client.subscribe({ pattern: "TEST.BOARD.ONE", book: 5 }, handlers);
+  first.receive(path(1, "TEST.BOARD.ONE"), book(1, [5]));
+  assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", false], ["book", "TEST.BOARD.ONE", [5]]]);
+  first.onclose!({ code: 4012, reason: "data source restarted" });
+  assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", true]]);
+  mock.timers.tick(5_000);
+  await settle();
+  const second = opened();
+  second.receive(path(2, "TEST.BOARD.ONE"), book(2, [6]));
+  assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", false], ["book", "TEST.BOARD.ONE", [6]]]);
+  // Once the gateway has said that the source is stale, a book does not end that.
+  second.receive(values(2, 4, [[KEYS.SRC_STATUS, 1]]), book(2, [7]));
+  assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", true], ["book", "TEST.BOARD.ONE", [7]]]);
+  second.receive(values(2, 0, [[KEYS.SRC_STATUS, 0]]));
+  assert.deepEqual(take(), [["stale", "TEST.BOARD.ONE", false]]);
+});
+
 test("what the new run of the hub does not send is gone, and not live", async () => {
   const first = await connected();
   const { handlers, take } = recorder();
