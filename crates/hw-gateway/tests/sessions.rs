@@ -1177,6 +1177,50 @@ fn register(gateway: &Gateway, path: &str) -> InstrumentId {
     inst
 }
 
+/// A fault in an earlier version: values waited until there was little to send, and with more
+/// trades than a client reads that is never.
+#[test]
+fn values_reach_a_client_that_has_more_trades_than_it_reads() {
+    const ROUNDS: i64 = 2_000;
+    const READS: usize = 40;
+    let gateway = Gateway::with_capacity(4, 16 * 1024, RbacPolicy::open(), 64);
+    let instruments = many(&gateway, 50);
+    let mut client = Client::connect(&gateway);
+    let small = SockRef::from(&client.stream).set_recv_buffer_size(32 * 1024);
+    small.expect("buffer size");
+    let classes = stream_class::CLASS_KV | stream_class::CLASS_TRADE;
+    client.subscribe(1 << KEY_BID, classes, 0, "MOEX.*");
+    client.expect_ack(51);
+    let (mut newest, mut trade_id) = (0, 0);
+    let (mut trades, mut notices) = (0, 0);
+    for round in 1..=ROUNDS {
+        gateway.publish(kv(&gateway, &[(KEY_BID, round)]));
+        for &inst in instruments.iter().cycle().take(4 * READS) {
+            trade_id += 1;
+            let source = SourceId::System;
+            gateway.publish(BusSlot::trade(source, inst, 1, 2, 100, 1, trade_id, 1, 2));
+        }
+        for _ in 0..READS {
+            match client.next() {
+                ServerMsg::KvBatch { pairs, .. } => {
+                    let bid = pairs.iter().find(|(key, _)| *key == KEY_BID);
+                    let bid = bid.expect("nothing else was asked for").1;
+                    assert!(bid >= newest, "{bid} after {newest}");
+                    newest = bid;
+                }
+                ServerMsg::Trade { .. } => trades += 1,
+                ServerMsg::Status { .. } => notices += 1,
+                _ => {}
+            }
+        }
+    }
+    gateway.stop();
+    // The client has read 4 MB, and at most 1 MB is queued before a value.
+    assert!(newest > ROUNDS / 2, "the newest is of round {newest}");
+    // Another fault: the notices of lost trades took the place of the trades.
+    assert!(notices < trades / 2, "{notices} notices, {trades} trades");
+}
+
 fn publish_last(gateway: &Gateway, inst: InstrumentId, last: i64) {
     let mut slot = kv(gateway, &[(KEY_LAST, last)]);
     slot.hdr.inst = inst;
