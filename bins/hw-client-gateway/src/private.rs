@@ -27,10 +27,6 @@ use crate::store::is_protected;
 use crate::subs::{SubsError, MAX_INSTRUMENTS, MAX_REQUESTS};
 use crate::wire::{CloseReason, Output};
 
-/// While more output than this waits for the client, the hub is not read. It then keeps only
-/// the latest values.
-const OUTPUT_LIMIT: usize = 256 * 1024;
-
 /// Reads in one pass, so that one client cannot hold up the others.
 const MAX_READS: usize = 8;
 
@@ -238,11 +234,13 @@ impl Private {
         NewRules { hidden, has_missed }
     }
 
-    /// Send the requests and pass on what the hub sent, as far as `output` has room. `view` has
-    /// the rules of the client, if there is an access file.
+    /// Send the requests and pass on what the hub sent. Once `room` bytes wait in `output`, the
+    /// hub is not read, which then keeps only the latest values. `view` has the rules of the
+    /// client, if there is an access file.
     pub(crate) fn serve(
         &mut self,
         output: &mut Output,
+        room: usize,
         view: Option<&View>,
         now: Instant,
     ) -> Result<(), PrivateError> {
@@ -252,7 +250,7 @@ impl Private {
             let Some(stream) = self.stream.as_mut().filter(|_| self.readable) else {
                 break;
             };
-            if output.pending() >= OUTPUT_LIMIT {
+            if output.pending() >= room {
                 // The silence is that of this side.
                 self.last_message = now;
                 return Ok(());

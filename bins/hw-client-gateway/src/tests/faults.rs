@@ -7,7 +7,8 @@ use hw_types::stream_class::{CLASS_BOOK, CLASS_KV};
 use super::clients::Ws;
 use super::ticks::{logged_in, Bench};
 use super::*;
-use crate::client::{Login, HARD_LIMIT, SOFT_LIMIT};
+use crate::client::{Login, SOFT_LIMIT};
+use crate::trades::HARD_LIMIT;
 
 pub(super) const ONE: &str = "A.B";
 
@@ -230,9 +231,11 @@ fn a_client_with_books_only_hears_of_a_loss_that_found_no_room() {
                 ServerMsg::Status {
                     inst: 0, status, ..
                 } => return Some(status),
-                // What waited is written in the tick of this answer.
-                ServerMsg::Heartbeat { ts_ns: 7 } => ws.send(|b| encode_heartbeat(b, 8)),
-                ServerMsg::Heartbeat { ts_ns: 8 } => return None,
+                // All that waited is written with the first answer. Then there is room.
+                ServerMsg::Heartbeat { ts_ns: mark @ 7..=8 } => {
+                    ws.send(|b| encode_heartbeat(b, mark + 1));
+                }
+                ServerMsg::Heartbeat { ts_ns: 9 } => return None,
                 _ => {}
             }
         }
@@ -248,8 +251,10 @@ fn told(bench: &mut Bench, ws: &mut Ws) -> Vec<(InstrumentId, SourceStatus)> {
         loop {
             match ws.next() {
                 ServerMsg::Status { inst, status, .. } => told.push((inst, status)),
-                ServerMsg::Heartbeat { ts_ns: 7 } => ws.send(|b| encode_heartbeat(b, 8)),
-                ServerMsg::Heartbeat { ts_ns: 8 } => return told,
+                ServerMsg::Heartbeat { ts_ns: mark @ 7..=8 } => {
+                    ws.send(|b| encode_heartbeat(b, mark + 1));
+                }
+                ServerMsg::Heartbeat { ts_ns: 9 } => return told,
                 _ => {}
             }
         }
@@ -295,7 +300,9 @@ fn a_client_that_is_not_read_is_not_silent() {
     let _ws = crowded(&mut bench);
     let later = Instant::now() + Duration::from_secs(61);
     let client = bench.server.only_client();
-    (0..4).for_each(|_| client.output.batch.extend(filler()));
+    while client.output.pending() < HARD_LIMIT {
+        client.output.batch.extend(filler());
+    }
     // It took some of its output all the time, so that is no reason.
     client.took_output(later);
     client.flush(later).unwrap();

@@ -492,11 +492,6 @@ impl Subscriptions {
         }
     }
 
-    /// Whether something is due that found no room.
-    pub(crate) fn is_waiting(&self) -> bool {
-        !self.due.is_empty()
-    }
-
     /// Let those take their turn whose interval is over. The next one starts now, whatever
     /// becomes of them.
     fn end_intervals(&mut self, now: Instant) {

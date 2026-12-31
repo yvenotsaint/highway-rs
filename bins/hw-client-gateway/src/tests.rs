@@ -38,7 +38,7 @@ use crate::subs::Intervals;
 
 const LIMITS: Limits = Limits {
     instruments: 64,
-    max_books: 16,
+    max_books: 64,
     book_depth: 20,
     ring: 1024,
 };

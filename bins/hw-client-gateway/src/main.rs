@@ -57,6 +57,7 @@ mod store;
 mod subs;
 #[cfg(test)]
 mod tests;
+mod trades;
 mod wire;
 
 use std::any::Any;

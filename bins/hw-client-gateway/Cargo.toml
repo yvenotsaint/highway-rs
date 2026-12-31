@@ -20,5 +20,6 @@ hw-types    = { workspace = true }
 log         = { workspace = true }
 mio         = { workspace = true }
 signal-hook = { workspace = true }
+socket2     = { workspace = true }
 thiserror   = { workspace = true }
 tungstenite = { workspace = true }

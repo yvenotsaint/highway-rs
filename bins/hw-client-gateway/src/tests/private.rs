@@ -511,7 +511,7 @@ fn passed_on_with(view: Option<&View>, frames: &[u8]) -> Result<Vec<u8>, String>
     let mut output = Output::default();
     loop {
         private.wake();
-        match private.serve(&mut output, view, Instant::now()) {
+        match private.serve(&mut output, usize::MAX, view, Instant::now()) {
             Ok(()) => std::thread::sleep(Duration::from_millis(1)),
             // The hub has sent everything, or the login was not right.
             Err(PrivateError::Closed) => return Ok(output.batch),

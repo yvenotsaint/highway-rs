@@ -21,8 +21,10 @@ use hw_types::keys::{
     KEY_QTY_DECIMALS, KEY_SEQ, KEY_SRC_STATUS, KEY_TIME, KEY_UPDATETIME,
 };
 use hw_types::{BusSlot, InstrumentId, KeyId, RecordKind, SourceId, SourceStatus};
-use log::{info, warn};
+use log::{debug, info, warn};
+use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Registry, Token};
+use socket2::SockRef;
 
 use crate::accept::Newcomer;
 use crate::access::{self, Access};
@@ -43,6 +45,10 @@ const MAX_EVENTS: usize = 1024;
 
 /// Records handled in one pass, so that a burst does not hold up the clients.
 const MAX_RECORDS: usize = 16 * 1024;
+
+/// The system keeps about this many bytes of a client that its line has not taken. It would keep
+/// megabytes, and newer values would have to wait behind them.
+const MAX_UNSENT: u32 = 64 * 1024;
 
 /// At the end, clients have this long to take their last output.
 const FAREWELL: Duration = Duration::from_secs(1);
@@ -269,6 +275,10 @@ impl<'a> Server<'a> {
         let token = self.next_token;
         self.next_token = token.wrapping_add(self.settings.threads);
         let interest = Interest::READABLE | Interest::WRITABLE;
+        if let Err(e) = limit_unsent(&stream) {
+            // It is served all the same, only later if its line is slow.
+            debug!("cannot limit what the system keeps for a client: {e}");
+        }
         let polled = stream
             .set_nodelay(true)
             .and_then(|()| registry.register(&mut stream, Token(token), interest));
@@ -659,4 +669,17 @@ pub(crate) fn unindex(index: &mut Index, token: usize, instruments: &[Instrument
             }
         }
     }
+}
+
+/// What is on its way over a long line does not count, so the line can still be used in full.
+#[cfg(target_os = "linux")]
+fn limit_unsent(stream: &TcpStream) -> io::Result<()> {
+    SockRef::from(stream).set_tcp_notsent_lowat(MAX_UNSENT)
+}
+
+/// Other systems are for development. There, what is on its way counts too.
+#[cfg(not(target_os = "linux"))]
+fn limit_unsent(stream: &TcpStream) -> io::Result<()> {
+    let size = usize::try_from(MAX_UNSENT).unwrap_or(usize::MAX);
+    SockRef::from(stream).set_send_buffer_size(size)
 }

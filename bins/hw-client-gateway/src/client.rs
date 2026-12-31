@@ -26,6 +26,7 @@ use crate::store::{is_protected, Store};
 use crate::subs::{
     Request, Sent, SubsError, Subscriptions, Wanted, MAX_PATTERNS_BYTES, MAX_PATTERN_BYTES,
 };
+use crate::trades::{Trades, HARD_LIMIT};
 use crate::wire::{
     handshake, CloseReason, Decoder, Input, Output, Refusal, RequestLimit, MAX_HEAD_BYTES,
 };
@@ -42,12 +43,12 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 /// A client that takes none of its waiting output for this long is closed.
 const STUCK_LIMIT: Duration = Duration::from_secs(10);
 
-/// While more output than this waits, values and books are held back; only the latest are sent
-/// later.
-pub(crate) const SOFT_LIMIT: usize = 256 * 1024;
+/// Values, books and trades are queued up to this. The rest waits elsewhere, where newer values
+/// replace older ones, so a client gets them as late as its own line needs and not later.
+pub(crate) const SOFT_LIMIT: usize = 64 * 1024;
 
-/// While more output than this waits, trades are lost and requests are left unread.
-pub(crate) const HARD_LIMIT: usize = 1024 * 1024;
+/// They are queued once less than this waits, so that each kind finds room for some frames.
+const REFILL_BELOW: usize = SOFT_LIMIT / 2;
 
 /// Reads in one pass, so that a fast sender cannot hold up the others. In tests less than the
 /// system takes from a sender at once, so that nothing announces the rest.
@@ -137,13 +138,9 @@ pub(crate) struct Client {
     decoder: Decoder,
     pub(crate) output: Output,
     pub(crate) subs: Subscriptions,
-    /// Instruments with trades that found no room. The client is told when there is some.
-    lost: HashMap<InstrumentId, u16, RandomState>,
-    /// The bytes of values and books that come before the next trade. Without it, trades that
-    /// alone are too many would leave no room for anything else, for ever.
-    before_trades: usize,
-    /// Trades of any instrument may be missing, and there was no room to say so.
-    untold_gap: bool,
+    trades: Trades,
+    /// Private data has used up its turn, and the next one is that of the public data.
+    owes_public: bool,
     /// The last status that found no room, by instrument and source, with its place among them.
     untold: HashMap<(InstrumentId, u16), (u64, SourceStatus), RandomState>,
     untold_count: u64,
@@ -175,9 +172,8 @@ impl Client {
             decoder: Decoder::default(),
             output: Output::default(),
             subs: Subscriptions::default(),
-            lost: HashMap::with_hasher(RandomState::new()),
-            before_trades: 0,
-            untold_gap: false,
+            trades: Trades::default(),
+            owes_public: false,
             untold: HashMap::with_hasher(RandomState::new()),
             untold_count: 0,
             limit: RequestLimit::new(now),
@@ -242,6 +238,7 @@ impl Client {
 
     /// Write what is queued now. `false` if some of it stays.
     pub(crate) fn flush_all(&mut self) -> bool {
+        self.trades.take(usize::MAX, &mut self.output.batch);
         self.output.seal();
         // A failed write leaves output waiting, and the next flush reports the error.
         self.output.write_to(&mut self.stream).is_ok() && self.output.pending() == 0
@@ -249,6 +246,7 @@ impl Client {
 
     /// End the connection without sending what waits.
     pub(crate) fn cut(&mut self, reason: CloseReason, now: Instant) {
+        self.trades.clear();
         if self.output.drop_unsent() {
             self.output.close(reason);
         } else {
@@ -324,7 +322,10 @@ impl Client {
         match self.phase {
             Phase::Closing => return,
             Phase::Handshake => {}
-            Phase::Login | Phase::Checking | Phase::Open => self.output.close(reason),
+            Phase::Login | Phase::Checking | Phase::Open => {
+                self.trades.take(usize::MAX, &mut self.output.batch);
+                self.output.close(reason);
+            }
         }
         self.closed_for = Some(reason);
         self.enter(Phase::Closing, now);
@@ -536,7 +537,7 @@ impl Client {
     /// Drop the notices about instruments that the client no longer gets.
     fn forget_unwanted(&mut self) {
         let is_wanted = |inst| self.subs.get(inst).is_some();
-        self.lost.retain(|&inst, _| is_wanted(inst));
+        self.trades.forget_losses(is_wanted);
         self.untold
             .retain(|&(inst, _), _| inst == 0 || is_wanted(inst));
     }
@@ -600,7 +601,10 @@ impl Client {
         };
         let login = self.login.as_ref();
         let view = login.map(|login| &*login.identity.view);
-        private.serve(&mut self.output, view, now)
+        let room = if self.owes_public { 0 } else { REFILL_BELOW };
+        private.serve(&mut self.output, room, view, now)?;
+        self.owes_public |= self.output.pending() >= REFILL_BELOW;
+        Ok(())
     }
 
     /// The hub has answered about the token.
@@ -640,12 +644,12 @@ impl Client {
     }
 
     pub(crate) fn status(&mut self, source: u16, inst: InstrumentId, status: SourceStatus) {
-        let has_room = self.output.pending() < HARD_LIMIT;
-        let is_gap = status == SourceStatus::Gap;
-        if has_room && (is_gap || self.untold.is_empty()) {
+        let waiting = self.output.pending();
+        if status == SourceStatus::Gap {
+            // In its place among the trades.
+            self.trades.gap(source, inst, waiting);
+        } else if waiting < HARD_LIMIT && self.untold.is_empty() {
             encode_status(&mut self.output.batch, source, inst, status);
-        } else if is_gap {
-            self.untold_gap = true;
         } else {
             // Not before those that wait already. Clients without values have only these.
             self.untold_count = self.untold_count.saturating_add(1);
@@ -666,14 +670,6 @@ impl Client {
         }
     }
 
-    /// Tell of a gap that found no room before. There must be room now.
-    fn tell_gap(&mut self) {
-        if std::mem::take(&mut self.untold_gap) {
-            let source = SourceId::System.as_u16();
-            encode_status(&mut self.output.batch, source, 0, SourceStatus::Gap);
-        }
-    }
-
     /// Tell the client that it may have missed trades of any instrument.
     pub(crate) fn missed_records(&mut self) {
         if self.subs.wants_trades() {
@@ -681,42 +677,27 @@ impl Client {
         }
     }
 
-    /// Send a trade. Returns whether there was room.
+    /// Queue a trade. Returns whether there was room.
     pub(crate) fn trade(&mut self, inst: InstrumentId, source: u16, frame: &[u8]) -> bool {
-        let is_full = self.output.pending() >= HARD_LIMIT;
-        if is_full {
-            self.before_trades = SOFT_LIMIT;
-        }
-        let has_room = !is_full && self.before_trades == 0;
-        if has_room {
-            self.tell_gap();
-            if let Some(lost_from) = self.lost.remove(&inst) {
-                encode_loss(&mut self.output.batch, lost_from, inst);
-            }
-            self.output.batch.extend_from_slice(frame);
-        } else {
-            self.lost.insert(inst, source);
-        }
-        has_room
+        let waiting = self.output.pending();
+        self.trades.push(inst, source, frame, waiting)
     }
 
-    /// Queue the changes that are due and the notices about lost trades, if there is room.
+    fn room(&self) -> usize {
+        SOFT_LIMIT.saturating_sub(self.output.pending())
+    }
+
+    /// Queue the changes that are due, and trades. Without room for all, each kind gets half.
     pub(crate) fn queue_due(&mut self, source: &mut Source<'_>, now: Instant) {
-        if self.output.pending() < SOFT_LIMIT {
-            self.tell_gap();
-            self.tell_untold();
+        if self.output.pending() >= REFILL_BELOW {
+            return;
         }
+        self.owes_public = false;
+        self.tell_untold();
+        self.trades.tell_losses(self.output.pending());
+        let half = self.room() / 2;
+        self.trades.take(half, &mut self.output.batch);
         let output = &mut self.output;
-        // Not while more are being lost, or each of them would be told.
-        let can_tell = self.before_trades == 0;
-        self.lost.retain(|&inst, &mut lost_from| {
-            let has_room = can_tell && output.pending() < SOFT_LIMIT;
-            if has_room {
-                encode_loss(&mut output.batch, lost_from, inst);
-            }
-            !has_room
-        });
-        let before = output.pending();
         self.subs.send_due(now, |inst, wanted, changes| {
             if output.pending() >= SOFT_LIMIT {
                 return Sent::NoRoom;
@@ -729,19 +710,15 @@ impl Client {
                 Sent::NotBook
             }
         });
-        let sent = self.output.pending().saturating_sub(before);
-        self.before_trades = if self.subs.is_waiting() {
-            self.before_trades.saturating_sub(sent)
-        } else {
-            0
-        };
+        let room = self.room();
+        self.trades.take(room, &mut self.output.batch);
     }
 
     /// Write what is queued. An error means that the connection is gone or has been given up.
     pub(crate) fn flush(&mut self, now: Instant) -> io::Result<usize> {
         self.output.seal();
         let taken = self.output.write_to(&mut self.stream)?;
-        let is_empty = self.output.pending() == 0;
+        let is_empty = self.output.pending() == 0 && self.trades.len() == 0;
         if taken > 0 || is_empty {
             self.last_progress = now;
         }
@@ -790,9 +767,8 @@ impl Client {
         if since(self.last_ping) >= PING_INTERVAL {
             self.last_ping = now;
             self.output.ping();
-            if self.output.pending() < SOFT_LIMIT {
-                self.output.shrink();
-            }
+            self.output.shrink();
+            self.trades.shrink(0);
         }
     }
 }
@@ -803,12 +779,6 @@ impl From<SubsError> for CloseReason {
             SubsError::TooManyInstruments => Self::TooManyInstruments,
             SubsError::TooManyRequests => Self::TooManyRequests,
         }
-    }
-}
-
-fn encode_loss(batch: &mut Vec<u8>, source: u16, inst: InstrumentId) {
-    for status in [SourceStatus::SlowConsumer, SourceStatus::Gap] {
-        encode_status(batch, source, inst, status);
     }
 }
 

@@ -8,8 +8,9 @@ use super::clients::Ws;
 use super::faults::{crowd, open_bench, ONE};
 use super::ticks::{logged_in, Bench};
 use super::*;
-use crate::client::{HARD_LIMIT, SOFT_LIMIT};
+use crate::client::SOFT_LIMIT;
 use crate::frames::{Frames, MAX_BYTES};
+use crate::trades::HARD_LIMIT;
 
 fn subscribed(bench: &mut Bench, classes: u8) -> Ws {
     bench.during(|address| {
@@ -43,12 +44,12 @@ fn book(price: i64) -> ServerMsg {
     }
 }
 
-/// All that the client gets until its next two heartbeats are answered. What waited is written
-/// in the tick of the first answer at the latest.
+/// All that the client gets until its next three heartbeats are answered. All that waited is
+/// written with the first answer, and in the tick after it there is room.
 fn rest(bench: &mut Bench, ws: &mut Ws) -> Vec<ServerMsg> {
     bench.during(|_| {
         let mut all = Vec::new();
-        for mark in [7, 8] {
+        for mark in [7, 8, 9] {
             ws.send(|b| encode_heartbeat(b, mark));
             loop {
                 match ws.next() {
@@ -278,7 +279,173 @@ fn trades_that_alone_are_too_many_leave_a_part_of_the_line_to_the_values() {
         client.output.seal();
         client.output.write_to(&mut Line(3_000)).unwrap();
     }
-    assert!(turns > 500, "{turns} turns of the values");
-    // 79,000 if the client is told of the losses in every round.
-    assert!(trades > 84_000, "{trades} trades");
+    // Half of the line for each. 279 turns if trades take their half of the whole queue.
+    assert!(turns > 1_500, "{turns} turns of the values");
+    // 44,000 if the client is told of the losses in every round.
+    assert!(trades > 60_000, "{trades} trades");
+}
+
+/// A slow line in simulated time, and what the client reads from it.
+#[derive(Default)]
+struct SlowLine {
+    room: usize,
+    raw: Vec<u8>,
+    frames: Vec<u8>,
+}
+
+impl std::io::Write for SlowLine {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = bytes.len().min(self.room);
+        self.room -= count;
+        self.raw.extend_from_slice(&bytes[..count]);
+        match count {
+            0 => Err(std::io::ErrorKind::WouldBlock.into()),
+            _ => Ok(count),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SlowLine {
+    /// The messages that are there as a whole.
+    fn take(&mut self) -> Vec<ServerMsg> {
+        while let [_, short, ..] = self.raw[..] {
+            let size = match short {
+                126 => 2,
+                127 => 8,
+                _ => 0,
+            };
+            let Some(digits) = self.raw.get(2..2 + size) else {
+                break;
+            };
+            let long = digits.iter().fold(0, |n, &d| (n << 8) | usize::from(d));
+            let start = 2 + size;
+            let end = start + if size == 0 { usize::from(short) } else { long };
+            if self.raw.len() < end {
+                break;
+            }
+            self.frames.extend_from_slice(&self.raw[start..end]);
+            self.raw.drain(..end);
+        }
+        let (mut all, mut used) = (Vec::new(), 0);
+        while let Ok((size, msg)) = hw_proto::decode_server_msg(&self.frames[used..]) {
+            all.push(msg);
+            used += size;
+        }
+        self.frames.drain(..used);
+        all
+    }
+}
+
+/// What a client with a slow line got of 40 instruments with values, books and trades.
+#[derive(Default)]
+struct Got {
+    /// The longest that a value or book of an instrument was late, in ticks of 5 ms.
+    oldest: i64,
+    trades: usize,
+    gaps: usize,
+}
+
+/// 20 seconds in which each instrument changes every 100 ms, with `trades` in every tick, on a
+/// line that takes `line` bytes in every tick.
+fn on_a_slow_line(trades: usize, line: usize) -> Got {
+    const INSTRUMENTS: u32 = 40;
+    let mut bench = open_bench();
+    let store = bench.store();
+    for inst in 2..=INSTRUMENTS {
+        let named = path(inst, &format!("T.{inst}"));
+        store.apply(0, &named, 10).unwrap();
+    }
+    let _ws = bench.during(|address| {
+        let mut ws = logged_in(address, "any");
+        ws.subscribe(1, CLASS_ALL, "T.*");
+        ws
+    });
+    let client = bench.server.only_client();
+    client.output = crate::wire::Output::default();
+    let mut frames = Frames::default();
+    let (start, mut slow, mut got) = (Instant::now(), SlowLine::default(), Got::default());
+    let mut seen = std::collections::HashMap::new();
+    for tick in 1..=4_000_i64 {
+        if tick % 20 == 0 {
+            for inst in 2..=INSTRUMENTS {
+                store
+                    .apply(0, &values(inst, &[(KEY_LAST, tick)]), 11)
+                    .unwrap();
+                let levels: Vec<_> = (0..10).map(|level| (tick - level, 1, 1)).collect();
+                let book = ServerMsg::BookSnap {
+                    inst,
+                    seq: 1,
+                    decimals: 2,
+                    bids: levels,
+                    asks: vec![],
+                };
+                store.apply(0, &book, 11).unwrap();
+                frames.forget(inst, true);
+                client.subs.mark(inst, u128::MAX, true);
+            }
+        }
+        for number in 0..trades {
+            let inst = 2 + u32::try_from(number).unwrap() % (INSTRUMENTS - 1);
+            let frame = crate::client::trade_frame(inst, 1, 5, &hw_types::TradePayload::default());
+            client.trade(inst, 5, &frame);
+        }
+        let mut source = crate::client::Source {
+            store: &store,
+            frames: &mut frames,
+        };
+        let now = start + Duration::from_millis(5) * u32::try_from(tick).unwrap();
+        client.queue_due(&mut source, now);
+        client.output.seal();
+        slow.room = line;
+        client.output.write_to(&mut slow).unwrap();
+        for msg in slow.take() {
+            let (inst, is_book, changed) = match msg {
+                ServerMsg::KvBatch { inst, pairs, .. } => {
+                    let last = pairs.iter().find(|p| p.0 == KEY_LAST);
+                    (inst, false, last.map_or(0, |p| p.1))
+                }
+                ServerMsg::BookSnap { inst, bids, .. } => (inst, true, bids[0].0),
+                ServerMsg::Trade { .. } => {
+                    got.trades += 1;
+                    continue;
+                }
+                ServerMsg::Status { status, .. } => {
+                    got.gaps += usize::from(status == SourceStatus::Gap);
+                    continue;
+                }
+                _ => continue,
+            };
+            seen.insert((inst, is_book), changed);
+        }
+        // Afterwards every instrument was sent once.
+        if tick > 1_000 {
+            let of = |inst| [(inst, false), (inst, true)];
+            let all = (2..=INSTRUMENTS).flat_map(of);
+            let times = all.map(|key| seen.get(&key).copied().unwrap_or(0));
+            got.oldest = got.oldest.max(tick - times.min().unwrap());
+        }
+    }
+    got
+}
+
+#[test]
+fn values_and_books_do_not_wait_behind_trades() {
+    // 20,000 trades a second on a line that takes about 2,000 of them. All values and books
+    // are 17 KB, so half of the line needs a third of a second for them.
+    let got = on_a_slow_line(100, 550);
+    assert!(got.oldest < 300, "{} ticks late", got.oldest);
+    assert!(got.trades > 10_000, "{} trades", got.trades);
+    assert!(
+        got.gaps > 0 && got.gaps < got.trades / 5,
+        "{} gaps",
+        got.gaps
+    );
+    // Values and books alone are too many too.
+    let got = on_a_slow_line(100, 150);
+    assert!(got.oldest < 1_000, "{} ticks late", got.oldest);
+    assert!(got.trades > 2_000, "{} trades", got.trades);
 }
