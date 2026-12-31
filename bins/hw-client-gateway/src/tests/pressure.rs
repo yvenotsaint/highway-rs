@@ -1,6 +1,8 @@
 //! What happens to data for which there is no room or no time.
 
-use hw_proto::encode_heartbeat;
+use hw_proto::{
+    encode_heartbeat, encode_kv_batch, encode_login_ack_with_hub, encode_path_info, HubInfo,
+};
 use hw_types::stream_class::{CLASS_ALL, CLASS_BOOK, CLASS_KV, CLASS_TRADE};
 use tungstenite::Message;
 
@@ -10,6 +12,7 @@ use super::ticks::{logged_in, Bench};
 use super::*;
 use crate::client::SOFT_LIMIT;
 use crate::frames::{Frames, MAX_BYTES};
+use crate::private::{HubRun, Private};
 use crate::trades::HARD_LIMIT;
 
 fn subscribed(bench: &mut Bench, classes: u8) -> Ws {
@@ -448,4 +451,74 @@ fn values_and_books_do_not_wait_behind_trades() {
     let got = on_a_slow_line(100, 150);
     assert!(got.oldest < 1_000, "{} ticks late", got.oldest);
     assert!(got.trades > 2_000, "{} trades", got.trades);
+}
+
+/// A connection for private data to a hub that has more of it than any line takes. `PRIVATE`
+/// is its instrument.
+fn endless_private(poll: &mio::Poll) -> Private {
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = hub.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = hub.accept().unwrap();
+        let mut frames = Vec::new();
+        let info = HubInfo {
+            run_id: 7,
+            known_token: true,
+        };
+        encode_login_ack_with_hub(&mut frames, 1, 1, true, info);
+        encode_path_info(&mut frames, PRIVATE, "PRIV.ALICE.A1.POS_X");
+        // Until the test has ended.
+        while stream.write_all(&frames).is_ok() {
+            frames.clear();
+            encode_kv_batch(&mut frames, PRIVATE, 5, 0, &[(KEY_LAST, 1)]);
+        }
+    });
+    let mut private = Private::new("alice", Instant::now());
+    let owner = crate::quota::Owner::User("alice".into());
+    let place = crate::quota::PrivatePlaces::default().take(owner, &settings());
+    let run = HubRun { address, id: 7 };
+    private
+        .connect(Some(run), place.ok().unwrap(), poll.registry(), 1)
+        .unwrap();
+    private
+}
+
+const PRIVATE: InstrumentId = 90;
+
+#[test]
+fn private_and_public_data_share_a_slow_line() {
+    let mut bench = open_bench();
+    let _ws = subscribed(&mut bench, CLASS_ALL);
+    let store = bench.store();
+    let poll = mio::Poll::new().unwrap();
+    let client = bench.server.only_client();
+    client.output = crate::wire::Output::default();
+    client.private = Some(endless_private(&poll));
+    let (mut frames, mut slow) = (Frames::default(), SlowLine::default());
+    let trade = crate::client::trade_frame(1, 1, 5, &hw_types::TradePayload::default());
+    let (mut private, mut public) = (0, 0);
+    // 15 seconds in ticks of 5 ms.
+    for _ in 0..3_000 {
+        client.wake_private();
+        client.serve_private(Instant::now()).unwrap();
+        for _ in 0..100 {
+            client.trade(1, 5, &trade);
+        }
+        let mut source = crate::client::Source {
+            store: &store,
+            frames: &mut frames,
+        };
+        client.queue_due(&mut source, Instant::now());
+        client.output.seal();
+        slow.room = 400;
+        client.output.write_to(&mut slow).unwrap();
+        for msg in slow.take() {
+            private += usize::from(matches!(msg, ServerMsg::KvBatch { inst: PRIVATE, .. }));
+            public += usize::from(matches!(msg, ServerMsg::Trade { .. }));
+        }
+    }
+    assert!(
+        private > 2_000 && public > 2_000,
+        "{private} private and {public} public records"
+    );
 }

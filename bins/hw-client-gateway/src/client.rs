@@ -124,7 +124,7 @@ pub(crate) struct Client {
     /// again. Never logged.
     token: Option<String>,
     /// The connection to the hub for private data, once the client has asked for some.
-    private: Option<Private>,
+    pub(crate) private: Option<Private>,
     /// When the hub is asked about the token again, if it decides about logins.
     pub(crate) next_check: Option<Instant>,
     /// The connection is to be dropped: nothing can follow what is written.
@@ -602,8 +602,11 @@ impl Client {
         let login = self.login.as_ref();
         let view = login.map(|login| &*login.identity.view);
         let room = if self.owes_public { 0 } else { REFILL_BELOW };
+        let before = self.output.pending();
         private.serve(&mut self.output, room, view, now)?;
-        self.owes_public |= self.output.pending() >= REFILL_BELOW;
+        let after = self.output.pending();
+        // Only a turn that it has taken: public data can fill the output as well.
+        self.owes_public |= after > before && after >= REFILL_BELOW;
         Ok(())
     }
 
