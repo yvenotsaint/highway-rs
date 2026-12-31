@@ -1,18 +1,28 @@
 //! What the clients count, and what of it is an error.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::time::Instant;
 
 use anyhow::{bail, Result};
 use hw_proto::MsgType;
 
 use crate::expect::{Counts, World};
-use crate::mix::Kind;
+use crate::mix::{Kind, SLOW_BYTES, SLOW_INTERVAL};
 use crate::session::{Phase, Session};
 
-/// Delays are counted in steps of 50 microseconds, up to 10 seconds.
-const STEP_NS: u64 = 50_000;
+/// Delays are counted in so many steps, for healthy clients of 50 microseconds and for slow ones
+/// of a millisecond.
 const STEPS: usize = 200_000;
+const STEP_US: u32 = 50;
+const SLOW_STEP_US: u32 = 1_000;
+
+/// What can wait at the gateway for a slow client apart from its turn: in the program and in
+/// the system.
+const QUEUES: usize = 64 * 1024 + 64 * 1024;
+
+/// Two times that are kept to tell when a record was made are this far apart, in nanoseconds.
+const CLOCK_STEP: u64 = 1_000_000;
 
 /// A client that gets less than this part of what it is owed is one that is not served, if it
 /// is owed enough to tell.
@@ -28,25 +38,39 @@ pub(crate) struct Limits {
     pub(crate) trades: u64,
     /// For 99 of 100 values and trades of healthy clients, in milliseconds.
     pub(crate) delay_ms: u64,
-    /// Whether a book in the middle of an update is an error.
-    pub(crate) whole_books: bool,
+    /// For 99 of 100 values and books of slow clients, in milliseconds, if it is not to be what
+    /// their own lines need. `None` for no limit.
+    pub(crate) slow_delay_ms: Option<SlowLimit>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SlowLimit {
+    OwnLine,
+    Millis(u64),
 }
 
 struct Delays {
+    step_us: u32,
     counts: Vec<u64>,
     total: u64,
 }
 
 impl Delays {
-    fn new() -> Self {
+    fn new(step_us: u32) -> Self {
         Self {
+            step_us,
             counts: vec![0; STEPS],
             total: 0,
         }
     }
 
+    fn step_ns(&self) -> NonZeroU64 {
+        let step = u64::from(self.step_us).saturating_mul(1_000);
+        NonZeroU64::new(step).unwrap_or(NonZeroU64::MIN)
+    }
+
     fn add(&mut self, nanos: u64) {
-        let step = usize::try_from(nanos / STEP_NS).unwrap_or(usize::MAX);
+        let step = usize::try_from(nanos / self.step_ns()).unwrap_or(usize::MAX);
         let step = step.min(STEPS.saturating_sub(1));
         if let Some(count) = self.counts.get_mut(step) {
             *count = count.saturating_add(1);
@@ -71,7 +95,7 @@ impl Delays {
         for (step, count) in (1_u32..).zip(&self.counts) {
             seen = seen.saturating_add(*count);
             if seen > goal || seen == self.total {
-                return Some(f64::from(step) * 0.05);
+                return Some(f64::from(step) * f64::from(self.step_us) / 1000.0);
             }
         }
         Some(f64::INFINITY)
@@ -100,8 +124,8 @@ struct Late {
 impl Late {
     fn new() -> Self {
         Self {
-            healthy: Delays::new(),
-            slow: Delays::new(),
+            healthy: Delays::new(STEP_US),
+            slow: Delays::new(SLOW_STEP_US),
         }
     }
 
@@ -131,12 +155,13 @@ pub(crate) struct Stats {
     frames: BTreeMap<&'static str, u64>,
     trade_delays: Late,
     value_delays: Late,
+    book_delays: Late,
     gaps: u64,
     wrong_books: u64,
     leaks: usize,
     /// Connections at the end that are no longer open, by client and code.
     closed: BTreeMap<String, usize>,
-    /// Healthy clients that lost their connection or never got all answers.
+    /// Clients that lost their connection without a reason or never got all answers.
     failed: usize,
     ready: usize,
     last_ready: Option<Instant>,
@@ -144,6 +169,12 @@ pub(crate) struct Stats {
     came_back: usize,
     /// The age of the oldest values of a slow client while it was slow.
     slow_age_ns: u64,
+    /// The largest `Session::round` of a slow client, and its largest `Session::buffer`.
+    slow_round: usize,
+    slow_buffer: usize,
+    /// The numbers of some public records and their times, both in order. A book has no time, but
+    /// these records are numbered over all instruments.
+    clock: Vec<(u64, u64)>,
     /// What healthy clients got and what they are owed.
     got: Counts,
     owed: Counts,
@@ -166,6 +197,7 @@ impl Stats {
             frames: BTreeMap::new(),
             trade_delays: Late::new(),
             value_delays: Late::new(),
+            book_delays: Late::new(),
             gaps: 0,
             wrong_books: 0,
             leaks: 0,
@@ -175,6 +207,9 @@ impl Stats {
             last_ready: None,
             came_back: 0,
             slow_age_ns: 0,
+            slow_round: 0,
+            slow_buffer: 0,
+            clock: Vec::new(),
             got: Counts::default(),
             owed: Counts::default(),
             starved: 0,
@@ -220,14 +255,46 @@ impl Stats {
     /// Values of the time `updated` came at `now`, and those before them were of the time
     /// `before`. What counts is how long the first change in between has waited, not the last.
     pub(crate) fn value_delay(&mut self, now: u64, before: u64, updated: u64, is_healthy: bool) {
-        if !self.is_measuring {
-            return;
+        if self.is_measuring {
+            let waited = self.waited(now, before, updated);
+            self.value_delays.add(waited, is_healthy);
         }
+    }
+
+    /// The same for a book.
+    pub(crate) fn book_delay(&mut self, now: u64, before: u64, updated: u64, is_healthy: bool) {
+        if self.is_measuring {
+            let waited = self.waited(now, before, updated);
+            self.book_delays.add(waited, is_healthy);
+        }
+    }
+
+    /// Note that the public record `seq` is of the time `updated`.
+    pub(crate) fn note_time(&mut self, seq: u64, updated: Option<u64>) {
+        let (last_seq, last) = self.clock.last().copied().unwrap_or((0, 0));
+        let is_new = |time: &u64| seq > last_seq && *time >= last.saturating_add(CLOCK_STEP);
+        if let Some(updated) = updated.filter(is_new) {
+            self.clock.push((seq, updated));
+        }
+    }
+
+    /// The time of the record `seq`, or a little before.
+    pub(crate) fn time_of(&self, seq: u64) -> Option<u64> {
+        let later = self.clock.partition_point(|&(known, _)| known <= seq);
+        let (_, time) = self.clock.get(later.checked_sub(1)?)?;
+        Some(*time)
+    }
+
+    fn waited(&self, now: u64, before: u64, updated: u64) -> u64 {
         let first = before.saturating_add(self.period_ns);
         // A source is not exact to the period. Only a whole one more means that some were left out.
         let is_next = updated < first.saturating_add(self.period_ns / 2);
         let since = if is_next { updated } else { first };
-        self.value_delays.add(now.saturating_sub(since), is_healthy);
+        now.saturating_sub(since)
+    }
+
+    pub(crate) fn slow_buffer(&mut self, bytes: usize) {
+        self.slow_buffer = self.slow_buffer.max(bytes);
     }
 
     pub(crate) fn slow_age(&mut self, nanos: u64) {
@@ -257,9 +324,12 @@ impl Stats {
         } else {
             self.last_ready = self.last_ready.max(session.ready_at);
         }
-        let is_served = session.phase == Phase::Open;
-        let has_failed = !is_served || session.ready_at.is_none() || session.lacks_private();
-        if session.is_healthy() && has_failed {
+        if session.plan.kind == Kind::Slow {
+            self.slow_round = self.slow_round.max(session.round());
+        }
+        let is_served = session.ready_at.is_some() && !session.lacks_private();
+        let was_let_down = session.plan.kind != Kind::Stuck && !is_served;
+        if session.was_closed_for_nothing() || was_let_down {
             self.failed = self.failed.saturating_add(1);
         }
         if let Phase::Closed(code) = session.phase {
@@ -310,6 +380,7 @@ impl Stats {
         }
         self.trade_delays.merge(&other.trade_delays);
         self.value_delays.merge(&other.value_delays);
+        self.book_delays.merge(&other.book_delays);
         self.gaps = self.gaps.saturating_add(other.gaps);
         self.wrong_books = self.wrong_books.saturating_add(other.wrong_books);
         self.leaks = self.leaks.saturating_add(other.leaks);
@@ -322,6 +393,8 @@ impl Stats {
         self.last_ready = self.last_ready.max(other.last_ready);
         self.came_back = self.came_back.saturating_add(other.came_back);
         self.slow_age_ns = self.slow_age_ns.max(other.slow_age_ns);
+        self.slow_round = self.slow_round.max(other.slow_round);
+        self.slow_buffer = self.slow_buffer.max(other.slow_buffer);
         self.got = self.got.plus(other.got);
         self.owed = self.owed.plus(other.owed);
         self.starved = self.starved.saturating_add(other.starved);
@@ -343,7 +416,7 @@ impl Stats {
             .collect();
         let [values, books, trades] = self.got.percent_of(self.owed);
         format!(
-            "ready={} all_ready_ms={} values/s={} books/s={} trades/s={} others/s={} KB/s={} trade_delay_ms={} value_delay_ms={} slow_trade_delay_ms={} slow_value_delay_ms={} slow_oldest_ms={} served={values}%/{books}%/{trades}% starved={} outdated={} came_back={} gaps={} wrong_books={} leaks={} failed={} closed=[{}]",
+            "ready={} all_ready_ms={} values/s={} books/s={} trades/s={} others/s={} KB/s={} trade_delay_ms={} value_delay_ms={} book_delay_ms={} slow_trade_delay_ms={} slow_value_delay_ms={} slow_book_delay_ms={} slow_oldest_ms={} slow_need_ms={} served={values}%/{books}%/{trades}% starved={} outdated={} came_back={} gaps={} wrong_books={} leaks={} failed={} closed=[{}]",
             self.ready,
             ready.unwrap_or(0),
             frames("values"),
@@ -353,9 +426,12 @@ impl Stats {
             each_second(self.bytes) / 1000,
             self.trade_delays.healthy.summary(),
             self.value_delays.healthy.summary(),
+            self.book_delays.healthy.summary(),
             self.trade_delays.slow.summary(),
             self.value_delays.slow.summary(),
+            self.book_delays.slow.summary(),
             self.slow_age_ns / 1_000_000,
+            self.slow_need_ms(),
             self.starved,
             self.outdated,
             self.came_back,
@@ -367,17 +443,45 @@ impl Stats {
         )
     }
 
+    /// How late the values of a slow client are at most if the gateway does all it can: half of
+    /// the line may belong to trades, so all values and books need twice their size, and what is
+    /// queued already goes first.
+    fn slow_need_ms(&self) -> u64 {
+        let queues = QUEUES.saturating_add(self.slow_buffer);
+        let bytes = self.slow_round.saturating_mul(2).saturating_add(queues);
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let interval = u64::try_from(SLOW_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        let each = u64::try_from(SLOW_BYTES).unwrap_or(u64::MAX);
+        bytes
+            .saturating_mul(interval)
+            .checked_div(each)
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Whether values or books of slow clients came later than allowed or stopped coming.
+    fn let_slow_wait(&self, limit: Option<SlowLimit>) -> bool {
+        let limit = match limit {
+            None => return false,
+            Some(SlowLimit::Millis(limit)) => limit,
+            // A computer with much to do takes the bytes later than planned.
+            Some(SlowLimit::OwnLine) => self.slow_need_ms().saturating_mul(3) / 2,
+        };
+        let late = [&self.value_delays.slow, &self.book_delays.slow];
+        let is_late = late.iter().any(|delays| !delays.is_within(limit));
+        is_late || self.slow_age_ns / 1_000_000 > limit
+    }
+
     /// An error if the gateway did something wrong or did too little.
     pub(crate) fn verdict(&self, limits: Limits) -> Result<()> {
         let [values, books, trades] = self.got.percent_of(self.owed);
         let is_late = |late: &Late| !late.healthy.is_within(limits.delay_ms);
         let checks = [
             (self.leaks > 0, "a client got what its user may not see"),
+            (self.wrong_books > 0, "a client got an incomplete book"),
             (
-                self.wrong_books > 0 && limits.whole_books,
-                "a client got an incomplete book",
+                self.failed > 0,
+                "clients were closed without a reason or not served",
             ),
-            (self.failed > 0, "healthy clients were closed or not served"),
             (self.gaps > 0, "healthy clients lost trades"),
             (values < limits.served, "too few values"),
             (books < limits.served, "too few books"),
@@ -389,6 +493,11 @@ impl Stats {
             ),
             (is_late(&self.trade_delays), "trades were too late"),
             (is_late(&self.value_delays), "values were too late"),
+            (is_late(&self.book_delays), "books were too late"),
+            (
+                self.let_slow_wait(limits.slow_delay_ms),
+                "slow clients waited longer than their lines need",
+            ),
         ];
         let failed = checks.iter().filter(|(is_wrong, _)| *is_wrong);
         let failed: Vec<_> = failed.map(|&(_, what)| what).collect();
@@ -409,7 +518,7 @@ mod tests {
         served: 80,
         trades: 95,
         delay_ms: 500,
-        whole_books: true,
+        slow_delay_ms: Some(SlowLimit::OwnLine),
     };
     const MS: u64 = 1_000_000;
     const WHOLE: Counts = count(1_000, 1_000, 1_000);
@@ -424,7 +533,7 @@ mod tests {
 
     #[test]
     fn quantiles_are_the_upper_ends_of_the_steps() {
-        let mut delays = Delays::new();
+        let mut delays = Delays::new(STEP_US);
         assert_eq!(delays.summary(), "none/none/none");
         for millis in 0..100 {
             delays.add(millis * MS);
@@ -450,8 +559,12 @@ mod tests {
         assert_eq!(delay(100, 1_150, 1_152), "1002.05");
         let mut stats = Stats::new(20);
         stats.is_measuring = true;
-        stats.value_delay(9_000 * MS, 1, 8_000 * MS, false);
-        assert!(stats.verdict(LIMITS).is_ok(), "a slow client is no fault");
+        // Values and books of 128 KiB on 80 KiB a second, half of it for trades, and the queues.
+        stats.slow_round = 128 * 1024;
+        stats.slow_buffer = 32 * 1024;
+        assert_eq!(stats.slow_need_ms(), 5_200);
+        stats.value_delay(7_000 * MS, 1, 6_990 * MS, false);
+        assert!(stats.verdict(LIMITS).is_ok(), "its line needs that long");
         assert_eq!(stats.value_delays.slow.total, 1);
     }
 
@@ -466,7 +579,7 @@ mod tests {
             stats
         };
         assert!(all_is_well().verdict(LIMITS).is_ok());
-        let errors: [(&str, Add); 10] = [
+        let errors: [(&str, Add); 14] = [
             ("may not see", |s| s.leaks(1)),
             ("incomplete", |s| s.wrong_book(true)),
             ("closed", |s| s.failed = 1),
@@ -479,6 +592,16 @@ mod tests {
             ("values were too late", |s| {
                 s.value_delay(502 * MS + 50 * MS, 1, 50 * MS, true);
             }),
+            ("books were too late", |s| {
+                s.book_delay(502 * MS + 50 * MS, 1, 50 * MS, true);
+            }),
+            ("slow clients waited", |s| {
+                s.value_delay(9_000 * MS, 1, 8_990 * MS, false);
+            }),
+            ("slow clients waited", |s| {
+                s.book_delay(9_000 * MS, 1, 8_990 * MS, false);
+            }),
+            ("slow clients waited", |s| s.slow_age(9_000 * MS)),
         ];
         for (expected, add) in errors {
             let mut stats = Stats::new(20);
@@ -487,6 +610,17 @@ mod tests {
             let error = all_is_well().merged(stats).verdict(LIMITS).unwrap_err();
             assert!(error.to_string().contains(expected), "{expected}: {error}");
         }
+    }
+
+    #[test]
+    fn a_book_has_the_time_of_the_values_before_it() {
+        let mut stats = Stats::new(20);
+        for (seq, time) in [(10, 5 * MS), (12, 5 * MS + 1), (9, 7 * MS), (20, 7 * MS)] {
+            stats.note_time(seq, Some(time));
+        }
+        let times = [9, 10, 19, 20, 99].map(|seq| stats.time_of(seq));
+        let (early, late) = (Some(5 * MS), Some(7 * MS));
+        assert_eq!(times, [None, early, early, late, late]);
     }
 
     #[test]

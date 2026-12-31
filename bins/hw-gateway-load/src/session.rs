@@ -2,26 +2,34 @@
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream as StdStream;
+use std::net::{SocketAddr, TcpStream as StdStream};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use hw_proto::{decode_server_msg, encode_login, peek_frame, ProtoError, ServerMsg};
 use hw_types::keys::KEY_UPDATETIME;
 use hw_types::{flags, InstrumentId, SourceStatus};
 use mio::net::TcpStream;
 use mio::{Interest, Registry, Token};
+use socket2::{Domain, SockRef, Socket, Type};
 
 use crate::expect::Counts;
 use crate::mix::{Kind, Plan};
 use crate::stats::Stats;
-use crate::truth::Last;
+use crate::truth::{Last, Level};
 use crate::users::{self, Rules};
 
 const HELLO: &[u8] = b"GET /v2/stream HTTP/1.1\r\nHost: load\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: highway.v1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
 
 /// The code with which the gateway ends a connection after a change of the rules.
 const ACCESS_CHANGED: u16 = 4014;
+
+/// The code for a client that takes nothing for a while.
+const TOO_SLOW: u16 = 4008;
+
+/// What the system keeps for a slow client. By default it is so much that the client would read
+/// old data for seconds, whatever the gateway does. A slow line keeps next to nothing.
+pub(crate) const SLOW_BUFFER: usize = 32 * 1024;
 
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
@@ -48,6 +56,12 @@ struct Known {
     last: Last,
     /// The time of its last values.
     updated: u64,
+    /// When the client was told of it.
+    named: u64,
+    /// The bytes of the last values and of the last book.
+    sizes: [usize; 2],
+    /// The time of the last book.
+    book_updated: u64,
 }
 
 impl Known {
@@ -87,7 +101,7 @@ impl Session {
         token: String,
         plan: Plan,
     ) -> Result<Self> {
-        let (stream, phase) = dial(addr, protocol, &token)?;
+        let (stream, phase) = dial(addr, protocol, &token, plan.kind)?;
         Ok(Self {
             addr: addr.into(),
             stream,
@@ -113,12 +127,17 @@ impl Session {
 
     /// Connect again if the gateway asked for it, as real clients do. Once: a second time is
     /// an error.
-    pub(crate) fn come_back(&mut self, registry: &Registry, token: Token) -> Result<()> {
-        if self.came_back || self.phase != Phase::Closed(Some(ACCESS_CHANGED)) {
+    pub(crate) fn come_back(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        rules: Option<Rules>,
+    ) -> Result<()> {
+        if self.came_back || !is_sent_back(self.phase, rules, !self.raw.is_empty()) {
             return Ok(());
         }
         self.came_back = true;
-        (self.stream, self.phase) = dial(&self.addr, self.protocol, &self.token)?;
+        (self.stream, self.phase) = dial(&self.addr, self.protocol, &self.token, self.plan.kind)?;
         self.raw.clear();
         self.frames.clear();
         self.known.clear();
@@ -126,10 +145,24 @@ impl Session {
         Ok(self.register(registry, token)?)
     }
 
-    /// The time of the oldest values, apart from private data.
-    pub(crate) fn oldest(&self) -> Option<u64> {
+    /// The time of the oldest values, apart from private data and from what the client may no
+    /// longer see.
+    pub(crate) fn oldest(&self, rules: Option<Rules>) -> Option<u64> {
         let public = self.known.values().filter(|known| !known.is_private());
-        public.map(|known| known.updated).min()
+        let shown = public.filter(|known| self.may_see(&known.path, rules));
+        shown.map(|known| known.updated.max(known.named)).min()
+    }
+
+    /// The size of the buffer in which the system keeps what the client has not read.
+    pub(crate) fn buffer(&self) -> usize {
+        let size = SockRef::from(&self.stream).recv_buffer_size();
+        size.unwrap_or(SLOW_BUFFER)
+    }
+
+    /// The bytes of all values and books of the client together.
+    pub(crate) fn round(&self) -> usize {
+        let sizes = self.known.values().flat_map(|known| known.sizes);
+        sizes.fold(0, usize::saturating_add)
     }
 
     /// Whether it reads only now and then once it has subscribed.
@@ -194,6 +227,7 @@ impl Session {
             let (_, msg) = decode_server_msg(rest)?;
             stats.frame(kind);
             self.count(&msg, stats.is_measuring);
+            self.note_size(&msg, used);
             self.message(&msg, frame_flags, rules, stats)?;
             rest = rest.get(used..).unwrap_or_default();
         }
@@ -277,15 +311,21 @@ impl Session {
                 stats.leaks(usize::from(!self.may_see(path, rules)));
                 self.named(*inst, path);
             }
-            ServerMsg::KvBatch { inst, pairs, .. } => {
+            ServerMsg::KvBatch {
+                inst, seq, pairs, ..
+            } => {
                 let is_live = frame_flags & flags::STALE == 0;
                 if is_live {
                     self.look_for_leak(*inst, rules, stats);
                 }
-                self.values(*inst, pairs, is_live, stats);
+                self.values(*inst, *seq, pairs, is_live, stats);
             }
             ServerMsg::BookSnap {
-                inst, bids, asks, ..
+                inst,
+                seq,
+                bids,
+                asks,
+                ..
             } => {
                 self.look_for_leak(*inst, rules, stats);
                 let is_crossed = match (bids.first(), asks.first()) {
@@ -294,9 +334,7 @@ impl Session {
                 };
                 // Every simulated book has as many bids as offers.
                 stats.wrong_book(is_crossed || bids.len() != asks.len());
-                if let Some(known) = self.known.get_mut(inst) {
-                    known.last.book(bids, asks);
-                }
+                self.book(*inst, *seq, (bids, asks), stats);
             }
             ServerMsg::Trade { inst, ts_venue, .. } => {
                 self.look_for_leak(*inst, rules, stats);
@@ -312,6 +350,12 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the connection ended although this client gave no reason for it.
+    pub(crate) fn was_closed_for_nothing(&self) -> bool {
+        let is_stuck = self.plan.kind == Kind::Stuck;
+        matches!(self.phase, Phase::Closed(code) if !(is_stuck && code == Some(TOO_SLOW)))
+    }
+
     /// Whether late or missing data is the fault of the gateway and not of this client.
     pub(crate) fn is_healthy(&self) -> bool {
         !matches!(self.plan.kind, Kind::Slow | Kind::Stuck)
@@ -322,6 +366,9 @@ impl Session {
             path: path.into(),
             last: Last::default(),
             updated: 0,
+            named: now_ns(),
+            sizes: [0, 0],
+            book_updated: 0,
         });
         if known.path != path {
             known.path = path.into();
@@ -351,6 +398,7 @@ impl Session {
     fn values(
         &mut self,
         inst: InstrumentId,
+        seq: u64,
         pairs: &[(u16, i64)],
         is_live: bool,
         stats: &mut Stats,
@@ -359,19 +407,64 @@ impl Session {
         let Some(known) = self.known.get_mut(&inst) else {
             return;
         };
+        // The gateway numbers the public records itself, but private ones have the numbers of
+        // the hub.
+        if is_live && !known.is_private() {
+            stats.note_time(seq, updated(pairs));
+        }
         known.last.values(pairs);
         if !is_live {
             return;
         }
         self.has_private = self.has_private || known.is_private();
-        let updated = pairs.iter().find(|(key, _)| *key == KEY_UPDATETIME);
-        let Some(updated) = updated.and_then(|(_, time)| u64::try_from(*time).ok()) else {
+        let Some(updated) = updated(pairs) else {
             return;
         };
         let before = std::mem::replace(&mut known.updated, updated);
         // The first values can be old, and a change of the status alone has no time.
         if before != 0 && updated > before {
             stats.value_delay(now_ns(), before, updated, is_healthy);
+        }
+    }
+
+    /// Note a new book, and how late it is.
+    fn book(
+        &mut self,
+        inst: InstrumentId,
+        seq: u64,
+        (bids, asks): (&[Level], &[Level]),
+        stats: &mut Stats,
+    ) {
+        let is_healthy = self.is_healthy();
+        let Some(known) = self.known.get_mut(&inst) else {
+            return;
+        };
+        known.last.book(bids, asks);
+        let Some(updated) = stats.time_of(seq) else {
+            return;
+        };
+        let before = std::mem::replace(&mut known.book_updated, updated);
+        if before != 0 && updated > before {
+            stats.book_delay(now_ns(), before, updated, is_healthy);
+        }
+    }
+
+    fn note_size(&mut self, msg: &ServerMsg, bytes: usize) {
+        let (inst, is_book) = match msg {
+            ServerMsg::KvBatch { inst, .. } => (inst, false),
+            ServerMsg::BookSnap { inst, .. } => (inst, true),
+            ServerMsg::BookDelta { .. }
+            | ServerMsg::Trade { .. }
+            | ServerMsg::LoginAck { .. }
+            | ServerMsg::SubAck { .. }
+            | ServerMsg::PathInfo { .. }
+            | ServerMsg::NameInfo { .. }
+            | ServerMsg::Status { .. }
+            | ServerMsg::Heartbeat { .. } => return,
+        };
+        if let Some(known) = self.known.get_mut(inst) {
+            let [values, book] = &mut known.sizes;
+            *(if is_book { book } else { values }) = bytes;
         }
     }
 
@@ -414,9 +507,34 @@ impl Session {
     }
 }
 
+/// Whether the gateway ended a connection because the rules changed. It says so, unless it was
+/// in the middle of a message, whose rest may hold what is hidden now.
+fn is_sent_back(phase: Phase, rules: Option<Rules>, is_in_message: bool) -> bool {
+    match phase {
+        Phase::Closed(Some(code)) => code == ACCESS_CHANGED,
+        Phase::Closed(None) => is_in_message && rules != Some(Rules::First),
+        Phase::Upgrade | Phase::Login | Phase::Open => false,
+    }
+}
+
+/// The time of values.
+fn updated(pairs: &[(u16, i64)]) -> Option<u64> {
+    let updated = pairs.iter().find(|(key, _)| *key == KEY_UPDATETIME);
+    updated.and_then(|(_, time)| u64::try_from(*time).ok())
+}
+
 /// Connect and send the first words.
-fn dial(addr: &str, protocol: Protocol, token: &str) -> Result<(TcpStream, Phase)> {
-    let mut stream = StdStream::connect(addr)?;
+fn dial(addr: &str, protocol: Protocol, token: &str, kind: Kind) -> Result<(TcpStream, Phase)> {
+    let mut stream = if kind == Kind::Slow {
+        let addr: SocketAddr = addr.parse().context("an address with a port")?;
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+        // Only before connecting it also limits what the other side may send.
+        socket.set_recv_buffer_size(SLOW_BUFFER)?;
+        socket.connect(&addr.into())?;
+        socket.into()
+    } else {
+        StdStream::connect(addr)?
+    };
     stream.set_nodelay(true)?;
     let mut hello = Vec::new();
     let phase = match protocol {
@@ -517,6 +635,43 @@ mod tests {
             assert_eq!((opcode, found, end), (BINARY, payload.as_slice(), whole));
         }
         assert!(message(&[BINARY, 0]).is_err());
+    }
+
+    #[test]
+    fn private_records_do_not_tell_the_time_of_public_books() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let size = crate::Size {
+            instruments: 1,
+            users: 1,
+            private: 1,
+        };
+        let plan = Plan::new(1, crate::mix::Mix::Live, size, Some(0));
+        let mut session = Session::connect(&addr, Protocol::Tcp, String::new(), plan).unwrap();
+        let mut stats = Stats::new(20);
+        session.named(1, "SIM.B0.S00000");
+        session.named(2, "PRIV.L0.ACC.POS_0");
+        let at = |millis: i64| [(KEY_UPDATETIME, millis * 1_000_000)];
+        session.values(1, 10, &at(1), true, &mut stats);
+        // The hub is far ahead with its numbers.
+        session.values(2, 900, &at(2), true, &mut stats);
+        session.values(1, 11, &at(3), true, &mut stats);
+        assert_eq!(stats.time_of(11), Some(3_000_000));
+    }
+
+    #[test]
+    fn only_a_change_of_the_rules_excuses_a_closed_connection() {
+        let (first, second) = (Some(Rules::First), Some(Rules::Second));
+        let told = Phase::Closed(Some(ACCESS_CHANGED));
+        assert!(is_sent_back(told, second, false));
+        // While the rules change, and later, because a slow client learns of it late.
+        for rules in [None, second] {
+            assert!(is_sent_back(Phase::Closed(None), rules, true));
+            assert!(!is_sent_back(Phase::Closed(None), rules, false));
+            assert!(!is_sent_back(Phase::Closed(Some(TOO_SLOW)), rules, true));
+            assert!(!is_sent_back(Phase::Open, rules, true));
+        }
+        assert!(!is_sent_back(Phase::Closed(None), first, true));
     }
 
     #[test]

@@ -30,7 +30,7 @@ const KEYS: [KeyId; 7] = [
 /// Asked behind the subscription. The hub answers in order.
 const MARK: u64 = 1;
 
-type Level = (i64, i64, u32);
+pub(crate) type Level = (i64, i64, u32);
 
 /// The last that somebody got of an instrument.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -61,7 +61,7 @@ use crate::cpu::{Usage, Watched};
 use crate::expect::{Part, World};
 use crate::mix::{Mix, Plan};
 use crate::session::{Protocol, Session};
-use crate::stats::{Limits, Stats};
+use crate::stats::{Limits, SlowLimit, Stats};
 use crate::truth::State;
 use crate::users::{Rules, Users};
 
@@ -157,10 +157,14 @@ struct Run {
     /// The same for trades. A change of the rights costs some.
     #[arg(long, default_value_t = 95)]
     min_trades: u64,
-    /// The test fails if more than one of 100 values or trades of healthy clients waits longer,
+    /// The test fails if more than one of 100 values, books or trades of healthy clients waits longer,
     /// in milliseconds.
     #[arg(long, default_value_t = 500)]
     max_delay: u64,
+    /// The same for values and books of slow clients. Without it the limit is one and a half
+    /// times what their lines need. Clients on `hw-core` itself have none.
+    #[arg(long)]
+    max_slow_delay: Option<u64>,
     /// A program to watch, as `name=pid`. Can be given several times.
     #[arg(long)]
     watch: Vec<Watched>,
@@ -252,8 +256,12 @@ impl Run {
             served: self.min_served,
             trades: self.min_trades,
             delay_ms: self.max_delay,
-            // The hub itself can send a throttled client a book in the middle of an update.
-            whole_books: !self.tcp,
+            slow_delay_ms: match self.max_slow_delay {
+                Some(limit) => Some(SlowLimit::Millis(limit)),
+                // It queues more, and trades and values together.
+                None if self.tcp => None,
+                None => Some(SlowLimit::OwnLine),
+            },
         })
     }
 
@@ -391,7 +399,7 @@ fn serve(
         for event in &events {
             if let Some(session) = sessions.get_mut(event.token().0) {
                 session.read(usize::MAX, &mut chunk, allowed, &mut stats)?;
-                session.come_back(poll.registry(), event.token())?;
+                session.come_back(poll.registry(), event.token(), allowed)?;
             }
         }
         if now.saturating_duration_since(last_slow) >= mix::SLOW_INTERVAL {
@@ -402,13 +410,16 @@ fn serve(
             } else {
                 mix::SLOW_BYTES
             };
-            for session in sessions.iter_mut().filter(|s| s.is_slow()) {
+            let slow = sessions.iter_mut().enumerate();
+            for (number, session) in slow.filter(|(_, session)| session.is_slow()) {
                 if stats.is_over && !session.hurries {
                     session.hurries = true;
-                    let oldest = session.oldest().unwrap_or(0);
+                    let oldest = session.oldest(allowed).unwrap_or(0);
                     stats.slow_age(session::now_ns().saturating_sub(oldest));
                 }
+                stats.slow_buffer(session.buffer());
                 session.read(limit, &mut chunk, allowed, &mut stats)?;
+                session.come_back(poll.registry(), Token(number), allowed)?;
             }
         }
     }

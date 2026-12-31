@@ -18,7 +18,8 @@
 #   PRIVATE      private instruments of each user, needs USERS   (0: no private data)
 #   TARGET       gateway, or hub for clients on hw-core itself   (gateway)
 #   GATEWAY_ARGS more arguments for the gateway, such as --fast-for *, without quotes inside
-#   MAX_DELAY    milliseconds that 99 of 100 values and trades may wait  (500)
+#   MAX_DELAY    milliseconds that 99 of 100 values, books and trades may wait  (500)
+#   MAX_SLOW_DELAY  the same for values and books of slow clients  (1.5 times what their lines need)
 #   PORT         the first of three free ports                   (17600)
 
 set -euo pipefail
@@ -35,6 +36,7 @@ PRIVATE=${PRIVATE:-0}
 TARGET=${TARGET:-gateway}
 PORT=${PORT:-17600}
 MAX_DELAY=${MAX_DELAY:-500}
+MAX_SLOW_DELAY=${MAX_SLOW_DELAY:-}
 HUB=127.0.0.1:$PORT
 WS=127.0.0.1:$((PORT + 1))
 ADMIN=127.0.0.1:$((PORT + 2))
@@ -131,13 +133,17 @@ T
         wait_until hw-client-gateway curl -sf "http://$ADMIN/readyz"
     fi
     change=()
+    slow=()
+    if [ -n "$MAX_SLOW_DELAY" ]; then
+        slow=(--max-slow-delay "$MAX_SLOW_DELAY")
+    fi
     if [ "$USERS" -gt 0 ]; then
         change=(--change-access "$dir")
     fi
     echo "TEST target=$TARGET clients=$clients mix=$MIX instruments=$INSTRUMENTS rate=$RATE users=$USERS private=$PRIVATE seconds=$SECONDS_RUN load=$(uptime | sed 's/.*averages*: //')"
     "$BIN/hw-gateway-load" run "${size[@]}" "${target[@]}" --clients "$clients" --mix "$MIX" \
         --hub "$HUB" --source "$source" --rate "$RATE" --max-delay "$MAX_DELAY" \
-        --seconds "$SECONDS_RUN" ${change[@]+"${change[@]}"} "${watch[@]}" || failed=1
+        --seconds "$SECONDS_RUN" ${change[@]+"${change[@]}"} ${slow[@]+"${slow[@]}"} "${watch[@]}" || failed=1
     if [ "$TARGET" = gateway ]; then
         curl -sf "http://$ADMIN/metrics" | grep -E '^hw_client_gateway_(ring_overruns|lost_trades|connections_closed|hub_losses|private)' |
             sed 's/^hw_client_gateway_/METRIC /'

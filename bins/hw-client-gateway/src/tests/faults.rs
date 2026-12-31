@@ -232,7 +232,9 @@ fn a_client_with_books_only_hears_of_a_loss_that_found_no_room() {
                     inst: 0, status, ..
                 } => return Some(status),
                 // All that waited is written with the first answer. Then there is room.
-                ServerMsg::Heartbeat { ts_ns: mark @ 7..=8 } => {
+                ServerMsg::Heartbeat {
+                    ts_ns: mark @ 7..=8,
+                } => {
                     ws.send(|b| encode_heartbeat(b, mark + 1));
                 }
                 ServerMsg::Heartbeat { ts_ns: 9 } => return None,
@@ -251,7 +253,9 @@ fn told(bench: &mut Bench, ws: &mut Ws) -> Vec<(InstrumentId, SourceStatus)> {
         loop {
             match ws.next() {
                 ServerMsg::Status { inst, status, .. } => told.push((inst, status)),
-                ServerMsg::Heartbeat { ts_ns: mark @ 7..=8 } => {
+                ServerMsg::Heartbeat {
+                    ts_ns: mark @ 7..=8,
+                } => {
                     ws.send(|b| encode_heartbeat(b, mark + 1));
                 }
                 ServerMsg::Heartbeat { ts_ns: 9 } => return told,
