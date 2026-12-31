@@ -230,7 +230,12 @@ fn a_book_that_changed_long_ago_is_still_not_sent_in_the_middle_of_an_update() {
     part(0, 102, 0);
     std::thread::sleep(Duration::from_millis(200));
     part(1, 99, flags::LAST_IN_TXN);
-    assert_eq!(ws.find(prices), [102, 101, 100, 99]);
+    let mut book = ws.find(prices);
+    if book == [101, 100] {
+        // This computer was so slow that the interval ended before the update began.
+        book = ws.find(prices);
+    }
+    assert_eq!(book, [102, 101, 100, 99]);
 }
 
 #[test]

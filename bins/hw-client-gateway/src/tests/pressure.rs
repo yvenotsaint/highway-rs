@@ -480,6 +480,8 @@ fn endless_private(poll: &mio::Poll) -> Private {
     private
         .connect(Some(run), place.ok().unwrap(), poll.registry(), 1)
         .unwrap();
+    // Room for more than one turn.
+    private.set_buffer(4 * SOFT_LIMIT);
     private
 }
 
@@ -497,8 +499,18 @@ fn private_and_public_data_share_a_slow_line() {
     let (mut frames, mut slow) = (Frames::default(), SlowLine::default());
     let trade = crate::client::trade_frame(1, 1, 5, &hw_types::TradePayload::default());
     let (mut private, mut public) = (0, 0);
+    let mut chunk = vec![0; SOFT_LIMIT];
+    let deadline = Instant::now() + Duration::from_secs(30);
     // 15 seconds in ticks of 5 ms.
     for _ in 0..3_000 {
+        let is_turn = !client.owes_public && client.output.pending() < SOFT_LIMIT / 2;
+        while is_turn && Instant::now() < deadline {
+            // On a busy computer the hub of this test can be late, and that is no unfair share.
+            if client.private.as_ref().unwrap().waiting(&mut chunk) == SOFT_LIMIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
         client.wake_private();
         client.serve_private(Instant::now()).unwrap();
         for _ in 0..100 {

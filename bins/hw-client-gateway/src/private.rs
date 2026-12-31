@@ -28,6 +28,9 @@ use crate::store::is_protected;
 use crate::subs::{SubsError, MAX_INSTRUMENTS, MAX_REQUESTS};
 use crate::wire::{CloseReason, Output};
 
+/// Bytes that one read takes at least and at most.
+const MIN_READ: usize = 2 * 1024;
+const MAX_READ: usize = 16 * 1024;
 /// Reads in one pass, so that one client cannot hold up the others.
 const MAX_READS: usize = 8;
 
@@ -251,17 +254,21 @@ impl Private {
         now: Instant,
     ) -> Result<(), PrivateError> {
         self.send()?;
-        let mut chunk = [0_u8; 16 * 1024];
+        let mut chunk = [0_u8; MAX_READ];
         for _ in 0..MAX_READS {
             let Some(stream) = self.stream.as_mut().filter(|_| self.readable) else {
                 break;
             };
-            if output.pending() >= room {
+            let left = room.saturating_sub(output.pending());
+            if left == 0 {
                 // The silence is that of this side.
                 self.last_message = now;
                 return Ok(());
             }
-            match stream.read(&mut chunk) {
+            // Whole chunks would take more than the turn allows, and very small ones many calls.
+            let most = left.clamp(MIN_READ, chunk.len());
+            let part = chunk.get_mut(..most).unwrap_or_default();
+            match stream.read(part) {
                 Ok(0) => return Err(PrivateError::Closed),
                 Ok(count) => {
                     self.last_message = now;
@@ -275,6 +282,20 @@ impl Private {
             }
         }
         self.check_life(now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_buffer(&self, bytes: usize) {
+        let stream = self.stream.as_ref().unwrap();
+        let socket = socket2::SockRef::from(stream);
+        socket.set_recv_buffer_size(bytes).unwrap();
+    }
+
+    /// Bytes that wait to be read, up to the length of `chunk`.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self, chunk: &mut [u8]) -> usize {
+        let stream = self.stream.as_ref().unwrap();
+        stream.peek(chunk).unwrap_or(0)
     }
 
     fn check_life(&mut self, now: Instant) -> Result<(), PrivateError> {

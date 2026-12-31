@@ -140,7 +140,7 @@ pub(crate) struct Client {
     pub(crate) subs: Subscriptions,
     trades: Trades,
     /// Private data has used up its turn, and the next one is that of the public data.
-    owes_public: bool,
+    pub(crate) owes_public: bool,
     /// The last status that found no room, by instrument and source, with its place among them.
     untold: HashMap<(InstrumentId, u16), (u64, SourceStatus), RandomState>,
     untold_count: u64,
