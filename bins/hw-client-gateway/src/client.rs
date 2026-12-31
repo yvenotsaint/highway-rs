@@ -10,17 +10,19 @@ use hashbrown::HashMap;
 use hw_access::{Identity, TokenHash};
 use hw_proto::{
     decode_client_msg, encode_heartbeat, encode_kv_batch, encode_login_ack, encode_path_info,
-    encode_status, encode_sub_ack, encode_trade, ClientMsg,
+    encode_status, encode_sub_ack, encode_subscribe_classes, encode_trade, ClientMsg,
 };
 use hw_types::keys::KEY_SRC_STATUS;
 use hw_types::{flags, InstrumentId, SourceId, SourceStatus, TradePayload};
 use log::warn;
 use mio::net::TcpStream;
+use mio::Registry;
 
 use crate::books::Books;
 use crate::frames::Frames;
+use crate::private::{HubRun, NewRules, Private, PrivateError};
 use crate::server::Settings;
-use crate::store::Store;
+use crate::store::{is_protected, Store};
 use crate::subs::{Changes, Request, SubsError, Subscriptions, Wanted};
 use crate::wire::{
     handshake, CloseReason, Decoder, Input, Output, Refusal, RequestLimit, MAX_HEAD_BYTES,
@@ -72,6 +74,8 @@ pub(crate) enum Action {
     Index(Vec<InstrumentId>),
     /// The client wants these no longer.
     Unindex(Vec<InstrumentId>),
+    /// Connect the client to the hub for its private data.
+    Connect,
 }
 
 /// What a request can use.
@@ -79,6 +83,15 @@ pub(crate) struct Context<'a> {
     pub(crate) store: &'a Store,
     pub(crate) settings: &'a Settings,
     pub(crate) now: Instant,
+}
+
+/// A `Subscribe` as the client sent it.
+struct Ask<'a> {
+    id: u32,
+    throttle_ms: u32,
+    keys: u128,
+    classes: u8,
+    pattern: &'a str,
 }
 
 /// Where the output of clients comes from.
@@ -101,6 +114,10 @@ pub(crate) struct Client {
     phase: Phase,
     /// Set with an access file, once the login is accepted. Without it everything is shown.
     pub(crate) login: Option<Login>,
+    /// The token, only if the gateway passes on private data. Never logged.
+    token: Option<String>,
+    /// The connection to the hub for private data, once the client has asked for some.
+    private: Option<Private>,
     /// The connection is to be dropped: nothing can follow what is written.
     is_cut: bool,
     /// When the current phase started.
@@ -134,6 +151,8 @@ impl Client {
             id,
             phase: Phase::Handshake,
             login: None,
+            token: None,
+            private: None,
             is_cut: false,
             since: now,
             readable: true,
@@ -206,11 +225,28 @@ impl Client {
         hidden
     }
 
+    /// Apply the new rules to the private instruments. What the client may no longer see does
+    /// not reach it from now on.
+    pub(crate) fn apply_to_private(&mut self) -> NewRules {
+        let (Some(private), Some(login)) = (&mut self.private, &self.login) else {
+            return NewRules::default();
+        };
+        private.apply(&login.identity.view)
+    }
+
+    /// The last word about private instruments that the client loses.
+    pub(crate) fn tell_private_hidden(&mut self, instruments: &[InstrumentId]) {
+        let seq = self.private.as_ref().map_or(0, |private| private.seq);
+        for &inst in instruments {
+            self.tell_hidden(inst, true, seq);
+        }
+    }
+
     /// The last word about an instrument that the client loses: without it, its last values
     /// would look live.
-    pub(crate) fn tell_hidden(&mut self, inst: InstrumentId, wanted: Wanted, seq: u64) {
+    pub(crate) fn tell_hidden(&mut self, inst: InstrumentId, wants_status: bool, seq: u64) {
         let stale = SourceStatus::Stale;
-        if wanted.wants_status() {
+        if wants_status {
             let value = [(KEY_SRC_STATUS, i64::from(stale.as_u8()))];
             encode_kv_batch(&mut self.output.batch, inst, seq, flags::STALE, &value);
         }
@@ -221,6 +257,10 @@ impl Client {
     fn enter(&mut self, phase: Phase, now: Instant) {
         self.phase = phase;
         self.since = now;
+        if phase == Phase::Closing {
+            self.private = None;
+            self.token = None;
+        }
     }
 
     /// Say why and end the connection once that is sent. Before the handshake there is no way
@@ -292,8 +332,7 @@ impl Client {
                 self.output.text(&done.response);
                 self.enter(Phase::Login, cx.now);
                 if let Some(token) = done.token {
-                    self.enter(Phase::Checking, cx.now);
-                    actions.push(Action::Check(token));
+                    self.check(token, cx, actions);
                 }
             }
             Err(refusal) => {
@@ -306,6 +345,12 @@ impl Client {
                 self.enter(Phase::Closing, cx.now);
             }
         }
+    }
+
+    fn check(&mut self, token: String, cx: &Context<'_>, actions: &mut Vec<Action>) {
+        self.enter(Phase::Checking, cx.now);
+        self.token = cx.settings.private.then(|| token.clone());
+        actions.push(Action::Check(token));
     }
 
     fn charge(&mut self, cost: u32, now: Instant) -> Result<(), CloseReason> {
@@ -326,8 +371,7 @@ impl Client {
             self.charge(1, cx.now)?;
             match (frame, self.phase) {
                 (ClientMsg::Login { token, .. }, Phase::Login) => {
-                    self.enter(Phase::Checking, cx.now);
-                    actions.push(Action::Check(token));
+                    self.check(token, cx, actions);
                 }
                 (ClientMsg::Heartbeat { ts_ns }, Phase::Open) => {
                     encode_heartbeat(&mut self.output.batch, ts_ns);
@@ -342,15 +386,18 @@ impl Client {
                     },
                     Phase::Open,
                 ) => {
-                    let every = cx.settings.interval(throttle_ms, self.user());
-                    let request = Request::new(req_id, every, key_mask, class_mask, &pattern);
-                    self.subscribe(req_id, request, cx, actions)?;
+                    let ask = Ask {
+                        id: req_id,
+                        throttle_ms,
+                        keys: key_mask,
+                        classes: class_mask,
+                        pattern: &pattern,
+                    };
+                    self.subscribe(&ask, cx, actions)?;
                 }
                 (ClientMsg::Unsubscribe { req_id }, Phase::Open) => {
                     self.charge(UNSUBSCRIBE_COST, cx.now)?;
-                    let ended = self.subs.remove(req_id);
-                    self.lost.retain(|inst, _| !ended.contains(inst));
-                    actions.push(Action::Unindex(ended));
+                    actions.push(self.unsubscribe(req_id));
                 }
                 (
                     ClientMsg::Login { .. }
@@ -370,13 +417,18 @@ impl Client {
 
     fn subscribe(
         &mut self,
-        id: u32,
-        request: Request,
+        ask: &Ask<'_>,
         cx: &Context<'_>,
         actions: &mut Vec<Action>,
     ) -> Result<(), CloseReason> {
+        let every = cx.settings.interval(ask.throttle_ms, self.user());
+        let request = Request::new(ask.id, every, ask.keys, ask.classes, ask.pattern);
         if request.is_wildcard() {
             self.charge(WILDCARD_COST, cx.now)?;
+        }
+        if self.may_ask_hub(&request) {
+            self.ask_hub(ask, cx.now, actions)?;
+            return Ok(());
         }
         let seq = cx.store.ring.latest_seq();
         let mut found = cx.store.resolve(&request.pattern);
@@ -385,12 +437,80 @@ impl Client {
         let new = self.subs.add(request, &found, cx.now)?;
         // Always fits: instrument ids are `u32`.
         let count = u32::try_from(found.len()).unwrap_or(u32::MAX);
-        encode_sub_ack(&mut self.output.batch, id, count, seq);
+        encode_sub_ack(&mut self.output.batch, ask.id, count, seq);
         for (inst, path) in &found {
             encode_path_info(&mut self.output.batch, *inst, path);
         }
         actions.push(Action::Index(new));
         Ok(())
+    }
+
+    fn unsubscribe(&mut self, id: u32) -> Action {
+        if let Some(private) = &mut self.private {
+            private.unsubscribe(id);
+        }
+        let ended = self.subs.remove(id);
+        self.lost.retain(|inst, _| !ended.contains(inst));
+        Action::Unindex(ended)
+    }
+
+    /// Whether a request goes to the hub: only for private paths, and not for somebody without
+    /// a name. If not, it is answered from the store, which has no private path.
+    fn may_ask_hub(&self, request: &Request) -> bool {
+        let is_known = self.login.is_none() || self.user().is_some();
+        is_known && self.token.is_some() && is_protected(&request.pattern)
+    }
+
+    /// Pass a request on to the hub, over a connection that is made if there is none.
+    fn ask_hub(
+        &mut self,
+        ask: &Ask<'_>,
+        now: Instant,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), SubsError> {
+        let token = self.token.as_deref().unwrap_or_default();
+        let private = self.private.get_or_insert_with(|| {
+            actions.push(Action::Connect);
+            Private::new(token, now)
+        });
+        let &Ask {
+            id,
+            throttle_ms,
+            keys,
+            classes,
+            pattern,
+        } = ask;
+        private.subscribe(id, |out| {
+            encode_subscribe_classes(out, id, throttle_ms, keys, classes, pattern);
+        })
+    }
+
+    /// `token` is the number of this client.
+    pub(crate) fn connect_private(
+        &mut self,
+        hub: Option<HubRun>,
+        registry: &Registry,
+        token: usize,
+    ) -> Result<(), PrivateError> {
+        let private = self.private.as_mut();
+        private.map_or(Ok(()), |private| private.connect(hub, registry, token))
+    }
+
+    /// Something happened at the connection to the hub.
+    pub(crate) fn wake_private(&mut self) {
+        if let Some(private) = &mut self.private {
+            private.wake();
+        }
+    }
+
+    /// Exchange private data with the hub, if the client has asked for some.
+    pub(crate) fn serve_private(&mut self, now: Instant) -> Result<(), PrivateError> {
+        let Some(private) = &mut self.private else {
+            return Ok(());
+        };
+        let login = self.login.as_ref();
+        let view = login.map(|login| &*login.identity.view);
+        private.serve(&mut self.output, view, now)
     }
 
     /// The hub has answered about the token.

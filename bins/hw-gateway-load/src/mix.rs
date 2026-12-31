@@ -10,6 +10,8 @@ use hw_types::keys::{
 };
 use hw_types::stream_class::{CLASS_ALL, CLASS_BOOK, CLASS_KV, CLASS_TRADE};
 
+use crate::Size;
+
 /// Instruments are spread over this many boards, so that rules can name a tenth of them.
 pub(crate) const BOARDS: usize = 10;
 
@@ -54,9 +56,16 @@ pub(crate) fn instrument(number: usize) -> String {
     format!("SIM.B{board}.S{number:05}")
 }
 
+/// The private paths of a user begin with this.
+pub(crate) fn account(user: usize) -> String {
+    format!("PRIV.L{user}.ACC.")
+}
+
 /// All instruments of a test.
-pub(crate) fn symbols(instruments: usize, _users: usize) -> Vec<String> {
-    (0..instruments).map(instrument).collect()
+pub(crate) fn symbols(size: Size) -> Vec<String> {
+    let of_user = |user| (0..size.private).map(move |item| format!("{}POS_{item}", account(user)));
+    let public = (0..size.instruments).map(instrument);
+    public.chain((0..size.users).flat_map(of_user)).collect()
 }
 
 pub(crate) struct Plan {
@@ -67,14 +76,16 @@ pub(crate) struct Plan {
     pub(crate) requests: Vec<u8>,
     /// How many `SubAck` frames answer them.
     pub(crate) request_count: usize,
+    /// Whether it asks for private data.
+    pub(crate) is_private: bool,
 }
 
 impl Plan {
     /// What client `number` does. The same number always does the same.
-    pub(crate) fn new(number: usize, mix: Mix, instruments: usize, user: Option<usize>) -> Self {
+    pub(crate) fn new(number: usize, mix: Mix, size: Size, user: Option<usize>) -> Self {
         let kind = kind_of(number, mix);
         let mut requests = Requests::default();
-        let mut picks = Picks::new(number, instruments);
+        let mut picks = Picks::new(number, size.instruments);
         match kind {
             Kind::Screen => {
                 for (at, path) in picks.take(30).into_iter().enumerate() {
@@ -99,11 +110,17 @@ impl Plan {
             Kind::Slow | Kind::Stuck => requests.add(SCREEN_EVERY, CLASS_ALL, "SIM.*"),
             Kind::Idle => {}
         }
+        let is_private = size.private > 0;
+        if is_private {
+            // Every change of all that the user may see. Accounts have no books or trades.
+            requests.add(0, CLASS_KV, "PRIV.*");
+        }
         Self {
             kind,
             user,
             requests: requests.bytes,
             request_count: requests.count,
+            is_private,
         }
     }
 }
@@ -192,6 +209,14 @@ impl Picks {
 mod tests {
     use super::*;
 
+    fn size(instruments: usize, users: usize, private: usize) -> Size {
+        Size {
+            instruments,
+            users,
+            private,
+        }
+    }
+
     #[test]
     fn the_normal_mix_has_seventy_percent_screens() {
         let count = |kind| {
@@ -208,9 +233,10 @@ mod tests {
     #[test]
     fn a_plan_names_different_instruments_and_is_repeatable() {
         for (client, instruments, expected) in [(20, 200, 30), (20, 7, 7), (1, 200, 50)] {
-            let plan = Plan::new(client, Mix::Normal, instruments, None);
+            let size = size(instruments, 0, 0);
+            let plan = Plan::new(client, Mix::Normal, size, None);
             assert_eq!(plan.request_count, expected);
-            let again = Plan::new(client, Mix::Normal, instruments, None);
+            let again = Plan::new(client, Mix::Normal, size, None);
             assert_eq!(plan.requests, again.requests);
         }
         let mut paths = Picks::new(3, 100).take(50);
@@ -221,6 +247,10 @@ mod tests {
 
     #[test]
     fn instruments_are_spread_over_the_boards() {
-        assert_eq!(symbols(12, 0)[11], "SIM.B1.S00011");
+        assert_eq!(symbols(size(12, 0, 2))[11], "SIM.B1.S00011");
+        let all = symbols(size(1, 2, 2));
+        assert_eq!((all.len(), all[4].as_str()), (5, "PRIV.L1.ACC.POS_1"));
+        let plan = Plan::new(7, Mix::Idle, size(1, 2, 2), Some(1));
+        assert_eq!((plan.request_count, plan.is_private), (1, true));
     }
 }

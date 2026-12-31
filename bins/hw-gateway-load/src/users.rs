@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::mix::BOARDS;
+use crate::mix::{account, BOARDS};
 
 const FILE: &str = "access.toml";
 
@@ -35,8 +35,19 @@ pub(crate) fn hidden_board(user: usize, rules: Rules) -> usize {
     user.wrapping_add(shift) % BOARDS
 }
 
+/// The user whose account `user` may see. The change swaps those of two neighbours.
+fn owner(user: usize, rules: Rules) -> usize {
+    match rules {
+        Rules::First => user,
+        Rules::Second => user ^ 1,
+    }
+}
+
 /// Whether `user` may see `path`.
 pub(crate) fn may_see(user: usize, rules: Rules, path: &str) -> bool {
+    if path.starts_with("PRIV") {
+        return path.starts_with(&account(owner(user, rules)));
+    }
     let hidden = format!("SIM.B{}.", hidden_board(user, rules));
     path.starts_with("SIM.") && !path.starts_with(&hidden)
 }
@@ -63,9 +74,10 @@ impl Users {
         )?;
         for user in 0..self.0 {
             let (hash, board) = (hash(&token(user)), hidden_board(user, rules));
+            let account = account(owner(user, rules));
             write!(
                 text,
-                "\n[[user]]\nname = \"user-{user}\"\ntoken_sha256 = [\"{hash}\"]\ngroups = [\"without-{board}\"]\n"
+                "\n[[user]]\nname = \"user-{user}\"\ntoken_sha256 = [\"{hash}\"]\ngroups = [\"without-{board}\"]\nshow = [\"{account}*\"]\n"
             )?;
         }
         Ok(text)
@@ -99,6 +111,12 @@ mod tests {
                     !view.shows(&path)
                 });
                 assert_eq!(hidden.count(), 1);
+                let accounts = (0..12).filter(|&owner| {
+                    let path = format!("{}POS_0", account(owner));
+                    assert_eq!(view.shows(&path), may_see(user, rules, &path), "{path}");
+                    view.shows(&path)
+                });
+                assert_eq!(accounts.count(), 1);
             }
         }
         assert_eq!(Users(0).of_client(3), None);

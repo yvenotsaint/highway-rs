@@ -49,6 +49,8 @@ pub(crate) struct Session {
     /// Instruments that this client was told of and that its user may see, by the rules of the
     /// moment, or by those after the change.
     paths: Vec<(InstrumentId, String)>,
+    /// Whether a value of private data has come.
+    has_private: bool,
 }
 
 impl Session {
@@ -84,6 +86,7 @@ impl Session {
             acks: 0,
             ready_at: None,
             paths: Vec::new(),
+            has_private: false,
         })
     }
 
@@ -239,6 +242,7 @@ impl Session {
                 if frame_flags & flags::STALE == 0 {
                     self.look_for_leak(*inst, rules, stats);
                     self.value_delay(pairs, stats);
+                    self.has_private = self.has_private || self.is_private(*inst);
                 }
             }
             ServerMsg::BookSnap {
@@ -270,6 +274,16 @@ impl Session {
     /// Whether late or missing data is the fault of the gateway and not of this client.
     pub(crate) fn is_healthy(&self) -> bool {
         !matches!(self.plan.kind, Kind::Slow | Kind::Stuck)
+    }
+
+    fn is_private(&self, inst: InstrumentId) -> bool {
+        let mut of_inst = self.paths.iter().filter(|(known, _)| *known == inst);
+        of_inst.any(|(_, path)| path.starts_with("PRIV"))
+    }
+
+    /// Whether it asked for private data and never got any.
+    pub(crate) fn lacks_private(&self) -> bool {
+        self.plan.is_private && !self.has_private
     }
 
     fn answered(&mut self, more: usize) {

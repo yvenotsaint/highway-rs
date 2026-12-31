@@ -74,7 +74,7 @@ pub(crate) struct Store {
 }
 
 /// Contributed values can be subject to the same access rules as `PRIV.`.
-fn is_protected(path: &str) -> bool {
+pub(crate) fn is_protected(path: &str) -> bool {
     let contributed = path.as_bytes().get(..8);
     is_private_path(path) || contributed.is_some_and(|p| p.eq_ignore_ascii_case(b"PRIVATE."))
 }

@@ -23,7 +23,7 @@ Every TCP frame starts with a 6-byte little-endian header:
 - It comes behind the `PathInfo`, before the values, and again when something changes. It can come twice; the last one holds. Nothing comes for an instrument without names.
 - The access rules are those of the path.
 - **For a list of holdings, subscribe to `PRIV.*` with `CLASS_NAMES` alone.** The `SubAck` says how many there are, and each has a `PathInfo` and, if known, a `NameInfo`.
-- The adapters for account data send names, the others do not yet. `hw-core` keeps them in `registry.snap`. The websocket gateway does not pass them on.
+- The adapters for account data send names, the others do not yet. `hw-core` keeps them in `registry.snap`. The websocket gateway passes them on only for private paths.
 - `hw-tap --names` prints them. In the Rust client it is `subscribe_classes` with `CLASS_NAMES`, then `names_for`.
 
 **All holdings of an account from one moment.** An adapter changes `UPDATE_NO` of `PRIV.<OWNER>.<ACCOUNT>.ACCOUNT` to an odd number before it sends the first change of an update, and to an even one after the last. What you have of the account is from one moment if all of this holds:
@@ -33,7 +33,7 @@ Every TCP frame starts with a 6-byte little-endian header:
 - That last `KvBatch` of the record came without the flag `SNAPSHOT`, or its `seq` is not above the `snapshot_seq` of your `SubAck`.
 - You have as many holdings that are neither `STALE` nor `DELETED` as `COUNT` says. Fewer means that some are still on their way, or that `hw-core` has refused them.
 
-If one of them does not hold, wait for the next message. After a `Gap`, or after another `Subscribe` that covers the account, start again with a new connection. This works only with one subscription that covers the whole account with all keys and `CLASS_KV`, and with `throttle_ms` 0: a client with a throttle gets the values in another order. A client that reads too slowly does too, and then the third rule tells it to wait. The websocket and HTTP gateways do not pass on what is needed for this.
+If one of them does not hold, wait for the next message. After a `Gap`, or after another `Subscribe` that covers the account, start again with a new connection. This works only with one subscription that covers the whole account with all keys and `CLASS_KV`, and with `throttle_ms` 0: a client with a throttle gets the values in another order. A client that reads too slowly does too, and then the third rule tells it to wait. A websocket client can use the same rules, see "Private data" under "Websockets". The HTTP gateway does not pass on what is needed for this.
 
 `UPDATE_NO` can begin again at 1 when the adapter restarts. Use it only to see whether it is even.
 
@@ -62,9 +62,19 @@ A session must log in before it can subscribe. Until a `Login` is accepted, ever
 - **Login:** a `Login` frame first, within 5 seconds, or the header `Authorization: Bearer <token>`. Never put a token into the address. A web page may only connect if the gateway was started with its origin in `--allow-origin`. Browsers only tell the page that the connection failed; the log of the gateway names the refused origin.
 - **Values and books** come at an interval that `throttle_ms` sets for each subscription: 50 ms to 60 s, and 100 ms for 0. Users that the operator names with `--fast-for`, such as programs, can go down to 5 ms. The operator can change these numbers; a shorter wish is raised to the shortest allowed, without an error. Only the latest state is sent. Books always come whole, as `BookSnap`, and not in the middle of an update. If an adapter does not mark the end of its updates, the first book waits for up to half a second.
 - **Trades** are all sent, within the next 5 ms. After a loss, a `Status` with `Gap` comes before the next trade; its instrument is 0 if any may be concerned.
-- **Private paths** match nothing, whatever an access file says.
+- **Private paths** match nothing, whatever an access file says, unless the operator allows them. See "Private data" below.
 - **Pings:** answer those of the gateway, as browsers do by themselves. After 60 seconds without any message it closes the connection.
 - **Limits:** 2,000 instruments and 1,000 subscriptions for each client; 500 frames at once and 50 a second over time, where a pattern with `*` counts as 51 and an `Unsubscribe` as 11; messages up to 64 KB.
+
+**Private data.** With `--private-data` the gateway connects each client that subscribes to a pattern beginning with `PRIV.` or `PRIVATE.` to `hw-core`, with the client's own token. `hw-core` decides what that token may see, as for a TCP client. If the gateway has an access file, a path must be allowed there too.
+
+- `*` never includes private data. Ask for `PRIV.*`. Clients let in by `[anonymous]` get none.
+- The frames are those of `hw-core`, unchanged and in the same order, with `NameInfo` for `CLASS_NAMES`, the `ACCOUNT` records and `PRIV.OPS.*`. `throttle_ms` goes to `hw-core` as you give it, and there the last one holds for all private subscriptions of the client. 0 sends every change.
+- Private frames have the sequence numbers of `hw-core`, the others those of the gateway. Compare them only with others of their kind.
+- **All holdings of an account from one moment:** the rules above hold here too, with the same conditions: one subscription that covers the whole account, all keys, `CLASS_KV`, `throttle_ms` 0, and the `SubAck` of that subscription. If they do not hold for a moment, wait; after a `Gap` or a new connection, start again. Nothing is promised across two accounts, or between private and public data. `HighwaySocket` does not show sequence numbers, so it cannot check this.
+- When a right ends, the client gets the last word `STALE` and nothing more of the path. If output still waits for it then, the connection is closed with 4014 instead.
+- When a right begins, the data follows by itself, or the connection is closed with 4014 and the client has it after connecting again.
+- If the connection to `hw-core` fails, or `hw-core` is full or refuses the token, the client is closed with 4013. More than 2,000 private instruments give 4009.
 
 For browsers and Node there is `HighwaySocket` in `clients/web-ts/highwayClient.ts`, one file without dependencies. It logs in, keeps to the limits, and after a lost connection connects and subscribes again:
 

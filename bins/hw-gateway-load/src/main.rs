@@ -92,13 +92,16 @@ enum Command {
 }
 
 #[derive(Args, Debug, Clone, Copy)]
-struct Size {
+pub(crate) struct Size {
     /// Public instruments, on ten boards.
     #[arg(long, default_value_t = 200)]
     instruments: usize,
     /// Users with rules of their own. 0 means that there is no access file.
     #[arg(long, default_value_t = 0)]
     users: usize,
+    /// Private instruments of each user. Then every client asks for its private data.
+    #[arg(long, default_value_t = 0)]
+    private: usize,
 }
 
 #[derive(Args, Debug)]
@@ -135,7 +138,7 @@ struct Run {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Symbols(size) => {
-            println!("{}", mix::symbols(size.instruments, size.users).join(","));
+            println!("{}", mix::symbols(size).join(","));
             Ok(())
         }
         Command::Access { size, dir } => Users(size.users).write(&dir, users::Rules::First),
@@ -182,6 +185,10 @@ impl Run {
             self.size.instruments > 0,
             "at least one instrument is needed"
         );
+        ensure!(
+            self.size.private == 0 || self.size.users > 0,
+            "private data needs --users"
+        );
         let connecting = Instant::now();
         let mut groups: Vec<Vec<Session>> = (0..THREADS).map(|_| Vec::new()).collect();
         for (number, group) in (0..self.clients).zip((0..THREADS).cycle()) {
@@ -225,7 +232,7 @@ impl Run {
     fn connect(&self, number: usize) -> Result<Session> {
         let user = Users(self.size.users).of_client(number);
         let token = user.map_or_else(|| self.token.clone(), users::token);
-        let plan = Plan::new(number, self.mix, self.size.instruments, user);
+        let plan = Plan::new(number, self.mix, self.size, user);
         let protocol = if self.tcp {
             Protocol::Tcp
         } else {

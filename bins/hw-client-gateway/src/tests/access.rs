@@ -24,10 +24,10 @@ const SPOT_ONLY: &str = "show = ['SIM.SPOT.*']";
 const IN_GROUP: &str = "groups = ['desk']";
 
 /// An access file of its own, in which the token of user `name` is `name`.
-struct File(PathBuf);
+pub(super) struct File(pub(super) PathBuf);
 
 impl File {
-    fn with(users: &[(&str, &str)]) -> Self {
+    pub(super) fn with(users: &[(&str, &str)]) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         // ORDERING: a counter for file names that guards no other data.
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -37,7 +37,7 @@ impl File {
         file
     }
 
-    fn write(&self, users: &[(&str, &str)]) {
+    pub(super) fn write(&self, users: &[(&str, &str)]) {
         let mut text = format!("version = 1\ndefault = 'hide'\n{GROUP}");
         for (name, settings) in users {
             let hash = sha256_hex(name.as_bytes());
@@ -49,7 +49,7 @@ impl File {
     }
 
     /// In one step, as an administrator's program writes it.
-    fn replace(&self, text: &str) {
+    pub(super) fn replace(&self, text: &str) {
         let new = self.0.with_extension("new");
         fs::write(&new, text).unwrap();
         fs::rename(&new, &self.0).unwrap();
@@ -74,7 +74,7 @@ fn started(paths: &[&str], users: &[(&str, &str)]) -> (Hub, Program, File) {
     (hub, program, file)
 }
 
-fn user(program: &Program, name: &str) -> Ws {
+pub(super) fn user(program: &Program, name: &str) -> Ws {
     let mut ws = Ws::connect(program);
     ws.login(name);
     assert!(matches!(ws.next(), ServerMsg::LoginAck { ok: true, .. }));
@@ -89,7 +89,7 @@ fn refused(program: &Program, name: &str) {
 }
 
 /// Everything that comes before the answer to a heartbeat.
-fn until_answer(ws: &mut Ws, mark: u64) -> Vec<ServerMsg> {
+pub(super) fn until_answer(ws: &mut Ws, mark: u64) -> Vec<ServerMsg> {
     ws.send(|b| encode_heartbeat(b, mark));
     let mut before = Vec::new();
     loop {
@@ -100,7 +100,7 @@ fn until_answer(ws: &mut Ws, mark: u64) -> Vec<ServerMsg> {
     }
 }
 
-fn instrument(msg: &ServerMsg) -> Option<InstrumentId> {
+pub(super) fn instrument(msg: &ServerMsg) -> Option<InstrumentId> {
     match msg {
         ServerMsg::PathInfo { inst, .. }
         | ServerMsg::NameInfo { inst, .. }
@@ -131,7 +131,7 @@ fn status(hub: &Hub, source: SourceId, inst: InstrumentId, status: SourceStatus)
 }
 
 /// Wait for the last word about `inst`: the value that says it is stale, then the status.
-fn lose(ws: &mut Ws, inst: InstrumentId) {
+pub(super) fn lose(ws: &mut Ws, inst: InstrumentId) {
     ws.find(|msg| match msg {
         ServerMsg::KvBatch {
             inst: i,
@@ -149,11 +149,11 @@ fn lose(ws: &mut Ws, inst: InstrumentId) {
     assert_eq!(ws.next(), stale);
 }
 
-fn changes(program: &Program) -> u64 {
+pub(super) fn changes(program: &Program) -> u64 {
     program.shared.counters.access_changes.get()
 }
 
-fn wait_for_change(program: &Program, number: u64) {
+pub(super) fn wait_for_change(program: &Program, number: u64) {
     wait_for("the new rules", || changes(program) == number);
 }
 

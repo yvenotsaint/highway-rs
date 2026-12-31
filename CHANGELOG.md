@@ -9,6 +9,7 @@
 - **The owner `OPS` is reserved.** An accounts file or `--entity` with it is refused. Clients that read `PRIV.*` get the new paths too.
 - **`hw-client-gateway` could send a book in the middle of an update**, with the default interval and any other above 50 ms. It now waits for the last part. For an adapter that marks none, only the first book waits, for up to half a second.
 - **`hw-client-gateway` encodes each value and book once for all clients that want the same**, and serves clients with several threads (`--client-threads`, 2). Clients get one write every 5 ms at most, so a trade can come up to 5 ms later than before. New options set the intervals of values and books, and `--fast-for USER` allows down to 5 ms for programs.
+- **`hw-client-gateway --private-data`** lets each client read its private data, through a connection of its own to `hw-core` with its own token. It is off by default. Raise `max_sessions` of `hw-core` first, see chapter 5.
 - **`scripts/load-gateway.sh` puts up to thousands of simulated clients on `hw-client-gateway`** and shows processor time, memory, delays and errors. The new program `hw-gateway-load` does it; it is not part of the release.
 - `hw-gateway` no longer sends a newer value of one instrument before an older one of another that still waits for room.
 - **A ring takes only one program.** A second adapter with the same ring ends with an error instead of damaging the data of the first. `hw-core` warns at its start about adapters with the same `source_id`. Chapter 5 says how to run several adapters for account data.
