@@ -1,18 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
-- **Clients can read what the exchange itself calls a holding**: the exact code, its name, the currency and the unit, in the new message `NameInfo` (0x25). Only a `Subscribe` with the new bit `CLASS_NAMES` (8) gets it, so older clients see no change. With that bit alone a client gets a list of its holdings. The three adapters for account data send names; `hw-adapter-moex-asts-priv` takes `unit` for a table of positions. `hw-core` keeps the names in `registry.snap`, which older versions can still read. `hw-tap --names` prints them.
-- **Each account has a record that says whether it is complete**: `PRIV.<OWNER>.<ACCOUNT>.ACCOUNT` has the state, the number of holdings, the time of the last full load and an update number, in `STATUS` and the new keys `COUNT` (122), `UPDATE_NO` (123) and `LOADED_AT` (124). With them a client can see that holdings are missing, and when all of them are from one moment. Chapter 5 describes the record, chapter 4 the rule.
-- **The new key `CASH_DEBT` (125)** is for everything that an account owes in a currency, with interest. `hw-adapter-okx-priv`, `hw-adapter-bybit-priv`, `hw-adapter-bitget-priv` and `hw-adapter-binance-priv` send it; Bitget tells it without interest.
-- **Operators see how many codes the accounts file lacks**, in `PRIV.OPS.SOURCE_<SOURCE_ID>.FEED` of each adapter for account data.
-- **The owner `OPS` is reserved.** An accounts file or `--entity` with it is refused. Clients that read `PRIV.*` get the new paths too.
+Private data and fairer treatment of slow clients on the websocket gateway, balances and positions of five more crypto exchanges, and a record for each account that says whether it is complete.
+
+**`hw-adapter-okx-priv`, `hw-adapter-bybit-priv`, `hw-adapter-bitget-priv`, `hw-adapter-deribit-priv` and `hw-adapter-binance-priv` have never run with a real key.** Compare what they show with the exchange before you rely on it.
+
+### Upgrading
+
+- `hw-core` refuses to start if two entries of `[rbac]` have the same token.
+- An accounts file or `--entity` with the owner `OPS` is refused.
+- Two adapters can no longer share a ring. Give each its own.
+- Behind a proxy, start `hw-client-gateway` with `--max-failed-logins 0`.
+- Before you use `--private-data`, raise `max_sessions` of `hw-core`, and give both programs the same access file.
+- For hundreds of clients with private data and several 100,000 records a second, raise `broadcast_capacity` of `hw-core` too. Otherwise all clients lose the trades of a moment, and are told so, when many log in at once or rights change. See chapter 5.
+- Programs in Rust that match on `ServerMsg`, `MsgType`, `RecordKind` or `RingError` need the new variants.
+
+### Gateway for clients
+
 - **`hw-client-gateway` could send a book in the middle of an update**, with the default interval and any other above 50 ms. It now waits for the last part. For an adapter that marks none, only the first book waits, for about half a second. This also holds after a lost connection to `hw-core`, for a thread that fell behind, and for parts that `hw-core` still sends from before a whole book.
-- **`hw-core` could send a `BookSnap` in the middle of an update**, after a subscription, after a client or `hw-core` itself fell behind, and with `throttle_ms`, and then send parts again that the book had already. Now it waits for the last part, or once for about half a second if the adapter marks none. The messages have not changed.
 - **`hw-client-gateway` could keep old values from a slow client for ever**, without marking them, if the client asked for more than its line takes. Now all its instruments get their turn. One book that waited also made the others of the same interval come up to 200 times a second.
 - **Values and books of a slow client no longer wait behind its trades.** `hw-client-gateway` queues trades on their own, up to 1 MB as before, and gives each kind half of the line if there is not room for all. Private and public data take turns. The system keeps about 64 KB for a client instead of megabytes. In a test with 500 clients, values for a line of 80 KB a second were up to 4 seconds old instead of more than 20.
-- **A client of `hw-core` that reads too slowly gets the latest values sooner.** Before, up to megabytes of older ones came first, and with `hw-client-gateway` private data of a slow client got older and older. A client that keeps up still gets every change.
-- **After a client of `hw-core` had fallen behind, it could get an older value once more after a newer one**, until the next change. Now older ones are left out.
 - `hw-client-gateway` marks closed instruments with `DELETED`, tells an outage of `hw-core` once and not every second, tells it also to clients that have only books and little room, and no longer closes a busy client with much waiting output as silent.
 - `HighwaySocket`: after a reconnect, `values` and `book` of an instrument start over. Before, what the new `hw-core` did not send stayed and looked live.
 - `HighwaySocket`: an instrument with a book and no values no longer stays `stale` for ever.
@@ -22,26 +30,46 @@
 - **`hw-client-gateway --private-data`** lets each client read its private data, through a connection of its own to `hw-core` with its own token. It is off by default. Raise `max_sessions` of `hw-core` first, see chapter 5.
 - `hw-client-gateway` limits what one user or address can take: `--max-private-clients` (1,000), `--max-private-clients-per-user` (20, close code 4011) and `--max-failed-logins` (20 a minute, close code 4015). An IPv6 address counts by its first 64 bits. Patterns can have 256 bytes, tokens 4 KB. **Behind a proxy set `--max-failed-logins 0`.**
 - Without an access file, `hw-client-gateway` checks tokens again about once a minute and closes clients whose token `hw-core` no longer knows.
-- **`hw-core` does not start if two entries of `[rbac]` have the same token.** Before, the last one won. Programs with an access file or token file warn if others than its owner can write it, or read the token.
 - **`scripts/load-gateway.sh` puts up to thousands of simulated clients on `hw-client-gateway`** and shows processor time, memory, delays and errors. It fails if clients get too little, too late or not the last change, and if slow clients wait longer than their lines explain (`MAX_SLOW_DELAY`). The new program `hw-gateway-load` does it; it is not part of the release.
+
+### `hw-core`
+
+- **`hw-core` could send a `BookSnap` in the middle of an update**, after a subscription, after a client or `hw-core` itself fell behind, and with `throttle_ms`, and then send parts again that the book had already. Now it waits for the last part, or once for about half a second if the adapter marks none. The messages have not changed.
+- **A client of `hw-core` that reads too slowly gets the latest values sooner.** Before, up to megabytes of older ones came first, and with `hw-client-gateway` private data of a slow client got older and older. A client that keeps up still gets every change.
+- **After a client of `hw-core` had fallen behind, it could get an older value once more after a newer one**, until the next change. Now older ones are left out.
+- **`hw-core` does not start if two entries of `[rbac]` have the same token.** Before, the last one won. Programs with an access file or token file warn if others than its owner can write it, or read the token.
 - `hw-gateway` no longer sends a newer value of one instrument before an older one of another that still waits for room.
+
+### Account data
+
+- **Clients can read what the exchange itself calls a holding**: the exact code, its name, the currency and the unit, in the new message `NameInfo` (0x25). Only a `Subscribe` with the new bit `CLASS_NAMES` (8) gets it, so older clients see no change. With that bit alone a client gets a list of its holdings. The three adapters for account data send names; `hw-adapter-moex-asts-priv` takes `unit` for a table of positions. `hw-core` keeps the names in `registry.snap`, which older versions can still read. `hw-tap --names` prints them.
+- **Each account has a record that says whether it is complete**: `PRIV.<OWNER>.<ACCOUNT>.ACCOUNT` has the state, the number of holdings, the time of the last full load and an update number, in `STATUS` and the new keys `COUNT` (122), `UPDATE_NO` (123) and `LOADED_AT` (124). With them a client can see that holdings are missing, and when all of them are from one moment. Chapter 5 describes the record, chapter 4 the rule.
+- **Operators see how many codes the accounts file lacks**, in `PRIV.OPS.SOURCE_<SOURCE_ID>.FEED` of each adapter for account data.
+- **The owner `OPS` is reserved.** An accounts file or `--entity` with it is refused. Clients that read `PRIV.*` get the new paths too.
 - **A ring takes only one program.** A second adapter with the same ring ends with an error instead of damaging the data of the first. `hw-core` warns at its start about adapters with the same `source_id`. Chapter 5 says how to run several adapters for account data.
-- For programs in Rust: `ServerMsg`, `MsgType`, `RecordKind` and `RingError` (`InUse`) have a new variant, and `Contract` of `hw-plaza2` has two new fields.
-- `hw-crypto` is ready for connections that need a key: `run_managed_ws_from` asks for a new address before every attempt, `run_managed_ws` also takes a bounded channel and connects again when it is full, `build_private_rest_client` follows no redirect, and `parse_exact_decimal` refuses a number instead of rounding it.
+
+### Account data of crypto exchanges
+
+- **The new key `CASH_DEBT` (125)** is for everything that an account owes in a currency, with interest. `hw-adapter-okx-priv`, `hw-adapter-bybit-priv`, `hw-adapter-bitget-priv` and `hw-adapter-binance-priv` send it; Bitget tells it without interest.
 - **The log of the crypto adapters shows only the host of a websocket, no longer the whole address**, because an address can contain a key.
-- **New crate `hw-crypto-priv`** for adapters that read the accounts of a crypto exchange: settings, key files, signing, the time of the exchange, one limit for the requests of all logins, and whose account it is.
-- `AccountMap` of `hw-accounts` has the new function `accounts`.
-- `hw-crypto-priv` also has the table of what an account holds. It decides which of two states is newer, closes a holding only when a message or repeated whole loads say so, and marks everything else in doubt as `STALE`. With it come item names that are never cut silently, exact sizes, the times of regular loads, and stand-ins for `hw-core` and an exchange behind the feature `test-support`.
 - **New program `hw-adapter-okx-priv`**: balances and positions of any number of OKX accounts, each with a key that can only read. It refuses keys with more rights, and publishes only accounts that are in its accounts file. It follows the stream of each account and loads everything again every 60 seconds. Without the stream it loads every 10 seconds, also while an account has nothing that OKX would repeat. **It has never run with a real key.** See [chapter 5](docs/05-adapters-and-ops.md).
 - **New program `hw-adapter-bybit-priv`**: balances and positions of any number of unified Bybit accounts, each with a read-only key. It loads positions and coins every 10 seconds, and a stream brings changes sooner. **It has never run with a real key.** See [chapter 5](docs/05-adapters-and-ops.md).
 - **New program `hw-adapter-bitget-priv`**: balances and positions of any number of unified Bitget accounts, each with a read-only key. It loads positions and coins every 10 seconds and follows the stream of the first 80 accounts. Coin-margined positions are shown without values. **It has never run with a real key.** See [chapter 5](docs/05-adapters-and-ops.md).
 - **New program `hw-adapter-deribit-priv`**: balances and positions of any number of Deribit accounts, each with a read-only key. A stream brings changes, and it loads positions every 5 seconds and balances every 10 seconds. **It has never run with a real key.** See [chapter 5](docs/05-adapters-and-ops.md).
 - **New program `hw-adapter-binance-priv`**: balances and positions of any number of Binance accounts, each with a key that can only read: spot, futures, margin, options, portfolio margin, Earn, funding and P2P. It follows the streams of the account and loads everything again regularly. An early version read a demo account; **it has never run with a real key.** See [chapter 5](docs/05-adapters-and-ops.md).
-- `hw-crypto-priv` can also send a `POST` that only reads, and create and renew the listen key of a stream. It still sends no `DELETE` and no body. A server's reason for closing a stream no longer puts long parts of the address into the log.
 - After an exchange has refused a request for account data, it is not asked again for 10 minutes, also while messages of the stream arrive.
 - `hw-adapter-binance-priv`: if the question which wallets have money has not succeeded for three of its intervals (30 minutes), the account is no longer complete until it succeeds again.
 - **Fixes to balances and positions of the accounts of crypto exchanges, found in a review.** In the shared table of `hw-crypto-priv`: an account is not complete while a part of it has not been heard of for too long, also an empty one (OKX, Bybit, Bitget, Deribit); a part that never loads no longer keeps an account in the loading state; an unchanged repeat of a message no longer keeps an ended holding alive; loads with an older time than a message count after three in a row that still say otherwise, and a later load that shows the holding after all takes that back. `Table` has the new functions `is_complete` and `repeats_ended`, `Schedule` has `hurry_after`, and `Corrections` has the new fields `same_change` and `overruled`.
 - `hw-adapter-okx-priv`: a right that is missing for one call holds only that part, no longer the whole account; a newer change in a load no longer restarts the stream; a stream that still shows an ended holding is started again; a spot margin position of size 0 is closed; a message without a field of the total keeps its value; a status 403 makes all logins wait, and a pause of the time call holds nobody; the time of OKX is asked every 5 minutes.
+
+### Libraries
+
+- For programs in Rust: `ServerMsg`, `MsgType`, `RecordKind` and `RingError` (`InUse`) have a new variant, and `Contract` of `hw-plaza2` has two new fields.
+- `hw-crypto` is ready for connections that need a key: `run_managed_ws_from` asks for a new address before every attempt, `run_managed_ws` also takes a bounded channel and connects again when it is full, `build_private_rest_client` follows no redirect, and `parse_exact_decimal` refuses a number instead of rounding it.
+- **New crate `hw-crypto-priv`** for adapters that read the accounts of a crypto exchange: settings, key files, signing, the time of the exchange, one limit for the requests of all logins, and whose account it is.
+- `AccountMap` of `hw-accounts` has the new function `accounts`.
+- `hw-crypto-priv` also has the table of what an account holds. It decides which of two states is newer, closes a holding only when a message or repeated whole loads say so, and marks everything else in doubt as `STALE`. With it come item names that are never cut silently, exact sizes, the times of regular loads, and stand-ins for `hw-core` and an exchange behind the feature `test-support`.
+- `hw-crypto-priv` can also send a `POST` that only reads, and create and renew the listen key of a stream. It still sends no `DELETE` and no body. A server's reason for closing a stream no longer puts long parts of the address into the log.
 
 ## 0.7.0
 
