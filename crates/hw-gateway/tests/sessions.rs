@@ -1045,8 +1045,9 @@ fn starting_values_that_find_no_room_follow_later() {
 #[test]
 fn a_client_that_falls_behind_gets_the_latest_values_and_others_get_all() {
     const VALUES: i64 = 100_000;
-    // More than the queues of both sides hold with the 768 KB before a client counts as behind.
-    const MOST: usize = 40_000;
+    // More than the system keeps, and less than the 768 KB at which values always wait.
+    const FIRST: i64 = 26_000;
+    const MOST: usize = 30_000;
     let gateway = Gateway::with_patience(16, Duration::from_secs(600));
     let mut slow = Client::connect(&gateway);
     let small = SockRef::from(&slow.stream).set_recv_buffer_size(32 * 1024);
@@ -1063,6 +1064,10 @@ fn a_client_that_falls_behind_gets_the_latest_values_and_others_get_all() {
             for expected in last - 499..=last {
                 healthy.expect_values(&[expected]);
             }
+        }
+        if last == FIRST {
+            // Long enough to count as behind.
+            std::thread::sleep(Duration::from_millis(500));
         }
     }
 
