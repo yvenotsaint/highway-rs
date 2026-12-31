@@ -516,9 +516,9 @@ fn public_data_gets_its_turn_while_private_data_fills_the_line() {
 #[test]
 fn a_client_that_does_not_read_gets_no_long_past_private_data() {
     const VALUES: i64 = 100_000;
-    // The hub counts the client as behind after these and a pause.
-    const FIRST: i64 = 26_000;
-    const MOST: usize = 35_000;
+    // More than all systems on the way keep, so after a pause the client counts as behind.
+    const FIRST: i64 = 45_000;
+    const MOST: usize = 52_000;
     let (hub, program, _file) = started(&PATHS, &[("alice", ALICE_SEES)]);
     let mut alice = user(&program, "alice");
     count_of(&mut alice, 1, CLASS_KV, "PRIV.ALICE.*");
@@ -527,8 +527,8 @@ fn a_client_that_does_not_read_gets_no_long_past_private_data() {
         let pairs = [(KEY_POS_CURRENT, number)];
         let slot = BusSlot::kv_update(SourceId::System, 2, class, 5, 6, 0, &pairs);
         hub.publish(slot);
-        // The hub keeps up.
-        if number % 50 == 0 {
+        // The hub keeps up, and all of it takes less than the 10 seconds that a client may wait.
+        if number % 200 == 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
         if number == FIRST {

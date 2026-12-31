@@ -33,7 +33,7 @@ Every TCP frame starts with a 6-byte little-endian header:
 - That last `KvBatch` of the record came without the flag `SNAPSHOT`, or its `seq` is not above the `snapshot_seq` of your `SubAck`.
 - You have as many holdings that are neither `STALE` nor `DELETED` as `COUNT` says. Fewer means that some are still on their way, or that `hw-core` has refused them.
 
-If one of them does not hold, wait for the next message. After a `Gap`, or after another `Subscribe` that covers the account, start again with a new connection. This works only with one subscription that covers the whole account with all keys and `CLASS_KV`, and with `throttle_ms` 0: a client with a throttle gets the values in another order. A client that reads too slowly does too, and then the third rule tells it to wait. A websocket client can use the same rules, see "Private data" under "Websockets". The HTTP gateway does not pass on what is needed for this.
+If one of them does not hold, wait for the next message. After a `Gap`, or after another `Subscribe` that covers the account, start again with a new connection. This works only with one subscription that covers the whole account with all keys and `CLASS_KV`, and with `throttle_ms` 0: a client with a throttle gets the values in another order. A client that reads too slowly does too, or gets about 768 KB at once, and then the third rule tells it to wait. A websocket client can use the same rules, see "Private data" under "Websockets". The HTTP gateway does not pass on what is needed for this.
 
 `UPDATE_NO` can begin again at 1 when the adapter restarts. Use it only to see whether it is even.
 

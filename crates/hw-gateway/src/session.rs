@@ -421,7 +421,8 @@ impl Session {
         }
         if !is_published {
             // Of an earlier run of the hub, whose numbers mean nothing now. The ring has no older
-            // record of it, and to compare new ones with its number would drop them.
+            // record of it, and to compare new ones with its number would drop them. If it is
+            // only not published yet, an older value can come once more before it.
             self.merged.remove(&inst);
             return self.send_values(&rec, inst, mask);
         }

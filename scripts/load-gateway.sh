@@ -11,10 +11,10 @@
 #   BIN          directory of the programs                       (target/release)
 #   GATEWAY      the gateway to test, to compare two versions    ($BIN/hw-client-gateway)
 #   INSTRUMENTS  simulated instruments                           (200)
-#   RATE         updates of each instrument in a second          (20)
+#   RATE         updates of each instrument in a second, well above 2  (20)
 #   SECONDS_RUN  length of the measurement                       (20)
 #   MIX          normal, live, stuck or idle                     (normal)
-#   USERS        users with rules in an access file; they change once in the middle  (0: none)
+#   USERS        users with rules in an access file, an even number; the rules change once in the middle  (0: none)
 #   PRIVATE      private instruments of each user, needs USERS   (0: no private data)
 #   TARGET       gateway, or hub for clients on hw-core itself   (gateway)
 #   GATEWAY_ARGS more arguments for the gateway, such as --fast-for *, without quotes inside
