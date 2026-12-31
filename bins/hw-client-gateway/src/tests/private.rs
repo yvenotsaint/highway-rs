@@ -511,6 +511,40 @@ fn public_data_gets_its_turn_while_private_data_fills_the_line() {
     });
 }
 
+/// A fault in an earlier version: the system kept megabytes between hub and gateway, all of which
+/// the client had to read before a new value.
+#[test]
+fn a_client_that_does_not_read_gets_no_long_past_private_data() {
+    const VALUES: i64 = 100_000;
+    // More than all queues on the way hold.
+    const MOST: usize = 40_000;
+    let (hub, program, _file) = started(&PATHS, &[("alice", ALICE_SEES)]);
+    let mut alice = user(&program, "alice");
+    count_of(&mut alice, 1, CLASS_KV, "PRIV.ALICE.*");
+    for number in 1..=VALUES {
+        let class = InstrumentClass::Unknown;
+        let pairs = [(KEY_POS_CURRENT, number)];
+        let slot = BusSlot::kv_update(SourceId::System, 2, class, 5, 6, 0, &pairs);
+        hub.publish(slot);
+        // The hub keeps up.
+        if number % 50 == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let (mut newest, mut count) = (0, 0);
+    while newest < VALUES {
+        let ServerMsg::KvBatch { inst: 2, pairs, .. } = alice.next() else {
+            continue;
+        };
+        if let Some(&(_, value)) = pairs.iter().find(|(key, _)| *key == KEY_POS_CURRENT) {
+            assert!(value >= newest, "{value} after {newest}");
+            newest = value;
+            count += 1;
+        }
+    }
+    assert!(count < MOST, "{count} of {VALUES} values");
+}
+
 #[test]
 fn the_last_word_about_a_stale_account_passes() {
     let (hub, program, _file) = started(&PATHS, &[("alice", ALICE_SEES)]);

@@ -22,6 +22,7 @@ use hw_types::{
     book_action, flags, stream_class, BookLevelOp, BusSlot, InstrumentClass, InstrumentId, Names,
     SourceId, SourceStatus,
 };
+use socket2::SockRef;
 
 #[path = "sessions/books.rs"]
 mod books;
@@ -1038,6 +1039,46 @@ fn starting_values_that_find_no_room_follow_later() {
 }
 
 /// Register an instrument as `hw-core` does when an adapter names it.
+/// A fault in an earlier version: the system and the hub kept megabytes for a client, all of which
+/// it had to read before a new value.
+#[test]
+fn a_client_that_falls_behind_gets_the_latest_values_and_others_get_all() {
+    const VALUES: i64 = 100_000;
+    // More than all queues of both sides hold.
+    const MOST: usize = 25_000;
+    let gateway = Gateway::with_patience(16, Duration::from_secs(600));
+    let mut slow = Client::connect(&gateway);
+    let small = SockRef::from(&slow.stream).set_recv_buffer_size(32 * 1024);
+    small.expect("buffer size");
+    let mut healthy = Client::connect(&gateway);
+    for client in [&mut slow, &mut healthy] {
+        client.subscribe(1 << KEY_LAST, stream_class::CLASS_KV, 0, PATH);
+        client.expect_ack(1);
+        client.expect_path();
+    }
+    for last in 1..=VALUES {
+        publish_last(&gateway, gateway.inst, last);
+        if last % 500 == 0 {
+            for expected in last - 499..=last {
+                healthy.expect_values(&[expected]);
+            }
+        }
+    }
+
+    let (mut newest, mut count) = (0, 0);
+    while newest < VALUES {
+        if let ServerMsg::KvBatch { pairs, .. } = slow.next() {
+            let last = pairs.iter().find(|(key, _)| *key == KEY_LAST);
+            let last = last.expect("nothing else was asked for").1;
+            assert!(last > newest, "{last} after {newest}");
+            newest = last;
+            count += 1;
+        }
+    }
+    assert!(count < MOST, "{count} of {VALUES} values");
+    gateway.stop();
+}
+
 fn register(gateway: &Gateway, path: &str) -> InstrumentId {
     let (source, class) = (SourceId::System, InstrumentClass::Unknown);
     let registered = gateway.registry.get_or_register(path, source, class);

@@ -17,6 +17,7 @@ use mio::event::Event;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Registry, Token};
 use smallvec::SmallVec;
+use socket2::SockRef;
 
 use crate::rbac::RbacPolicy;
 use crate::session::{close_limit, Session, Sessions};
@@ -26,6 +27,10 @@ const LISTENER_TOKEN: Token = Token(0);
 
 /// Reads of one session in one loop pass, so that a fast sender cannot hold up the others.
 const MAX_READS_PER_PASS: usize = 64;
+
+/// The system keeps about this many bytes of a client that its line has not taken. It would keep
+/// megabytes, and newer values would have to wait behind them.
+const MAX_UNSENT: u32 = 64 * 1024;
 
 /// Tokens of the sessions to close at the end of a loop pass. May hold one twice.
 pub(crate) type Closing = SmallVec<[usize; 8]>;
@@ -225,6 +230,9 @@ impl GatewayServer {
         if let Err(e) = stream.set_nodelay(true) {
             debug!("TCP_NODELAY not set for {peer}: {e}");
         }
+        if let Err(e) = limit_unsent(&stream) {
+            warn!("{peer} can get old values if it reads slowly: {e}");
+        }
         let tok = self.next_token;
         self.next_token = tok.wrapping_add(1).max(1);
         let interest = Interest::READABLE | Interest::WRITABLE;
@@ -335,6 +343,19 @@ impl GatewayServer {
             list.retain(|t| *t != tok);
         }
     }
+}
+
+/// What is on its way over a long line does not count, so the line can still be used in full.
+#[cfg(target_os = "linux")]
+fn limit_unsent(stream: &TcpStream) -> io::Result<()> {
+    SockRef::from(stream).set_tcp_notsent_lowat(MAX_UNSENT)
+}
+
+/// Other systems are for development. There, what is on its way counts too.
+#[cfg(not(target_os = "linux"))]
+fn limit_unsent(stream: &TcpStream) -> io::Result<()> {
+    let size = usize::try_from(MAX_UNSENT).unwrap_or(usize::MAX);
+    SockRef::from(stream).set_send_buffer_size(size)
 }
 
 /// The time that adapters stamp their records with.

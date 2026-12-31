@@ -20,6 +20,7 @@ use hw_proto::{
 use hw_types::{InstrumentId, SourceStatus};
 use mio::net::TcpStream;
 use mio::{Interest, Registry, Token};
+use socket2::SockRef;
 use thiserror::Error;
 
 use crate::quota::PrivatePlace;
@@ -29,6 +30,10 @@ use crate::wire::{CloseReason, Output};
 
 /// Reads in one pass, so that one client cannot hold up the others.
 const MAX_READS: usize = 8;
+
+/// What the system keeps of a connection to the hub that is not read. It would keep megabytes, and
+/// a slow client would get ever older data.
+const HUB_BUFFER: usize = 32 * 1024;
 
 /// After this long without a message, the hub is asked for a sign of life.
 const QUIET: Duration = Duration::from_secs(1);
@@ -178,6 +183,7 @@ impl Private {
     ) -> Result<(), PrivateError> {
         let hub = hub.ok_or(PrivateError::NoHub)?;
         let mut stream = TcpStream::connect(hub.address)?;
+        SockRef::from(&stream).set_recv_buffer_size(HUB_BUFFER)?;
         let interest = Interest::READABLE | Interest::WRITABLE;
         registry.register(&mut stream, Token(client | MARK), interest)?;
         self.stream = Some(stream);

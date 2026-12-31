@@ -22,6 +22,10 @@ const INITIAL_OUT_BUF_CAP: usize = 64 * 1024;
 const HIGH_WATERMARK_BYTES: usize = 768 * 1024;
 const MAX_OUT_BUF_BYTES: usize = 1024 * 1024;
 
+/// A client that left this much after a write is behind. It gets only the latest values until it
+/// has caught up, or it would read ever older ones.
+const BEHIND_BYTES: usize = 64 * 1024;
+
 /// Requests per instrument that a session can end one by one. A client that subscribes again
 /// and again must not make the list grow.
 const MAX_REQUESTS_PER_INSTRUMENT: usize = 8;
@@ -112,6 +116,8 @@ pub(crate) struct Session {
     last_flush: Instant,
     /// Whether the client took output since [`Session::is_stuck`] last looked.
     took_output: bool,
+    /// Whether the last write left `BEHIND_BYTES` or more.
+    is_behind: bool,
     last_progress: Instant,
     /// When it connected, or when a later login was rejected.
     pub(crate) logged_out_since: Instant,
@@ -172,6 +178,7 @@ impl Session {
             throttle_ms: 0,
             last_flush: now,
             took_output: false,
+            is_behind: false,
             last_progress: now,
             logged_out_since: now,
             authenticated: false,
@@ -198,13 +205,17 @@ impl Session {
         self.pending_bytes() < MAX_OUT_BUF_BYTES
     }
 
+    /// Whether what is queued has to go first, so that values wait and only the latest are sent.
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.is_behind || self.pending_bytes() >= HIGH_WATERMARK_BYTES
+    }
+
     /// Whether values wait for [`Self::flush_dirty`]. As long as one waits all others do too, so
     /// that a newer value of another instrument does not overtake it.
     #[inline]
     pub(crate) fn is_conflating(&self) -> bool {
-        self.throttle_ms > 0
-            || self.pending_bytes() >= HIGH_WATERMARK_BYTES
-            || !self.dirty.is_empty()
+        self.throttle_ms > 0 || self.is_full() || !self.dirty.is_empty()
     }
 
     /// Keep `pattern` for instruments that are registered later.
@@ -387,6 +398,7 @@ impl Session {
             self.out_buf.drain(..self.out_head);
             self.out_head = 0;
         }
+        self.is_behind = self.pending_bytes() >= BEHIND_BYTES;
         Ok(())
     }
 
@@ -451,10 +463,7 @@ impl Session {
         self.flush_held_books(lvc);
         let nothing_dirty = self.dirty.is_empty() && self.books.due.is_empty();
         let interval = Duration::from_millis(u64::from(self.throttle_ms));
-        if nothing_dirty
-            || self.pending_bytes() >= HIGH_WATERMARK_BYTES
-            || now.duration_since(self.last_flush) < interval
-        {
+        if nothing_dirty || self.is_full() || now.duration_since(self.last_flush) < interval {
             return;
         }
         let dirty_items: Vec<(InstrumentId, u128)> = self.dirty.drain().collect();
@@ -471,7 +480,7 @@ impl Session {
 
     /// Try the books again that were in the middle of an update.
     fn flush_held_books(&mut self, lvc: &Lvc) {
-        if self.books.held.is_empty() || self.pending_bytes() >= HIGH_WATERMARK_BYTES {
+        if self.books.held.is_empty() || self.is_full() {
             return;
         }
         let held: Vec<InstrumentId> = self.books.held.drain().collect();
