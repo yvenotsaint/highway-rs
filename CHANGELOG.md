@@ -35,7 +35,7 @@ Private data and fairer treatment of slow clients on the websocket gateway, bala
 ### `hw-core`
 
 - **`hw-core` could send a `BookSnap` in the middle of an update**, after a subscription, after a client or `hw-core` itself fell behind, and with `throttle_ms`, and then send parts again that the book had already. Now it waits for the last part, or once for about half a second if the adapter marks none. The messages have not changed.
-- **A client of `hw-core` that reads too slowly gets the latest values sooner.** Before, up to megabytes of older ones came first, and with `hw-client-gateway` private data of a slow client got older and older. A client that keeps up still gets every change.
+- **A client of `hw-core` that reads too slowly gets the latest values sooner.** Before, up to megabytes of older ones came first, and with `hw-client-gateway` private data of a slow client got older and older. A client that keeps up still gets every change. Values get their turn also if there are more trades than the client reads.
 - **After a client of `hw-core` had fallen behind, it could get an older value once more after a newer one**, until the next change. Now older ones are left out.
 - **`hw-core` does not start if two entries of `[rbac]` have the same token.** Before, the last one won. Programs with an access file or token file warn if others than its owner can write it, or read the token.
 - `hw-gateway` no longer sends a newer value of one instrument before an older one of another that still waits for room.

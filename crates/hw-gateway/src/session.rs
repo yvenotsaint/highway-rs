@@ -124,6 +124,12 @@ pub(crate) struct Session {
     took_output: bool,
     /// Since when every write has left `BEHIND_BYTES` or more, and whether that is too long.
     behind_since: Option<Instant>,
+    /// Bytes that the system has taken, and how many it has to take before values that wait have
+    /// their turn while the client is behind.
+    written: u64,
+    turn_at: u64,
+    /// Where the next turn begins if there was no room for all values.
+    next_inst: InstrumentId,
     is_behind: bool,
     last_progress: Instant,
     /// When it connected, or when a later login was rejected.
@@ -191,6 +197,9 @@ impl Session {
             last_flush: now,
             took_output: false,
             behind_since: None,
+            written: 0,
+            turn_at: 0,
+            next_inst: 0,
             is_behind: false,
             last_progress: now,
             logged_out_since: now,
@@ -224,6 +233,25 @@ impl Session {
     #[inline]
     fn is_full(&self) -> bool {
         self.is_behind || self.pending_bytes() >= HIGH_WATERMARK_BYTES
+    }
+
+    /// Whether there is room for a trade. Values that wait need some too.
+    #[inline]
+    pub(crate) fn has_room_for_trade(&self) -> bool {
+        let nothing_waits = self.dirty.is_empty() && self.books.due.is_empty();
+        self.pending_bytes() < HIGH_WATERMARK_BYTES || (nothing_waits && self.has_room())
+    }
+
+    /// Whether values that wait can be sent. While the client is behind, all that was queued at
+    /// their last turn has to go first. Waiting for less would be for ever if there are more
+    /// trades than the client reads.
+    fn has_turn(&self) -> bool {
+        !self.is_full() || (self.is_behind && self.written >= self.turn_at && self.has_room())
+    }
+
+    fn end_turn(&mut self) {
+        let pending = u64::try_from(self.pending_bytes()).unwrap_or(u64::MAX);
+        self.turn_at = self.written.saturating_add(pending);
     }
 
     /// Whether values wait for [`Self::flush_dirty`]. As long as one waits all others do too, so
@@ -455,6 +483,8 @@ impl Session {
                 }
                 Ok(n) => {
                     self.out_head = self.out_head.saturating_add(n);
+                    let taken = u64::try_from(n).unwrap_or(u64::MAX);
+                    self.written = self.written.saturating_add(taken);
                     self.took_output = true;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -481,7 +511,11 @@ impl Session {
         }
         let now = Instant::now();
         let since = *self.behind_since.get_or_insert(now);
-        self.is_behind = now.saturating_duration_since(since) >= BEHIND_AFTER;
+        let is_behind = now.saturating_duration_since(since) >= BEHIND_AFTER;
+        if is_behind && !self.is_behind {
+            self.end_turn();
+        }
+        self.is_behind = is_behind;
     }
 
     /// Flush the socket if anything is queued.
@@ -542,27 +576,41 @@ impl Session {
 
     /// Encode everything marked dirty if the throttle interval has passed and there is room.
     pub(crate) fn flush_dirty(&mut self, lvc: &Lvc, ring: &BroadcastReader, now: Instant) {
-        self.flush_held_books(lvc);
+        let has_turn = self.has_turn();
+        if has_turn {
+            self.flush_held_books(lvc);
+        }
         let nothing_dirty = self.dirty.is_empty() && self.books.due.is_empty();
         let interval = Duration::from_millis(u64::from(self.throttle_ms));
-        if nothing_dirty || self.is_full() || now.duration_since(self.last_flush) < interval {
+        if nothing_dirty || !has_turn || now.duration_since(self.last_flush) < interval {
             return;
         }
-        let dirty_items: Vec<(InstrumentId, u128)> = self.dirty.drain().collect();
+        let mut dirty_items: Vec<(InstrumentId, u128)> = self.dirty.drain().collect();
+        if self.is_behind {
+            // There may be room for a part only, and it must not be the same one each time.
+            let next = self.next_inst;
+            dirty_items.sort_unstable_by_key(|&(inst, _)| (inst < next, inst));
+        }
+        self.next_inst = 0;
         for (inst, mask) in dirty_items {
-            self.send_merged(lvc, ring, inst, mask);
+            let wanted = self.subs.get(&inst).map_or(0, |sub| sub.key_mask);
+            if self.next_inst == 0 && !self.has_room() {
+                self.next_inst = inst;
+            }
+            self.send_merged(lvc, ring, inst, mask & wanted);
         }
         let dirty_books: Vec<InstrumentId> = self.books.due.drain().collect();
         for inst in dirty_books {
             let depth_cap = self.subs.get(&inst).map_or(0, |s| s.book_depth);
             self.send_book_snapshot_from_lvc(lvc, inst, depth_cap);
         }
+        self.end_turn();
         self.last_flush = now;
     }
 
     /// Try the books again that were in the middle of an update.
     fn flush_held_books(&mut self, lvc: &Lvc) {
-        if self.books.held.is_empty() || self.is_full() {
+        if self.books.held.is_empty() {
             return;
         }
         let held: Vec<InstrumentId> = self.books.held.drain().collect();
@@ -669,12 +717,24 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_newer_value_does_not_overtake_one_that_waits_for_room() {
+    /// A session that asks for all values of `instruments`.
+    fn session(instruments: std::ops::RangeInclusive<InstrumentId>) -> Session {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_nonblocking(true).unwrap();
         let mut session = Session::new(1, TcpStream::from_std(client));
+        let all = SubEntry {
+            key_mask: u128::MAX,
+            class_mask: stream_class::CLASS_KV,
+            book_depth: 0,
+        };
+        session.subs.extend(instruments.map(|inst| (inst, all)));
+        session
+    }
+
+    #[test]
+    fn a_newer_value_does_not_overtake_one_that_waits_for_room() {
+        let mut session = session(1..=1);
         let lvc = Lvc::new(4);
         let reader = BroadcastRing::new(8).reader();
         let class = InstrumentClass::Unknown;
@@ -700,9 +760,7 @@ mod tests {
     /// ones.
     #[test]
     fn older_records_do_not_follow_merged_values() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let mut session = Session::new(1, TcpStream::from_std(client));
+        let mut session = session(1..=1);
         let (last, bid) = (1 << KEY_LAST, 1 << KEY_BID);
         let (lvc, ring) = (Lvc::new(4), BroadcastRing::new(8));
         let reader = ring.reader();
@@ -733,9 +791,7 @@ mod tests {
     /// stored keeps the large numbers of the run before, and new values were dropped.
     #[test]
     fn numbers_of_an_earlier_run_do_not_hold_back_new_values() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let mut session = Session::new(1, TcpStream::from_std(client));
+        let mut session = session(1..=1);
         let lvc = Lvc::new(4);
         let class = InstrumentClass::Unknown;
         let mut old = BusSlot::kv_update(SourceId::System, 1, class, 1, 2, 0, &[(KEY_LAST, 5)]);
@@ -746,5 +802,73 @@ mod tests {
         session.flush_dirty(&lvc, &reader, Instant::now());
         assert!(!session.out_buf.is_empty(), "the old value is sent");
         assert_eq!(session.new_keys(1, 1, 1 << KEY_LAST), 1 << KEY_LAST);
+    }
+
+    /// More values than there is room for, while trades take all that is left.
+    #[test]
+    fn every_value_has_its_turn_while_the_client_is_behind() {
+        const COUNT: InstrumentId = 20_000;
+        let lvc = Lvc::new(20_001);
+        let class = InstrumentClass::Unknown;
+        for inst in 1..=COUNT {
+            let pairs = [(KEY_LAST, 5), (KEY_BID, 4)];
+            lvc.apply(&BusSlot::kv_update(
+                SourceId::System,
+                inst,
+                class,
+                1,
+                2,
+                0,
+                &pairs,
+            ));
+        }
+        let reader = BroadcastRing::new(8).reader();
+        let mut session = session(1..=COUNT);
+        session.is_behind = true;
+        let mut missing: std::collections::BTreeSet<_> = (1..=COUNT).collect();
+        for _ in 0..4 {
+            for inst in 1..=COUNT {
+                session.mark_dirty(inst, 1 << KEY_LAST | 1 << KEY_BID);
+            }
+            // Trades leave room for the values that wait.
+            session.out_buf = vec![0; HIGH_WATERMARK_BYTES];
+            assert!(session.has_room() && !session.has_room_for_trade());
+            session.flush_dirty(&lvc, &reader, Instant::now());
+            let mut sent = session.out_buf.split_off(HIGH_WATERMARK_BYTES);
+            while !sent.is_empty() {
+                let (used, msg) = hw_proto::decode_server_msg(&sent).unwrap();
+                if let hw_proto::ServerMsg::KvBatch { inst, .. } = msg {
+                    missing.remove(&inst);
+                }
+                sent.drain(..used);
+            }
+            // What was queued before has not gone yet.
+            session.out_buf.clear();
+            session.flush_dirty(&lvc, &reader, Instant::now());
+            assert!(session.out_buf.is_empty());
+            session.written = session.turn_at;
+        }
+        assert!(missing.is_empty(), "{} never came", missing.len());
+    }
+
+    /// What is not subscribed any more is not sent, whatever is noted for it.
+    #[test]
+    fn a_value_goes_only_to_a_subscriber() {
+        let lvc = Lvc::new(4);
+        let class = InstrumentClass::Unknown;
+        lvc.apply(&BusSlot::kv_update(
+            SourceId::System,
+            2,
+            class,
+            1,
+            2,
+            0,
+            &[(KEY_LAST, 5)],
+        ));
+        let mut session = session(1..=1);
+        session.mark_dirty(2, 1 << KEY_LAST);
+        let reader = BroadcastRing::new(8).reader();
+        session.flush_dirty(&lvc, &reader, Instant::now());
+        assert!(session.out_buf.is_empty());
     }
 }

@@ -351,7 +351,7 @@ fn is_within_depth(op: &BookLevelOp, depth: u8) -> bool {
 
 #[inline(always)]
 fn send_trade(sess: &mut Session, hdr: &Hdr, trade: &TradePayload) {
-    if sess.has_room() {
+    if sess.has_room_for_trade() {
         sess.report_lost_trade(hdr.inst);
         encode_trade(
             &mut sess.out_buf,
