@@ -2,6 +2,7 @@
 
 mod access;
 mod clients;
+mod parts;
 mod protocol;
 
 use std::io::{Read, Write};
@@ -27,6 +28,7 @@ use crate::feed::Feed;
 use crate::server::Settings;
 use crate::shared::Shared;
 use crate::store::{Applied, Limits, Store, StoreError};
+use crate::subs::Intervals;
 
 const LIMITS: Limits = Limits {
     instruments: 64,
@@ -34,6 +36,25 @@ const LIMITS: Limits = Limits {
     book_depth: 20,
     ring: 1024,
 };
+/// Those of the command line.
+const INTERVALS: Intervals = Intervals {
+    usual: Duration::from_millis(100),
+    shortest: Duration::from_millis(50),
+    fast: Duration::from_millis(5),
+};
+
+fn settings() -> Settings {
+    Settings {
+        max_clients: 100,
+        max_per_address: 100,
+        origins: vec!["https://desk.example".into()],
+        allow_anonymous: false,
+        threads: 2,
+        intervals: INTERVALS,
+        fast_for: vec!["fast".into()],
+    }
+}
+
 const ONLINE: u8 = 0;
 const STALE: u8 = 1;
 
@@ -288,13 +309,7 @@ struct Program {
 
 impl Program {
     fn start(hub: SocketAddr, token: &str) -> Self {
-        let settings = Settings {
-            max_clients: 100,
-            max_per_address: 100,
-            origins: vec!["https://desk.example".into()],
-            allow_anonymous: false,
-        };
-        Self::with(hub, token, settings)
+        Self::with(hub, token, settings())
     }
 
     fn with(hub: SocketAddr, token: &str, settings: Settings) -> Self {

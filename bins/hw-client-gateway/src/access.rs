@@ -27,17 +27,21 @@ pub(crate) struct Access {
 /// What the thread that follows the file needs.
 pub(crate) struct Follower {
     watcher: Watcher,
-    sender: SyncSender<Arc<AccessPolicy>>,
+    senders: Vec<SyncSender<Arc<AccessPolicy>>>,
 }
 
 impl Access {
-    /// The rules of `watcher` for the server, and what follows the file.
-    pub(crate) fn follow(watcher: Watcher) -> (Self, Follower) {
-        // When it is full the follower waits. The server takes from it in every pass, and the
-        // wait ends with an error if the server ends.
-        let (sender, updates) = mpsc::sync_channel(1);
-        let policy = watcher.policy();
-        (Self { policy, updates }, Follower { watcher, sender })
+    /// The rules of `watcher` for each client thread, and what follows the file.
+    pub(crate) fn follow(watcher: Watcher, threads: usize) -> (Vec<Self>, Follower) {
+        // When one is full the follower waits. A client thread takes from it in every pass, and
+        // the wait ends with an error if the thread ends.
+        let lines = (0..threads).map(|_| mpsc::sync_channel(1));
+        let (senders, updates): (Vec<_>, Vec<_>) = lines.unzip();
+        let access = updates.into_iter().map(|updates| Self {
+            policy: watcher.policy(),
+            updates,
+        });
+        (access.collect(), Follower { senders, watcher })
     }
 
     /// Take over the newest of the rules that wait, if any.
@@ -71,7 +75,8 @@ impl Follower {
             FileChange::New(policy) => {
                 info!("the access file changed; applying the new rules");
                 shared.counters.access_changes.add(1);
-                self.sender.send(policy).is_ok()
+                let mut senders = self.senders.iter();
+                senders.all(|sender| sender.send(Arc::clone(&policy)).is_ok())
             }
             FileChange::Broken(error) => {
                 warn!("the access file is broken, the old rules stay in force: {error}");
@@ -132,9 +137,7 @@ impl Change {
         let mut changed = 0_usize;
         for (&token, client) in clients {
             let outcome = self.reassess(token, client, index);
-            let user = client.login.as_ref();
-            let user = user.and_then(|login| login.identity.user.as_deref());
-            let user = user.unwrap_or("anonymous");
+            let user = client.user().unwrap_or("anonymous");
             match outcome {
                 Outcome::Unchanged => continue,
                 Outcome::Changed { removed, added } => info!(

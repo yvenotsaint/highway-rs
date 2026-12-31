@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 
 use clap::Parser;
 use hw_gateway::rbac::sha256_hex;
-use hw_proto::encode_heartbeat;
+use hw_proto::{encode_heartbeat, encode_subscribe_classes};
 use hw_types::keys::{KEY_LAST, KEY_SRC_STATUS};
 use hw_types::stream_class::{CLASS_ALL, CLASS_KV, CLASS_TRADE};
 
@@ -68,14 +68,8 @@ impl Drop for File {
 fn started(paths: &[&str], users: &[(&str, &str)]) -> (Hub, Program, File) {
     let hub = Hub::start("127.0.0.1:0", paths);
     let file = File::with(users);
-    let settings = Settings {
-        max_clients: 100,
-        max_per_address: 100,
-        origins: Vec::new(),
-        allow_anonymous: false,
-    };
     let watcher = Watcher::open(file.0.clone()).unwrap();
-    let program = Program::launch(hub.addr, "public", settings, Some(watcher));
+    let program = Program::launch(hub.addr, "public", settings(), Some(watcher));
     wait_for("ready", || program.shared.is_ready());
     (hub, program, file)
 }
@@ -284,7 +278,7 @@ fn a_client_that_does_not_read_is_closed_when_a_right_goes() {
     });
     let begun = Instant::now();
     file.write(&[("alice", SPOT_ONLY)]);
-    wait_for("its end", || program.shared.counters.clients.get() == 0);
+    wait_for("its end", || program.shared.places.total() == 0);
     // Well before the gateway gives up on a client that takes nothing.
     assert!(begun.elapsed() < Duration::from_secs(8));
     assert_eq!(program.shared.counters.closed_by_gateway.get(), 1);
@@ -402,4 +396,48 @@ fn output_that_is_dropped_leaves_whole_frames_only() {
         output.write_to(&mut stream).unwrap();
         assert_eq!(stream.1.len(), taken + 2);
     }
+}
+
+#[test]
+fn clients_of_all_threads_get_the_same_and_only_named_users_get_it_fast() {
+    let users = [("fast", ALL_SIM), ("slow", ALL_SIM)];
+    let (hub, program, _file) = started(&[SPOT], &users);
+    let mut clients = ["fast", "slow", "fast", "slow"].map(|name| {
+        let mut ws = Ws::connect(&program);
+        ws.login(name);
+        let ServerMsg::LoginAck { session_id, .. } = ws.next() else {
+            panic!("not the answer to the login");
+        };
+        ws.send(|b| encode_subscribe_classes(b, 1, 1, u128::MAX, CLASS_ALL, SPOT));
+        ws.find(|msg| matches!(msg, ServerMsg::SubAck { .. }).then_some(()));
+        (ws, session_id)
+    });
+    let mut ids = clients.each_ref().map(|(_, id)| *id);
+    ids.sort_unstable();
+    assert!(ids.windows(2).all(|pair| pair[0] != pair[1]), "{ids:?}");
+
+    // The time between two values, the shortest of several.
+    let mut shortest = [Duration::MAX; 4];
+    let mut last = [Instant::now(); 4];
+    for price in 1..=10 {
+        tick(&hub, 1, price);
+        for (at, (ws, _)) in clients.iter_mut().enumerate() {
+            ws.wait_for_value(1, KEY_LAST, price);
+            if price > 1 {
+                shortest[at] = shortest[at].min(last[at].elapsed());
+            }
+            last[at] = Instant::now();
+        }
+    }
+    // The fast ones wait for the slow ones here, so only the slow ones say something.
+    assert!(shortest[1] >= Duration::from_millis(30), "{shortest:?}");
+    let fast = &mut clients[0].0;
+    let quickest = (11..=30).map(|price| {
+        let sent = Instant::now();
+        tick(&hub, 1, price);
+        fast.wait_for_value(1, KEY_LAST, price);
+        sent.elapsed()
+    });
+    let quickest = quickest.skip(1).min().unwrap();
+    assert!(quickest < Duration::from_millis(45), "{quickest:?}");
 }

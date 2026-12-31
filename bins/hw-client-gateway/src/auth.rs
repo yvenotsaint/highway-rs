@@ -21,6 +21,8 @@ const TICK: Duration = Duration::from_millis(50);
 pub(crate) struct Check {
     pub(crate) client: usize,
     pub(crate) token: String,
+    /// Where the answer goes.
+    pub(crate) answer: SyncSender<(usize, Verdict)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,12 +34,7 @@ pub(crate) enum Verdict {
 }
 
 /// Answer `checks` one by one until `stop` is set or nobody asks any more.
-pub(crate) fn run(
-    hub: &str,
-    checks: &Receiver<Check>,
-    verdicts: &SyncSender<(usize, Verdict)>,
-    stop: &AtomicBool,
-) {
+pub(crate) fn run(hub: &str, checks: &Receiver<Check>, stop: &AtomicBool) {
     while !is_set(stop) {
         let check = match checks.recv_timeout(TICK) {
             // CANCEL-SAFE: a wait that times out took no check.
@@ -49,7 +46,7 @@ pub(crate) fn run(
             warn!("cannot check a token at the hub: {e}");
             Verdict::Unavailable
         });
-        if verdicts.send((check.client, verdict)).is_err() {
+        if check.answer.send((check.client, verdict)).is_err() {
             return;
         }
     }

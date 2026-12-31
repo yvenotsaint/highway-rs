@@ -9,15 +9,17 @@ use ahash::RandomState;
 use hashbrown::HashMap;
 use hw_access::{Identity, TokenHash};
 use hw_proto::{
-    decode_client_msg, encode_book_snap, encode_heartbeat, encode_kv_batch, encode_login_ack,
-    encode_path_info, encode_status, encode_sub_ack, encode_trade, ClientMsg,
+    decode_client_msg, encode_heartbeat, encode_kv_batch, encode_login_ack, encode_path_info,
+    encode_status, encode_sub_ack, encode_trade, ClientMsg,
 };
 use hw_types::keys::KEY_SRC_STATUS;
-use hw_types::{flags, InstrumentId, KeyId, SourceId, SourceStatus, TradePayload};
+use hw_types::{flags, InstrumentId, SourceId, SourceStatus, TradePayload};
 use log::warn;
 use mio::net::TcpStream;
 
 use crate::books::Books;
+use crate::frames::Frames;
+use crate::server::Settings;
 use crate::store::Store;
 use crate::subs::{Changes, Request, SubsError, Subscriptions, Wanted};
 use crate::wire::{
@@ -75,8 +77,15 @@ pub(crate) enum Action {
 /// What a request can use.
 pub(crate) struct Context<'a> {
     pub(crate) store: &'a Store,
-    pub(crate) origins: &'a [String],
+    pub(crate) settings: &'a Settings,
     pub(crate) now: Instant,
+}
+
+/// Where the output of clients comes from.
+pub(crate) struct Source<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) books: &'a Books,
+    pub(crate) frames: &'a mut Frames,
 }
 
 /// Who a client is under the access file. The token itself is not kept.
@@ -155,6 +164,11 @@ impl Client {
 
     pub(crate) fn is_closing(&self) -> bool {
         self.phase == Phase::Closing
+    }
+
+    /// The name in the access file, if the client has one.
+    pub(crate) fn user(&self) -> Option<&str> {
+        self.login.as_ref()?.identity.user.as_deref()
     }
 
     /// Whether the client may learn of `path`.
@@ -271,7 +285,7 @@ impl Client {
     }
 
     fn shake_hands(&mut self, cx: &Context<'_>, actions: &mut Vec<Action>) {
-        match handshake(&self.input, cx.origins) {
+        match handshake(&self.input, &cx.settings.origins) {
             Ok(None) => debug_assert!(self.input.len() < MAX_HEAD_BYTES, "refused as too large"),
             Ok(Some(done)) => {
                 self.input.drain(..done.used);
@@ -328,7 +342,8 @@ impl Client {
                     },
                     Phase::Open,
                 ) => {
-                    let request = Request::new(req_id, throttle_ms, key_mask, class_mask, &pattern);
+                    let every = cx.settings.interval(throttle_ms, self.user());
+                    let request = Request::new(req_id, every, key_mask, class_mask, &pattern);
                     self.subscribe(req_id, request, cx, actions)?;
                 }
                 (ClientMsg::Unsubscribe { req_id }, Phase::Open) => {
@@ -450,15 +465,15 @@ impl Client {
     }
 
     /// Queue the changes that are due and the notices about lost trades, if there is room.
-    pub(crate) fn queue_due(&mut self, store: &Store, books: &Books, now: Instant) {
+    pub(crate) fn queue_due(&mut self, source: &mut Source<'_>, now: Instant) {
         if self.output.pending() < SOFT_LIMIT {
             self.tell_gap();
         }
         let output = &mut self.output;
-        self.lost.retain(|&inst, &mut source| {
+        self.lost.retain(|&inst, &mut lost_from| {
             let has_room = output.pending() < SOFT_LIMIT;
             if has_room {
-                encode_loss(&mut output.batch, source, inst);
+                encode_loss(&mut output.batch, lost_from, inst);
             }
             !has_room
         });
@@ -466,7 +481,11 @@ impl Client {
             if output.pending() >= SOFT_LIMIT {
                 return Some(changes);
             }
-            send_changes(&mut output.batch, store, books, inst, wanted, changes, now)
+            let (batch, data) = (&mut output.batch, (source.store, source.books));
+            let keys = changes.keys & wanted.values();
+            source.frames.values(batch, source.store, inst, keys);
+            let is_done = !changes.book || source.frames.book(batch, data, inst, wanted.depth, now);
+            (!is_done).then_some(Changes { keys: 0, ..changes })
         });
     }
 
@@ -555,57 +574,4 @@ pub(crate) fn trade_frame(
         trade.decimals,
     );
     frame
-}
-
-/// Queue the latest values and book. Returns what has to wait, which is a book in the middle of
-/// an update.
-fn send_changes(
-    batch: &mut Vec<u8>,
-    store: &Store,
-    books: &Books,
-    inst: InstrumentId,
-    wanted: Wanted,
-    changes: Changes,
-    now: Instant,
-) -> Option<Changes> {
-    send_values(batch, store, inst, changes.keys & wanted.values());
-    if !changes.book {
-        return None;
-    }
-    let book = store.lvc.read_book(inst)?;
-    if !books.is_complete(inst, book.seq, now) {
-        return Some(Changes { keys: 0, ..changes });
-    }
-    let depth = match wanted.depth {
-        0 => store.lvc.book_depth(),
-        depth => usize::from(depth),
-    };
-    let levels = |side: &[hw_lvc::PriceLevel]| -> Vec<_> {
-        let side = side.iter().take(depth);
-        side.map(|l| (l.price, l.qty, l.num_orders)).collect()
-    };
-    let (bids, asks) = (levels(book.bid_slice()), levels(book.ask_slice()));
-    encode_book_snap(batch, inst, book.seq, book.decimals, &bids, &asks);
-    None
-}
-
-fn send_values(batch: &mut Vec<u8>, store: &Store, inst: InstrumentId, keys: u128) {
-    let Some(rec) = store.lvc.read(inst) else {
-        return;
-    };
-    let mask = rec.populated_mask() & keys;
-    let numbered = (0..).zip(&rec.slots);
-    let pairs: Vec<(KeyId, i64)> = numbered
-        .filter(|(key, _)| mask & (1 << key) != 0)
-        .map(|(key, &value)| (key, value))
-        .collect();
-    if pairs.is_empty() {
-        return;
-    }
-    let stale = if rec.status == SourceStatus::Stale.as_u8() {
-        flags::STALE
-    } else {
-        0
-    };
-    encode_kv_batch(batch, inst, rec.seq, flags::SNAPSHOT | stale, &pairs);
 }
