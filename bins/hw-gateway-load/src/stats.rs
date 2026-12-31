@@ -167,7 +167,7 @@ pub(crate) struct Stats {
     last_ready: Option<Instant>,
     /// Clients that connected again after a change of the rules.
     came_back: usize,
-    /// The age of the oldest values of a slow client while it was slow.
+    /// `Session::age` of a slow client while it was slow.
     slow_age_ns: u64,
     /// The largest `Session::round` of a slow client, and its largest `Session::buffer`.
     slow_round: usize,

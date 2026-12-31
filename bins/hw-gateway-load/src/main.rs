@@ -414,8 +414,7 @@ fn serve(
             for (number, session) in slow.filter(|(_, session)| session.is_slow()) {
                 if stats.is_over && !session.hurries {
                     session.hurries = true;
-                    let oldest = session.oldest(allowed).unwrap_or(0);
-                    stats.slow_age(session::now_ns().saturating_sub(oldest));
+                    stats.slow_age(session.age(session::now_ns(), allowed));
                 }
                 stats.slow_buffer(session.buffer());
                 session.read(limit, &mut chunk, allowed, &mut stats)?;

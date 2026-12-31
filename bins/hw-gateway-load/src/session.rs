@@ -145,12 +145,24 @@ impl Session {
         Ok(self.register(registry, token)?)
     }
 
-    /// The time of the oldest values, apart from private data and from what the client may no
-    /// longer see.
-    pub(crate) fn oldest(&self, rules: Option<Rules>) -> Option<u64> {
-        let public = self.known.values().filter(|known| !known.is_private());
-        let shown = public.filter(|known| self.may_see(&known.path, rules));
-        shown.map(|known| known.updated.max(known.named)).min()
+    /// How old the oldest values or book of a client are that asks for everything, apart from
+    /// what it may no longer see, in nanoseconds. Private data has no books.
+    pub(crate) fn age(&self, now: u64, rules: Option<Rules>) -> u64 {
+        let shown = self.known.values().filter(|k| self.may_see(&k.path, rules));
+        let times = shown.map(|known| {
+            let updated = if known.is_private() {
+                known.updated
+            } else {
+                known.updated.min(known.book_updated)
+            };
+            updated.max(known.named)
+        });
+        let oldest = times.min().unwrap_or(0);
+        // It may not even know what there is.
+        let asked = self.ready_at.filter(|_| self.lacks_private());
+        let waited = asked.map_or(0, |at| at.elapsed().as_nanos());
+        let waited = u64::try_from(waited).unwrap_or(u64::MAX);
+        waited.max(now.saturating_sub(oldest))
     }
 
     /// The size of the buffer in which the system keeps what the client has not read.
@@ -657,6 +669,38 @@ mod tests {
         session.values(2, 900, &at(2), true, &mut stats);
         session.values(1, 11, &at(3), true, &mut stats);
         assert_eq!(stats.time_of(11), Some(3_000_000));
+    }
+
+    #[test]
+    fn missing_books_and_private_data_make_a_client_old() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let size = crate::Size {
+            instruments: 1,
+            users: 1,
+            private: 1,
+        };
+        let plan = Plan::new(0, crate::mix::Mix::Normal, size, Some(0));
+        assert_eq!((plan.kind, plan.is_private), (Kind::Slow, true));
+        let mut session = Session::connect(&addr, Protocol::Tcp, String::new(), plan).unwrap();
+        session.named(1, "SIM.B0.S00000");
+        session.named(2, "PRIV.L0.ACC.POS_0");
+        let now = now_ns() + 60_000_000_000;
+        let mut set = |inst, updated, book_updated| {
+            let known = session.known.get_mut(&inst).unwrap();
+            (known.updated, known.book_updated) = (updated, book_updated);
+            session.age(now, None) / 1_000_000_000
+        };
+        set(1, now, now);
+        assert_eq!(set(2, now, 0), 0);
+        assert_eq!(set(1, now, 0), 60, "no book since it was named");
+        set(1, now, now);
+        assert_eq!(set(2, 0, 0), 60, "no private value since it was named");
+        // Not even a name.
+        session.known.remove(&2);
+        assert_eq!(session.age(now, None), 0);
+        session.ready_at = Instant::now().checked_sub(std::time::Duration::from_secs(9));
+        assert_eq!(session.age(now, None) / 1_000_000_000, 9);
     }
 
     #[test]
