@@ -469,6 +469,49 @@ fn a_client_can_tell_when_all_holdings_are_from_one_moment() {
 }
 
 #[test]
+fn public_data_gets_its_turn_while_private_data_fills_the_line() {
+    let (hub, program, _file) = started(&PATHS, &[("alice", ALICE_SEES)]);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut alice = user(&program, "alice");
+        ask(&mut alice, 1, CLASS_ALL, "PRIV.ALICE.*");
+        ask(&mut alice, 2, CLASS_KV, SPOT);
+        scope.spawn(|| {
+            // ORDERING: a plain stop flag.
+            for number in (1..).take_while(|_| !stop.load(Ordering::Relaxed)) {
+                hub.value(SPOT, KEY_POS_CURRENT, number);
+                for id in 0..30 {
+                    let slot = BusSlot::trade(SourceId::System, 2, 5, 6, 100, 1, id, 1, 2);
+                    hub.publish(slot);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        // Also after a failure, or the test would never end.
+        let _stop = crate::StopAtEnd(&stop);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (mut private, mut newest) = (0, 0);
+        // By then more waits than the system keeps for a connection.
+        while newest < 1_500 {
+            assert!(Instant::now() < deadline, "stuck at {newest}");
+            match alice.next() {
+                ServerMsg::KvBatch { inst: 1, pairs, .. } => {
+                    let value = pairs.iter().find(|(key, _)| *key == KEY_POS_CURRENT);
+                    newest = value.map_or(newest, |&(_, value)| value);
+                }
+                ServerMsg::Trade { .. } => private += 1,
+                _ => {}
+            }
+            // Fewer than come.
+            if private % 100 == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(private > 1_000, "{private} private records");
+    });
+}
+
+#[test]
 fn the_last_word_about_a_stale_account_passes() {
     let (hub, program, _file) = started(&PATHS, &[("alice", ALICE_SEES)]);
     let mut alice = user(&program, "alice");

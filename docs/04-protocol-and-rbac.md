@@ -124,7 +124,7 @@ What a client notices when the file changes:
 - A right that is given applies to earlier subscriptions: a `PathInfo` and the stored state follow, without a new `Subscribe`. These instruments count against the limit of 2,000.
 - A `Status` with instrument 0 reaches such a client only from source 9, the hub itself, so it does not hear of a gap that another source reports as a whole. Its instruments still turn stale by their values.
 
-`/metrics` then has `hw_client_gateway_access_file_ok` (0 while the file cannot be used) and `hw_client_gateway_access_changes_total`. Sequence numbers in frames are shared by all clients, so a gap in them shows that there is other traffic, but never which.
+`/metrics` then has `hw_client_gateway_access_file_ok` (0 while the file cannot be used) and `hw_client_gateway_access_changes_total`. Sequence numbers in frames are shared by all clients, so gaps in them hint at hidden activity, but never show which path it is. See "What a client can still infer" below.
 
 ## Zero-Per-Tick Path RBAC (`hw-gateway::rbac`)
 
