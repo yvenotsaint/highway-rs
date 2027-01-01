@@ -5,8 +5,8 @@
  *   1. Open Google Sheets -> Extensions -> Apps Script -> paste this file -> Save.
  *   2. Reload your Google Sheet.
  *   3. Click Highway -> Configure Gateway URL / Token:
- *        URL:   https://highway.mavr.finance
- *        Token: <from `ssh FORGE-D8 cat /etc/highway/api.token`>
+ *        URL:   https://highway.example.com (address of your gateway)
+ *        Token: <access token from whoever runs your gateway>
  *   4. Formulas:
  *        =HW_GET("BYBIT.LINEAR.BTCUSDT", "BID")
  *        =HW_GET("BYBIT.LINEAR.BTCUSDT", "OFFER")
@@ -18,20 +18,20 @@
  *   5. Click Highway -> Live Updater Sidebar (15s default).
  */
 
-const DEFAULT_HIGHWAY_URL = "https://highway.mavr.finance";
 const DEFAULT_HIGHWAY_TOKEN = "";
 const SNAPSHOT_CACHE_KEY = "HW_SCOPED_SNAPSHOT_V1";
 
 function hwConfig_() {
   const props = PropertiesService.getScriptProperties();
   return {
-    url: (props.getProperty("HIGHWAY_URL") || DEFAULT_HIGHWAY_URL).replace(/\/+$/, ""),
+    url: (props.getProperty("HIGHWAY_URL") || "").replace(/\/+$/, ""),
     token: props.getProperty("HIGHWAY_TOKEN") || DEFAULT_HIGHWAY_TOKEN,
   };
 }
 
 function hwFetchJson_(pathAndQuery, method, payload) {
   const cfg = hwConfig_();
+  if (!cfg.url) throw new Error("No gateway address. Set it in Highway -> Configure Gateway URL / Token");
   const headers = { "Cache-Control": "no-cache" };
   if (cfg.token) headers["Authorization"] = "Bearer " + cfg.token;
   const opts = {
@@ -122,7 +122,7 @@ function onOpen() {
 function hwPromptConfig() {
   const ui = SpreadsheetApp.getUi();
   const props = PropertiesService.getScriptProperties();
-  const curUrl = props.getProperty("HIGHWAY_URL") || DEFAULT_HIGHWAY_URL;
+  const curUrl = props.getProperty("HIGHWAY_URL") || "not set";
   const r1 = ui.prompt("Highway Gateway URL", "Current: " + curUrl, ui.ButtonSet.OK_CANCEL);
   if (r1.getSelectedButton() !== ui.Button.OK) return;
   props.setProperty("HIGHWAY_URL", r1.getResponseText().trim());

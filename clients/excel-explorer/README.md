@@ -4,9 +4,9 @@ Lightweight .NET 8 Windows Forms desktop app that pins beside Microsoft Excel (`
 
 ## Build & Run on Windows
 
-1. Open the SSH tunnel to `FORGE-D8`:
+1. Open an SSH tunnel to the computer that runs your gateway, here `highway-host`:
    ```powershell
-   ssh -N -L 7400:127.0.0.1:7400 -L 7480:127.0.0.1:7480 -L 7490:127.0.0.1:7490 FORGE-D8
+   ssh -N -L 7400:127.0.0.1:7400 -L 7480:127.0.0.1:7480 -L 7490:127.0.0.1:7490 highway-host
    ```
 2. Build & run:
    ```powershell
