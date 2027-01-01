@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The Google Sheets client no longer has a default gateway address. Set yours once in Highway -> Configure Gateway URL / Token. Until then it sends nothing.
+
 ## 0.8.0
 
 Private data and fairer treatment of slow clients on the websocket gateway, balances and positions of five more crypto exchanges, and a record for each account that says whether it is complete.
